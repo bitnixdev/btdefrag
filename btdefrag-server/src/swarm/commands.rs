@@ -6,7 +6,7 @@
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
 
-use btdefrag_proto::btdefrag::AddTorrentProgress;
+use btdefrag_proto::btdefrag::{AddTorrentProgress, ScanProgress};
 
 use crate::swarm::coordinator::{AddTorrentResult, AttachResult, DetachResult};
 
@@ -49,6 +49,7 @@ pub enum Command {
     Scan {
         paths: Vec<String>,
         include_dotfiles: bool,
+        progress_tx: mpsc::Sender<ScanProgress>,
         reply: oneshot::Sender<Result<ScanCommandResult>>,
     },
 }

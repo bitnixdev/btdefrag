@@ -7,8 +7,8 @@ service BtDefrag {
   // Health check
   rpc Health(HealthRequest) returns (HealthResponse);
 
-  // Scan directories for files and register them
-  rpc Scan(ScanRequest) returns (ScanResponse);
+  // Scan directories for files and register them (streams progress)
+  rpc Scan(ScanRequest) returns (stream ScanProgress);
 
   // Get status of managed files and torrents
   rpc Status(StatusRequest) returns (StatusResponse);
@@ -73,12 +73,16 @@ message ScanRequest {
   bool include_dotfiles = 2;
 }
 
-message ScanResponse {
-  uint64 files_found = 1;
-  uint64 files_registered = 2;
-  uint64 files_skipped = 3;
-  repeated string errors = 4;
-  repeated string file_paths = 5;
+message ScanProgress {
+  string phase = 1;              // "walking", "registering", "reconciling", "done", "error"
+  uint64 files_found = 2;
+  uint64 files_registered = 3;
+  uint64 files_skipped = 4;
+  uint64 files_total = 5;
+  string current_path = 6;
+  repeated string errors = 7;
+  repeated string file_paths = 8;
+  string error = 9;
 }
 
 // Status

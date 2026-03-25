@@ -181,12 +181,62 @@ async fn main() -> Result<()> {
                 .scan(ScanRequest { directories, include_dotfiles })
                 .await
                 .context("scan failed")?;
-            let r = response.into_inner();
-            for path in &r.file_paths {
-                println!("  {}", path);
+
+            let mut stream = response.into_inner();
+            let mut last_phase = String::new();
+
+            while let Some(msg) = stream.message().await.context("stream error")? {
+                match msg.phase.as_str() {
+                    "walking" => {
+                        if last_phase != "walking" {
+                            eprint!("Scanning directories...");
+                        }
+                    }
+                    "registering" => {
+                        if last_phase != "registering" && !last_phase.is_empty() {
+                            eprintln!(" done");
+                        }
+                        if msg.files_total > 0 {
+                            let pct = (msg.files_registered + msg.files_skipped) as f64
+                                / msg.files_total as f64
+                                * 100.0;
+                            let short_path = msg.current_path.rsplit('/').next()
+                                .unwrap_or(&msg.current_path);
+                            eprint!(
+                                "\rRegistering files: {}/{} ({:.0}%) {}",
+                                msg.files_registered + msg.files_skipped,
+                                msg.files_total,
+                                pct,
+                                short_path,
+                            );
+                        }
+                    }
+                    "reconciling" => {
+                        if last_phase != "reconciling" {
+                            eprintln!(" done");
+                            eprint!("Reconciling memberships...");
+                        }
+                    }
+                    "done" => {
+                        if !last_phase.is_empty() {
+                            eprintln!(" done");
+                        }
+                        for path in &msg.file_paths {
+                            println!("  {}", path);
+                        }
+                        println!("Files found: {}", msg.files_found);
+                        println!("Files registered: {}", msg.files_registered);
+                    }
+                    "error" => {
+                        if !last_phase.is_empty() {
+                            eprintln!();
+                        }
+                        println!("Error: {}", msg.error);
+                    }
+                    _ => {}
+                }
+                last_phase = msg.phase;
             }
-            println!("Files found: {}", r.files_found);
-            println!("Files registered: {}", r.files_registered);
         }
 
         Commands::Files => {

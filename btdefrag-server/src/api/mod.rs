@@ -69,10 +69,12 @@ impl BtDefrag for BtDefragService {
         }))
     }
 
+    type ScanStream = ReceiverStream<Result<ScanProgress, Status>>;
+
     async fn scan(
         &self,
         request: Request<ScanRequest>,
-    ) -> Result<Response<ScanResponse>, Status> {
+    ) -> Result<Response<Self::ScanStream>, Status> {
         let req = request.into_inner();
         if req.directories.is_empty() {
             return Err(Status::invalid_argument("at least one directory required"));
@@ -80,28 +82,65 @@ impl BtDefrag for BtDefragService {
 
         let command_tx = get_command_tx(&self.state).await?;
 
-        let (reply_tx, reply_rx) = oneshot::channel();
-        command_tx
-            .send(Command::Scan {
-                paths: req.directories,
-                include_dotfiles: req.include_dotfiles,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| Status::internal("command processor unavailable"))?;
+        let (resp_tx, resp_rx) = mpsc::channel(64);
 
-        let result = reply_rx
-            .await
-            .map_err(|_| Status::internal("command processor dropped reply"))?
-            .map_err(|e| Status::internal(format!("scan failed: {e}")))?;
+        tokio::spawn(async move {
+            let (progress_tx, mut progress_rx) = mpsc::channel::<ScanProgress>(64);
 
-        Ok(Response::new(ScanResponse {
-            files_found: result.files_found,
-            files_registered: result.files_registered,
-            files_skipped: result.files_skipped,
-            errors: result.errors,
-            file_paths: result.file_paths,
-        }))
+            // Forward progress updates to the gRPC stream
+            let resp_tx2 = resp_tx.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(p) = progress_rx.recv().await {
+                    if resp_tx2.send(Ok(p)).await.is_err() {
+                        break; // client disconnected
+                    }
+                }
+            });
+
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let send_result = command_tx
+                .send(Command::Scan {
+                    paths: req.directories,
+                    include_dotfiles: req.include_dotfiles,
+                    progress_tx,
+                    reply: reply_tx,
+                })
+                .await;
+
+            let result = if send_result.is_err() {
+                Err(anyhow::anyhow!("command processor unavailable"))
+            } else {
+                match reply_rx.await {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow::anyhow!("command processor dropped reply")),
+                }
+            };
+
+            // Wait for progress forwarder to drain
+            let _ = fwd.await;
+
+            // Send final message
+            let final_msg = match result {
+                Ok(r) => ScanProgress {
+                    phase: "done".into(),
+                    files_found: r.files_found,
+                    files_registered: r.files_registered,
+                    files_skipped: r.files_skipped,
+                    files_total: r.files_found,
+                    file_paths: r.file_paths,
+                    errors: r.errors,
+                    ..Default::default()
+                },
+                Err(e) => ScanProgress {
+                    phase: "error".into(),
+                    error: format!("{e:#}"),
+                    ..Default::default()
+                },
+            };
+            let _ = resp_tx.send(Ok(final_msg)).await;
+        });
+
+        Ok(Response::new(ReceiverStream::new(resp_rx)))
     }
 
     // --- Pure DB reads (no command channel needed) ---

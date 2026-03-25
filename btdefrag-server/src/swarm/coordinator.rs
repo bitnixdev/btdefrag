@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use btdefrag_proto::btdefrag::AddTorrentProgress;
+use btdefrag_proto::btdefrag::{AddTorrentProgress, ScanProgress};
 
 use crate::db::own::{OwnDb, TorrentFileInsert};
 use crate::storage::file_store::FileStore;
@@ -355,9 +355,10 @@ impl SeedingCoordinator {
         let torrent_info = self.db.get_torrent_info(info_hash).await?
             .ok_or_else(|| anyhow::anyhow!("torrent not found"))?;
 
-        // Scan the provided paths into managed_files
+        // Scan the provided paths into managed_files (dummy progress channel for attach)
         let scanner = Scanner::new(self.file_store.clone());
-        let scan_result = scanner.scan_directories(paths, false).await?;
+        let (dummy_tx, _) = mpsc::channel::<ScanProgress>(1);
+        let scan_result = scanner.scan_directories(paths, false, &dummy_tx).await?;
         info!(
             "attach scan: {} found, {} registered, {} skipped",
             scan_result.files_found, scan_result.files_registered, scan_result.files_skipped

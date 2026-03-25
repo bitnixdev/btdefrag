@@ -9,6 +9,8 @@ use anyhow::{Result, bail};
 use log::{info, warn};
 use tokio::sync::mpsc;
 
+use btdefrag_proto::btdefrag::ScanProgress;
+
 use crate::storage::scanner::Scanner;
 use crate::swarm::commands::{Command, ScanCommandResult};
 use crate::swarm::coordinator::{DetachResult, SeedingCoordinator};
@@ -103,9 +105,10 @@ impl CommandProcessor {
             Command::Scan {
                 paths,
                 include_dotfiles,
+                progress_tx,
                 reply,
             } => {
-                let result = self.handle_scan(&paths, include_dotfiles).await;
+                let result = self.handle_scan(&paths, include_dotfiles, &progress_tx).await;
                 let _ = reply.send(result);
             }
         }
@@ -161,9 +164,14 @@ impl CommandProcessor {
         }
     }
 
-    async fn handle_scan(&mut self, paths: &[String], include_dotfiles: bool) -> Result<ScanCommandResult> {
+    async fn handle_scan(
+        &mut self,
+        paths: &[String],
+        include_dotfiles: bool,
+        progress_tx: &mpsc::Sender<ScanProgress>,
+    ) -> Result<ScanCommandResult> {
         let scanner = Scanner::new(self.coordinator.file_store().clone());
-        let result = scanner.scan_directories(paths, include_dotfiles).await?;
+        let result = scanner.scan_directories(paths, include_dotfiles, progress_tx).await?;
 
         let scan_result = ScanCommandResult {
             files_found: result.files_found,
@@ -174,6 +182,15 @@ impl CommandProcessor {
         };
 
         // Reconcile memberships and check inactive torrents after scan
+        let _ = progress_tx.send(ScanProgress {
+            phase: "reconciling".into(),
+            files_found: result.files_found,
+            files_registered: result.files_registered,
+            files_skipped: result.files_skipped,
+            files_total: result.files_found,
+            ..Default::default()
+        }).await;
+
         if let Err(e) = self.coordinator.reconcile_memberships().await {
             warn!("post-scan membership reconciliation failed: {e}");
         }
