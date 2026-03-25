@@ -5,10 +5,15 @@ use btdefrag_proto::btdefrag::bt_defrag_server::BtDefrag;
 use btdefrag_proto::btdefrag::*;
 
 use crate::db::bitmagnet::BitmagnetDb;
+use crate::db::own::OwnDb;
+use crate::storage::file_store::FileStore;
+use crate::storage::scanner::Scanner;
 
 /// Shared server state accessible to all API handlers.
 pub struct ServerState {
     pub bitmagnet: Option<BitmagnetDb>,
+    pub own_db: Option<OwnDb>,
+    pub file_store: Option<FileStore>,
 }
 
 pub struct BtDefragService {
@@ -28,28 +33,70 @@ impl BtDefrag for BtDefragService {
             false
         };
 
+        let database_connected = if let Some(ref db) = state.own_db {
+            db.ping().await.is_ok()
+        } else {
+            false
+        };
+
         Ok(Response::new(HealthResponse {
             status: "ok".to_string(),
             bitmagnet_connected,
+            database_connected,
         }))
     }
 
     async fn scan(
         &self,
-        _request: Request<ScanRequest>,
+        request: Request<ScanRequest>,
     ) -> Result<Response<ScanResponse>, Status> {
-        // Phase 1: will be implemented with storage/scanner.rs
-        Err(Status::unimplemented("scan not yet implemented"))
+        let state = self.state.read().await;
+        let file_store = state
+            .file_store
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("btdefrag database not configured"))?;
+
+        let req = request.into_inner();
+        if req.directories.is_empty() {
+            return Err(Status::invalid_argument("at least one directory required"));
+        }
+
+        let scanner = Scanner::new(file_store.clone());
+        let result = scanner
+            .scan_directories(&req.directories)
+            .await
+            .map_err(|e| Status::internal(format!("scan failed: {}", e)))?;
+
+        Ok(Response::new(ScanResponse {
+            files_found: result.files_found,
+            files_registered: result.files_registered,
+            files_skipped: result.files_skipped,
+            errors: result.errors,
+        }))
     }
 
     async fn status(
         &self,
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
-        // Phase 1: will query own database for managed files/torrents
+        let state = self.state.read().await;
+        let (managed_files, tracked_torrents) = if let Some(ref db) = state.own_db {
+            let mf = db
+                .count_managed_files()
+                .await
+                .map_err(|e| Status::internal(format!("count query failed: {}", e)))?;
+            let tt = db
+                .count_tracked_torrents()
+                .await
+                .map_err(|e| Status::internal(format!("count query failed: {}", e)))?;
+            (mf, tt)
+        } else {
+            (0, 0)
+        };
+
         Ok(Response::new(StatusResponse {
-            managed_files: 0,
-            tracked_torrents: 0,
+            managed_files,
+            tracked_torrents,
         }))
     }
 

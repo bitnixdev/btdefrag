@@ -80,6 +80,7 @@ async fn main() -> Result<()> {
                 .context("health check failed")?;
             let r = response.into_inner();
             println!("Server status: {}", r.status);
+            println!("Database connected: {}", r.database_connected);
             println!("Bitmagnet connected: {}", r.bitmagnet_connected);
         }
 

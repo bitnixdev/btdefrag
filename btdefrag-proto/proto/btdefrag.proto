@@ -27,6 +27,7 @@ message HealthRequest {}
 message HealthResponse {
   string status = 1;
   bool bitmagnet_connected = 2;
+  bool database_connected = 3;
 }
 
 // Scan
@@ -38,6 +39,8 @@ message ScanRequest {
 message ScanResponse {
   uint64 files_found = 1;
   uint64 files_registered = 2;
+  uint64 files_skipped = 3;
+  repeated string errors = 4;
 }
 
 // Status

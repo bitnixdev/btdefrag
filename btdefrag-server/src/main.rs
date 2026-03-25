@@ -20,6 +20,8 @@ use btdefrag_proto::btdefrag::bt_defrag_server::BtDefragServer;
 
 use crate::api::{BtDefragService, ServerState};
 use crate::db::bitmagnet::BitmagnetDb;
+use crate::db::own::OwnDb;
+use crate::storage::file_store::FileStore;
 
 #[derive(Parser, Debug)]
 #[command(name = "btdefrag-server")]
@@ -28,6 +30,10 @@ struct Args {
     /// gRPC listen address
     #[arg(long, default_value = "[::1]:50051", env = "BTDEFRAG_LISTEN")]
     listen: String,
+
+    /// btdefrag PostgreSQL connection string (own database)
+    #[arg(long, env = "BTDEFRAG_DB")]
+    db: Option<String>,
 
     /// Bitmagnet PostgreSQL connection string (read-only)
     #[arg(long, env = "BITMAGNET_DB")]
@@ -38,6 +44,18 @@ struct Args {
 async fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse();
+
+    // Connect to own database if configured
+    let (own_db, file_store) = if let Some(ref db_url) = args.db {
+        let db = OwnDb::connect(db_url)
+            .await
+            .context("failed to connect to btdefrag database")?;
+        let fs = FileStore::new(db.clone());
+        (Some(db), Some(fs))
+    } else {
+        info!("no btdefrag database configured (set BTDEFRAG_DB to enable)");
+        (None, None)
+    };
 
     // Connect to bitmagnet if configured
     let bitmagnet = if let Some(ref db_url) = args.bitmagnet_db {
@@ -51,7 +69,11 @@ async fn main() -> Result<()> {
         None
     };
 
-    let state = Arc::new(RwLock::new(ServerState { bitmagnet }));
+    let state = Arc::new(RwLock::new(ServerState {
+        bitmagnet,
+        own_db,
+        file_store,
+    }));
 
     let service = BtDefragService {
         state: state.clone(),
