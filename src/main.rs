@@ -67,6 +67,9 @@ enum Commands {
         /// Filter to specific files within the torrent (substring match)
         #[arg(long)]
         filter: Vec<String>,
+        /// Only show files that have at least one seeded alternative
+        #[arg(long)]
+        matches_only: bool,
     },
     /// Search for seeded torrents by file name and/or size
     SearchFiles {
@@ -120,7 +123,8 @@ fn main() {
             min_seeders,
             min_file_size,
             filter,
-        } => run_find_alternatives(torrent, bitmagnet_db, min_seeders, min_file_size, filter),
+            matches_only,
+        } => run_find_alternatives(torrent, bitmagnet_db, min_seeders, min_file_size, filter, matches_only),
         Commands::SearchFiles {
             file_name,
             file_size,
@@ -527,6 +531,7 @@ fn run_find_alternatives(
     min_seeders: i32,
     min_file_size: i64,
     filter: Vec<String>,
+    matches_only: bool,
 ) -> Result<(), Box<dyn Error>> {
     // Step 1: Parse source torrent
     let torrent = Torrent::read_from_file(&torrent_path)
@@ -572,12 +577,25 @@ fn run_find_alternatives(
     let total_files = file_infos.len();
 
     for file_info in &file_infos {
-        let size_gb = file_info.size as f64 / (1024.0 * 1024.0 * 1024.0);
-        if size_gb >= 1.0 {
-            println!("--- {} ({:.1} GB) ---", file_info.path, size_gb);
-        } else {
-            let size_mb = file_info.size as f64 / (1024.0 * 1024.0);
-            println!("--- {} ({:.1} MB) ---", file_info.path, size_mb);
+        let file_header = {
+            let size_gb = file_info.size as f64 / (1024.0 * 1024.0 * 1024.0);
+            if size_gb >= 1.0 {
+                format!("--- {} ({:.1} GB) ---", file_info.path, size_gb)
+            } else {
+                let size_mb = file_info.size as f64 / (1024.0 * 1024.0);
+                format!("--- {} ({:.1} MB) ---", file_info.path, size_mb)
+            }
+        };
+        let mut header_printed = false;
+        let print_header = |printed: &mut bool| {
+            if !*printed {
+                println!("{}", file_header);
+                *printed = true;
+            }
+        };
+
+        if !matches_only {
+            print_header(&mut header_printed);
         }
 
         // Step 2: Query for size-matched candidates
@@ -592,8 +610,10 @@ fn run_find_alternatives(
         debug!("found {} size-matched rows", rows.len());
 
         if rows.is_empty() {
-            println!("  (no alternatives found)");
-            println!();
+            if !matches_only {
+                println!("  (no alternatives found)");
+                println!();
+            }
             continue;
         }
 
@@ -656,8 +676,10 @@ fn run_find_alternatives(
         }
 
         if seeder_map.is_empty() {
-            println!("  (no seeded alternatives found)");
-            println!();
+            if !matches_only {
+                println!("  (no seeded alternatives found)");
+                println!();
+            }
             continue;
         }
 
@@ -716,6 +738,9 @@ fn run_find_alternatives(
                     .push((idx, path, size));
             }
         }
+
+        // Print header now if matches_only (we know there are seeded candidates)
+        print_header(&mut header_printed);
 
         let mut found_any = false;
         // Sort by seeders descending
@@ -796,10 +821,12 @@ fn run_find_alternatives(
 
         if found_any {
             files_with_alternatives += 1;
-        } else {
+        } else if !matches_only {
             println!("  (no seeded alternatives found)");
         }
-        println!();
+        if header_printed {
+            println!();
+        }
     }
 
     println!(
