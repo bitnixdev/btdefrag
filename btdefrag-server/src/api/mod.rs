@@ -511,4 +511,60 @@ impl BtDefrag for BtDefragService {
             })),
         }
     }
+
+    async fn stop_file(
+        &self,
+        request: Request<StopFileRequest>,
+    ) -> Result<Response<StopFileResponse>, Status> {
+        let state = self.state.read().await;
+        let coordinator = state
+            .coordinator
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("seeding not configured"))?;
+
+        let req = request.into_inner();
+        if req.file_path.is_empty() {
+            return Err(Status::invalid_argument("file_path required"));
+        }
+
+        let mut coord = coordinator.lock().await;
+        match coord.stop_file(&req.file_path).await {
+            Ok(stopped) => Ok(Response::new(StopFileResponse {
+                stopped_info_hashes: stopped,
+                error: String::new(),
+            })),
+            Err(e) => Ok(Response::new(StopFileResponse {
+                stopped_info_hashes: vec![],
+                error: format!("{e:#}"),
+            })),
+        }
+    }
+
+    async fn remove_file(
+        &self,
+        request: Request<RemoveFileRequest>,
+    ) -> Result<Response<RemoveFileResponse>, Status> {
+        let state = self.state.read().await;
+        let coordinator = state
+            .coordinator
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("seeding not configured"))?;
+
+        let req = request.into_inner();
+        if req.file_path.is_empty() {
+            return Err(Status::invalid_argument("file_path required"));
+        }
+
+        let mut coord = coordinator.lock().await;
+        match coord.remove_file(&req.file_path).await {
+            Ok(removed) => Ok(Response::new(RemoveFileResponse {
+                removed_info_hashes: removed,
+                error: String::new(),
+            })),
+            Err(e) => Ok(Response::new(RemoveFileResponse {
+                removed_info_hashes: vec![],
+                error: format!("{e:#}"),
+            })),
+        }
+    }
 }

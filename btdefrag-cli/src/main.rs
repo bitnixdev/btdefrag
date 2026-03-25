@@ -71,13 +71,29 @@ enum Commands {
         data_dir: String,
     },
 
-    /// List all tracked torrents
-    Torrents,
+    /// List tracked torrents (hides stopped by default)
+    Torrents {
+        /// Include stopped torrents
+        #[arg(long)]
+        all: bool,
+    },
 
     /// Stop seeding a torrent
     StopSeed {
-        /// Info hash (hex) of the torrent to stop
+        /// Info hash (hex or prefix) of the torrent to stop
         info_hash: String,
+    },
+
+    /// Stop seeding all torrents containing a file
+    StopFile {
+        /// Absolute path to the file
+        file_path: String,
+    },
+
+    /// Remove a file — stop seeding and delete all torrent tracking data
+    RemoveFile {
+        /// Path to the file
+        file_path: String,
     },
 }
 
@@ -307,19 +323,24 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Torrents => {
+        Commands::Torrents { all } => {
             let response = client
                 .list_torrents(ListTorrentsRequest {})
                 .await
                 .context("list torrents failed")?;
             let r = response.into_inner();
 
-            if r.torrents.is_empty() {
+            let visible: Vec<_> = r.torrents.iter()
+                .filter(|t| all || t.state != "stopped")
+                .collect();
+            let hidden = r.torrents.len() - visible.len();
+
+            if visible.is_empty() && hidden == 0 {
                 println!("No tracked torrents.");
                 return Ok(());
             }
 
-            for t in &r.torrents {
+            for t in &visible {
                 println!(
                     "{} {} [{}] pieces:{}/{} up:{} peers:{}",
                     &t.info_hash[..16.min(t.info_hash.len())],
@@ -331,7 +352,11 @@ async fn main() -> Result<()> {
                     t.peers_connected,
                 );
             }
-            println!("\n{} torrent(s)", r.torrents.len());
+            if hidden > 0 {
+                println!("\n{} torrent(s), {} stopped (use --all to show)", visible.len(), hidden);
+            } else {
+                println!("\n{} torrent(s)", visible.len());
+            }
         }
 
         Commands::StopSeed { info_hash } => {
@@ -345,6 +370,48 @@ async fn main() -> Result<()> {
                 println!("Stopped: {}", r.message);
             } else {
                 println!("Failed: {}", r.message);
+            }
+        }
+
+        Commands::StopFile { file_path } => {
+            let file_path = std::fs::canonicalize(&file_path)
+                .with_context(|| format!("failed to resolve file path: {file_path}"))?
+                .to_string_lossy()
+                .into_owned();
+            let response = client
+                .stop_file(StopFileRequest { file_path })
+                .await
+                .context("stop file failed")?;
+            let r = response.into_inner();
+
+            if !r.error.is_empty() {
+                println!("Error: {}", r.error);
+            } else {
+                for ih in &r.stopped_info_hashes {
+                    println!("Stopped: {}", ih);
+                }
+                println!("{} torrent(s) stopped", r.stopped_info_hashes.len());
+            }
+        }
+
+        Commands::RemoveFile { file_path } => {
+            let file_path = std::fs::canonicalize(&file_path)
+                .with_context(|| format!("failed to resolve file path: {file_path}"))?
+                .to_string_lossy()
+                .into_owned();
+            let response = client
+                .remove_file(RemoveFileRequest { file_path })
+                .await
+                .context("remove file failed")?;
+            let r = response.into_inner();
+
+            if !r.error.is_empty() {
+                println!("Error: {}", r.error);
+            } else {
+                for ih in &r.removed_info_hashes {
+                    println!("Removed: {}", ih);
+                }
+                println!("{} torrent(s) removed", r.removed_info_hashes.len());
             }
         }
     }

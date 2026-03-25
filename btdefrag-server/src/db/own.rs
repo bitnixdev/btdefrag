@@ -271,6 +271,16 @@ impl OwnDb {
         Ok(())
     }
 
+    /// Delete a torrent and all associated data (files, pieces via CASCADE).
+    pub async fn delete_torrent(&self, info_hash: &[u8]) -> Result<()> {
+        sqlx::query("DELETE FROM torrents WHERE info_hash = $1")
+            .bind(info_hash)
+            .execute(&self.pool)
+            .await
+            .context("delete_torrent failed")?;
+        Ok(())
+    }
+
     /// Update torrent state.
     pub async fn update_torrent_state(&self, info_hash: &[u8], state: &str) -> Result<()> {
         sqlx::query("UPDATE torrents SET state = $2 WHERE info_hash = $1")
@@ -314,29 +324,44 @@ impl OwnDb {
         Ok(())
     }
 
-    /// Insert torrent files.
+    /// Insert torrent files with their resolved disk paths.
     pub async fn insert_torrent_files(
         &self,
         info_hash: &[u8],
-        files: &[(i32, String, i64)],
+        files: &[TorrentFileInsert],
     ) -> Result<()> {
-        for (idx, path, size) in files {
+        for f in files {
             sqlx::query(
-                "INSERT INTO torrent_files (info_hash, file_index, path, size)
-                 VALUES ($1, $2, $3, $4)
+                "INSERT INTO torrent_files (info_hash, file_index, path, size, disk_path)
+                 VALUES ($1, $2, $3, $4, $5)
                  ON CONFLICT (info_hash, file_index) DO UPDATE SET
                     path = EXCLUDED.path,
-                    size = EXCLUDED.size",
+                    size = EXCLUDED.size,
+                    disk_path = EXCLUDED.disk_path",
             )
             .bind(info_hash)
-            .bind(idx)
-            .bind(path)
-            .bind(size)
+            .bind(f.file_index)
+            .bind(&f.path)
+            .bind(f.size)
+            .bind(&f.disk_path)
             .execute(&self.pool)
             .await
             .context("insert_torrent_files failed")?;
         }
         Ok(())
+    }
+
+    /// Find all torrents that contain a file at the given absolute disk path.
+    pub async fn find_torrents_by_disk_path(&self, disk_path: &str) -> Result<Vec<Vec<u8>>> {
+        let rows = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT DISTINCT info_hash FROM torrent_files WHERE disk_path = $1",
+        )
+        .bind(disk_path)
+        .fetch_all(&self.pool)
+        .await
+        .context("find_torrents_by_disk_path failed")?;
+
+        Ok(rows)
     }
 
     /// Insert torrent pieces (SHA-1 hashes) in bulk using UNNEST.
@@ -533,6 +558,14 @@ pub struct TorrentFileLayout {
     pub disk_path: std::path::PathBuf,
     pub size: i64,
     pub offset_in_torrent: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TorrentFileInsert {
+    pub file_index: i32,
+    pub path: String,
+    pub size: i64,
+    pub disk_path: String,
 }
 
 #[derive(Debug, Clone)]

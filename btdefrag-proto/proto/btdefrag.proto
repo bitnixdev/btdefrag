@@ -27,6 +27,12 @@ service BtDefrag {
 
   // Stop seeding a torrent
   rpc StopTorrent(StopTorrentRequest) returns (StopTorrentResponse);
+
+  // Stop seeding all torrents containing a file
+  rpc StopFile(StopFileRequest) returns (StopFileResponse);
+
+  // Remove a file — stop seeding and delete all associated torrent data
+  rpc RemoveFile(RemoveFileRequest) returns (RemoveFileResponse);
 }
 
 // Health
@@ -158,4 +164,26 @@ message StopTorrentRequest {
 message StopTorrentResponse {
   bool success = 1;
   string message = 2;
+}
+
+// StopFile
+
+message StopFileRequest {
+  string file_path = 1;
+}
+
+message StopFileResponse {
+  repeated string stopped_info_hashes = 1;
+  string error = 2;
+}
+
+// RemoveFile
+
+message RemoveFileRequest {
+  string file_path = 1;
+}
+
+message RemoveFileResponse {
+  repeated string removed_info_hashes = 1;
+  string error = 2;
 }

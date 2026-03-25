@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use btdefrag_proto::btdefrag::AddTorrentProgress;
 
-use crate::db::own::OwnDb;
+use crate::db::own::{OwnDb, TorrentFileInsert};
 use crate::storage::piece_reader::{LayoutFile, PieceReader, TorrentLayout};
 
 impl From<crate::db::own::TorrentFileLayout> for LayoutFile {
@@ -119,21 +119,34 @@ impl SeedingCoordinator {
             .collect();
         let total_pieces = all_pieces.len() as u32;
 
-        // Build file list
-        let torrent_files = if let Some(ref files) = torrent.files {
+        // Build file list with resolved disk paths
+        let data_dir = PathBuf::from(data_directory);
+        let torrent_files: Vec<TorrentFileInsert> = if let Some(ref files) = torrent.files {
             files
                 .iter()
                 .enumerate()
                 .map(|(i, f)| {
                     let rel_path = f.path.to_string_lossy().into_owned();
-                    (i as i32, rel_path, f.length)
+                    let disk_path = data_dir.join(&name).join(&rel_path);
+                    TorrentFileInsert {
+                        file_index: i as i32,
+                        path: rel_path,
+                        size: f.length,
+                        disk_path: disk_path.to_string_lossy().into_owned(),
+                    }
                 })
-                .collect::<Vec<_>>()
+                .collect()
         } else {
-            vec![(0, torrent.name.clone(), torrent.length)]
+            let disk_path = data_dir.join(&torrent.name);
+            vec![TorrentFileInsert {
+                file_index: 0,
+                path: torrent.name.clone(),
+                size: torrent.length,
+                disk_path: disk_path.to_string_lossy().into_owned(),
+            }]
         };
 
-        let total_size: i64 = torrent_files.iter().map(|(_, _, s)| s).sum();
+        let total_size: i64 = torrent_files.iter().map(|f| f.size).sum();
 
         let tracker_urls: Vec<String> = {
             let mut urls = Vec::new();
@@ -188,25 +201,18 @@ impl SeedingCoordinator {
             .update_torrent_state(&info_hash, "verifying")
             .await?;
 
-        // Resolve disk paths and verify pieces
-        let data_dir = PathBuf::from(data_directory);
+        // Build layout from resolved disk paths
         let mut layout_files = Vec::new();
         let mut offset = 0i64;
 
-        for (idx, rel_path, size) in &torrent_files {
-            let disk_path = if torrent.files.is_some() {
-                data_dir.join(&name).join(rel_path)
-            } else {
-                data_dir.join(rel_path)
-            };
-
+        for f in &torrent_files {
             layout_files.push(LayoutFile {
-                file_index: *idx,
-                disk_path,
-                size: *size,
+                file_index: f.file_index,
+                disk_path: PathBuf::from(&f.disk_path),
+                size: f.size,
                 offset_in_torrent: offset,
             });
-            offset += size;
+            offset += f.size;
         }
 
         // Check all files exist
@@ -368,11 +374,64 @@ impl SeedingCoordinator {
             // Remove route
             let mut routes = self.routes.write().await;
             routes.remove(info_hash);
+            self.db.update_torrent_state(info_hash, "stopped").await?;
             info!("stopped seeding {}", hex::encode(info_hash));
         } else {
             bail!("torrent not actively seeding");
         }
         Ok(())
+    }
+
+    /// Stop seeding all torrents that contain a file at the given disk path.
+    /// Returns the list of info_hashes that were stopped.
+    pub async fn stop_file(&mut self, disk_path: &str) -> Result<Vec<String>> {
+        let info_hashes = self.db.find_torrents_by_disk_path(disk_path).await?;
+        if info_hashes.is_empty() {
+            bail!("no torrents found containing file: {disk_path}");
+        }
+
+        let mut stopped = Vec::new();
+        for ih_bytes in &info_hashes {
+            let ih: [u8; 20] = ih_bytes
+                .clone()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
+            match self.stop_torrent(&ih).await {
+                Ok(()) => stopped.push(hex::encode(&ih)),
+                Err(e) => warn!("failed to stop {}: {e}", hex::encode(&ih)),
+            }
+        }
+
+        Ok(stopped)
+    }
+
+    /// Remove all torrents containing a file — stops active swarms, deletes from DB.
+    /// Returns the list of info_hashes that were removed.
+    pub async fn remove_file(&mut self, disk_path: &str) -> Result<Vec<String>> {
+        let info_hashes = self.db.find_torrents_by_disk_path(disk_path).await?;
+        if info_hashes.is_empty() {
+            bail!("no torrents found containing file: {disk_path}");
+        }
+
+        let mut removed = Vec::new();
+        for ih_bytes in &info_hashes {
+            let ih: [u8; 20] = ih_bytes
+                .clone()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
+
+            // Stop if actively seeding (ignore error if already stopped)
+            if self.active_swarms.contains_key(&ih) {
+                let _ = self.stop_torrent(&ih).await;
+            }
+
+            // Delete from DB (CASCADE removes torrent_files, torrent_pieces)
+            self.db.delete_torrent(&ih).await?;
+            info!("removed torrent {}", hex::encode(&ih));
+            removed.push(hex::encode(&ih));
+        }
+
+        Ok(removed)
     }
 
     /// List all tracked torrents with stats.
