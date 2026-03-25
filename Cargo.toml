@@ -1,18 +1,22 @@
-[package]
-name = "btdefrag"
-version = "0.1.0"
+[workspace]
+members = ["btdefrag-server", "btdefrag-cli", "btdefrag-proto"]
+resolver = "3"
+
+[workspace.package]
 edition = "2024"
-description = ""
 license = "MIT"
 
-[dependencies]
+[workspace.dependencies]
+anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-lava_torrent = "0.11"
-multimap = "0.10"
-sha-1 = "0.10"
-rusqlite = { version = "0.39", features = ["bundled"] }
-walkdir = "2"
-postgres = "0.19"
 hex = "0.4"
 log = "0.4"
 env_logger = "0.11"
+lava_torrent = "0.11"
+prost = "0.13"
+serde = { version = "1", features = ["derive"] }
+sha-1 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tonic = "0.12"
+tonic-build = "0.12"

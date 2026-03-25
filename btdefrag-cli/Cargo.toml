@@ -1,0 +1,18 @@
+[package]
+name = "btdefrag-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "btdefrag"
+path = "src/main.rs"
+
+[dependencies]
+btdefrag-proto = { path = "../btdefrag-proto" }
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+tokio.workspace = true
+tonic.workspace = true

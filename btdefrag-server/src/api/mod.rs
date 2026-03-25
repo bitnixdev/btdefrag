@@ -1,0 +1,303 @@
+use std::sync::Arc;
+use tonic::{Request, Response, Status};
+
+use btdefrag_proto::btdefrag::bt_defrag_server::BtDefrag;
+use btdefrag_proto::btdefrag::*;
+
+use crate::db::bitmagnet::BitmagnetDb;
+
+/// Shared server state accessible to all API handlers.
+pub struct ServerState {
+    pub bitmagnet: Option<BitmagnetDb>,
+}
+
+pub struct BtDefragService {
+    pub state: Arc<tokio::sync::RwLock<ServerState>>,
+}
+
+#[tonic::async_trait]
+impl BtDefrag for BtDefragService {
+    async fn health(
+        &self,
+        _request: Request<HealthRequest>,
+    ) -> Result<Response<HealthResponse>, Status> {
+        let state = self.state.read().await;
+        let bitmagnet_connected = if let Some(ref bm) = state.bitmagnet {
+            bm.ping().await.is_ok()
+        } else {
+            false
+        };
+
+        Ok(Response::new(HealthResponse {
+            status: "ok".to_string(),
+            bitmagnet_connected,
+        }))
+    }
+
+    async fn scan(
+        &self,
+        _request: Request<ScanRequest>,
+    ) -> Result<Response<ScanResponse>, Status> {
+        // Phase 1: will be implemented with storage/scanner.rs
+        Err(Status::unimplemented("scan not yet implemented"))
+    }
+
+    async fn status(
+        &self,
+        _request: Request<StatusRequest>,
+    ) -> Result<Response<StatusResponse>, Status> {
+        // Phase 1: will query own database for managed files/torrents
+        Ok(Response::new(StatusResponse {
+            managed_files: 0,
+            tracked_torrents: 0,
+        }))
+    }
+
+    async fn search(
+        &self,
+        request: Request<SearchRequest>,
+    ) -> Result<Response<SearchResponse>, Status> {
+        let state = self.state.read().await;
+        let bm = state
+            .bitmagnet
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("bitmagnet database not connected"))?;
+
+        let req = request.into_inner();
+        let file_names: Vec<String> = req.file_names;
+        let file_sizes: Vec<i64> = req.file_sizes;
+        let min_seeders = req.min_seeders;
+
+        if file_names.is_empty() && file_sizes.is_empty() {
+            return Err(Status::invalid_argument(
+                "at least one of file_names or file_sizes required",
+            ));
+        }
+
+        let candidates = bm
+            .search_files(&file_names, &file_sizes)
+            .await
+            .map_err(|e| Status::internal(format!("search failed: {}", e)))?;
+
+        if candidates.is_empty() {
+            return Ok(Response::new(SearchResponse { results: vec![] }));
+        }
+
+        let info_hashes: Vec<Vec<u8>> = candidates
+            .iter()
+            .map(|c| c.info_hash.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        let seeder_map = bm
+            .get_seeders(&info_hashes, min_seeders)
+            .await
+            .map_err(|e| Status::internal(format!("seeder query failed: {}", e)))?;
+
+        let name_map = bm
+            .get_torrent_names(&seeder_map.keys().cloned().collect::<Vec<_>>())
+            .await
+            .map_err(|e| Status::internal(format!("name query failed: {}", e)))?;
+
+        let results: Vec<SearchResult> = candidates
+            .iter()
+            .filter_map(|c| {
+                let si = seeder_map.get(&c.info_hash)?;
+                Some(SearchResult {
+                    info_hash: hex::encode(&c.info_hash),
+                    torrent_name: name_map
+                        .get(&c.info_hash)
+                        .cloned()
+                        .unwrap_or_else(|| "<unknown>".to_string()),
+                    file_path: c.path.clone(),
+                    file_size: c.size,
+                    seeders: si.seeders,
+                })
+            })
+            .collect();
+
+        Ok(Response::new(SearchResponse { results }))
+    }
+
+    async fn find_alternatives(
+        &self,
+        request: Request<FindAlternativesRequest>,
+    ) -> Result<Response<FindAlternativesResponse>, Status> {
+        let state = self.state.read().await;
+        let bm = state
+            .bitmagnet
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("bitmagnet database not connected"))?;
+
+        let req = request.into_inner();
+        let torrent_path = &req.torrent_path;
+        let min_seeders = req.min_seeders;
+        let min_file_size = req.min_file_size;
+        let filters = &req.filters;
+        let matches_only = req.matches_only;
+
+        // Parse the torrent file
+        let torrent = lava_torrent::torrent::v1::Torrent::read_from_file(torrent_path)
+            .map_err(|e| Status::invalid_argument(format!("failed to read torrent: {}", e)))?;
+
+        let info_hash_hex = torrent.info_hash();
+        let source_info_hash = hex::decode(&info_hash_hex)
+            .map_err(|e| Status::internal(format!("invalid info_hash: {}", e)))?;
+
+        let file_infos = crate::torrent::metadata::compute_file_piece_info(&torrent);
+
+        let file_infos: Vec<_> = file_infos
+            .iter()
+            .filter(|f| {
+                if !filters.is_empty() {
+                    filters.iter().any(|flt| f.path.contains(flt))
+                } else {
+                    true
+                }
+            })
+            .filter(|f| f.size >= min_file_size)
+            .collect();
+
+        let mut file_alternatives = Vec::new();
+
+        for file_info in &file_infos {
+            let candidates = bm
+                .find_size_matches(file_info.size, &source_info_hash)
+                .await
+                .map_err(|e| Status::internal(format!("size match query failed: {}", e)))?;
+
+            if candidates.is_empty() {
+                if !matches_only {
+                    file_alternatives.push(FileAlternatives {
+                        file_path: file_info.path.clone(),
+                        file_size: file_info.size,
+                        alternatives: vec![],
+                    });
+                }
+                continue;
+            }
+
+            let candidate_info: std::collections::HashMap<Vec<u8>, (String, i32)> = candidates
+                .iter()
+                .map(|c| (c.info_hash.clone(), (c.path.clone(), c.file_index)))
+                .collect();
+            let candidate_hashes: Vec<Vec<u8>> = candidate_info.keys().cloned().collect();
+
+            let seeder_map = bm
+                .get_seeders(&candidate_hashes, min_seeders)
+                .await
+                .map_err(|e| Status::internal(format!("seeder query failed: {}", e)))?;
+
+            if seeder_map.is_empty() {
+                if !matches_only {
+                    file_alternatives.push(FileAlternatives {
+                        file_path: file_info.path.clone(),
+                        file_size: file_info.size,
+                        alternatives: vec![],
+                    });
+                }
+                continue;
+            }
+
+            let seeded_hashes: Vec<Vec<u8>> = seeder_map.keys().cloned().collect();
+            let name_map = bm
+                .get_torrent_names(&seeded_hashes)
+                .await
+                .map_err(|e| Status::internal(format!("name query failed: {}", e)))?;
+
+            let piece_map = bm
+                .get_piece_data(&seeded_hashes)
+                .await
+                .map_err(|e| Status::internal(format!("piece data query failed: {}", e)))?;
+
+            let hashes_with_pieces: Vec<Vec<u8>> = piece_map.keys().cloned().collect();
+            let candidate_files = if !hashes_with_pieces.is_empty() {
+                bm.get_torrent_files(&hashes_with_pieces)
+                    .await
+                    .map_err(|e| Status::internal(format!("file list query failed: {}", e)))?
+            } else {
+                std::collections::HashMap::new()
+            };
+
+            let mut alternatives = Vec::new();
+            let mut seeded_entries: Vec<_> = seeder_map.iter().collect();
+            seeded_entries.sort_by(|a, b| b.1.seeders.cmp(&a.1.seeders));
+
+            for (ih, si) in &seeded_entries {
+                let ih_hex = hex::encode(ih);
+                let name = name_map
+                    .get(*ih)
+                    .cloned()
+                    .unwrap_or_else(|| "<unknown>".to_string());
+
+                let (cand_path, _) = match candidate_info.get(*ih) {
+                    Some(v) => v,
+                    None => continue,
+                };
+
+                let (verification, matching_pieces, total_pieces) =
+                    if let Some(pd) = piece_map.get(*ih) {
+                        if pd.piece_length == file_info.piece_length {
+                            if let Some(cand_files) = candidate_files.get(*ih) {
+                                if let Some(cand_info) =
+                                    crate::torrent::metadata::compute_candidate_piece_info(
+                                        pd.piece_length,
+                                        &pd.pieces,
+                                        cand_files,
+                                        cand_path,
+                                        file_info.size,
+                                    )
+                                {
+                                    let src = &file_info.interior_piece_hashes;
+                                    let cand = &cand_info.interior_piece_hashes;
+                                    let comparable = src.len().min(cand.len());
+                                    if comparable == 0 {
+                                        ("SIZE ONLY".to_string(), 0u32, 0u32)
+                                    } else {
+                                        let matching = src
+                                            .iter()
+                                            .zip(cand.iter())
+                                            .filter(|(a, b)| a == b)
+                                            .count();
+                                        ("VERIFIED".to_string(), matching as u32, comparable as u32)
+                                    }
+                                } else {
+                                    ("SIZE ONLY".to_string(), 0, 0)
+                                }
+                            } else {
+                                ("SIZE ONLY".to_string(), 0, 0)
+                            }
+                        } else {
+                            ("SIZE ONLY".to_string(), 0, 0)
+                        }
+                    } else {
+                        ("SIZE ONLY".to_string(), 0, 0)
+                    };
+
+                alternatives.push(AlternativeMatch {
+                    info_hash: ih_hex,
+                    torrent_name: name,
+                    seeders: si.seeders,
+                    verification,
+                    matching_pieces,
+                    total_pieces,
+                });
+            }
+
+            if !alternatives.is_empty() || !matches_only {
+                file_alternatives.push(FileAlternatives {
+                    file_path: file_info.path.clone(),
+                    file_size: file_info.size,
+                    alternatives,
+                });
+            }
+        }
+
+        Ok(Response::new(FindAlternativesResponse {
+            source_name: torrent.name.clone(),
+            source_info_hash: info_hash_hex,
+            files: file_alternatives,
+        }))
+    }
+}

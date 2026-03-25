@@ -1,0 +1,240 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+use btdefrag_proto::btdefrag::bt_defrag_client::BtDefragClient;
+use btdefrag_proto::btdefrag::*;
+
+#[derive(Parser, Debug)]
+#[command(name = "btdefrag")]
+#[command(about = "Multi-source BitTorrent client CLI")]
+struct Cli {
+    /// Server address
+    #[arg(long, default_value = "http://[::1]:50051", env = "BTDEFRAG_SERVER")]
+    server: String,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Check server health
+    Health,
+
+    /// Scan directories for files
+    Scan {
+        /// Directories to scan
+        directories: Vec<String>,
+    },
+
+    /// Show status of managed files and torrents
+    Status,
+
+    /// Search bitmagnet for files
+    Search {
+        /// Search by file name (substring match)
+        #[arg(long)]
+        file_name: Vec<String>,
+        /// Search by exact file size in bytes
+        #[arg(long)]
+        file_size: Vec<i64>,
+        /// Minimum seeders to consider
+        #[arg(long, default_value = "1")]
+        min_seeders: i32,
+    },
+
+    /// Find alternative torrents containing the same files
+    FindAlternatives {
+        /// Path to .torrent file
+        #[arg(long, required = true)]
+        torrent: String,
+        /// Minimum seeders to consider
+        #[arg(long, default_value = "1")]
+        min_seeders: i32,
+        /// Skip files smaller than this
+        #[arg(long, default_value = "1048576")]
+        min_file_size: i64,
+        /// Filter to specific files within the torrent
+        #[arg(long)]
+        filter: Vec<String>,
+        /// Only show files that have at least one alternative
+        #[arg(long)]
+        matches_only: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    env_logger::init();
+    let cli = Cli::parse();
+
+    let mut client = BtDefragClient::connect(cli.server.clone())
+        .await
+        .context(format!("failed to connect to server at {}", cli.server))?;
+
+    match cli.command {
+        Commands::Health => {
+            let response = client
+                .health(HealthRequest {})
+                .await
+                .context("health check failed")?;
+            let r = response.into_inner();
+            println!("Server status: {}", r.status);
+            println!("Bitmagnet connected: {}", r.bitmagnet_connected);
+        }
+
+        Commands::Scan { directories } => {
+            let response = client
+                .scan(ScanRequest { directories })
+                .await
+                .context("scan failed")?;
+            let r = response.into_inner();
+            println!("Files found: {}", r.files_found);
+            println!("Files registered: {}", r.files_registered);
+        }
+
+        Commands::Status => {
+            let response = client
+                .status(StatusRequest {})
+                .await
+                .context("status query failed")?;
+            let r = response.into_inner();
+            println!("Managed files: {}", r.managed_files);
+            println!("Tracked torrents: {}", r.tracked_torrents);
+        }
+
+        Commands::Search {
+            file_name,
+            file_size,
+            min_seeders,
+        } => {
+            let response = client
+                .search(SearchRequest {
+                    file_names: file_name,
+                    file_sizes: file_size,
+                    min_seeders,
+                })
+                .await
+                .context("search failed")?;
+            let r = response.into_inner();
+
+            if r.results.is_empty() {
+                println!("No matching files found.");
+                return Ok(());
+            }
+
+            // Group by file path + size
+            let mut by_file: std::collections::HashMap<(String, i64), Vec<&SearchResult>> =
+                std::collections::HashMap::new();
+            for result in &r.results {
+                by_file
+                    .entry((result.file_path.clone(), result.file_size))
+                    .or_default()
+                    .push(result);
+            }
+
+            let mut entries: Vec<_> = by_file.iter().collect();
+            entries.sort_by_key(|((path, _), _)| path.clone());
+
+            for ((path, size), matches) in &entries {
+                let size_display = format_size(*size);
+                println!("--- {} ({}) ---", path, size_display);
+
+                let mut sorted: Vec<_> = matches.iter().collect();
+                sorted.sort_by(|a, b| b.seeders.cmp(&a.seeders));
+
+                for m in sorted {
+                    println!(
+                        "  {}  {:?} — seeders: {}",
+                        &m.info_hash[..16.min(m.info_hash.len())],
+                        m.torrent_name,
+                        m.seeders
+                    );
+                }
+                println!();
+            }
+
+            println!("=== {} file(s) with seeded torrents ===", entries.len());
+        }
+
+        Commands::FindAlternatives {
+            torrent,
+            min_seeders,
+            min_file_size,
+            filter,
+            matches_only,
+        } => {
+            let response = client
+                .find_alternatives(FindAlternativesRequest {
+                    torrent_path: torrent,
+                    min_seeders,
+                    min_file_size,
+                    filters: filter,
+                    matches_only,
+                })
+                .await
+                .context("find-alternatives failed")?;
+            let r = response.into_inner();
+
+            println!(
+                "=== Source: {} (info_hash: {}) ===",
+                r.source_name, r.source_info_hash
+            );
+            println!();
+
+            let mut files_with_alternatives = 0u32;
+
+            for file in &r.files {
+                let size_display = format_size(file.file_size);
+                println!("--- {} ({}) ---", file.file_path, size_display);
+
+                if file.alternatives.is_empty() {
+                    println!("  (no seeded alternatives found)");
+                } else {
+                    files_with_alternatives += 1;
+                    for alt in &file.alternatives {
+                        if alt.verification == "VERIFIED" && alt.total_pieces > 0 {
+                            let pct =
+                                alt.matching_pieces as f64 / alt.total_pieces as f64 * 100.0;
+                            println!(
+                                "  [VERIFIED]  {}  {:?} — seeders: {}, pieces: {}/{} ({:.1}%)",
+                                &alt.info_hash[..16.min(alt.info_hash.len())],
+                                alt.torrent_name,
+                                alt.seeders,
+                                alt.matching_pieces,
+                                alt.total_pieces,
+                                pct
+                            );
+                        } else {
+                            println!(
+                                "  [SIZE ONLY] {}  {:?} — seeders: {}",
+                                &alt.info_hash[..16.min(alt.info_hash.len())],
+                                alt.torrent_name,
+                                alt.seeders
+                            );
+                        }
+                    }
+                }
+                println!();
+            }
+
+            println!(
+                "=== Summary: {}/{} files have seeded alternatives ===",
+                files_with_alternatives,
+                r.files.len()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn format_size(bytes: i64) -> String {
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gb >= 1.0 {
+        format!("{:.1} GB", gb)
+    } else {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{:.1} MB", mb)
+    }
+}
