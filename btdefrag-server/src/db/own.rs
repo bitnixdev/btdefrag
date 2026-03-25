@@ -235,4 +235,313 @@ impl OwnDb {
             .context("remove_location failed")?;
         Ok(())
     }
+
+    // ---- Torrent seeding methods ----
+
+    /// Insert or update a torrent record.
+    pub async fn upsert_torrent(
+        &self,
+        info_hash: &[u8],
+        name: &str,
+        piece_length: i64,
+        total_size: i64,
+        tracker_urls: &[String],
+        our_peer_id: &[u8],
+        listen_port: i32,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, our_peer_id, listen_port)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (info_hash) DO UPDATE SET
+                name = EXCLUDED.name,
+                tracker_urls = EXCLUDED.tracker_urls,
+                our_peer_id = EXCLUDED.our_peer_id,
+                listen_port = EXCLUDED.listen_port",
+        )
+        .bind(info_hash)
+        .bind(name)
+        .bind(piece_length)
+        .bind(total_size)
+        .bind(tracker_urls)
+        .bind(our_peer_id)
+        .bind(listen_port)
+        .execute(&self.pool)
+        .await
+        .context("upsert_torrent failed")?;
+        Ok(())
+    }
+
+    /// Update torrent state.
+    pub async fn update_torrent_state(&self, info_hash: &[u8], state: &str) -> Result<()> {
+        sqlx::query("UPDATE torrents SET state = $2 WHERE info_hash = $1")
+            .bind(info_hash)
+            .bind(state)
+            .execute(&self.pool)
+            .await
+            .context("update_torrent_state failed")?;
+        Ok(())
+    }
+
+    /// Update torrent uploaded bytes.
+    pub async fn update_torrent_uploaded(&self, info_hash: &[u8], uploaded: u64) -> Result<()> {
+        sqlx::query("UPDATE torrents SET uploaded = $2 WHERE info_hash = $1")
+            .bind(info_hash)
+            .bind(uploaded as i64)
+            .execute(&self.pool)
+            .await
+            .context("update_torrent_uploaded failed")?;
+        Ok(())
+    }
+
+    /// Update announce timing.
+    pub async fn update_torrent_announce(
+        &self,
+        info_hash: &[u8],
+        interval: i32,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE torrents SET
+                last_announce_at = now(),
+                next_announce_at = now() + ($2 || ' seconds')::interval,
+                tracker_interval = $2
+             WHERE info_hash = $1",
+        )
+        .bind(info_hash)
+        .bind(interval)
+        .execute(&self.pool)
+        .await
+        .context("update_torrent_announce failed")?;
+        Ok(())
+    }
+
+    /// Insert torrent files.
+    pub async fn insert_torrent_files(
+        &self,
+        info_hash: &[u8],
+        files: &[(i32, String, i64)],
+    ) -> Result<()> {
+        for (idx, path, size) in files {
+            sqlx::query(
+                "INSERT INTO torrent_files (info_hash, file_index, path, size)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (info_hash, file_index) DO UPDATE SET
+                    path = EXCLUDED.path,
+                    size = EXCLUDED.size",
+            )
+            .bind(info_hash)
+            .bind(idx)
+            .bind(path)
+            .bind(size)
+            .execute(&self.pool)
+            .await
+            .context("insert_torrent_files failed")?;
+        }
+        Ok(())
+    }
+
+    /// Insert torrent pieces (SHA-1 hashes) in bulk using UNNEST.
+    pub async fn insert_torrent_pieces(
+        &self,
+        info_hash: &[u8],
+        pieces: &[[u8; 20]],
+    ) -> Result<()> {
+        // Process in chunks to avoid oversized queries
+        for chunk_start in (0..pieces.len()).step_by(5000) {
+            let chunk_end = (chunk_start + 5000).min(pieces.len());
+            let chunk = &pieces[chunk_start..chunk_end];
+
+            let indices: Vec<i32> = (chunk_start..chunk_end).map(|i| i as i32).collect();
+            let hashes: Vec<Vec<u8>> = chunk.iter().map(|h| h.to_vec()).collect();
+            let info_hashes: Vec<Vec<u8>> = vec![info_hash.to_vec(); chunk.len()];
+
+            sqlx::query(
+                "INSERT INTO torrent_pieces (info_hash, piece_index, sha1_hash)
+                 SELECT * FROM UNNEST($1::bytea[], $2::int[], $3::bytea[])
+                 ON CONFLICT (info_hash, piece_index) DO NOTHING",
+            )
+            .bind(&info_hashes)
+            .bind(&indices)
+            .bind(&hashes)
+            .execute(&self.pool)
+            .await
+            .context("insert_torrent_pieces failed")?;
+        }
+        Ok(())
+    }
+
+    /// Mark multiple pieces as verified (have = true) in a single query.
+    pub async fn mark_pieces_have(&self, info_hash: &[u8], piece_indices: &[i32]) -> Result<()> {
+        if piece_indices.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE torrent_pieces SET have = true
+             WHERE info_hash = $1 AND piece_index = ANY($2)",
+        )
+        .bind(info_hash)
+        .bind(piece_indices)
+        .execute(&self.pool)
+        .await
+        .context("mark_pieces_have failed")?;
+        Ok(())
+    }
+
+    /// Count verified pieces for a torrent.
+    pub async fn count_have_pieces(&self, info_hash: &[u8]) -> Result<(u32, u32)> {
+        let row = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT
+                COUNT(*) FILTER (WHERE have = true),
+                COUNT(*)
+             FROM torrent_pieces WHERE info_hash = $1",
+        )
+        .bind(info_hash)
+        .fetch_one(&self.pool)
+        .await
+        .context("count_have_pieces failed")?;
+
+        Ok((row.0 as u32, row.1 as u32))
+    }
+
+    /// Get torrents in 'seeding' state for resumption on startup.
+    pub async fn get_seeding_torrents(&self) -> Result<Vec<TorrentRow>> {
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded
+             FROM torrents WHERE state = 'seeding'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("get_seeding_torrents failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded)| {
+                    TorrentRow {
+                        info_hash,
+                        name,
+                        piece_length,
+                        total_size,
+                        tracker_urls,
+                        state,
+                        uploaded,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Get all torrents.
+    pub async fn get_all_torrents(&self) -> Result<Vec<TorrentRow>> {
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded
+             FROM torrents ORDER BY added_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("get_all_torrents failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded)| {
+                    TorrentRow {
+                        info_hash,
+                        name,
+                        piece_length,
+                        total_size,
+                        tracker_urls,
+                        state,
+                        uploaded,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Get the file layout for a torrent (joins torrent_files with file_locations).
+    pub async fn get_torrent_layout(&self, info_hash: &[u8]) -> Result<Vec<TorrentFileLayout>> {
+        // First try to resolve via torrent_memberships -> file_locations
+        let rows = sqlx::query_as::<_, (i32, String, i64)>(
+            "SELECT tf.file_index, tf.path, tf.size
+             FROM torrent_files tf
+             WHERE tf.info_hash = $1
+             ORDER BY tf.file_index",
+        )
+        .bind(info_hash)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_torrent_layout failed")?;
+
+        // Try to find disk paths via torrent_memberships + file_locations
+        let mut layout = Vec::new();
+        let mut offset = 0i64;
+
+        for (file_index, path, size) in rows {
+            // Try to get actual disk path from file_locations via torrent_memberships
+            let disk_path_row = sqlx::query_scalar::<_, String>(
+                "SELECT fl.path FROM torrent_memberships tm
+                 JOIN file_locations fl ON fl.file_id = tm.file_id
+                 WHERE tm.info_hash = $1 AND tm.file_index = $2
+                 LIMIT 1",
+            )
+            .bind(info_hash)
+            .bind(file_index)
+            .fetch_optional(&self.pool)
+            .await
+            .context("get disk path failed")?;
+
+            let disk_path = match disk_path_row {
+                Some(p) => std::path::PathBuf::from(p),
+                None => {
+                    // Fallback: use torrent_files path directly
+                    // This requires the data directory to be known, which we get from
+                    // the torrent name + file path. For resumed torrents, we need the
+                    // path stored somewhere. Use file_locations as a fallback.
+                    let fallback = sqlx::query_scalar::<_, String>(
+                        "SELECT fl.path FROM file_locations fl
+                         WHERE fl.path LIKE '%' || $1
+                         LIMIT 1",
+                    )
+                    .bind(&path)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .context("fallback disk path failed")?;
+
+                    match fallback {
+                        Some(p) => std::path::PathBuf::from(p),
+                        None => std::path::PathBuf::from(&path),
+                    }
+                }
+            };
+
+            layout.push(TorrentFileLayout {
+                file_index,
+                disk_path,
+                size,
+                offset_in_torrent: offset,
+            });
+            offset += size;
+        }
+
+        Ok(layout)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TorrentFileLayout {
+    pub file_index: i32,
+    pub disk_path: std::path::PathBuf,
+    pub size: i64,
+    pub offset_in_torrent: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TorrentRow {
+    pub info_hash: Vec<u8>,
+    pub name: String,
+    pub piece_length: i64,
+    pub total_size: i64,
+    pub tracker_urls: Vec<String>,
+    pub state: String,
+    pub uploaded: i64,
 }

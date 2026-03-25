@@ -1,3 +1,294 @@
 // Per-torrent swarm management.
 //
-// Phase 2: Manages peer connections for a torrent, basic choking (top 4 + optimistic unchoke).
+// One SwarmManager per actively-seeded torrent. Manages peer connections,
+// tracker announces, and choking decisions.
+
+use log::{debug, info, warn};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::time::{Duration, interval};
+use tokio_util::sync::CancellationToken;
+
+use crate::db::own::OwnDb;
+use crate::protocol::peer::{ManagerCommand, PeerConnection, PeerEvent};
+use crate::storage::piece_reader::{PieceReader, TorrentLayout};
+use crate::swarm::choking::{ChokingAlgorithm, PeerStats};
+use crate::tracker::http::{AnnounceEvent, AnnounceRequest, TrackerClient};
+
+const CHOKING_INTERVAL: Duration = Duration::from_secs(10);
+const PEER_CHANNEL_SIZE: usize = 64;
+
+/// Handle to send commands to a connected peer.
+struct PeerHandle {
+    cmd_tx: mpsc::Sender<ManagerCommand>,
+    stats: PeerStats,
+    addr: SocketAddr,
+}
+
+/// Incoming peer connection to be handled by a swarm manager.
+pub struct IncomingPeer {
+    pub stream: TcpStream,
+    pub addr: SocketAddr,
+    pub peer_id: [u8; 20],
+}
+
+pub struct SwarmManager {
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
+    layout: Arc<TorrentLayout>,
+    piece_reader: PieceReader,
+    tracker_client: Arc<TrackerClient>,
+    tracker_urls: Vec<String>,
+    db: OwnDb,
+    listen_port: u16,
+    cancel: CancellationToken,
+    incoming_rx: mpsc::Receiver<IncomingPeer>,
+    peers: HashMap<[u8; 20], PeerHandle>,
+    choking: ChokingAlgorithm,
+    event_tx: mpsc::Sender<PeerEvent>,
+    event_rx: mpsc::Receiver<PeerEvent>,
+    uploaded_total: u64,
+}
+
+impl SwarmManager {
+    pub fn new(
+        info_hash: [u8; 20],
+        peer_id: [u8; 20],
+        layout: TorrentLayout,
+        piece_reader: PieceReader,
+        tracker_client: Arc<TrackerClient>,
+        tracker_urls: Vec<String>,
+        db: OwnDb,
+        listen_port: u16,
+        cancel: CancellationToken,
+        incoming_rx: mpsc::Receiver<IncomingPeer>,
+    ) -> Self {
+        let (event_tx, event_rx) = mpsc::channel(256);
+        Self {
+            info_hash,
+            peer_id,
+            layout: Arc::new(layout),
+            piece_reader,
+            tracker_client,
+            tracker_urls,
+            db,
+            listen_port,
+            cancel,
+            incoming_rx,
+            peers: HashMap::new(),
+            choking: ChokingAlgorithm::new(4),
+            event_tx,
+            event_rx,
+            uploaded_total: 0,
+        }
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Run the swarm manager loop. Blocks until cancelled.
+    pub async fn run(mut self) {
+        // Send Started announce to all trackers
+        self.announce_all(AnnounceEvent::Started).await;
+
+        let mut choking_timer = interval(CHOKING_INTERVAL);
+        choking_timer.tick().await; // consume immediate tick
+
+        let tracker_interval = Duration::from_secs(1800);
+        let mut announce_timer = tokio::time::interval(tracker_interval);
+        announce_timer.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    info!("swarm manager shutting down for {}", hex::encode(self.info_hash));
+                    break;
+                }
+                Some(incoming) = self.incoming_rx.recv() => {
+                    self.handle_incoming_peer(incoming).await;
+                }
+                Some(event) = self.event_rx.recv() => {
+                    self.handle_peer_event(event).await;
+                }
+                _ = choking_timer.tick() => {
+                    self.run_choking_round();
+                }
+                _ = announce_timer.tick() => {
+                    self.announce_all(AnnounceEvent::None).await;
+                }
+            }
+        }
+
+        // Send Stopped announce
+        self.announce_all(AnnounceEvent::Stopped).await;
+
+        // Shut down all peers
+        for (_pid, handle) in self.peers.drain() {
+            let _ = handle.cmd_tx.send(ManagerCommand::Shutdown).await;
+        }
+
+        // Update state in DB
+        if let Err(e) = self
+            .db
+            .update_torrent_state(&self.info_hash, "stopped")
+            .await
+        {
+            warn!("failed to update torrent state: {e}");
+        }
+    }
+
+    async fn handle_incoming_peer(&mut self, incoming: IncomingPeer) {
+        let IncomingPeer {
+            stream,
+            addr,
+            peer_id: remote_peer_id,
+        } = incoming;
+
+        if self.peers.contains_key(&remote_peer_id) {
+            debug!("duplicate peer connection from {addr}, dropping");
+            return;
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);
+        let stats = PeerStats {
+            peer_id: remote_peer_id,
+            interested: false,
+            uploaded_since_last_round: 0,
+            connected_at: Instant::now(),
+        };
+
+        let peer_conn = PeerConnection::new(
+            remote_peer_id,
+            addr,
+            stream,
+            self.layout.clone(),
+            self.piece_reader.clone(),
+            self.event_tx.clone(),
+            cmd_rx,
+        );
+
+        self.peers.insert(
+            remote_peer_id,
+            PeerHandle {
+                cmd_tx,
+                stats,
+                addr,
+            },
+        );
+
+        // Spawn the peer connection task
+        tokio::spawn(async move {
+            if let Err(e) = peer_conn.run().await {
+                debug!("peer connection error for {addr}: {e}");
+            }
+        });
+
+        debug!(
+            "accepted peer {} for torrent {}",
+            addr,
+            hex::encode(self.info_hash)
+        );
+    }
+
+    async fn handle_peer_event(&mut self, event: PeerEvent) {
+        match event {
+            PeerEvent::Connected { .. } => {}
+            PeerEvent::Interested { peer_id } => {
+                if let Some(handle) = self.peers.get_mut(&peer_id) {
+                    handle.stats.interested = true;
+                }
+            }
+            PeerEvent::NotInterested { peer_id } => {
+                if let Some(handle) = self.peers.get_mut(&peer_id) {
+                    handle.stats.interested = false;
+                }
+            }
+            PeerEvent::Disconnected { peer_id } => {
+                if let Some(handle) = self.peers.remove(&peer_id) {
+                    debug!("peer {} disconnected", handle.addr);
+                }
+            }
+            PeerEvent::BlockUploaded { peer_id, bytes } => {
+                if let Some(handle) = self.peers.get_mut(&peer_id) {
+                    handle.stats.uploaded_since_last_round += bytes as u64;
+                }
+                self.uploaded_total += bytes as u64;
+                // Persist upload stats periodically (on each block for now)
+                let _ = self
+                    .db
+                    .update_torrent_uploaded(&self.info_hash, self.uploaded_total)
+                    .await;
+            }
+        }
+    }
+
+    fn run_choking_round(&mut self) {
+        let mut all_stats: Vec<PeerStats> =
+            self.peers.values().map(|h| h.stats.clone()).collect();
+
+        let unchoked_ids = self.choking.select_unchoked(&mut all_stats);
+
+        for (pid, handle) in &self.peers {
+            let should_unchoke = unchoked_ids.contains(pid);
+            let cmd = if should_unchoke {
+                ManagerCommand::Unchoke
+            } else {
+                ManagerCommand::Choke
+            };
+            let tx = handle.cmd_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(cmd).await;
+            });
+        }
+
+        // Sync back reset counters
+        for stats in &all_stats {
+            if let Some(handle) = self.peers.get_mut(&stats.peer_id) {
+                handle.stats.uploaded_since_last_round = stats.uploaded_since_last_round;
+            }
+        }
+    }
+
+    async fn announce_all(&self, event: AnnounceEvent) {
+        for tracker_url in &self.tracker_urls {
+            let req = AnnounceRequest {
+                tracker_url: tracker_url.clone(),
+                info_hash: self.info_hash,
+                peer_id: self.peer_id,
+                port: self.listen_port,
+                uploaded: self.uploaded_total,
+                downloaded: 0,
+                left: 0, // complete seeder
+                event,
+                compact: true,
+            };
+
+            match self.tracker_client.announce(&req).await {
+                Ok(resp) => {
+                    info!(
+                        "tracker {} announced: interval={}, peers={}",
+                        tracker_url,
+                        resp.interval,
+                        resp.peers.len()
+                    );
+                    // Update announce timing in DB
+                    let _ = self
+                        .db
+                        .update_torrent_announce(
+                            &self.info_hash,
+                            resp.interval as i32,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    warn!("tracker announce to {} failed: {e}", tracker_url);
+                }
+            }
+        }
+    }
+}

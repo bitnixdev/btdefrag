@@ -61,6 +61,24 @@ enum Commands {
         #[arg(long)]
         matches_only: bool,
     },
+
+    /// Add a torrent for seeding
+    Seed {
+        /// Path to .torrent file
+        torrent: String,
+        /// Directory containing the torrent's data files
+        #[arg(long, required = true)]
+        data_dir: String,
+    },
+
+    /// List all tracked torrents
+    Torrents,
+
+    /// Stop seeding a torrent
+    StopSeed {
+        /// Info hash (hex) of the torrent to stop
+        info_hash: String,
+    },
 }
 
 #[tokio::main]
@@ -224,6 +242,110 @@ async fn main() -> Result<()> {
                 files_with_alternatives,
                 r.files.len()
             );
+        }
+
+        Commands::Seed { torrent, data_dir } => {
+            let torrent_path = std::fs::canonicalize(&torrent)
+                .with_context(|| format!("failed to resolve torrent path: {torrent}"))?
+                .to_string_lossy()
+                .into_owned();
+            let data_directory = std::fs::canonicalize(&data_dir)
+                .with_context(|| format!("failed to resolve data directory: {data_dir}"))?
+                .to_string_lossy()
+                .into_owned();
+            let response = client
+                .add_torrent(AddTorrentRequest {
+                    torrent_path,
+                    data_directory,
+                })
+                .await
+                .context("add torrent failed")?;
+
+            let mut stream = response.into_inner();
+            let mut last_phase = String::new();
+
+            while let Some(msg) = stream.message().await.context("stream error")? {
+                match msg.phase.as_str() {
+                    "parsing" => {
+                        if last_phase != "parsing" {
+                            eprint!("Parsing torrent...");
+                        }
+                    }
+                    "inserting" => {
+                        if last_phase != "inserting" {
+                            if !last_phase.is_empty() { eprintln!(" done"); }
+                            eprint!("Inserting {} pieces into DB...", msg.pieces_total);
+                        }
+                    }
+                    "verifying" => {
+                        if last_phase != "verifying" {
+                            if !last_phase.is_empty() { eprintln!(" done"); }
+                        }
+                        let pct = if msg.pieces_total > 0 {
+                            msg.pieces_done as f64 / msg.pieces_total as f64 * 100.0
+                        } else {
+                            0.0
+                        };
+                        eprint!(
+                            "\rVerifying pieces: {}/{} ({:.1}%)",
+                            msg.pieces_done, msg.pieces_total, pct
+                        );
+                    }
+                    "done" => {
+                        eprintln!(" done");
+                        println!("Torrent: {} ({})", msg.name, msg.info_hash);
+                        println!("Pieces: {}/{}", msg.pieces_have, msg.pieces_total);
+                        println!("State: {}", msg.state);
+                    }
+                    "error" => {
+                        if !last_phase.is_empty() { eprintln!(); }
+                        println!("Error: {}", msg.error);
+                    }
+                    _ => {}
+                }
+                last_phase = msg.phase;
+            }
+        }
+
+        Commands::Torrents => {
+            let response = client
+                .list_torrents(ListTorrentsRequest {})
+                .await
+                .context("list torrents failed")?;
+            let r = response.into_inner();
+
+            if r.torrents.is_empty() {
+                println!("No tracked torrents.");
+                return Ok(());
+            }
+
+            for t in &r.torrents {
+                println!(
+                    "{} {} [{}] pieces:{}/{} up:{} peers:{}",
+                    &t.info_hash[..16.min(t.info_hash.len())],
+                    t.name,
+                    t.state,
+                    t.pieces_have,
+                    t.pieces_total,
+                    format_size(t.uploaded as i64),
+                    t.peers_connected,
+                );
+            }
+            println!("\n{} torrent(s)", r.torrents.len());
+        }
+
+        Commands::StopSeed { info_hash } => {
+            let response = client
+                .stop_torrent(StopTorrentRequest { info_hash })
+                .await
+                .context("stop torrent failed")?;
+            let r = response.into_inner();
+
+            if r.success {
+                println!("Stopped: {}", r.message);
+            } else {
+                println!("Failed: {}", r.message);
+            }
         }
     }
 

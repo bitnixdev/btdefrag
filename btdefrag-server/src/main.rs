@@ -8,6 +8,7 @@ mod swarm;
 mod torrent;
 mod tracker;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -22,6 +23,8 @@ use crate::api::{BtDefragService, ServerState};
 use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
+use crate::swarm::coordinator::SeedingCoordinator;
+use crate::swarm::listener::{PeerListener, SwarmRoutes};
 
 #[derive(Parser, Debug)]
 #[command(name = "btdefrag-server")]
@@ -38,6 +41,23 @@ struct Args {
     /// Bitmagnet PostgreSQL connection string (read-only)
     #[arg(long, env = "BITMAGNET_DB")]
     bitmagnet_db: Option<String>,
+
+    /// BitTorrent peer listen address
+    #[arg(long, default_value = "[::]:6881", env = "BTDEFRAG_BT_LISTEN")]
+    bt_listen: String,
+}
+
+/// Generate a BEP 20 Azureus-style peer_id: `-BD0010-` + 12 random alphanumeric.
+fn generate_peer_id() -> [u8; 20] {
+    use rand::Rng;
+    let mut peer_id = [0u8; 20];
+    peer_id[..8].copy_from_slice(b"-BD0010-");
+    let charset = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut rng = rand::rng();
+    for byte in &mut peer_id[8..] {
+        *byte = charset[rng.random_range(0..charset.len())];
+    }
+    peer_id
 }
 
 #[tokio::main]
@@ -69,10 +89,43 @@ async fn main() -> Result<()> {
         None
     };
 
+    // Set up seeding coordinator if database is available
+    let peer_id = generate_peer_id();
+    let routes: SwarmRoutes = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+
+    let coordinator = if let Some(ref db) = own_db {
+        let bt_addr: std::net::SocketAddr = args
+            .bt_listen
+            .parse()
+            .context("invalid bt-listen address")?;
+
+        let mut coord =
+            SeedingCoordinator::new(db.clone(), routes.clone(), peer_id, bt_addr.port());
+
+        // Resume previously seeding torrents
+        if let Err(e) = coord.resume_seeding().await {
+            log::warn!("failed to resume seeding: {e}");
+        }
+
+        // Start the BT peer listener
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let listener = PeerListener::new(bt_addr, peer_id, routes.clone(), cancel.clone());
+        tokio::spawn(async move {
+            if let Err(e) = listener.run().await {
+                log::error!("BT listener error: {e}");
+            }
+        });
+
+        Some(Arc::new(tokio::sync::Mutex::new(coord)))
+    } else {
+        None
+    };
+
     let state = Arc::new(RwLock::new(ServerState {
         bitmagnet,
         own_db,
         file_store,
+        coordinator,
     }));
 
     let service = BtDefragService {

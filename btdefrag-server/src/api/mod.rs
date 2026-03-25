@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 use btdefrag_proto::btdefrag::bt_defrag_server::BtDefrag;
@@ -8,12 +10,14 @@ use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
 use crate::storage::scanner::Scanner;
+use crate::swarm::coordinator::SeedingCoordinator;
 
 /// Shared server state accessible to all API handlers.
 pub struct ServerState {
     pub bitmagnet: Option<BitmagnetDb>,
     pub own_db: Option<OwnDb>,
     pub file_store: Option<FileStore>,
+    pub coordinator: Option<Arc<tokio::sync::Mutex<SeedingCoordinator>>>,
 }
 
 pub struct BtDefragService {
@@ -346,5 +350,165 @@ impl BtDefrag for BtDefragService {
             source_info_hash: info_hash_hex,
             files: file_alternatives,
         }))
+    }
+
+    type AddTorrentStream = ReceiverStream<Result<AddTorrentProgress, Status>>;
+
+    async fn add_torrent(
+        &self,
+        request: Request<AddTorrentRequest>,
+    ) -> Result<Response<Self::AddTorrentStream>, Status> {
+        let state = self.state.clone();
+        let req = request.into_inner();
+
+        if req.torrent_path.is_empty() {
+            return Err(Status::invalid_argument("torrent_path required"));
+        }
+        if req.data_directory.is_empty() {
+            return Err(Status::invalid_argument("data_directory required"));
+        }
+
+        let coordinator = {
+            let s = state.read().await;
+            s.coordinator
+                .as_ref()
+                .ok_or_else(|| Status::unavailable("seeding not configured (requires --db and --bt-listen)"))?
+                .clone()
+        };
+
+        let (resp_tx, resp_rx) = mpsc::channel(64);
+
+        tokio::spawn(async move {
+            let (progress_tx, mut progress_rx) = mpsc::channel::<AddTorrentProgress>(64);
+
+            // Forward progress updates to the gRPC stream
+            let resp_tx2 = resp_tx.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(p) = progress_rx.recv().await {
+                    if resp_tx2.send(Ok(p)).await.is_err() {
+                        break; // client disconnected
+                    }
+                }
+            });
+
+            let mut coord = coordinator.lock().await;
+            let result = coord
+                .add_torrent(&req.torrent_path, &req.data_directory, progress_tx)
+                .await;
+
+            // Wait for progress forwarder to drain
+            drop(coord);
+            let _ = fwd.await;
+
+            // Send final message
+            let final_msg = match result {
+                Ok(r) => AddTorrentProgress {
+                    phase: "done".into(),
+                    pieces_done: r.pieces_total,
+                    pieces_have: r.pieces_have,
+                    pieces_total: r.pieces_total,
+                    info_hash: r.info_hash,
+                    name: r.name,
+                    state: r.state,
+                    ..Default::default()
+                },
+                Err(e) => AddTorrentProgress {
+                    phase: "error".into(),
+                    error: format!("{e:#}"),
+                    state: "error".into(),
+                    ..Default::default()
+                },
+            };
+            let _ = resp_tx.send(Ok(final_msg)).await;
+        });
+
+        Ok(Response::new(ReceiverStream::new(resp_rx)))
+    }
+
+    async fn list_torrents(
+        &self,
+        _request: Request<ListTorrentsRequest>,
+    ) -> Result<Response<ListTorrentsResponse>, Status> {
+        let state = self.state.read().await;
+        let coordinator = state
+            .coordinator
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("seeding not configured"))?;
+
+        let coord = coordinator.lock().await;
+        let torrents = coord
+            .list_torrents()
+            .await
+            .map_err(|e| Status::internal(format!("list failed: {e}")))?;
+
+        let infos = torrents
+            .into_iter()
+            .map(|t| TorrentInfo {
+                info_hash: t.info_hash,
+                name: t.name,
+                state: t.state,
+                pieces_total: t.pieces_total,
+                pieces_have: t.pieces_have,
+                uploaded: t.uploaded,
+                peers_connected: t.peers_connected,
+                tracker_urls: t.tracker_urls,
+            })
+            .collect();
+
+        Ok(Response::new(ListTorrentsResponse { torrents: infos }))
+    }
+
+    async fn stop_torrent(
+        &self,
+        request: Request<StopTorrentRequest>,
+    ) -> Result<Response<StopTorrentResponse>, Status> {
+        let state = self.state.read().await;
+        let coordinator = state
+            .coordinator
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("seeding not configured"))?;
+
+        let req = request.into_inner();
+        let prefix = req.info_hash.to_lowercase();
+
+        // Resolve prefix to full info_hash by searching tracked torrents
+        let coord = coordinator.lock().await;
+        let torrents = coord
+            .list_torrents()
+            .await
+            .map_err(|e| Status::internal(format!("list failed: {e}")))?;
+
+        let matches: Vec<_> = torrents
+            .iter()
+            .filter(|t| t.info_hash.starts_with(&prefix))
+            .collect();
+
+        let info_hash_hex = match matches.len() {
+            0 => return Err(Status::not_found(format!("no torrent matching prefix '{prefix}'"))),
+            1 => matches[0].info_hash.clone(),
+            n => return Err(Status::invalid_argument(
+                format!("prefix '{prefix}' is ambiguous, matches {n} torrents — provide more characters"),
+            )),
+        };
+        drop(torrents);
+        drop(coord);
+
+        let info_hash_bytes = hex::decode(&info_hash_hex)
+            .map_err(|e| Status::internal(format!("invalid info_hash hex: {e}")))?;
+        let info_hash: [u8; 20] = info_hash_bytes
+            .try_into()
+            .map_err(|_| Status::internal("info_hash not 20 bytes"))?;
+
+        let mut coord = coordinator.lock().await;
+        match coord.stop_torrent(&info_hash).await {
+            Ok(()) => Ok(Response::new(StopTorrentResponse {
+                success: true,
+                message: format!("stopped {info_hash_hex}"),
+            })),
+            Err(e) => Ok(Response::new(StopTorrentResponse {
+                success: false,
+                message: format!("{e:#}"),
+            })),
+        }
     }
 }
