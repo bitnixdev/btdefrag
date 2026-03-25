@@ -9,6 +9,7 @@ mod torrent;
 mod tracker;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -37,9 +38,9 @@ struct Args {
     #[arg(long, default_value = "[::1]:50051", env = "BTDEFRAG_LISTEN")]
     listen: String,
 
-    /// btdefrag PostgreSQL connection string (own database)
+    /// Path to btdefrag SQLite database file
     #[arg(long, env = "BTDEFRAG_DB")]
-    db: Option<String>,
+    db: Option<PathBuf>,
 
     /// Bitmagnet PostgreSQL connection string (read-only)
     #[arg(long, env = "BITMAGNET_DB")]
@@ -68,17 +69,27 @@ async fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse();
 
-    // Connect to own database if configured
-    let (own_db, file_store) = if let Some(ref db_url) = args.db {
-        let db = OwnDb::connect(db_url)
-            .await
-            .context("failed to connect to btdefrag database")?;
-        let fs = FileStore::new(db.clone());
-        (Some(db), Some(fs))
-    } else {
-        info!("no btdefrag database configured (set BTDEFRAG_DB to enable)");
-        (None, None)
+    // Resolve database path: explicit --db / BTDEFRAG_DB, or platform default
+    let db_path = match args.db {
+        Some(p) => p,
+        None => {
+            let data_dir = dirs::data_dir()
+                .context("could not determine data directory")?
+                .join("btdefrag");
+            data_dir.join("btdefrag.db")
+        }
     };
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create database directory: {}", parent.display()))?;
+    }
+    info!("using database: {}", db_path.display());
+
+    let own_db = OwnDb::connect(&db_path)
+        .await
+        .context("failed to connect to btdefrag database")?;
+    let file_store = FileStore::new(own_db.clone());
+    let (own_db, file_store) = (Some(own_db), Some(file_store));
 
     // Connect to bitmagnet if configured
     let bitmagnet = if let Some(ref db_url) = args.bitmagnet_db {

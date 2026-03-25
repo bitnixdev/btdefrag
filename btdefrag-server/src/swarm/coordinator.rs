@@ -648,8 +648,15 @@ impl SeedingCoordinator {
                 memberships.push((fm.file_index, *file_id, fm.path.clone()));
                 disk_path.clone()
             } else if let Some(ref dd) = data_dir {
-                // Fallback: try data_directory + torrent_name + path
-                let fallback = dd.join(&name).join(&fm.path);
+                // Fallback: try data_directory + torrent_name + path (multi-file),
+                // then data_directory + path (single-file where name == path).
+                let fallback_nested = dd.join(&name).join(&fm.path);
+                let fallback_flat = dd.join(&fm.path);
+                let fallback = if fallback_nested.exists() {
+                    fallback_nested
+                } else {
+                    fallback_flat
+                };
                 if fallback.exists() {
                     let fallback_path = fallback.to_string_lossy().into_owned();
                     info!(
