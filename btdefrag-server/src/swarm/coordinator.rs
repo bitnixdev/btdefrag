@@ -458,6 +458,9 @@ impl SeedingCoordinator {
         // Clear disk_paths that weren't rerouted
         self.db.clear_torrent_file_disk_paths(info_hash, &matching_paths).await?;
 
+        // Remove orphaned file_locations and managed_files before layout lookup
+        self.db.remove_file_locations_by_paths(&matching_paths).await?;
+
         // Re-read layout AFTER rerouting to see which files actually lost their disk_path
         let layout_after = self.db.get_torrent_layout(info_hash).await?;
         let total_pieces = ((torrent_info.total_size + piece_length - 1) / piece_length) as u32;

@@ -1312,10 +1312,15 @@ impl OwnDb {
         Ok(())
     }
 
-    /// Get the file layout for a torrent (joins torrent_files with file_locations).
+    /// Get the file layout for a torrent.
+    ///
+    /// Resolution order for each file's disk path:
+    /// 1. `torrent_files.disk_path` (authoritative, maintained by insert/reroute/clear)
+    /// 2. Membership join: `torrent_memberships` → `file_locations`
+    /// 3. Empty PathBuf (file has no known disk location)
     pub async fn get_torrent_layout(&self, info_hash: &[u8]) -> Result<Vec<TorrentFileLayout>> {
-        let rows = sqlx::query_as::<_, (i32, String, i64)>(
-            "SELECT tf.file_index, tf.path, tf.size
+        let rows = sqlx::query_as::<_, (i32, String, i64, Option<String>)>(
+            "SELECT tf.file_index, tf.path, tf.size, tf.disk_path
              FROM torrent_files tf
              WHERE tf.info_hash = ?1
              ORDER BY tf.file_index",
@@ -1328,35 +1333,26 @@ impl OwnDb {
         let mut layout = Vec::new();
         let mut offset = 0i64;
 
-        for (file_index, path, size) in rows {
-            let disk_path_row = sqlx::query_scalar::<_, String>(
-                "SELECT fl.path FROM torrent_memberships tm
-                 JOIN file_locations fl ON fl.file_id = tm.file_id
-                 WHERE tm.info_hash = ?1 AND tm.file_index = ?2
-                 LIMIT 1",
-            )
-            .bind(info_hash)
-            .bind(file_index)
-            .fetch_optional(&self.pool)
-            .await
-            .context("get disk path failed")?;
-
-            let disk_path = match disk_path_row {
+        for (file_index, _path, size, stored_disk_path) in rows {
+            let disk_path = match stored_disk_path.filter(|p| !p.is_empty()) {
                 Some(p) => std::path::PathBuf::from(p),
                 None => {
-                    let fallback = sqlx::query_scalar::<_, String>(
-                        "SELECT fl.path FROM file_locations fl
-                         WHERE fl.path LIKE '%' || ?1
+                    // Fallback: look up via live memberships
+                    let membership_path = sqlx::query_scalar::<_, String>(
+                        "SELECT fl.path FROM torrent_memberships tm
+                         JOIN file_locations fl ON fl.file_id = tm.file_id
+                         WHERE tm.info_hash = ?1 AND tm.file_index = ?2
                          LIMIT 1",
                     )
-                    .bind(&path)
+                    .bind(info_hash)
+                    .bind(file_index)
                     .fetch_optional(&self.pool)
                     .await
-                    .context("fallback disk path failed")?;
+                    .context("get disk path via membership failed")?;
 
-                    match fallback {
+                    match membership_path {
                         Some(p) => std::path::PathBuf::from(p),
-                        None => std::path::PathBuf::from(&path),
+                        None => std::path::PathBuf::new(),
                     }
                 }
             };
@@ -1371,6 +1367,52 @@ impl OwnDb {
         }
 
         Ok(layout)
+    }
+
+    /// Remove file_locations for the given paths where the file has no remaining
+    /// torrent_memberships across any torrent, then clean up orphaned managed_files.
+    pub async fn remove_file_locations_by_paths(&self, disk_paths: &[String]) -> Result<u64> {
+        if disk_paths.is_empty() {
+            return Ok(0);
+        }
+
+        // Delete file_locations for paths whose file has no remaining memberships
+        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
+            "DELETE FROM file_locations WHERE path IN (",
+        );
+        {
+            let mut sep = builder.separated(",");
+            for p in disk_paths {
+                sep.push_bind(p.as_str());
+            }
+        }
+        builder.push(
+            ") AND NOT EXISTS (
+                SELECT 1 FROM torrent_memberships tm
+                WHERE tm.file_id = file_locations.file_id
+            )",
+        );
+
+        let result = builder
+            .build()
+            .execute(&self.pool)
+            .await
+            .context("remove_file_locations_by_paths failed")?;
+        let removed = result.rows_affected();
+
+        // Clean up orphaned managed_files with 0 remaining locations
+        sqlx::query(
+            "DELETE FROM managed_files WHERE id IN (
+                SELECT mf.id FROM managed_files mf
+                LEFT JOIN file_locations fl ON fl.file_id = mf.id
+                WHERE fl.id IS NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .context("cleanup orphaned managed_files failed")?;
+
+        Ok(removed)
     }
 }
 
@@ -1584,6 +1626,11 @@ mod tests {
             .await
             .unwrap();
 
+        // Remove orphaned file_locations and managed_files
+        db.remove_file_locations_by_paths(&matching_paths)
+            .await
+            .unwrap();
+
         // Piece invalidation: mirrors coordinator logic (without exists() check,
         // since test files aren't on disk)
         let layout = db.get_torrent_layout(info_hash).await.unwrap();
@@ -1661,8 +1708,8 @@ mod tests {
             .await
             .unwrap();
 
-        // BUG: file_location is NOT removed by detach — this assertion should pass
-        // once the bug is fixed, but currently fails.
+        // Remove orphaned file_locations and managed_files
+        t.db.remove_file_locations_by_paths(&matching).await.unwrap();
         let files_after = t.db.list_managed_files().await.unwrap();
         let all_paths: Vec<&str> = files_after
             .iter()
@@ -1697,8 +1744,8 @@ mod tests {
             .await
             .unwrap();
 
-        // BUG: get_torrent_layout falls back to a LIKE query on file_locations,
-        // finding the un-removed location — disk_path ends up non-empty.
+        // Remove orphaned file_locations and managed_files
+        t.db.remove_file_locations_by_paths(&matching).await.unwrap();
         let layout = t.db.get_torrent_layout(&t.info_hash).await.unwrap();
         assert_eq!(layout.len(), 1);
         assert!(
