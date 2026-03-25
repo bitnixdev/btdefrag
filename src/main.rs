@@ -67,6 +67,21 @@ enum Commands {
         #[arg(long)]
         filter: Vec<String>,
     },
+    /// Search for seeded torrents by file name and/or size
+    SearchFiles {
+        /// Search by file name (substring match against torrent_files paths)
+        #[arg(long)]
+        file_name: Vec<String>,
+        /// Search by exact file size in bytes
+        #[arg(long)]
+        file_size: Vec<i64>,
+        /// PostgreSQL connection string
+        #[arg(long, env = "BITMAGNET_DB", required = true)]
+        bitmagnet_db: String,
+        /// Minimum seeders to consider
+        #[arg(long, default_value = "1")]
+        min_seeders: i32,
+    },
     /// Index torrent files into a SQLite database
     IndexTorrents {
         /// Path to SQLite database (created if not exists)
@@ -104,6 +119,12 @@ fn main() {
             min_file_size,
             filter,
         } => run_find_alternatives(torrent, bitmagnet_db, min_seeders, min_file_size, filter),
+        Commands::SearchFiles {
+            file_name,
+            file_size,
+            bitmagnet_db,
+            min_seeders,
+        } => run_search_files(file_name, file_size, bitmagnet_db, min_seeders),
         Commands::IndexTorrents { db, paths } => run_index_torrents(db, paths),
     };
     if let Err(e) = result {
@@ -742,6 +763,219 @@ fn run_find_alternatives(
         files_with_alternatives, total_files
     );
 
+    Ok(())
+}
+
+fn run_search_files(
+    file_names: Vec<String>,
+    file_sizes: Vec<i64>,
+    db_url: String,
+    min_seeders: i32,
+) -> Result<(), Box<dyn Error>> {
+    if file_names.is_empty() && file_sizes.is_empty() {
+        return Err("At least one of --file-name or --file-size is required".into());
+    }
+
+    let mut client = Client::connect(&db_url, NoTls)?;
+
+    let query = if !file_names.is_empty() && !file_sizes.is_empty() {
+        format!(
+            "SELECT DISTINCT tf.info_hash, tf.path, tf.size
+             FROM torrent_files tf
+             WHERE ({}) AND tf.size = ANY(${})",
+            file_names
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("tf.path ILIKE ${}", i + 1))
+                .collect::<Vec<_>>()
+                .join(" OR "),
+            file_names.len() + 1
+        )
+    } else if !file_names.is_empty() {
+        format!(
+            "SELECT DISTINCT tf.info_hash, tf.path, tf.size
+             FROM torrent_files tf
+             WHERE {}",
+            file_names
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("tf.path ILIKE ${}", i + 1))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        )
+    } else {
+        "SELECT DISTINCT tf.info_hash, tf.path, tf.size
+         FROM torrent_files tf
+         WHERE tf.size = ANY($1)".to_string()
+    };
+
+    // Execute the query
+    struct FileMatch {
+        info_hash: Vec<u8>,
+        path: String,
+        size: i64,
+    }
+
+    let matches: Vec<FileMatch> = if !file_names.is_empty() && !file_sizes.is_empty() {
+        let patterns: Vec<String> = file_names.iter().map(|n| format!("%{}%", n)).collect();
+        let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> = Vec::new();
+        for p in &patterns {
+            params.push(p);
+        }
+        params.push(&file_sizes);
+        client
+            .query(&query, &params)?
+            .iter()
+            .map(|row| FileMatch {
+                info_hash: row.get(0),
+                path: row.get(1),
+                size: row.get(2),
+            })
+            .collect()
+    } else if !file_names.is_empty() {
+        let patterns: Vec<String> = file_names.iter().map(|n| format!("%{}%", n)).collect();
+        let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> = Vec::new();
+        for p in &patterns {
+            params.push(p);
+        }
+        client
+            .query(&query, &params)?
+            .iter()
+            .map(|row| FileMatch {
+                info_hash: row.get(0),
+                path: row.get(1),
+                size: row.get(2),
+            })
+            .collect()
+    } else {
+        client
+            .query(&query, &[&file_sizes])?
+            .iter()
+            .map(|row| FileMatch {
+                info_hash: row.get(0),
+                path: row.get(1),
+                size: row.get(2),
+            })
+            .collect()
+    };
+
+    if matches.is_empty() {
+        println!("No matching files found.");
+        return Ok(());
+    }
+
+    // Collect unique info_hashes
+    let candidate_hashes: Vec<Vec<u8>> = matches
+        .iter()
+        .map(|m| m.info_hash.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    // Get seeder counts (same logic as find-alternatives)
+    let seeder_rows = client.query(
+        "SELECT tc.info_hash, COALESCE(tc.seeders, 0) as seeders,
+                COALESCE(tc.leechers, 0) as leechers
+         FROM torrent_contents tc
+         WHERE tc.info_hash = ANY($1) AND COALESCE(tc.seeders, 0) >= $2",
+        &[&candidate_hashes, &min_seeders],
+    )?;
+
+    let mut seeder_map: HashMap<Vec<u8>, (i32, i32)> = HashMap::new();
+    for row in &seeder_rows {
+        let ih: Vec<u8> = row.get(0);
+        let seeders: i32 = row.get(1);
+        let leechers: i32 = row.get(2);
+        seeder_map.insert(ih, (seeders, leechers));
+    }
+
+    // Fallback
+    let missing: Vec<Vec<u8>> = candidate_hashes
+        .iter()
+        .filter(|h| !seeder_map.contains_key(*h))
+        .cloned()
+        .collect();
+
+    if !missing.is_empty() {
+        let fallback_rows = client.query(
+            "SELECT tts.info_hash, MAX(COALESCE(tts.seeders, 0)) as seeders,
+                    MAX(COALESCE(tts.leechers, 0)) as leechers
+             FROM torrents_torrent_sources tts
+             WHERE tts.info_hash = ANY($1)
+             GROUP BY tts.info_hash
+             HAVING MAX(COALESCE(tts.seeders, 0)) >= $2",
+            &[&missing, &min_seeders],
+        )?;
+        for row in &fallback_rows {
+            let ih: Vec<u8> = row.get(0);
+            let seeders: i32 = row.get(1);
+            let leechers: i32 = row.get(2);
+            seeder_map.insert(ih, (seeders, leechers));
+        }
+    }
+
+    // Get torrent names
+    let seeded_hashes: Vec<Vec<u8>> = seeder_map.keys().cloned().collect();
+    let name_rows = client.query(
+        "SELECT t.info_hash, t.name FROM torrents t WHERE t.info_hash = ANY($1)",
+        &[&seeded_hashes],
+    )?;
+    let mut name_map: HashMap<Vec<u8>, String> = HashMap::new();
+    for row in &name_rows {
+        name_map.insert(row.get(0), row.get(1));
+    }
+
+    // Display results grouped by file
+    let mut by_file: HashMap<(String, i64), Vec<&FileMatch>> = HashMap::new();
+    for m in &matches {
+        if seeder_map.contains_key(&m.info_hash) {
+            by_file
+                .entry((m.path.clone(), m.size))
+                .or_default()
+                .push(m);
+        }
+    }
+
+    if by_file.is_empty() {
+        println!("No seeded torrents found matching the criteria.");
+        return Ok(());
+    }
+
+    let mut entries: Vec<_> = by_file.iter().collect();
+    entries.sort_by_key(|((path, _), _)| path.clone());
+
+    for ((path, size), file_matches) in &entries {
+        let size_gb = *size as f64 / (1024.0 * 1024.0 * 1024.0);
+        if size_gb >= 1.0 {
+            println!("--- {} ({:.1} GB) ---", path, size_gb);
+        } else {
+            let size_mb = *size as f64 / (1024.0 * 1024.0);
+            println!("--- {} ({:.1} MB) ---", path, size_mb);
+        }
+
+        let mut sorted: Vec<_> = file_matches.iter().collect();
+        sorted.sort_by(|a, b| {
+            let sa = seeder_map.get(&a.info_hash).map(|s| s.0).unwrap_or(0);
+            let sb = seeder_map.get(&b.info_hash).map(|s| s.0).unwrap_or(0);
+            sb.cmp(&sa)
+        });
+
+        for m in sorted {
+            let ih_hex = hex::encode(&m.info_hash);
+            let (seeders, _) = seeder_map.get(&m.info_hash).unwrap();
+            let name = name_map
+                .get(&m.info_hash)
+                .map(|s| s.as_str())
+                .unwrap_or("<unknown>");
+            println!(
+                "  {}  {:?} — seeders: {}",
+                &ih_hex[..16], name, seeders
+            );
+        }
+        println!();
+    }
+
+    println!("=== {} file(s) with seeded torrents ===", entries.len());
     Ok(())
 }
 
