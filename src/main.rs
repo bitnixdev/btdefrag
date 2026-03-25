@@ -503,6 +503,24 @@ fn compute_candidate_piece_info(
     None
 }
 
+fn fmt_pg_error(e: &postgres::Error) -> String {
+    if let Some(db) = e.as_db_error() {
+        let mut msg = format!("{}: {}", db.severity(), db.message());
+        if let Some(detail) = db.detail() {
+            msg.push_str(&format!(" DETAIL: {}", detail));
+        }
+        if let Some(hint) = db.hint() {
+            msg.push_str(&format!(" HINT: {}", hint));
+        }
+        if let Some(where_) = db.where_() {
+            msg.push_str(&format!(" WHERE: {}", where_));
+        }
+        msg
+    } else {
+        format!("{}", e)
+    }
+}
+
 fn run_find_alternatives(
     torrent_path: PathBuf,
     db_url: String,
@@ -547,7 +565,7 @@ fn run_find_alternatives(
     // Connect to PostgreSQL
     info!("connecting to PostgreSQL");
     let mut client = Client::connect(&db_url, NoTls)
-        .map_err(|e| format!("failed to connect to PostgreSQL: {}", e))?;
+        .map_err(|e| format!("failed to connect to PostgreSQL: {}", fmt_pg_error(&e)))?;
     info!("connected to PostgreSQL");
 
     let mut files_with_alternatives = 0u32;
@@ -569,7 +587,7 @@ fn run_find_alternatives(
              FROM torrent_files tf
              WHERE tf.size = $1 AND tf.info_hash != $2",
             &[&file_info.size, &source_info_hash],
-        ).map_err(|e| format!("query torrent_files (size={}) failed: {}", file_info.size, e))?;
+        ).map_err(|e| format!("query torrent_files (size={}) failed: {}", file_info.size, fmt_pg_error(&e)))?;
 
         debug!("found {} size-matched rows", rows.len());
 
@@ -598,7 +616,7 @@ fn run_find_alternatives(
              FROM torrent_contents tc
              WHERE tc.info_hash = ANY($1) AND COALESCE(tc.seeders, 0) >= $2",
             &[&candidate_hashes, &min_seeders],
-        ).map_err(|e| format!("query torrent_contents for seeders failed: {}", e))?;
+        ).map_err(|e| format!("query torrent_contents for seeders failed: {}", fmt_pg_error(&e)))?;
 
         let mut seeder_map: HashMap<Vec<u8>, (i32, i32)> = HashMap::new();
         for row in &seeder_rows {
@@ -626,7 +644,7 @@ fn run_find_alternatives(
                  GROUP BY tts.info_hash
                  HAVING MAX(COALESCE(tts.seeders, 0)) >= $2",
                 &[&missing, &min_seeders],
-            ).map_err(|e| format!("query torrents_torrent_sources fallback failed: {}", e))?;
+            ).map_err(|e| format!("query torrents_torrent_sources fallback failed: {}", fmt_pg_error(&e)))?;
 
             for row in &fallback_rows {
                 let ih: Vec<u8> = row.get(0);
@@ -650,7 +668,7 @@ fn run_find_alternatives(
         let name_rows = client.query(
             "SELECT t.info_hash, t.name FROM torrents t WHERE t.info_hash = ANY($1)",
             &[&seeded_hashes],
-        ).map_err(|e| format!("query torrents for names failed: {}", e))?;
+        ).map_err(|e| format!("query torrents for names failed: {}", fmt_pg_error(&e)))?;
         let mut name_map: HashMap<Vec<u8>, String> = HashMap::new();
         for row in &name_rows {
             let ih: Vec<u8> = row.get(0);
@@ -665,7 +683,7 @@ fn run_find_alternatives(
              FROM torrent_pieces tp
              WHERE tp.info_hash = ANY($1)",
             &[&seeded_hashes],
-        ).map_err(|e| format!("query torrent_pieces failed: {}", e))?;
+        ).map_err(|e| format!("query torrent_pieces failed: {}", fmt_pg_error(&e)))?;
         let mut piece_map: HashMap<Vec<u8>, (i64, Vec<u8>)> = HashMap::new();
         for row in &piece_rows {
             let ih: Vec<u8> = row.get(0);
@@ -686,7 +704,7 @@ fn run_find_alternatives(
                  WHERE tf.info_hash = ANY($1)
                  ORDER BY tf.info_hash, tf.index",
                 &[&hashes_with_pieces],
-            ).map_err(|e| format!("query torrent_files for candidate file lists failed: {}", e))?;
+            ).map_err(|e| format!("query torrent_files for candidate file lists failed: {}", fmt_pg_error(&e)))?;
             for row in &file_rows {
                 let ih: Vec<u8> = row.get(0);
                 let idx: i32 = row.get(1);
@@ -805,7 +823,7 @@ fn run_search_files(
     info!("searching files: names={:?}, sizes={:?}, min_seeders={}", file_names, file_sizes, min_seeders);
 
     let mut client = Client::connect(&db_url, NoTls)
-        .map_err(|e| format!("failed to connect to PostgreSQL: {}", e))?;
+        .map_err(|e| format!("failed to connect to PostgreSQL: {}", fmt_pg_error(&e)))?;
 
     let query = if !file_names.is_empty() && !file_sizes.is_empty() {
         format!(
@@ -855,7 +873,7 @@ fn run_search_files(
         debug!("query: {}", query);
         client
             .query(&query, &params)
-            .map_err(|e| format!("search query (name+size) failed: {}", e))?
+            .map_err(|e| format!("search query (name+size) failed: {}", fmt_pg_error(&e)))?
             .iter()
             .map(|row| FileMatch {
                 info_hash: row.get(0),
@@ -872,7 +890,7 @@ fn run_search_files(
         debug!("query: {}", query);
         client
             .query(&query, &params)
-            .map_err(|e| format!("search query (name) failed: {}", e))?
+            .map_err(|e| format!("search query (name) failed: {}", fmt_pg_error(&e)))?
             .iter()
             .map(|row| FileMatch {
                 info_hash: row.get(0),
@@ -884,7 +902,7 @@ fn run_search_files(
         debug!("query: {}", query);
         client
             .query(&query, &[&file_sizes])
-            .map_err(|e| format!("search query (size) failed: {}", e))?
+            .map_err(|e| format!("search query (size) failed: {}", fmt_pg_error(&e)))?
             .iter()
             .map(|row| FileMatch {
                 info_hash: row.get(0),
@@ -916,7 +934,7 @@ fn run_search_files(
          FROM torrent_contents tc
          WHERE tc.info_hash = ANY($1) AND COALESCE(tc.seeders, 0) >= $2",
         &[&candidate_hashes, &min_seeders],
-    ).map_err(|e| format!("query torrent_contents for seeders failed: {}", e))?;
+    ).map_err(|e| format!("query torrent_contents for seeders failed: {}", fmt_pg_error(&e)))?;
 
     let mut seeder_map: HashMap<Vec<u8>, (i32, i32)> = HashMap::new();
     for row in &seeder_rows {
@@ -942,7 +960,7 @@ fn run_search_files(
              GROUP BY tts.info_hash
              HAVING MAX(COALESCE(tts.seeders, 0)) >= $2",
             &[&missing, &min_seeders],
-        ).map_err(|e| format!("query torrents_torrent_sources fallback failed: {}", e))?;
+        ).map_err(|e| format!("query torrents_torrent_sources fallback failed: {}", fmt_pg_error(&e)))?;
         for row in &fallback_rows {
             let ih: Vec<u8> = row.get(0);
             let seeders: i32 = row.get(1);
@@ -957,7 +975,7 @@ fn run_search_files(
     let name_rows = client.query(
         "SELECT t.info_hash, t.name FROM torrents t WHERE t.info_hash = ANY($1)",
         &[&seeded_hashes],
-    ).map_err(|e| format!("query torrents for names failed: {}", e))?;
+    ).map_err(|e| format!("query torrents for names failed: {}", fmt_pg_error(&e)))?;
     let mut name_map: HashMap<Vec<u8>, String> = HashMap::new();
     for row in &name_rows {
         name_map.insert(row.get(0), row.get(1));
