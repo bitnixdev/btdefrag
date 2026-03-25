@@ -24,6 +24,7 @@ use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
 use crate::swarm::coordinator::SeedingCoordinator;
+use crate::swarm::download_coordinator::DownloadCoordinator;
 use crate::swarm::listener::{PeerListener, SwarmRoutes};
 
 #[derive(Parser, Debug)]
@@ -121,11 +122,32 @@ async fn main() -> Result<()> {
         None
     };
 
+    // Set up download coordinator if database is available
+    let download_coordinator = if let Some(ref db) = own_db {
+        let bt_addr: std::net::SocketAddr = args
+            .bt_listen
+            .parse()
+            .context("invalid bt-listen address")?;
+
+        let tracker_client = Arc::new(crate::tracker::http::TrackerClient::new());
+        let dl_coord = DownloadCoordinator::new(
+            db.clone(),
+            tracker_client,
+            routes.clone(),
+            peer_id,
+            bt_addr.port(),
+        );
+        Some(Arc::new(tokio::sync::Mutex::new(dl_coord)))
+    } else {
+        None
+    };
+
     let state = Arc::new(RwLock::new(ServerState {
         bitmagnet,
         own_db,
         file_store,
         coordinator,
+        download_coordinator,
     }));
 
     let service = BtDefragService {

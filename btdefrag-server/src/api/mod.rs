@@ -11,6 +11,7 @@ use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
 use crate::storage::scanner::Scanner;
 use crate::swarm::coordinator::SeedingCoordinator;
+use crate::swarm::download_coordinator::DownloadCoordinator;
 
 /// Shared server state accessible to all API handlers.
 pub struct ServerState {
@@ -18,6 +19,7 @@ pub struct ServerState {
     pub own_db: Option<OwnDb>,
     pub file_store: Option<FileStore>,
     pub coordinator: Option<Arc<tokio::sync::Mutex<SeedingCoordinator>>>,
+    pub download_coordinator: Option<Arc<tokio::sync::Mutex<DownloadCoordinator>>>,
 }
 
 pub struct BtDefragService {
@@ -564,6 +566,138 @@ impl BtDefrag for BtDefragService {
             Err(e) => Ok(Response::new(RemoveFileResponse {
                 removed_info_hashes: vec![],
                 error: format!("{e:#}"),
+            })),
+        }
+    }
+
+    async fn download_file(
+        &self,
+        request: Request<DownloadFileRequest>,
+    ) -> Result<Response<DownloadFileResponse>, Status> {
+        let state = self.state.read().await;
+        let dl_coord = state
+            .download_coordinator
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("downloading not configured"))?
+            .clone();
+
+        let req = request.into_inner();
+        if req.output_path.is_empty() {
+            return Err(Status::invalid_argument("output_path required"));
+        }
+        if req.sources.is_empty() {
+            return Err(Status::invalid_argument("at least one source required"));
+        }
+        if req.file_size <= 0 {
+            return Err(Status::invalid_argument("file_size must be positive"));
+        }
+
+        let memberships: Vec<crate::swarm::download_coordinator::SourceMembership> = req
+            .sources
+            .iter()
+            .map(|s| {
+                let info_hash_bytes = hex::decode(&s.info_hash)
+                    .map_err(|e| Status::invalid_argument(format!("invalid info_hash: {e}")))?;
+                let info_hash: [u8; 20] = info_hash_bytes
+                    .try_into()
+                    .map_err(|_| Status::invalid_argument("info_hash must be 20 bytes"))?;
+                Ok(crate::swarm::download_coordinator::SourceMembership {
+                    info_hash,
+                    file_index: s.file_index,
+                    torrent_path: s.torrent_path.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+
+        let mut coord = dl_coord.lock().await;
+        match coord
+            .start_download(&req.output_path, req.file_size, memberships)
+            .await
+        {
+            Ok(download_id) => Ok(Response::new(DownloadFileResponse {
+                download_id,
+                state: "downloading".to_string(),
+                source_count: req.sources.len() as i32,
+                error: String::new(),
+            })),
+            Err(e) => Ok(Response::new(DownloadFileResponse {
+                download_id: 0,
+                state: "error".to_string(),
+                source_count: 0,
+                error: format!("{e:#}"),
+            })),
+        }
+    }
+
+    async fn list_downloads(
+        &self,
+        _request: Request<ListDownloadsRequest>,
+    ) -> Result<Response<ListDownloadsResponse>, Status> {
+        let state = self.state.read().await;
+        let dl_coord = state
+            .download_coordinator
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("downloading not configured"))?;
+
+        let coord = dl_coord.lock().await;
+        let downloads = coord
+            .list_downloads()
+            .await
+            .map_err(|e| Status::internal(format!("list downloads failed: {e}")))?;
+
+        let infos = downloads
+            .into_iter()
+            .map(|d| {
+                let progress_pct = if d.target_size > 0 {
+                    d.bytes_verified as f64 / d.target_size as f64 * 100.0
+                } else {
+                    0.0
+                };
+                DownloadInfo {
+                    download_id: d.download_id,
+                    target_path: d.target_path,
+                    target_size: d.target_size,
+                    state: d.state,
+                    bytes_downloaded: d.bytes_downloaded,
+                    bytes_verified: d.bytes_verified,
+                    progress_pct,
+                    source_count: d.source_count,
+                    peers_connected: d.peers_connected,
+                }
+            })
+            .collect();
+
+        Ok(Response::new(ListDownloadsResponse { downloads: infos }))
+    }
+
+    async fn cancel_download(
+        &self,
+        request: Request<CancelDownloadRequest>,
+    ) -> Result<Response<CancelDownloadResponse>, Status> {
+        let state = self.state.read().await;
+        let dl_coord = state
+            .download_coordinator
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("downloading not configured"))?
+            .clone();
+
+        let req = request.into_inner();
+        let mut coord = dl_coord.lock().await;
+        match coord.cancel_download(req.download_id).await {
+            Ok(was_active) => {
+                let msg = if was_active {
+                    format!("cancelled active download {}", req.download_id)
+                } else {
+                    format!("marked download {} as cancelled", req.download_id)
+                };
+                Ok(Response::new(CancelDownloadResponse {
+                    success: true,
+                    message: msg,
+                }))
+            }
+            Err(e) => Ok(Response::new(CancelDownloadResponse {
+                success: false,
+                message: format!("{e:#}"),
             })),
         }
     }

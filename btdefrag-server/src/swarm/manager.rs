@@ -224,6 +224,12 @@ impl SwarmManager {
                     .update_torrent_uploaded(&self.info_hash, self.uploaded_total)
                     .await;
             }
+            // Leeching events — not applicable for seeding swarm manager
+            PeerEvent::BlockDownloaded { .. }
+            | PeerEvent::PeerBitfield { .. }
+            | PeerEvent::PeerHave { .. }
+            | PeerEvent::PeerChoked { .. }
+            | PeerEvent::PeerUnchoked { .. } => {}
         }
     }
 

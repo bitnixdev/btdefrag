@@ -1,6 +1,6 @@
 // BEP 3 peer wire protocol - async TCP peer connection state machine.
 //
-// Manages the lifecycle of a single peer connection (seeding mode).
+// Supports both seeding and leeching modes.
 
 use anyhow::Result;
 use futures::SinkExt;
@@ -39,6 +39,27 @@ pub enum PeerEvent {
         peer_id: [u8; 20],
         bytes: u32,
     },
+    // Leeching events
+    BlockDownloaded {
+        peer_id: [u8; 20],
+        piece_index: u32,
+        offset: u32,
+        data: Vec<u8>,
+    },
+    PeerBitfield {
+        peer_id: [u8; 20],
+        bitfield: Vec<u8>,
+    },
+    PeerHave {
+        peer_id: [u8; 20],
+        piece_index: u32,
+    },
+    PeerChoked {
+        peer_id: [u8; 20],
+    },
+    PeerUnchoked {
+        peer_id: [u8; 20],
+    },
 }
 
 /// Commands sent from the swarm manager to a peer connection.
@@ -47,6 +68,19 @@ pub enum ManagerCommand {
     Choke,
     Unchoke,
     Shutdown,
+    // Leeching commands
+    SendInterested,
+    SendNotInterested,
+    RequestBlock {
+        index: u32,
+        begin: u32,
+        length: u32,
+    },
+    CancelBlock {
+        index: u32,
+        begin: u32,
+        length: u32,
+    },
 }
 
 /// Per-peer connection state machine for seeding.
@@ -54,9 +88,12 @@ pub struct PeerConnection {
     peer_id: [u8; 20],
     addr: SocketAddr,
     am_choking: bool,
+    peer_choking: bool,
+    am_interested: bool,
+    leeching_mode: bool,
     framed: Framed<TcpStream, PeerCodec>,
-    layout: Arc<TorrentLayout>,
-    piece_reader: PieceReader,
+    layout: Option<Arc<TorrentLayout>>,
+    piece_reader: Option<PieceReader>,
     event_tx: mpsc::Sender<PeerEvent>,
     cmd_rx: mpsc::Receiver<ManagerCommand>,
 }
@@ -75,9 +112,36 @@ impl PeerConnection {
             peer_id,
             addr,
             am_choking: true,
+            peer_choking: true,
+            am_interested: false,
+            leeching_mode: false,
             framed: Framed::new(stream, PeerCodec),
-            layout,
-            piece_reader,
+            layout: Some(layout),
+            piece_reader: Some(piece_reader),
+            event_tx,
+            cmd_rx,
+        }
+    }
+
+    /// Create a peer connection in leeching mode.
+    /// Layout/PieceReader are optional — leecher may not serve data initially.
+    pub fn new_leeching(
+        peer_id: [u8; 20],
+        addr: SocketAddr,
+        stream: TcpStream,
+        event_tx: mpsc::Sender<PeerEvent>,
+        cmd_rx: mpsc::Receiver<ManagerCommand>,
+    ) -> Self {
+        Self {
+            peer_id,
+            addr,
+            am_choking: true,
+            peer_choking: true,
+            am_interested: false,
+            leeching_mode: true,
+            framed: Framed::new(stream, PeerCodec),
+            layout: None,
+            piece_reader: None,
             event_tx,
             cmd_rx,
         }
@@ -94,12 +158,17 @@ impl PeerConnection {
             })
             .await;
 
-        // Send bitfield (all 1s since we're a complete seeder)
-        let bitfield = self.make_complete_bitfield();
-        if let Err(e) = self.framed.send(PeerMessage::Bitfield { bitfield }).await {
-            debug!("failed to send bitfield to {}: {e}", self.addr);
-            self.send_disconnected().await;
-            return Ok(());
+        // Send bitfield
+        if let Some(ref layout) = self.layout {
+            let bitfield = make_complete_bitfield(layout.total_pieces);
+            if let Err(e) = self.framed.send(PeerMessage::Bitfield { bitfield }).await {
+                debug!("failed to send bitfield to {}: {e}", self.addr);
+                self.send_disconnected().await;
+                return Ok(());
+            }
+        } else {
+            // Leeching mode: send empty bitfield (we have nothing)
+            // Actually per BEP 3 we can just not send a bitfield if we have no pieces.
         }
 
         let mut keepalive = interval(KEEPALIVE_INTERVAL);
@@ -138,6 +207,32 @@ impl PeerConnection {
                             self.am_choking = false;
                             if let Err(e) = self.framed.send(PeerMessage::Unchoke).await {
                                 debug!("failed to send unchoke to {}: {e}", self.addr);
+                                break;
+                            }
+                        }
+                        Some(ManagerCommand::SendInterested) => {
+                            self.am_interested = true;
+                            if let Err(e) = self.framed.send(PeerMessage::Interested).await {
+                                debug!("failed to send interested to {}: {e}", self.addr);
+                                break;
+                            }
+                        }
+                        Some(ManagerCommand::SendNotInterested) => {
+                            self.am_interested = false;
+                            if let Err(e) = self.framed.send(PeerMessage::NotInterested).await {
+                                debug!("failed to send not-interested to {}: {e}", self.addr);
+                                break;
+                            }
+                        }
+                        Some(ManagerCommand::RequestBlock { index, begin, length }) => {
+                            if let Err(e) = self.framed.send(PeerMessage::Request { index, begin, length }).await {
+                                debug!("failed to send request to {}: {e}", self.addr);
+                                break;
+                            }
+                        }
+                        Some(ManagerCommand::CancelBlock { index, begin, length }) => {
+                            if let Err(e) = self.framed.send(PeerMessage::Cancel { index, begin, length }).await {
+                                debug!("failed to send cancel to {}: {e}", self.addr);
                                 break;
                             }
                         }
@@ -184,7 +279,6 @@ impl PeerConnection {
                 length,
             } => {
                 if self.am_choking {
-                    // Drop requests while choking (per BEP 3)
                     return Ok(());
                 }
                 if length > MAX_BLOCK_SIZE {
@@ -195,59 +289,96 @@ impl PeerConnection {
                     return Ok(());
                 }
 
-                match self
-                    .piece_reader
-                    .read_block(&self.layout, index, begin, length)
-                    .await
+                if let (Some(layout), Some(piece_reader)) =
+                    (&self.layout, &self.piece_reader)
                 {
-                    Ok(data) => {
-                        let data_len = data.len() as u32;
-                        self.framed
-                            .send(PeerMessage::Piece {
-                                index,
-                                begin,
-                                data,
-                            })
-                            .await?;
-                        let _ = self
-                            .event_tx
-                            .send(PeerEvent::BlockUploaded {
-                                peer_id: self.peer_id,
-                                bytes: data_len,
-                            })
-                            .await;
-                    }
-                    Err(e) => {
-                        warn!("failed to read piece {index} for {}: {e}", self.addr);
+                    match piece_reader.read_block(layout, index, begin, length).await {
+                        Ok(data) => {
+                            let data_len = data.len() as u32;
+                            self.framed
+                                .send(PeerMessage::Piece {
+                                    index,
+                                    begin,
+                                    data,
+                                })
+                                .await?;
+                            let _ = self
+                                .event_tx
+                                .send(PeerEvent::BlockUploaded {
+                                    peer_id: self.peer_id,
+                                    bytes: data_len,
+                                })
+                                .await;
+                        }
+                        Err(e) => {
+                            warn!("failed to read piece {index} for {}: {e}", self.addr);
+                        }
                     }
                 }
             }
             PeerMessage::Cancel { .. } => {
-                // In a simple implementation, we don't queue requests, so cancel is a no-op
+                // No-op in simple implementation
             }
-            PeerMessage::KeepAlive
-            | PeerMessage::Choke
-            | PeerMessage::Unchoke
-            | PeerMessage::Have { .. }
-            | PeerMessage::Bitfield { .. }
-            | PeerMessage::Piece { .. } => {
-                // Ignored for seeding mode
+            PeerMessage::Choke => {
+                self.peer_choking = true;
+                if self.leeching_mode {
+                    let _ = self
+                        .event_tx
+                        .send(PeerEvent::PeerChoked {
+                            peer_id: self.peer_id,
+                        })
+                        .await;
+                }
             }
+            PeerMessage::Unchoke => {
+                self.peer_choking = false;
+                if self.leeching_mode {
+                    let _ = self
+                        .event_tx
+                        .send(PeerEvent::PeerUnchoked {
+                            peer_id: self.peer_id,
+                        })
+                        .await;
+                }
+            }
+            PeerMessage::Have { piece_index } => {
+                if self.leeching_mode {
+                    let _ = self
+                        .event_tx
+                        .send(PeerEvent::PeerHave {
+                            peer_id: self.peer_id,
+                            piece_index,
+                        })
+                        .await;
+                }
+            }
+            PeerMessage::Bitfield { bitfield } => {
+                if self.leeching_mode {
+                    let _ = self
+                        .event_tx
+                        .send(PeerEvent::PeerBitfield {
+                            peer_id: self.peer_id,
+                            bitfield,
+                        })
+                        .await;
+                }
+            }
+            PeerMessage::Piece { index, begin, data } => {
+                if self.leeching_mode {
+                    let _ = self
+                        .event_tx
+                        .send(PeerEvent::BlockDownloaded {
+                            peer_id: self.peer_id,
+                            piece_index: index,
+                            offset: begin,
+                            data,
+                        })
+                        .await;
+                }
+            }
+            PeerMessage::KeepAlive => {}
         }
         Ok(())
-    }
-
-    fn make_complete_bitfield(&self) -> Vec<u8> {
-        let num_pieces = self.layout.total_pieces;
-        let num_bytes = ((num_pieces as usize) + 7) / 8;
-        let mut bitfield = vec![0xFFu8; num_bytes];
-        // Clear spare bits in the last byte
-        let spare = num_bytes * 8 - num_pieces as usize;
-        if spare > 0 && !bitfield.is_empty() {
-            let last = bitfield.len() - 1;
-            bitfield[last] = 0xFF << spare;
-        }
-        bitfield
     }
 
     async fn send_disconnected(&self) {
@@ -258,4 +389,15 @@ impl PeerConnection {
             })
             .await;
     }
+}
+
+fn make_complete_bitfield(num_pieces: u32) -> Vec<u8> {
+    let num_bytes = ((num_pieces as usize) + 7) / 8;
+    let mut bitfield = vec![0xFFu8; num_bytes];
+    let spare = num_bytes * 8 - num_pieces as usize;
+    if spare > 0 && !bitfield.is_empty() {
+        let last = bitfield.len() - 1;
+        bitfield[last] = 0xFF << spare;
+    }
+    bitfield
 }

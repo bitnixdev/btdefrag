@@ -1,5 +1,9 @@
 pub mod choking;
+pub mod connector;
 pub mod coordinator;
+pub mod download_coordinator;
+pub mod leeching_manager;
 pub mod listener;
 pub mod manager;
 pub mod multi_source;
+pub mod piece_assembler;

@@ -483,6 +483,269 @@ impl OwnDb {
             .collect())
     }
 
+    // ---- Download tracking methods ----
+
+    /// Create a new download record, returning its id.
+    pub async fn create_download(&self, target_path: &str, target_size: i64) -> Result<i64> {
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO downloads (target_path, target_size, state)
+             VALUES ($1, $2, 'pending')
+             RETURNING id",
+        )
+        .bind(target_path)
+        .bind(target_size)
+        .fetch_one(&self.pool)
+        .await
+        .context("create_download failed")?;
+        Ok(id)
+    }
+
+    /// Create a download source record.
+    pub async fn create_download_source(
+        &self,
+        download_id: i64,
+        info_hash: &[u8],
+        file_index: i32,
+        file_offset: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO download_sources (download_id, info_hash, file_index, file_offset_in_torrent)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (download_id, info_hash) DO NOTHING",
+        )
+        .bind(download_id)
+        .bind(info_hash)
+        .bind(file_index)
+        .bind(file_offset)
+        .execute(&self.pool)
+        .await
+        .context("create_download_source failed")?;
+        Ok(())
+    }
+
+    /// Update download progress counters.
+    pub async fn update_download_progress(
+        &self,
+        download_id: i64,
+        bytes_downloaded: i64,
+        bytes_verified: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE downloads SET bytes_downloaded = $2, bytes_verified = $3 WHERE id = $1",
+        )
+        .bind(download_id)
+        .bind(bytes_downloaded)
+        .bind(bytes_verified)
+        .execute(&self.pool)
+        .await
+        .context("update_download_progress failed")?;
+        Ok(())
+    }
+
+    /// Complete a download, linking it to a managed file.
+    pub async fn complete_download(&self, download_id: i64, file_id: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE downloads SET state = 'complete', file_id = $2, completed_at = now(),
+                    bytes_verified = target_size
+             WHERE id = $1",
+        )
+        .bind(download_id)
+        .bind(file_id)
+        .execute(&self.pool)
+        .await
+        .context("complete_download failed")?;
+        Ok(())
+    }
+
+    /// Update download state.
+    pub async fn update_download_state(&self, download_id: i64, state: &str) -> Result<()> {
+        sqlx::query("UPDATE downloads SET state = $2 WHERE id = $1")
+            .bind(download_id)
+            .bind(state)
+            .execute(&self.pool)
+            .await
+            .context("update_download_state failed")?;
+        Ok(())
+    }
+
+    /// Get all non-complete downloads.
+    pub async fn get_active_downloads(&self) -> Result<Vec<DownloadRow>> {
+        let rows = sqlx::query_as::<_, (i64, Option<i64>, String, i64, String, i64, i64)>(
+            "SELECT id, file_id, target_path, target_size, state, bytes_downloaded, bytes_verified
+             FROM downloads
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("get_active_downloads failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, file_id, target_path, target_size, state, bytes_downloaded, bytes_verified)| {
+                    DownloadRow {
+                        id,
+                        file_id,
+                        target_path,
+                        target_size,
+                        state,
+                        bytes_downloaded,
+                        bytes_verified,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Get download sources for a download.
+    pub async fn get_download_sources(&self, download_id: i64) -> Result<Vec<DownloadSourceRow>> {
+        let rows = sqlx::query_as::<_, (i64, Vec<u8>, i32, i64, String, i64)>(
+            "SELECT id, info_hash, file_index, file_offset_in_torrent, state, bytes_from_source
+             FROM download_sources WHERE download_id = $1",
+        )
+        .bind(download_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_download_sources failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, info_hash, file_index, file_offset_in_torrent, state, bytes_from_source)| {
+                    DownloadSourceRow {
+                        id,
+                        info_hash,
+                        file_index,
+                        file_offset_in_torrent,
+                        state,
+                        bytes_from_source,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    // ---- Torrent membership methods ----
+
+    /// Get torrent memberships for a managed file.
+    pub async fn get_memberships_for_file(&self, file_id: i64) -> Result<Vec<MembershipRow>> {
+        let rows = sqlx::query_as::<_, (i64, Vec<u8>, i32, String)>(
+            "SELECT id, info_hash, file_index, path_in_torrent
+             FROM torrent_memberships WHERE file_id = $1",
+        )
+        .bind(file_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_memberships_for_file failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(id, info_hash, file_index, path_in_torrent)| MembershipRow {
+                id,
+                info_hash,
+                file_index,
+                path_in_torrent,
+            })
+            .collect())
+    }
+
+    /// Insert a torrent membership linking a managed file to a torrent.
+    pub async fn insert_torrent_membership(
+        &self,
+        file_id: i64,
+        info_hash: &[u8],
+        file_index: i32,
+        path_in_torrent: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO torrent_memberships (file_id, info_hash, file_index, path_in_torrent)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (file_id, info_hash, file_index) DO NOTHING",
+        )
+        .bind(file_id)
+        .bind(info_hash)
+        .bind(file_index)
+        .bind(path_in_torrent)
+        .execute(&self.pool)
+        .await
+        .context("insert_torrent_membership failed")?;
+        Ok(())
+    }
+
+    // ---- Additional torrent data methods ----
+
+    /// Get torrent info by info_hash.
+    pub async fn get_torrent_info(&self, info_hash: &[u8]) -> Result<Option<TorrentRow>> {
+        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded
+             FROM torrents WHERE info_hash = $1",
+        )
+        .bind(info_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .context("get_torrent_info failed")?;
+
+        Ok(row.map(
+            |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded)| {
+                TorrentRow {
+                    info_hash,
+                    name,
+                    piece_length,
+                    total_size,
+                    tracker_urls,
+                    state,
+                    uploaded,
+                }
+            },
+        ))
+    }
+
+    /// Get file sizes for all files in a torrent.
+    pub async fn get_torrent_file_sizes(&self, info_hash: &[u8]) -> Result<Vec<(i32, i64)>> {
+        let rows = sqlx::query_as::<_, (i32, i64)>(
+            "SELECT file_index, size FROM torrent_files WHERE info_hash = $1 ORDER BY file_index",
+        )
+        .bind(info_hash)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_torrent_file_sizes failed")?;
+        Ok(rows)
+    }
+
+    /// Get piece hashes for a torrent.
+    pub async fn get_piece_hashes(&self, info_hash: &[u8]) -> Result<Vec<(i32, [u8; 20])>> {
+        let rows = sqlx::query_as::<_, (i32, Vec<u8>)>(
+            "SELECT piece_index, sha1_hash FROM torrent_pieces
+             WHERE info_hash = $1 ORDER BY piece_index",
+        )
+        .bind(info_hash)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_piece_hashes failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(idx, hash)| {
+                let mut h = [0u8; 20];
+                if hash.len() >= 20 {
+                    h.copy_from_slice(&hash[..20]);
+                }
+                (idx, h)
+            })
+            .collect())
+    }
+
+    /// Update left_bytes for a torrent (used for leeching announces).
+    pub async fn update_torrent_left(&self, info_hash: &[u8], left: i64) -> Result<()> {
+        sqlx::query("UPDATE torrents SET left_bytes = $2 WHERE info_hash = $1")
+            .bind(info_hash)
+            .bind(left)
+            .execute(&self.pool)
+            .await
+            .context("update_torrent_left failed")?;
+        Ok(())
+    }
+
     /// Get the file layout for a torrent (joins torrent_files with file_locations).
     pub async fn get_torrent_layout(&self, info_hash: &[u8]) -> Result<Vec<TorrentFileLayout>> {
         // First try to resolve via torrent_memberships -> file_locations
@@ -577,4 +840,33 @@ pub struct TorrentRow {
     pub tracker_urls: Vec<String>,
     pub state: String,
     pub uploaded: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadRow {
+    pub id: i64,
+    pub file_id: Option<i64>,
+    pub target_path: String,
+    pub target_size: i64,
+    pub state: String,
+    pub bytes_downloaded: i64,
+    pub bytes_verified: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadSourceRow {
+    pub id: i64,
+    pub info_hash: Vec<u8>,
+    pub file_index: i32,
+    pub file_offset_in_torrent: i64,
+    pub state: String,
+    pub bytes_from_source: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MembershipRow {
+    pub id: i64,
+    pub info_hash: Vec<u8>,
+    pub file_index: i32,
+    pub path_in_torrent: String,
 }

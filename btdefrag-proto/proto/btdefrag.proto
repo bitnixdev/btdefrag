@@ -33,6 +33,15 @@ service BtDefrag {
 
   // Remove a file — stop seeding and delete all associated torrent data
   rpc RemoveFile(RemoveFileRequest) returns (RemoveFileResponse);
+
+  // Start downloading a file from multiple torrent sources
+  rpc DownloadFile(DownloadFileRequest) returns (DownloadFileResponse);
+
+  // List active and completed downloads
+  rpc ListDownloads(ListDownloadsRequest) returns (ListDownloadsResponse);
+
+  // Cancel an active download
+  rpc CancelDownload(CancelDownloadRequest) returns (CancelDownloadResponse);
 }
 
 // Health
@@ -186,4 +195,57 @@ message RemoveFileRequest {
 message RemoveFileResponse {
   repeated string removed_info_hashes = 1;
   string error = 2;
+}
+
+// DownloadFile
+
+message DownloadFileRequest {
+  int64 file_id = 1;
+  int64 file_size = 2;
+  string output_path = 3;
+  repeated DownloadSourceMsg sources = 4;
+}
+
+message DownloadSourceMsg {
+  string info_hash = 1;
+  int32 file_index = 2;
+  string torrent_path = 3;
+}
+
+message DownloadFileResponse {
+  int64 download_id = 1;
+  string state = 2;
+  int32 source_count = 3;
+  string error = 4;
+}
+
+// ListDownloads
+
+message ListDownloadsRequest {}
+
+message DownloadInfo {
+  int64 download_id = 1;
+  string target_path = 2;
+  int64 target_size = 3;
+  string state = 4;
+  int64 bytes_downloaded = 5;
+  int64 bytes_verified = 6;
+  double progress_pct = 7;
+  int32 source_count = 8;
+  int32 peers_connected = 9;
+}
+
+message ListDownloadsResponse {
+  repeated DownloadInfo downloads = 1;
+}
+
+// CancelDownload
+
+message CancelDownloadRequest {
+  int64 download_id = 1;
+}
+
+message CancelDownloadResponse {
+  bool success = 1;
+  string message = 2;
 }

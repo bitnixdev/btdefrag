@@ -95,6 +95,31 @@ enum Commands {
         /// Path to the file
         file_path: String,
     },
+
+    /// Download a file from one or more torrent sources
+    Download {
+        /// Output file path
+        #[arg(long, required = true)]
+        output: String,
+        /// File size in bytes
+        #[arg(long, required = true)]
+        size: i64,
+        /// Source in format info_hash:file_index (can be repeated)
+        #[arg(long)]
+        source: Vec<String>,
+        /// Path to .torrent file for each source (same order as --source)
+        #[arg(long)]
+        torrent: Vec<String>,
+    },
+
+    /// List active and completed downloads
+    Downloads,
+
+    /// Cancel an active download
+    CancelDownload {
+        /// Download ID
+        download_id: i64,
+    },
 }
 
 #[tokio::main]
@@ -412,6 +437,122 @@ async fn main() -> Result<()> {
                     println!("Removed: {}", ih);
                 }
                 println!("{} torrent(s) removed", r.removed_info_hashes.len());
+            }
+        }
+
+        Commands::Download {
+            output,
+            size,
+            source,
+            torrent,
+        } => {
+            if source.len() != torrent.len() {
+                anyhow::bail!(
+                    "each --source must have a matching --torrent ({} sources, {} torrents)",
+                    source.len(),
+                    torrent.len()
+                );
+            }
+
+            let output_path = std::path::Path::new(&output);
+            // Canonicalize parent dir if it exists, otherwise use as-is
+            let output_path = if let Some(parent) = output_path.parent() {
+                if parent.exists() {
+                    let parent = std::fs::canonicalize(parent)
+                        .with_context(|| format!("failed to resolve output dir: {}", parent.display()))?;
+                    parent
+                        .join(output_path.file_name().unwrap())
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    output.clone()
+                }
+            } else {
+                output.clone()
+            };
+
+            let mut sources = Vec::new();
+            for (s, t) in source.iter().zip(torrent.iter()) {
+                let parts: Vec<&str> = s.splitn(2, ':').collect();
+                if parts.len() != 2 {
+                    anyhow::bail!("source must be in format info_hash:file_index, got: {s}");
+                }
+                let torrent_path = std::fs::canonicalize(t)
+                    .with_context(|| format!("failed to resolve torrent path: {t}"))?
+                    .to_string_lossy()
+                    .into_owned();
+
+                sources.push(DownloadSourceMsg {
+                    info_hash: parts[0].to_string(),
+                    file_index: parts[1]
+                        .parse()
+                        .with_context(|| format!("invalid file_index: {}", parts[1]))?,
+                    torrent_path,
+                });
+            }
+
+            let response = client
+                .download_file(DownloadFileRequest {
+                    file_id: 0,
+                    file_size: size,
+                    output_path: output_path.clone(),
+                    sources,
+                })
+                .await
+                .context("download request failed")?;
+            let r = response.into_inner();
+
+            if !r.error.is_empty() {
+                println!("Error: {}", r.error);
+            } else {
+                println!("Download started: id={}", r.download_id);
+                println!("Output: {}", output_path);
+                println!("Sources: {}", r.source_count);
+                println!("State: {}", r.state);
+            }
+        }
+
+        Commands::Downloads => {
+            let response = client
+                .list_downloads(ListDownloadsRequest {})
+                .await
+                .context("list downloads failed")?;
+            let r = response.into_inner();
+
+            if r.downloads.is_empty() {
+                println!("No downloads.");
+                return Ok(());
+            }
+
+            for d in &r.downloads {
+                let size_display = format_size(d.target_size);
+                let dl_display = format_size(d.bytes_downloaded);
+                println!(
+                    "#{} {} [{}] {}/{} ({:.1}%) sources:{} peers:{}",
+                    d.download_id,
+                    d.target_path,
+                    d.state,
+                    dl_display,
+                    size_display,
+                    d.progress_pct,
+                    d.source_count,
+                    d.peers_connected,
+                );
+            }
+            println!("\n{} download(s)", r.downloads.len());
+        }
+
+        Commands::CancelDownload { download_id } => {
+            let response = client
+                .cancel_download(CancelDownloadRequest { download_id })
+                .await
+                .context("cancel download failed")?;
+            let r = response.into_inner();
+
+            if r.success {
+                println!("Cancelled: {}", r.message);
+            } else {
+                println!("Failed: {}", r.message);
             }
         }
     }
