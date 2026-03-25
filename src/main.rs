@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use lava_torrent::bencode::BencodeElem;
 use lava_torrent::torrent::v1::Torrent;
+use log::{debug, info};
 use multimap::MultiMap;
 use postgres::{Client, NoTls};
 use rusqlite::Connection;
@@ -93,6 +94,7 @@ enum Commands {
 }
 
 fn main() {
+    env_logger::init();
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Find {
@@ -509,14 +511,18 @@ fn run_find_alternatives(
     filter: Vec<String>,
 ) -> Result<(), Box<dyn Error>> {
     // Step 1: Parse source torrent
-    let torrent = Torrent::read_from_file(&torrent_path)?;
+    let torrent = Torrent::read_from_file(&torrent_path)
+        .map_err(|e| format!("failed to read torrent file {}: {}", torrent_path.display(), e))?;
     let info_hash_hex = torrent.info_hash();
-    let source_info_hash = hex::decode(&info_hash_hex)?;
+    let source_info_hash = hex::decode(&info_hash_hex)
+        .map_err(|e| format!("invalid info_hash hex '{}': {}", info_hash_hex, e))?;
 
+    info!("source torrent: {} (info_hash: {})", torrent.name, info_hash_hex);
     println!("=== Source: {} (info_hash: {}) ===", torrent.name, info_hash_hex);
     println!();
 
     let file_infos = compute_file_piece_info(&torrent);
+    debug!("parsed {} files from torrent", file_infos.len());
 
     // Apply filters
     let file_infos: Vec<&FilePieceInfo> = file_infos
@@ -531,13 +537,18 @@ fn run_find_alternatives(
         .filter(|f| f.size >= min_file_size)
         .collect();
 
+    info!("{} files after filtering (min_file_size={}, filters={:?})", file_infos.len(), min_file_size, filter);
+
     if file_infos.is_empty() {
         println!("No files match the criteria.");
         return Ok(());
     }
 
     // Connect to PostgreSQL
-    let mut client = Client::connect(&db_url, NoTls)?;
+    info!("connecting to PostgreSQL");
+    let mut client = Client::connect(&db_url, NoTls)
+        .map_err(|e| format!("failed to connect to PostgreSQL: {}", e))?;
+    info!("connected to PostgreSQL");
 
     let mut files_with_alternatives = 0u32;
     let total_files = file_infos.len();
@@ -552,12 +563,15 @@ fn run_find_alternatives(
         }
 
         // Step 2: Query for size-matched candidates
+        debug!("querying torrent_files for size={} excluding source {}", file_info.size, info_hash_hex);
         let rows = client.query(
             "SELECT DISTINCT tf.info_hash, tf.path, tf.size, tf.index
              FROM torrent_files tf
              WHERE tf.size = $1 AND tf.info_hash != $2",
             &[&file_info.size, &source_info_hash],
-        )?;
+        ).map_err(|e| format!("query torrent_files (size={}) failed: {}", file_info.size, e))?;
+
+        debug!("found {} size-matched rows", rows.len());
 
         if rows.is_empty() {
             println!("  (no alternatives found)");
@@ -566,7 +580,7 @@ fn run_find_alternatives(
         }
 
         // Collect candidate info_hashes
-        let mut candidate_info: HashMap<Vec<u8>, (String, i32)> = HashMap::new(); // info_hash -> (path, index)
+        let mut candidate_info: HashMap<Vec<u8>, (String, i32)> = HashMap::new();
         for row in &rows {
             let ih: Vec<u8> = row.get(0);
             let path: String = row.get(1);
@@ -574,16 +588,17 @@ fn run_find_alternatives(
             candidate_info.insert(ih, (path, idx));
         }
         let candidate_hashes: Vec<Vec<u8>> = candidate_info.keys().cloned().collect();
+        debug!("{} unique candidate torrents for file {:?}", candidate_hashes.len(), file_info.path);
 
         // Step 3: Filter by seeder count
-        // Primary: torrent_contents
+        debug!("querying torrent_contents for seeders (min_seeders={})", min_seeders);
         let seeder_rows = client.query(
             "SELECT tc.info_hash, COALESCE(tc.seeders, 0) as seeders,
                     COALESCE(tc.leechers, 0) as leechers
              FROM torrent_contents tc
              WHERE tc.info_hash = ANY($1) AND COALESCE(tc.seeders, 0) >= $2",
             &[&candidate_hashes, &min_seeders],
-        )?;
+        ).map_err(|e| format!("query torrent_contents for seeders failed: {}", e))?;
 
         let mut seeder_map: HashMap<Vec<u8>, (i32, i32)> = HashMap::new();
         for row in &seeder_rows {
@@ -592,6 +607,7 @@ fn run_find_alternatives(
             let leechers: i32 = row.get(2);
             seeder_map.insert(ih, (seeders, leechers));
         }
+        debug!("{} candidates have seeders from torrent_contents", seeder_map.len());
 
         // Fallback: torrents_torrent_sources for any not found
         let missing: Vec<Vec<u8>> = candidate_hashes
@@ -601,6 +617,7 @@ fn run_find_alternatives(
             .collect();
 
         if !missing.is_empty() {
+            debug!("querying torrents_torrent_sources fallback for {} candidates", missing.len());
             let fallback_rows = client.query(
                 "SELECT tts.info_hash, MAX(COALESCE(tts.seeders, 0)) as seeders,
                         MAX(COALESCE(tts.leechers, 0)) as leechers
@@ -609,7 +626,7 @@ fn run_find_alternatives(
                  GROUP BY tts.info_hash
                  HAVING MAX(COALESCE(tts.seeders, 0)) >= $2",
                 &[&missing, &min_seeders],
-            )?;
+            ).map_err(|e| format!("query torrents_torrent_sources fallback failed: {}", e))?;
 
             for row in &fallback_rows {
                 let ih: Vec<u8> = row.get(0);
@@ -617,6 +634,7 @@ fn run_find_alternatives(
                 let leechers: i32 = row.get(2);
                 seeder_map.insert(ih, (seeders, leechers));
             }
+            debug!("{} additional candidates from fallback", fallback_rows.len());
         }
 
         if seeder_map.is_empty() {
@@ -626,12 +644,13 @@ fn run_find_alternatives(
         }
 
         let seeded_hashes: Vec<Vec<u8>> = seeder_map.keys().cloned().collect();
+        info!("{} seeded candidates for {:?}", seeded_hashes.len(), file_info.path);
 
         // Fetch torrent names
         let name_rows = client.query(
             "SELECT t.info_hash, t.name FROM torrents t WHERE t.info_hash = ANY($1)",
             &[&seeded_hashes],
-        )?;
+        ).map_err(|e| format!("query torrents for names failed: {}", e))?;
         let mut name_map: HashMap<Vec<u8>, String> = HashMap::new();
         for row in &name_rows {
             let ih: Vec<u8> = row.get(0);
@@ -640,19 +659,22 @@ fn run_find_alternatives(
         }
 
         // Step 4: Piece hash verification
+        debug!("querying torrent_pieces for {} candidates", seeded_hashes.len());
         let piece_rows = client.query(
             "SELECT tp.info_hash, tp.piece_length, tp.pieces
              FROM torrent_pieces tp
              WHERE tp.info_hash = ANY($1)",
             &[&seeded_hashes],
-        )?;
+        ).map_err(|e| format!("query torrent_pieces failed: {}", e))?;
         let mut piece_map: HashMap<Vec<u8>, (i64, Vec<u8>)> = HashMap::new();
         for row in &piece_rows {
             let ih: Vec<u8> = row.get(0);
             let pl: i64 = row.get(1);
             let pieces: Vec<u8> = row.get(2);
+            debug!("  piece data for {}: piece_length={}, pieces_blob={} bytes", hex::encode(&ih), pl, pieces.len());
             piece_map.insert(ih, (pl, pieces));
         }
+        debug!("{}/{} candidates have piece data", piece_map.len(), seeded_hashes.len());
 
         // Fetch file lists for candidates that have piece data
         let hashes_with_pieces: Vec<Vec<u8>> = piece_map.keys().cloned().collect();
@@ -664,7 +686,7 @@ fn run_find_alternatives(
                  WHERE tf.info_hash = ANY($1)
                  ORDER BY tf.info_hash, tf.index",
                 &[&hashes_with_pieces],
-            )?;
+            ).map_err(|e| format!("query torrent_files for candidate file lists failed: {}", e))?;
             for row in &file_rows {
                 let ih: Vec<u8> = row.get(0);
                 let idx: i32 = row.get(1);
@@ -695,6 +717,7 @@ fn run_find_alternatives(
                 if *cand_pl == file_info.piece_length {
                     // Same piece length — can verify
                     if let Some(cand_files) = candidate_files.get(*ih) {
+                        debug!("verifying {} against source (piece_length={}, {} files in candidate)", ih_hex, cand_pl, cand_files.len());
                         if let Some(cand_info) = compute_candidate_piece_info(
                             *cand_pl,
                             pieces_blob,
@@ -718,12 +741,14 @@ fn run_find_alternatives(
                                     .filter(|(a, b)| a == b)
                                     .count();
                                 let pct = matching as f64 / comparable as f64 * 100.0;
+                                debug!("  {} pieces match out of {} ({:.1}%)", matching, comparable, pct);
                                 println!(
                                     "  [VERIFIED]  {}  {:?} — seeders: {}, pieces: {}/{} ({:.1}%)",
                                     &ih_hex[..16], name, seeders, matching, comparable, pct
                                 );
                             }
                         } else {
+                            debug!("file layout mismatch for {} — target path {:?} size {} not found in candidate files", ih_hex, cand_path, file_info.size);
                             println!(
                                 "  [SIZE ONLY] {}  {:?} — seeders: {} (file layout mismatch)",
                                 &ih_hex[..16], name, seeders
@@ -736,6 +761,7 @@ fn run_find_alternatives(
                         );
                     }
                 } else {
+                    debug!("piece_length mismatch for {}: candidate={} source={}", ih_hex, cand_pl, file_info.piece_length);
                     println!(
                         "  [SIZE ONLY] {}  {:?} — seeders: {} (piece_length: {} vs {})",
                         &ih_hex[..16], name, seeders, cand_pl, file_info.piece_length
@@ -776,7 +802,10 @@ fn run_search_files(
         return Err("At least one of --file-name or --file-size is required".into());
     }
 
-    let mut client = Client::connect(&db_url, NoTls)?;
+    info!("searching files: names={:?}, sizes={:?}, min_seeders={}", file_names, file_sizes, min_seeders);
+
+    let mut client = Client::connect(&db_url, NoTls)
+        .map_err(|e| format!("failed to connect to PostgreSQL: {}", e))?;
 
     let query = if !file_names.is_empty() && !file_sizes.is_empty() {
         format!(
@@ -823,8 +852,10 @@ fn run_search_files(
             params.push(p);
         }
         params.push(&file_sizes);
+        debug!("query: {}", query);
         client
-            .query(&query, &params)?
+            .query(&query, &params)
+            .map_err(|e| format!("search query (name+size) failed: {}", e))?
             .iter()
             .map(|row| FileMatch {
                 info_hash: row.get(0),
@@ -838,8 +869,10 @@ fn run_search_files(
         for p in &patterns {
             params.push(p);
         }
+        debug!("query: {}", query);
         client
-            .query(&query, &params)?
+            .query(&query, &params)
+            .map_err(|e| format!("search query (name) failed: {}", e))?
             .iter()
             .map(|row| FileMatch {
                 info_hash: row.get(0),
@@ -848,8 +881,10 @@ fn run_search_files(
             })
             .collect()
     } else {
+        debug!("query: {}", query);
         client
-            .query(&query, &[&file_sizes])?
+            .query(&query, &[&file_sizes])
+            .map_err(|e| format!("search query (size) failed: {}", e))?
             .iter()
             .map(|row| FileMatch {
                 info_hash: row.get(0),
@@ -872,6 +907,8 @@ fn run_search_files(
         .into_iter()
         .collect();
 
+    debug!("{} file matches across {} unique torrents", matches.len(), candidate_hashes.len());
+
     // Get seeder counts (same logic as find-alternatives)
     let seeder_rows = client.query(
         "SELECT tc.info_hash, COALESCE(tc.seeders, 0) as seeders,
@@ -879,7 +916,7 @@ fn run_search_files(
          FROM torrent_contents tc
          WHERE tc.info_hash = ANY($1) AND COALESCE(tc.seeders, 0) >= $2",
         &[&candidate_hashes, &min_seeders],
-    )?;
+    ).map_err(|e| format!("query torrent_contents for seeders failed: {}", e))?;
 
     let mut seeder_map: HashMap<Vec<u8>, (i32, i32)> = HashMap::new();
     for row in &seeder_rows {
@@ -905,7 +942,7 @@ fn run_search_files(
              GROUP BY tts.info_hash
              HAVING MAX(COALESCE(tts.seeders, 0)) >= $2",
             &[&missing, &min_seeders],
-        )?;
+        ).map_err(|e| format!("query torrents_torrent_sources fallback failed: {}", e))?;
         for row in &fallback_rows {
             let ih: Vec<u8> = row.get(0);
             let seeders: i32 = row.get(1);
@@ -916,10 +953,11 @@ fn run_search_files(
 
     // Get torrent names
     let seeded_hashes: Vec<Vec<u8>> = seeder_map.keys().cloned().collect();
+    info!("{} seeded torrents found", seeded_hashes.len());
     let name_rows = client.query(
         "SELECT t.info_hash, t.name FROM torrents t WHERE t.info_hash = ANY($1)",
         &[&seeded_hashes],
-    )?;
+    ).map_err(|e| format!("query torrents for names failed: {}", e))?;
     let mut name_map: HashMap<Vec<u8>, String> = HashMap::new();
     for row in &name_rows {
         name_map.insert(row.get(0), row.get(1));
