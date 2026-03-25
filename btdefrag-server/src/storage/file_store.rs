@@ -30,12 +30,15 @@ impl FileStore {
     /// Register a file: stat it, check if its inode is already known (skip hashing if so),
     /// otherwise compute SHA-256, upsert managed_file + file_location.
     pub async fn register_file(&self, path: &Path) -> Result<RegisterResult> {
+        let path = tokio::fs::canonicalize(path)
+            .await
+            .with_context(|| format!("canonicalize failed: {}", path.display()))?;
         let path_str = path
             .to_str()
             .context("non-UTF-8 path")?
             .to_string();
 
-        let meta = tokio::fs::metadata(path)
+        let meta = tokio::fs::metadata(&path)
             .await
             .with_context(|| format!("stat failed: {}", path.display()))?;
 

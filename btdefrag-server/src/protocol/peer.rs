@@ -94,6 +94,7 @@ pub struct PeerConnection {
     framed: Framed<TcpStream, PeerCodec>,
     layout: Option<Arc<TorrentLayout>>,
     piece_reader: Option<PieceReader>,
+    have_bitfield: Vec<u8>,
     event_tx: mpsc::Sender<PeerEvent>,
     cmd_rx: mpsc::Receiver<ManagerCommand>,
 }
@@ -105,6 +106,7 @@ impl PeerConnection {
         stream: TcpStream,
         layout: Arc<TorrentLayout>,
         piece_reader: PieceReader,
+        have_bitfield: Vec<u8>,
         event_tx: mpsc::Sender<PeerEvent>,
         cmd_rx: mpsc::Receiver<ManagerCommand>,
     ) -> Self {
@@ -118,6 +120,7 @@ impl PeerConnection {
             framed: Framed::new(stream, PeerCodec),
             layout: Some(layout),
             piece_reader: Some(piece_reader),
+            have_bitfield,
             event_tx,
             cmd_rx,
         }
@@ -142,6 +145,7 @@ impl PeerConnection {
             framed: Framed::new(stream, PeerCodec),
             layout: None,
             piece_reader: None,
+            have_bitfield: Vec::new(),
             event_tx,
             cmd_rx,
         }
@@ -158,17 +162,13 @@ impl PeerConnection {
             })
             .await;
 
-        // Send bitfield
-        if let Some(ref layout) = self.layout {
-            let bitfield = make_complete_bitfield(layout.total_pieces);
-            if let Err(e) = self.framed.send(PeerMessage::Bitfield { bitfield }).await {
+        // Send bitfield (skip if empty — per BEP 3, no bitfield means no pieces)
+        if !self.have_bitfield.is_empty() {
+            if let Err(e) = self.framed.send(PeerMessage::Bitfield { bitfield: self.have_bitfield.clone() }).await {
                 debug!("failed to send bitfield to {}: {e}", self.addr);
                 self.send_disconnected().await;
                 return Ok(());
             }
-        } else {
-            // Leeching mode: send empty bitfield (we have nothing)
-            // Actually per BEP 3 we can just not send a bitfield if we have no pieces.
         }
 
         let mut keepalive = interval(KEEPALIVE_INTERVAL);
@@ -288,6 +288,11 @@ impl PeerConnection {
                     );
                     return Ok(());
                 }
+                // Guard: only serve pieces we actually have
+                if !bitfield_has_piece(&self.have_bitfield, index) {
+                    debug!("peer {} requested piece {index} we don't have", self.addr);
+                    return Ok(());
+                }
 
                 if let (Some(layout), Some(piece_reader)) =
                     (&self.layout, &self.piece_reader)
@@ -400,4 +405,25 @@ fn make_complete_bitfield(num_pieces: u32) -> Vec<u8> {
         bitfield[last] = 0xFF << spare;
     }
     bitfield
+}
+
+/// Build a bitfield from a set of have-piece indices. MSB-first per BEP 3.
+pub fn make_bitfield(total_pieces: u32, have_indices: &[i32]) -> Vec<u8> {
+    let num_bytes = ((total_pieces as usize) + 7) / 8;
+    let mut bitfield = vec![0u8; num_bytes];
+    for &idx in have_indices {
+        let byte_idx = idx as usize / 8;
+        let bit_idx = 7 - (idx as usize % 8);
+        if byte_idx < num_bytes {
+            bitfield[byte_idx] |= 1 << bit_idx;
+        }
+    }
+    bitfield
+}
+
+/// Check if a piece index is set in a bitfield.
+fn bitfield_has_piece(bitfield: &[u8], piece_index: u32) -> bool {
+    let byte_idx = piece_index as usize / 8;
+    let bit_idx = 7 - (piece_index as usize % 8);
+    byte_idx < bitfield.len() && (bitfield[byte_idx] & (1 << bit_idx)) != 0
 }

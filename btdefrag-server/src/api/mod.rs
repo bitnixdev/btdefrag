@@ -69,15 +69,29 @@ impl BtDefrag for BtDefragService {
 
         let scanner = Scanner::new(file_store.clone());
         let result = scanner
-            .scan_directories(&req.directories)
+            .scan_directories(&req.directories, req.include_dotfiles)
             .await
             .map_err(|e| Status::internal(format!("scan failed: {}", e)))?;
+
+        // Reconcile memberships and check registered torrents after every scan
+        if let Some(ref coordinator) = state.coordinator {
+            let mut coord = coordinator.lock().await;
+            if let Err(e) = coord.reconcile_memberships().await {
+                log::warn!("post-scan membership reconciliation failed: {e}");
+            }
+            if result.files_registered > 0 {
+                if let Err(e) = coord.check_inactive_torrents().await {
+                    log::warn!("post-scan torrent check failed: {e}");
+                }
+            }
+        }
 
         Ok(Response::new(ScanResponse {
             files_found: result.files_found,
             files_registered: result.files_registered,
             files_skipped: result.files_skipped,
             errors: result.errors,
+            file_paths: result.file_paths,
         }))
     }
 
@@ -366,9 +380,7 @@ impl BtDefrag for BtDefragService {
         if req.torrent_path.is_empty() {
             return Err(Status::invalid_argument("torrent_path required"));
         }
-        if req.data_directory.is_empty() {
-            return Err(Status::invalid_argument("data_directory required"));
-        }
+        // data_directory is optional — primary file resolution is content-based via managed_files
 
         let coordinator = {
             let s = state.read().await;
@@ -699,6 +711,220 @@ impl BtDefrag for BtDefragService {
                 success: false,
                 message: format!("{e:#}"),
             })),
+        }
+    }
+
+    async fn list_files(
+        &self,
+        _request: Request<ListFilesRequest>,
+    ) -> Result<Response<ListFilesResponse>, Status> {
+        let state = self.state.read().await;
+        let db = state
+            .own_db
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("btdefrag database not configured"))?;
+
+        let files = db
+            .list_managed_files()
+            .await
+            .map_err(|e| Status::internal(format!("list files failed: {e}")))?;
+
+        let mut infos = Vec::new();
+        for (file, locations) in files {
+            let torrent_rows = db
+                .get_file_torrent_info(file.id)
+                .await
+                .map_err(|e| Status::internal(format!("get torrent info failed: {e}")))?;
+
+            let torrents = torrent_rows
+                .into_iter()
+                .map(|t| FileTorrentInfo {
+                    info_hash: hex::encode(&t.info_hash),
+                    torrent_name: t.torrent_name,
+                    file_index: t.file_index,
+                    path_in_torrent: t.path_in_torrent,
+                    state: t.state,
+                })
+                .collect();
+
+            infos.push(ManagedFileInfo {
+                file_id: file.id,
+                size: file.size,
+                content_sha256: hex::encode(&file.content_sha256),
+                paths: locations.into_iter().map(|l| l.path).collect(),
+                torrents,
+            });
+        }
+
+        Ok(Response::new(ListFilesResponse { files: infos }))
+    }
+
+    async fn unregister_file(
+        &self,
+        request: Request<UnregisterFileRequest>,
+    ) -> Result<Response<UnregisterFileResponse>, Status> {
+        let state = self.state.read().await;
+        let db = state
+            .own_db
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("btdefrag database not configured"))?;
+
+        let req = request.into_inner();
+
+        let result = if req.file_id != 0 {
+            db.unregister_file_by_id(req.file_id)
+                .await
+                .map(|ok| (ok, format!("file_id={}", req.file_id)))
+        } else if !req.file_path.is_empty() {
+            db.unregister_file_by_path(&req.file_path)
+                .await
+                .map(|ok| (ok, req.file_path.clone()))
+        } else {
+            return Err(Status::invalid_argument("file_id or file_path required"));
+        };
+
+        match result {
+            Ok((true, label)) => Ok(Response::new(UnregisterFileResponse {
+                success: true,
+                message: format!("unregistered {label}"),
+            })),
+            Ok((false, label)) => Ok(Response::new(UnregisterFileResponse {
+                success: false,
+                message: format!("no registered file for {label}"),
+            })),
+            Err(e) => Ok(Response::new(UnregisterFileResponse {
+                success: false,
+                message: format!("{e:#}"),
+            })),
+        }
+    }
+
+    async fn attach_paths(
+        &self,
+        request: Request<AttachPathsRequest>,
+    ) -> Result<Response<AttachPathsResponse>, Status> {
+        let state = self.state.read().await;
+        let coordinator = state
+            .coordinator
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("seeding not configured"))?
+            .clone();
+
+        let req = request.into_inner();
+        if req.info_hash.is_empty() {
+            return Err(Status::invalid_argument("info_hash required"));
+        }
+        if req.paths.is_empty() {
+            return Err(Status::invalid_argument("at least one path required"));
+        }
+
+        let info_hash_bytes = hex::decode(&req.info_hash)
+            .map_err(|e| Status::invalid_argument(format!("invalid info_hash: {e}")))?;
+        let info_hash: [u8; 20] = info_hash_bytes
+            .try_into()
+            .map_err(|_| Status::invalid_argument("info_hash must be 20 bytes"))?;
+
+        let mut coord = coordinator.lock().await;
+        match coord.attach_paths(&info_hash, &req.paths).await {
+            Ok(r) => Ok(Response::new(AttachPathsResponse {
+                files_resolved: r.files_resolved,
+                pieces_have: r.pieces_have,
+                pieces_total: r.pieces_total,
+                state: r.state,
+                error: String::new(),
+            })),
+            Err(e) => Ok(Response::new(AttachPathsResponse {
+                files_resolved: 0,
+                pieces_have: 0,
+                pieces_total: 0,
+                state: String::new(),
+                error: format!("{e:#}"),
+            })),
+        }
+    }
+
+    async fn detach_paths(
+        &self,
+        request: Request<DetachPathsRequest>,
+    ) -> Result<Response<DetachPathsResponse>, Status> {
+        let state = self.state.read().await;
+        let coordinator = state
+            .coordinator
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("seeding not configured"))?
+            .clone();
+
+        let req = request.into_inner();
+        if req.paths.is_empty() {
+            return Err(Status::invalid_argument("at least one path required"));
+        }
+
+        let mut coord = coordinator.lock().await;
+
+        if req.info_hash.is_empty() {
+            // Detach from all torrents containing these paths
+            let state_inner = self.state.read().await;
+            let db = state_inner
+                .own_db
+                .as_ref()
+                .ok_or_else(|| Status::unavailable("database not configured"))?;
+
+            // Find all file_locations paths matching the input
+            let matching_paths = db
+                .find_file_paths_matching(&req.paths)
+                .await
+                .map_err(|e| Status::internal(format!("path lookup failed: {e}")))?;
+
+            // Find torrents via memberships (file_locations → managed_files → torrent_memberships)
+            let all_info_hashes_vec = db
+                .find_torrents_by_file_paths(&matching_paths)
+                .await
+                .map_err(|e| Status::internal(format!("torrent lookup failed: {e}")))?;
+            let all_info_hashes: std::collections::HashSet<Vec<u8>> =
+                all_info_hashes_vec.into_iter().collect();
+
+            let mut total_detached = 0u32;
+            for ih_vec in &all_info_hashes {
+                let info_hash: [u8; 20] = match ih_vec.clone().try_into() {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                };
+                match coord.detach_paths(&info_hash, &req.paths).await {
+                    Ok(r) => total_detached += r.files_detached,
+                    Err(e) => log::warn!("detach from {} failed: {e}", hex::encode(&info_hash)),
+                }
+            }
+
+            Ok(Response::new(DetachPathsResponse {
+                files_detached: total_detached,
+                pieces_have: 0,
+                pieces_total: 0,
+                state: format!("detached from {} torrent(s)", all_info_hashes.len()),
+                error: String::new(),
+            }))
+        } else {
+            let info_hash_bytes = hex::decode(&req.info_hash)
+                .map_err(|e| Status::invalid_argument(format!("invalid info_hash: {e}")))?;
+            let info_hash: [u8; 20] = info_hash_bytes
+                .try_into()
+                .map_err(|_| Status::invalid_argument("info_hash must be 20 bytes"))?;
+
+            match coord.detach_paths(&info_hash, &req.paths).await {
+                Ok(r) => Ok(Response::new(DetachPathsResponse {
+                    files_detached: r.files_detached,
+                    pieces_have: r.pieces_have,
+                    pieces_total: r.pieces_total,
+                    state: r.state,
+                    error: String::new(),
+                })),
+                Err(e) => Ok(Response::new(DetachPathsResponse {
+                    files_detached: 0,
+                    pieces_have: 0,
+                    pieces_total: 0,
+                    state: String::new(),
+                    error: format!("{e:#}"),
+                })),
+            }
         }
     }
 }

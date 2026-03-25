@@ -12,6 +12,7 @@ pub struct ScanResult {
     pub files_registered: u64,
     pub files_skipped: u64,
     pub errors: Vec<String>,
+    pub file_paths: Vec<String>,
 }
 
 /// Directory scanner that walks paths and registers files via FileStore.
@@ -25,18 +26,29 @@ impl Scanner {
     }
 
     /// Scan the given directories, registering all regular files.
-    pub async fn scan_directories(&self, dirs: &[String]) -> Result<ScanResult> {
+    /// When `include_dotfiles` is false, files and directories starting with '.' are skipped.
+    pub async fn scan_directories(&self, dirs: &[String], include_dotfiles: bool) -> Result<ScanResult> {
         // Collect all file paths using spawn_blocking (walkdir is sync).
         let dirs_owned: Vec<String> = dirs.to_vec();
         let paths: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
             let mut paths = Vec::new();
             for dir in &dirs_owned {
-                for entry in WalkDir::new(dir).follow_links(false) {
+                let walker = WalkDir::new(dir).follow_links(false);
+                let mut it = walker.into_iter();
+                while let Some(entry) = it.next() {
                     match entry {
-                        Ok(e) if e.file_type().is_file() => {
-                            paths.push(e.into_path());
+                        Ok(e) => {
+                            let name = e.file_name().to_string_lossy();
+                            if !include_dotfiles && name.starts_with('.') {
+                                if e.file_type().is_dir() {
+                                    it.skip_current_dir();
+                                }
+                                continue;
+                            }
+                            if e.file_type().is_file() {
+                                paths.push(e.into_path());
+                            }
                         }
-                        Ok(_) => {} // skip directories and symlinks
                         Err(e) => {
                             warn!("walk error: {}", e);
                         }
@@ -49,6 +61,7 @@ impl Scanner {
         .context("directory walk task panicked")?;
 
         let files_found = paths.len() as u64;
+        let file_paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let mut files_registered = 0u64;
         let mut files_skipped = 0u64;
         let mut errors = Vec::new();
@@ -97,6 +110,7 @@ impl Scanner {
             files_registered,
             files_skipped,
             errors,
+            file_paths,
         })
     }
 }

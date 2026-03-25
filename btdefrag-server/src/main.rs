@@ -100,13 +100,8 @@ async fn main() -> Result<()> {
             .parse()
             .context("invalid bt-listen address")?;
 
-        let mut coord =
+        let coord =
             SeedingCoordinator::new(db.clone(), routes.clone(), peer_id, bt_addr.port());
-
-        // Resume previously seeding torrents
-        if let Err(e) = coord.resume_seeding().await {
-            log::warn!("failed to resume seeding: {e}");
-        }
 
         // Start the BT peer listener
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -117,7 +112,18 @@ async fn main() -> Result<()> {
             }
         });
 
-        Some(Arc::new(tokio::sync::Mutex::new(coord)))
+        let arc = Arc::new(tokio::sync::Mutex::new(coord));
+
+        // Resume seeding in the background so the server starts immediately
+        let bg_coord = arc.clone();
+        tokio::spawn(async move {
+            let mut coord = bg_coord.lock().await;
+            if let Err(e) = coord.resume_seeding().await {
+                log::warn!("failed to resume seeding: {e}");
+            }
+        });
+
+        Some(arc)
     } else {
         None
     };

@@ -25,6 +25,22 @@ enum Commands {
     Scan {
         /// Directories to scan
         directories: Vec<String>,
+        /// Include dotfiles and dot-directories
+        #[arg(long)]
+        include_dotfiles: bool,
+    },
+
+    /// List registered (managed) files
+    Files,
+
+    /// Unregister a managed file (does not delete from disk)
+    Unregister {
+        /// File ID to unregister
+        #[arg(long)]
+        id: Option<i64>,
+        /// Path to the file to unregister
+        #[arg(long)]
+        path: Option<String>,
     },
 
     /// Show status of managed files and torrents
@@ -66,9 +82,9 @@ enum Commands {
     Seed {
         /// Path to .torrent file
         torrent: String,
-        /// Directory containing the torrent's data files
-        #[arg(long, required = true)]
-        data_dir: String,
+        /// Optional directory hint for data files (primary resolution is content-based)
+        #[arg(long)]
+        data_dir: Option<String>,
     },
 
     /// List tracked torrents (hides stopped by default)
@@ -94,6 +110,23 @@ enum Commands {
     RemoveFile {
         /// Path to the file
         file_path: String,
+    },
+
+    /// Attach file/directory paths to a registered torrent
+    Attach {
+        /// Info hash (hex) of the torrent
+        info_hash: String,
+        /// File or directory paths to attach
+        paths: Vec<String>,
+    },
+
+    /// Detach file/directory paths from a torrent (or all torrents if no info hash given)
+    Detach {
+        /// Info hash (hex) of the torrent (omit to detach from all)
+        #[arg(long)]
+        info_hash: Option<String>,
+        /// File or directory paths to detach
+        paths: Vec<String>,
     },
 
     /// Download a file from one or more torrent sources
@@ -143,14 +176,76 @@ async fn main() -> Result<()> {
             println!("Bitmagnet connected: {}", r.bitmagnet_connected);
         }
 
-        Commands::Scan { directories } => {
+        Commands::Scan { directories, include_dotfiles } => {
             let response = client
-                .scan(ScanRequest { directories })
+                .scan(ScanRequest { directories, include_dotfiles })
                 .await
                 .context("scan failed")?;
             let r = response.into_inner();
+            for path in &r.file_paths {
+                println!("  {}", path);
+            }
             println!("Files found: {}", r.files_found);
             println!("Files registered: {}", r.files_registered);
+        }
+
+        Commands::Files => {
+            let response = client
+                .list_files(ListFilesRequest {})
+                .await
+                .context("list files failed")?;
+            let r = response.into_inner();
+
+            if r.files.is_empty() {
+                println!("No registered files.");
+                return Ok(());
+            }
+
+            for f in &r.files {
+                let size_display = format_size(f.size);
+                println!("[{}] {} ({})", f.file_id, &f.content_sha256[..16], size_display);
+                for path in &f.paths {
+                    println!("  path: {}", path);
+                }
+                for t in &f.torrents {
+                    println!(
+                        "  torrent: {} {} [{}] file_index:{}",
+                        &t.info_hash[..16.min(t.info_hash.len())],
+                        t.torrent_name,
+                        t.state,
+                        t.file_index,
+                    );
+                }
+                if f.torrents.is_empty() {
+                    println!("  (no torrents)");
+                }
+            }
+            println!("\n{} file(s)", r.files.len());
+        }
+
+        Commands::Unregister { id, path } => {
+            let (file_id, file_path) = match (id, path) {
+                (Some(id), _) => (id, String::new()),
+                (None, Some(p)) => {
+                    let resolved = std::fs::canonicalize(&p)
+                        .with_context(|| format!("failed to resolve file path: {p}"))?
+                        .to_string_lossy()
+                        .into_owned();
+                    (0, resolved)
+                }
+                (None, None) => anyhow::bail!("provide --id or --path"),
+            };
+            let response = client
+                .unregister_file(UnregisterFileRequest { file_id, file_path })
+                .await
+                .context("unregister failed")?;
+            let r = response.into_inner();
+
+            if r.success {
+                println!("{}", r.message);
+            } else {
+                println!("Failed: {}", r.message);
+            }
         }
 
         Commands::Status => {
@@ -290,10 +385,13 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("failed to resolve torrent path: {torrent}"))?
                 .to_string_lossy()
                 .into_owned();
-            let data_directory = std::fs::canonicalize(&data_dir)
-                .with_context(|| format!("failed to resolve data directory: {data_dir}"))?
-                .to_string_lossy()
-                .into_owned();
+            let data_directory = match data_dir {
+                Some(dir) => std::fs::canonicalize(&dir)
+                    .with_context(|| format!("failed to resolve data directory: {dir}"))?
+                    .to_string_lossy()
+                    .into_owned(),
+                None => String::new(),
+            };
             let response = client
                 .add_torrent(AddTorrentRequest {
                     torrent_path,
@@ -437,6 +535,67 @@ async fn main() -> Result<()> {
                     println!("Removed: {}", ih);
                 }
                 println!("{} torrent(s) removed", r.removed_info_hashes.len());
+            }
+        }
+
+        Commands::Attach { info_hash, paths } => {
+            let resolved_paths: Vec<String> = paths
+                .iter()
+                .map(|p| {
+                    std::fs::canonicalize(p)
+                        .with_context(|| format!("failed to resolve path: {p}"))
+                        .map(|c| c.to_string_lossy().into_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let response = client
+                .attach_paths(AttachPathsRequest {
+                    info_hash,
+                    paths: resolved_paths,
+                })
+                .await
+                .context("attach paths failed")?;
+            let r = response.into_inner();
+
+            if !r.error.is_empty() {
+                println!("Error: {}", r.error);
+            } else {
+                println!(
+                    "Attached: {} files resolved, {}/{} pieces, state: {}",
+                    r.files_resolved, r.pieces_have, r.pieces_total, r.state
+                );
+            }
+        }
+
+        Commands::Detach { info_hash, paths } => {
+            if paths.is_empty() {
+                anyhow::bail!("at least one path required");
+            }
+            let resolved_paths: Vec<String> = paths
+                .iter()
+                .map(|p| {
+                    std::fs::canonicalize(p)
+                        .with_context(|| format!("failed to resolve path: {p}"))
+                        .map(|c| c.to_string_lossy().into_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let response = client
+                .detach_paths(DetachPathsRequest {
+                    info_hash: info_hash.unwrap_or_default(),
+                    paths: resolved_paths,
+                })
+                .await
+                .context("detach paths failed")?;
+            let r = response.into_inner();
+
+            if !r.error.is_empty() {
+                println!("Error: {}", r.error);
+            } else {
+                println!(
+                    "Detached: {} files removed, {}/{} pieces remaining, state: {}",
+                    r.files_detached, r.pieces_have, r.pieces_total, r.state
+                );
             }
         }
 

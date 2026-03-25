@@ -52,6 +52,8 @@ pub struct SwarmManager {
     event_tx: mpsc::Sender<PeerEvent>,
     event_rx: mpsc::Receiver<PeerEvent>,
     uploaded_total: u64,
+    have_bitfield: Vec<u8>,
+    left: u64,
 }
 
 impl SwarmManager {
@@ -66,6 +68,8 @@ impl SwarmManager {
         listen_port: u16,
         cancel: CancellationToken,
         incoming_rx: mpsc::Receiver<IncomingPeer>,
+        have_bitfield: Vec<u8>,
+        left: u64,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
         Self {
@@ -84,6 +88,8 @@ impl SwarmManager {
             event_tx,
             event_rx,
             uploaded_total: 0,
+            have_bitfield,
+            left,
         }
     }
 
@@ -168,6 +174,7 @@ impl SwarmManager {
             stream,
             self.layout.clone(),
             self.piece_reader.clone(),
+            self.have_bitfield.clone(),
             self.event_tx.clone(),
             cmd_rx,
         );
@@ -269,7 +276,7 @@ impl SwarmManager {
                 port: self.listen_port,
                 uploaded: self.uploaded_total,
                 downloaded: 0,
-                left: 0, // complete seeder
+                left: self.left,
                 event,
                 compact: true,
             };

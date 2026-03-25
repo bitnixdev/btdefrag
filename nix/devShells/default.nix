@@ -5,6 +5,7 @@
         protobuf
         openssl
         pkg-config
+        postgresql
       ];
     };
     programs.rust.enable = true;

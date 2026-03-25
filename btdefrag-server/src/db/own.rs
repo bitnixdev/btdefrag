@@ -206,6 +206,237 @@ impl OwnDb {
         Ok(groups)
     }
 
+    /// List all managed files with their locations.
+    pub async fn list_managed_files(&self) -> Result<Vec<(ManagedFile, Vec<FileLocation>)>> {
+        let files = sqlx::query_as::<_, (i64, Vec<u8>, i64)>(
+            "SELECT id, content_sha256, size FROM managed_files ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list_managed_files failed")?;
+
+        let mut results = Vec::new();
+        for (id, content_sha256, size) in files {
+            let locations = sqlx::query_as::<_, (i64, i64, String, i64, i64)>(
+                "SELECT id, file_id, path, inode, device
+                 FROM file_locations WHERE file_id = $1
+                 ORDER BY path",
+            )
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await
+            .context("list file_locations failed")?;
+
+            let locs: Vec<FileLocation> = locations
+                .into_iter()
+                .map(|(loc_id, file_id, path, inode, device)| FileLocation {
+                    id: loc_id,
+                    file_id,
+                    path,
+                    inode,
+                    device,
+                })
+                .collect();
+
+            results.push((
+                ManagedFile {
+                    id,
+                    content_sha256,
+                    size,
+                },
+                locs,
+            ));
+        }
+        Ok(results)
+    }
+
+    /// Unregister a file by path: remove the location, and if no locations remain,
+    /// remove the managed_file and memberships too. Returns true if something was removed.
+    pub async fn unregister_file_by_path(&self, path: &str) -> Result<bool> {
+        let loc = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT id, file_id FROM file_locations WHERE path = $1",
+        )
+        .bind(path)
+        .fetch_optional(&self.pool)
+        .await
+        .context("find location by path failed")?;
+
+        let Some((loc_id, file_id)) = loc else {
+            return Ok(false);
+        };
+
+        sqlx::query("DELETE FROM file_locations WHERE id = $1")
+            .bind(loc_id)
+            .execute(&self.pool)
+            .await
+            .context("delete file_location failed")?;
+
+        let remaining = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM file_locations WHERE file_id = $1",
+        )
+        .bind(file_id)
+        .fetch_one(&self.pool)
+        .await
+        .context("count remaining locations failed")?;
+
+        if remaining == 0 {
+            sqlx::query("DELETE FROM torrent_memberships WHERE file_id = $1")
+                .bind(file_id)
+                .execute(&self.pool)
+                .await
+                .context("delete memberships failed")?;
+
+            sqlx::query("DELETE FROM managed_files WHERE id = $1")
+                .bind(file_id)
+                .execute(&self.pool)
+                .await
+                .context("delete managed_file failed")?;
+        }
+
+        Ok(true)
+    }
+
+    /// Unregister a managed file by id: remove all locations, memberships, and the file itself.
+    /// Returns true if the file existed.
+    pub async fn unregister_file_by_id(&self, file_id: i64) -> Result<bool> {
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM managed_files WHERE id = $1",
+        )
+        .bind(file_id)
+        .fetch_one(&self.pool)
+        .await
+        .context("check file exists failed")?;
+
+        if exists == 0 {
+            return Ok(false);
+        }
+
+        sqlx::query("DELETE FROM file_locations WHERE file_id = $1")
+            .bind(file_id)
+            .execute(&self.pool)
+            .await
+            .context("delete file_locations failed")?;
+
+        sqlx::query("DELETE FROM torrent_memberships WHERE file_id = $1")
+            .bind(file_id)
+            .execute(&self.pool)
+            .await
+            .context("delete memberships failed")?;
+
+        sqlx::query("DELETE FROM managed_files WHERE id = $1")
+            .bind(file_id)
+            .execute(&self.pool)
+            .await
+            .context("delete managed_file failed")?;
+
+        Ok(true)
+    }
+
+    /// Create memberships for torrent_files that have a disk_path matching a file_location.
+    pub async fn reconcile_memberships_by_disk_path(&self) -> Result<u64> {
+        let result = sqlx::query(
+            "INSERT INTO torrent_memberships (file_id, info_hash, file_index, path_in_torrent)
+             SELECT DISTINCT fl.file_id, tf.info_hash, tf.file_index, tf.path
+             FROM torrent_files tf
+             JOIN file_locations fl ON fl.path = tf.disk_path
+             WHERE tf.disk_path != ''
+             ON CONFLICT (file_id, info_hash, file_index) DO NOTHING",
+        )
+        .execute(&self.pool)
+        .await
+        .context("reconcile_memberships_by_disk_path failed")?;
+
+        let created = result.rows_affected();
+        if created > 0 {
+            log::info!("reconciled {created} membership(s) via disk_path");
+        }
+        Ok(created)
+    }
+
+    /// Find torrent_files that have no membership record yet, along with
+    /// candidate managed_files matched by size.
+    /// Returns (info_hash, file_index, path_in_torrent, piece_length, file_offset,
+    ///          file_id, file_location_path).
+    pub async fn find_unresolved_torrent_files(
+        &self,
+    ) -> Result<Vec<UnresolvedTorrentFile>> {
+        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, i64, i64, i64, String)>(
+            "SELECT tf.info_hash, tf.file_index, tf.path AS path_in_torrent, t.piece_length,
+                    COALESCE((SELECT SUM(tf2.size) FROM torrent_files tf2
+                              WHERE tf2.info_hash = tf.info_hash AND tf2.file_index < tf.file_index), 0)::bigint AS file_offset,
+                    mf.id AS file_id, fl.path AS disk_path
+             FROM torrent_files tf
+             JOIN torrents t ON t.info_hash = tf.info_hash
+             JOIN managed_files mf ON mf.size = tf.size
+             JOIN file_locations fl ON fl.file_id = mf.id
+             LEFT JOIN torrent_memberships tm
+                 ON tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index AND tm.file_id = mf.id
+             WHERE tm.id IS NULL
+             ORDER BY tf.info_hash, tf.file_index",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("find_unresolved_torrent_files failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(info_hash, file_index, path_in_torrent, piece_length, file_offset, file_id, disk_path)| {
+                    UnresolvedTorrentFile {
+                        info_hash,
+                        file_index,
+                        path_in_torrent,
+                        piece_length,
+                        file_offset,
+                        file_id,
+                        disk_path,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Reset torrents stuck in 'verifying' (from interrupted runs) back to 'registered'.
+    pub async fn reset_verifying_torrents(&self) -> Result<u64> {
+        let result = sqlx::query(
+            "UPDATE torrents SET state = 'registered' WHERE state = 'verifying'",
+        )
+        .execute(&self.pool)
+        .await
+        .context("reset_verifying_torrents failed")?;
+        let count = result.rows_affected();
+        if count > 0 {
+            log::info!("reset {} torrent(s) from 'verifying' to 'registered'", count);
+        }
+        Ok(count)
+    }
+
+    /// Get torrent memberships with torrent state for a managed file.
+    pub async fn get_file_torrent_info(&self, file_id: i64) -> Result<Vec<FileTorrentRow>> {
+        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, String, String)>(
+            "SELECT tm.info_hash, tm.file_index, tm.path_in_torrent, t.name, t.state
+             FROM torrent_memberships tm
+             JOIN torrents t ON t.info_hash = tm.info_hash
+             WHERE tm.file_id = $1
+             ORDER BY t.name",
+        )
+        .bind(file_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_file_torrent_info failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(info_hash, file_index, path_in_torrent, torrent_name, state)| FileTorrentRow {
+                info_hash,
+                file_index,
+                path_in_torrent,
+                torrent_name,
+                state,
+            })
+            .collect())
+    }
+
     /// Count total managed files.
     pub async fn count_managed_files(&self) -> Result<u64> {
         let count =
@@ -234,6 +465,24 @@ impl OwnDb {
             .await
             .context("remove_location failed")?;
         Ok(())
+    }
+
+    /// Find managed files by size, returning (file_id, disk_path) pairs.
+    /// Used for content-based file resolution when adding torrents.
+    pub async fn find_managed_files_by_size(&self, size: i64) -> Result<Vec<(i64, String)>> {
+        let rows = sqlx::query_as::<_, (i64, String)>(
+            "SELECT mf.id, fl.path
+             FROM managed_files mf
+             JOIN file_locations fl ON fl.file_id = mf.id
+             WHERE mf.size = $1
+             ORDER BY fl.verified_at DESC",
+        )
+        .bind(size)
+        .fetch_all(&self.pool)
+        .await
+        .context("find_managed_files_by_size failed")?;
+
+        Ok(rows)
     }
 
     // ---- Torrent seeding methods ----
@@ -351,6 +600,182 @@ impl OwnDb {
         Ok(())
     }
 
+    /// Update the cached disk_path for a torrent file.
+    pub async fn update_torrent_file_disk_path(
+        &self,
+        info_hash: &[u8],
+        file_index: i32,
+        disk_path: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE torrent_files SET disk_path = $3
+             WHERE info_hash = $1 AND file_index = $2",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .bind(disk_path)
+        .execute(&self.pool)
+        .await
+        .context("update_torrent_file_disk_path failed")?;
+        Ok(())
+    }
+
+    /// Remove torrent memberships for files at the given disk paths, but only if
+    /// the file has no other locations outside the detached paths.
+    /// Returns the number of memberships removed.
+    pub async fn remove_memberships_by_paths(
+        &self,
+        info_hash: &[u8],
+        disk_paths: &[String],
+    ) -> Result<u64> {
+        if disk_paths.is_empty() {
+            return Ok(0);
+        }
+        // Only remove memberships for files whose ALL locations are in the detached set
+        let result = sqlx::query(
+            "DELETE FROM torrent_memberships
+             WHERE info_hash = $1
+               AND file_id IN (
+                   SELECT DISTINCT fl.file_id
+                   FROM file_locations fl
+                   WHERE fl.path = ANY($2)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM file_locations fl2
+                         WHERE fl2.file_id = fl.file_id
+                           AND fl2.path != ALL($2)
+                     )
+               )",
+        )
+        .bind(info_hash)
+        .bind(disk_paths)
+        .execute(&self.pool)
+        .await
+        .context("remove_memberships_by_paths failed")?;
+        Ok(result.rows_affected())
+    }
+
+    /// Switch torrent_files.disk_path to an alternative file_location if the current
+    /// disk_path is being detached but the file has other locations.
+    pub async fn reroute_torrent_file_paths(
+        &self,
+        info_hash: &[u8],
+        detached_paths: &[String],
+    ) -> Result<u64> {
+        if detached_paths.is_empty() {
+            return Ok(0);
+        }
+        let result = sqlx::query(
+            "UPDATE torrent_files tf SET disk_path = alt.path
+             FROM (
+                 SELECT DISTINCT ON (tm.file_index) tm.file_index, fl.path
+                 FROM torrent_memberships tm
+                 JOIN file_locations fl ON fl.file_id = tm.file_id
+                 WHERE tm.info_hash = $1
+                   AND fl.path != ALL($2)
+                 ORDER BY tm.file_index, fl.verified_at DESC
+             ) alt
+             WHERE tf.info_hash = $1
+               AND tf.file_index = alt.file_index
+               AND tf.disk_path = ANY($2)",
+        )
+        .bind(info_hash)
+        .bind(detached_paths)
+        .execute(&self.pool)
+        .await
+        .context("reroute_torrent_file_paths failed")?;
+        Ok(result.rows_affected())
+    }
+
+    /// Clear disk_path for torrent files whose current disk_path is in the given list.
+    pub async fn clear_torrent_file_disk_paths(
+        &self,
+        info_hash: &[u8],
+        disk_paths: &[String],
+    ) -> Result<()> {
+        if disk_paths.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE torrent_files SET disk_path = ''
+             WHERE info_hash = $1 AND disk_path = ANY($2)",
+        )
+        .bind(info_hash)
+        .bind(disk_paths)
+        .execute(&self.pool)
+        .await
+        .context("clear_torrent_file_disk_paths failed")?;
+        Ok(())
+    }
+
+    /// Mark specific pieces as not-have.
+    pub async fn mark_pieces_not_have(&self, info_hash: &[u8], piece_indices: &[i32]) -> Result<()> {
+        if piece_indices.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE torrent_pieces SET have = false
+             WHERE info_hash = $1 AND piece_index = ANY($2)",
+        )
+        .bind(info_hash)
+        .bind(piece_indices)
+        .execute(&self.pool)
+        .await
+        .context("mark_pieces_not_have failed")?;
+        Ok(())
+    }
+
+    /// Reset all pieces to have=false for a torrent.
+    pub async fn reset_pieces_have(&self, info_hash: &[u8]) -> Result<()> {
+        sqlx::query(
+            "UPDATE torrent_pieces SET have = false WHERE info_hash = $1",
+        )
+        .bind(info_hash)
+        .execute(&self.pool)
+        .await
+        .context("reset_pieces_have failed")?;
+        Ok(())
+    }
+
+    /// Find all disk paths from file_locations that are under any of the given directory prefixes
+    /// or exactly match the given file paths.
+    pub async fn find_file_paths_matching(&self, paths: &[String]) -> Result<Vec<String>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Build a query that matches exact paths OR paths starting with "dir/"
+        // For each input path, it could be a file (exact match) or directory (prefix match)
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT fl.path FROM file_locations fl
+             WHERE fl.path = ANY($1)
+                OR EXISTS (
+                    SELECT 1 FROM unnest($1::text[]) AS p
+                    WHERE fl.path LIKE p || '/%'
+                )",
+        )
+        .bind(paths)
+        .fetch_all(&self.pool)
+        .await
+        .context("find_file_paths_matching failed")?;
+        Ok(rows)
+    }
+
+    /// Get the relative path of a torrent file within the torrent.
+    pub async fn get_torrent_file_path(
+        &self,
+        info_hash: &[u8],
+        file_index: i32,
+    ) -> Result<String> {
+        let path = sqlx::query_scalar::<_, String>(
+            "SELECT path FROM torrent_files WHERE info_hash = $1 AND file_index = $2",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .fetch_one(&self.pool)
+        .await
+        .context("get_torrent_file_path failed")?;
+        Ok(path)
+    }
+
     /// Find all torrents that contain a file at the given absolute disk path.
     pub async fn find_torrents_by_disk_path(&self, disk_path: &str) -> Result<Vec<Vec<u8>>> {
         let rows = sqlx::query_scalar::<_, Vec<u8>>(
@@ -360,6 +785,25 @@ impl OwnDb {
         .fetch_all(&self.pool)
         .await
         .context("find_torrents_by_disk_path failed")?;
+
+        Ok(rows)
+    }
+
+    /// Find all torrents linked to files at the given file_locations paths (via memberships).
+    pub async fn find_torrents_by_file_paths(&self, paths: &[String]) -> Result<Vec<Vec<u8>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT DISTINCT tm.info_hash
+             FROM torrent_memberships tm
+             JOIN file_locations fl ON fl.file_id = tm.file_id
+             WHERE fl.path = ANY($1)",
+        )
+        .bind(paths)
+        .fetch_all(&self.pool)
+        .await
+        .context("find_torrents_by_file_paths failed")?;
 
         Ok(rows)
     }
@@ -411,6 +855,19 @@ impl OwnDb {
         Ok(())
     }
 
+    /// Get piece indices that we have for a torrent (for building bitfield).
+    pub async fn get_have_piece_indices(&self, info_hash: &[u8]) -> Result<Vec<i32>> {
+        let rows = sqlx::query_scalar::<_, i32>(
+            "SELECT piece_index FROM torrent_pieces WHERE info_hash = $1 AND have = true ORDER BY piece_index",
+        )
+        .bind(info_hash)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_have_piece_indices failed")?;
+
+        Ok(rows)
+    }
+
     /// Count verified pieces for a torrent.
     pub async fn count_have_pieces(&self, info_hash: &[u8]) -> Result<(u32, u32)> {
         let row = sqlx::query_as::<_, (i64, i64)>(
@@ -431,11 +888,41 @@ impl OwnDb {
     pub async fn get_seeding_torrents(&self) -> Result<Vec<TorrentRow>> {
         let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64)>(
             "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded
-             FROM torrents WHERE state = 'seeding'",
+             FROM torrents WHERE state = 'seeding'
+             ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await
         .context("get_seeding_torrents failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded)| {
+                    TorrentRow {
+                        info_hash,
+                        name,
+                        piece_length,
+                        total_size,
+                        tracker_urls,
+                        state,
+                        uploaded,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Get torrents not currently seeding (registered, stopped, etc.) — candidates for resolution.
+    pub async fn get_inactive_torrents(&self) -> Result<Vec<TorrentRow>> {
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded
+             FROM torrents WHERE state NOT IN ('seeding', 'verifying')
+             ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("get_registered_torrents failed")?;
 
         Ok(rows
             .into_iter()
@@ -869,4 +1356,24 @@ pub struct MembershipRow {
     pub info_hash: Vec<u8>,
     pub file_index: i32,
     pub path_in_torrent: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnresolvedTorrentFile {
+    pub info_hash: Vec<u8>,
+    pub file_index: i32,
+    pub path_in_torrent: String,
+    pub piece_length: i64,
+    pub file_offset: i64, // byte offset of this file within the torrent
+    pub file_id: i64,
+    pub disk_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileTorrentRow {
+    pub info_hash: Vec<u8>,
+    pub file_index: i32,
+    pub path_in_torrent: String,
+    pub torrent_name: String,
+    pub state: String,
 }

@@ -42,6 +42,18 @@ service BtDefrag {
 
   // Cancel an active download
   rpc CancelDownload(CancelDownloadRequest) returns (CancelDownloadResponse);
+
+  // List registered (managed) files
+  rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
+
+  // Unregister a managed file (remove from DB, does not delete from disk)
+  rpc UnregisterFile(UnregisterFileRequest) returns (UnregisterFileResponse);
+
+  // Attach file/directory paths to a torrent (scan, resolve, verify, seed)
+  rpc AttachPaths(AttachPathsRequest) returns (AttachPathsResponse);
+
+  // Detach file/directory paths from a torrent (remove memberships, re-verify)
+  rpc DetachPaths(DetachPathsRequest) returns (DetachPathsResponse);
 }
 
 // Health
@@ -58,6 +70,7 @@ message HealthResponse {
 
 message ScanRequest {
   repeated string directories = 1;
+  bool include_dotfiles = 2;
 }
 
 message ScanResponse {
@@ -65,6 +78,7 @@ message ScanResponse {
   uint64 files_registered = 2;
   uint64 files_skipped = 3;
   repeated string errors = 4;
+  repeated string file_paths = 5;
 }
 
 // Status
@@ -248,4 +262,70 @@ message CancelDownloadRequest {
 message CancelDownloadResponse {
   bool success = 1;
   string message = 2;
+}
+
+// ListFiles
+
+message ListFilesRequest {}
+
+message FileTorrentInfo {
+  string info_hash = 1;
+  string torrent_name = 2;
+  int32 file_index = 3;
+  string path_in_torrent = 4;
+  string state = 5;
+}
+
+message ManagedFileInfo {
+  int64 file_id = 1;
+  int64 size = 2;
+  string content_sha256 = 3;
+  repeated string paths = 4;
+  repeated FileTorrentInfo torrents = 5;
+}
+
+message ListFilesResponse {
+  repeated ManagedFileInfo files = 1;
+}
+
+// UnregisterFile
+
+message UnregisterFileRequest {
+  int64 file_id = 1;      // delete by file id (takes precedence if non-zero)
+  string file_path = 2;   // delete by absolute disk path
+}
+
+message UnregisterFileResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+// AttachPaths
+
+message AttachPathsRequest {
+  string info_hash = 1;
+  repeated string paths = 2;  // files or directories to attach
+}
+
+message AttachPathsResponse {
+  uint32 files_resolved = 1;
+  uint32 pieces_have = 2;
+  uint32 pieces_total = 3;
+  string state = 4;
+  string error = 5;
+}
+
+// DetachPaths
+
+message DetachPathsRequest {
+  string info_hash = 1;
+  repeated string paths = 2;  // files or directories to detach
+}
+
+message DetachPathsResponse {
+  uint32 files_detached = 1;
+  uint32 pieces_have = 2;
+  uint32 pieces_total = 3;
+  string state = 4;
+  string error = 5;
 }
