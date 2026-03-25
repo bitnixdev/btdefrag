@@ -591,10 +591,15 @@ async fn main() -> Result<()> {
 
             if !r.error.is_empty() {
                 println!("Error: {}", r.error);
-            } else {
+            } else if r.pieces_total > 0 {
                 println!(
                     "Detached: {} files removed, {}/{} pieces remaining, state: {}",
                     r.files_detached, r.pieces_have, r.pieces_total, r.state
+                );
+            } else {
+                println!(
+                    "Detached: {} files removed, {}",
+                    r.files_detached, r.state
                 );
             }
         }

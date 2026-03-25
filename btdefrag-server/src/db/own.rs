@@ -1376,7 +1376,8 @@ impl OwnDb {
             return Ok(0);
         }
 
-        // Delete file_locations for paths whose file has no remaining memberships
+        // Delete file_locations for the specified paths unconditionally.
+        // Memberships and rerouting are handled by callers before this point.
         let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
             "DELETE FROM file_locations WHERE path IN (",
         );
@@ -1386,12 +1387,7 @@ impl OwnDb {
                 sep.push_bind(p.as_str());
             }
         }
-        builder.push(
-            ") AND NOT EXISTS (
-                SELECT 1 FROM torrent_memberships tm
-                WHERE tm.file_id = file_locations.file_id
-            )",
-        );
+        builder.push(")");
 
         let result = builder
             .build()
@@ -1778,5 +1774,164 @@ mod tests {
             "all pieces should be invalidated after detaching the only file, but {} remain",
             pieces_have
         );
+    }
+
+    /// Simulate the DB operations that command_processor.detach_from_all_torrents performs.
+    async fn simulate_detach_from_all(db: &OwnDb, paths: &[String]) -> (u32, usize) {
+        let matching_paths = db.find_file_paths_matching(paths).await.unwrap();
+
+        let all_info_hashes_vec = db.find_torrents_by_file_paths(&matching_paths).await.unwrap();
+        let all_info_hashes: std::collections::HashSet<Vec<u8>> =
+            all_info_hashes_vec.into_iter().collect();
+
+        let mut total_detached = 0u32;
+        for ih_vec in &all_info_hashes {
+            let info_hash: [u8; 20] = ih_vec.clone().try_into().unwrap();
+            let (files_detached, _pieces_have) =
+                simulate_detach(db, &info_hash, paths).await;
+            total_detached += files_detached as u32;
+        }
+
+        // Clean up file_locations/managed_files for paths with no remaining memberships
+        db.remove_file_locations_by_paths(&matching_paths).await.unwrap();
+
+        // Check how many file_locations remain for the requested paths
+        let remaining = db.find_file_paths_matching(paths).await.unwrap();
+        (total_detached, remaining.len())
+    }
+
+    /// Detaching a file that has no torrent memberships (e.g. a .torrent file tracked
+    /// only as a managed file) should still remove its file_location and managed_file.
+    #[tokio::test]
+    async fn detach_file_with_no_torrent_memberships() {
+        let db = OwnDb::connect_in_memory().await.unwrap();
+
+        // Register a file with a location but NO torrent memberships
+        let sha256: [u8; 32] = [0xCC; 32];
+        let file_id = db.upsert_managed_file(&sha256, 200_000).await.unwrap();
+        let disk_path = "/data/some-file.torrent";
+        db.upsert_file_location(file_id, disk_path, 99999, 1)
+            .await
+            .unwrap();
+
+        // Sanity: file exists with one location
+        let files = db.list_managed_files().await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].1.len(), 1);
+
+        // Simulate detach_from_all_torrents
+        let (total_detached, remaining_paths) =
+            simulate_detach_from_all(&db, &[disk_path.to_string()]).await;
+
+        assert_eq!(total_detached, 0, "no torrents to detach from");
+        assert_eq!(
+            remaining_paths, 0,
+            "file_location should be removed even with no torrent memberships, \
+             but {} path(s) remain",
+            remaining_paths
+        );
+
+        // managed_file should also be cleaned up
+        let files_after = db.list_managed_files().await.unwrap();
+        assert!(
+            files_after.is_empty(),
+            "orphaned managed_file should be removed, but {} remain",
+            files_after.len()
+        );
+    }
+
+    /// A file with two locations is in a torrent. Detaching one path should remove
+    /// that path's file_location, reroute the torrent to the other path, and keep seeding.
+    /// Currently fails: the detached path's file_location is NOT removed because the
+    /// membership survives (kept alive by the other location), and remove_file_locations_by_paths
+    /// skips locations whose file still has memberships.
+    #[tokio::test]
+    async fn detach_one_of_two_paths_removes_detached_location() {
+        let db = OwnDb::connect_in_memory().await.unwrap();
+
+        let info_hash: [u8; 20] = [0xAA; 20];
+        let sha256: [u8; 32] = [0xBB; 32];
+        let piece_length: i64 = 262144;
+        let file_size: i64 = 1_048_576;
+        let num_pieces = ((file_size + piece_length - 1) / piece_length) as usize;
+
+        // One managed file with TWO locations
+        let file_id = db.upsert_managed_file(&sha256, file_size).await.unwrap();
+        db.upsert_file_location(file_id, "/data/copy-a/test.iso", 1000, 1)
+            .await
+            .unwrap();
+        db.upsert_file_location(file_id, "/data/copy-b/test.iso", 2000, 1)
+            .await
+            .unwrap();
+
+        // Torrent setup
+        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881)
+            .await
+            .unwrap();
+        db.update_torrent_state(&info_hash, "seeding").await.unwrap();
+        db.insert_torrent_files(
+            &info_hash,
+            &[TorrentFileInsert {
+                file_index: 0,
+                path: "test.iso".to_string(),
+                size: file_size,
+                disk_path: "/data/copy-a/test.iso".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        let piece_hashes: Vec<[u8; 20]> = (0..num_pieces)
+            .map(|i| {
+                let mut h = [0u8; 20];
+                h[0] = i as u8;
+                h
+            })
+            .collect();
+        db.insert_torrent_pieces(&info_hash, &piece_hashes).await.unwrap();
+        let all_indices: Vec<i32> = (0..num_pieces as i32).collect();
+        db.mark_pieces_have(&info_hash, &all_indices).await.unwrap();
+        db.insert_torrent_membership(file_id, &info_hash, 0, "test.iso")
+            .await
+            .unwrap();
+
+        // Sanity: two locations, one membership
+        let files = db.list_managed_files().await.unwrap();
+        assert_eq!(files[0].1.len(), 2);
+
+        // Detach only copy-a (simulate detach_from_all_torrents flow)
+        let detach_path = "/data/copy-a/test.iso".to_string();
+        let (_, _remaining_locations) =
+            simulate_detach_from_all(&db, &[detach_path.clone()]).await;
+
+        // The detached path should be gone from file_locations
+        let files_after = db.list_managed_files().await.unwrap();
+        let all_paths: Vec<&str> = files_after
+            .iter()
+            .flat_map(|(_, locs)| locs.iter().map(|l| l.path.as_str()))
+            .collect();
+        assert!(
+            !all_paths.contains(&"/data/copy-a/test.iso"),
+            "detached path should be removed from file_locations, but still present: {:?}",
+            all_paths
+        );
+
+        // The other path should remain
+        assert!(
+            all_paths.contains(&"/data/copy-b/test.iso"),
+            "non-detached path should remain, but paths are: {:?}",
+            all_paths
+        );
+
+        // Torrent should have rerouted to copy-b and still be seeding
+        let layout = db.get_torrent_layout(&info_hash).await.unwrap();
+        assert_eq!(layout.len(), 1);
+        assert_eq!(
+            layout[0].disk_path,
+            std::path::PathBuf::from("/data/copy-b/test.iso"),
+            "torrent should reroute to remaining path"
+        );
+
+        let (pieces_have, _) = db.count_have_pieces(&info_hash).await.unwrap();
+        assert_eq!(pieces_have, num_pieces as u32, "pieces should still be valid");
     }
 }

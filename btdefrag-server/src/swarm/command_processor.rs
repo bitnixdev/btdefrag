@@ -113,12 +113,14 @@ impl CommandProcessor {
 
     /// Detach paths from all torrents that reference them.
     async fn detach_from_all_torrents(&mut self, paths: &[String]) -> Result<DetachResult> {
-        let db = self.coordinator.db();
-        let matching_paths = db.find_file_paths_matching(paths).await?;
-
-        let all_info_hashes_vec = db.find_torrents_by_file_paths(&matching_paths).await?;
-        let all_info_hashes: std::collections::HashSet<Vec<u8>> =
-            all_info_hashes_vec.into_iter().collect();
+        let matching_paths;
+        let all_info_hashes: std::collections::HashSet<Vec<u8>>;
+        {
+            let db = self.coordinator.db();
+            matching_paths = db.find_file_paths_matching(paths).await?;
+            let all_info_hashes_vec = db.find_torrents_by_file_paths(&matching_paths).await?;
+            all_info_hashes = all_info_hashes_vec.into_iter().collect();
+        }
 
         let mut total_detached = 0u32;
         for ih_vec in &all_info_hashes {
@@ -132,8 +134,14 @@ impl CommandProcessor {
             }
         }
 
+        // Clean up file_locations/managed_files for paths with no remaining memberships.
+        // This handles files that had no torrent associations (the per-torrent loop above
+        // won't touch those since find_torrents_by_file_paths returns nothing for them).
+        let locations_removed = self.coordinator.db()
+            .remove_file_locations_by_paths(&matching_paths).await?;
+
         Ok(DetachResult {
-            files_detached: total_detached,
+            files_detached: total_detached + locations_removed as u32,
             pieces_have: 0,
             pieces_total: 0,
             state: format!("detached from {} torrent(s)", all_info_hashes.len()),
