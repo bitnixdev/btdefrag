@@ -67,6 +67,16 @@ impl SeedingCoordinator {
         }
     }
 
+    /// Access the database handle (for command processor delegation).
+    pub fn db(&self) -> &OwnDb {
+        &self.db
+    }
+
+    /// Access the file store (for command processor delegation).
+    pub fn file_store(&self) -> &FileStore {
+        &self.file_store
+    }
+
     /// Resume seeding torrents that were in 'seeding' state when the server last shut down.
     /// Also checks 'registered' torrents for newly available files.
     pub async fn resume_seeding(&mut self) -> Result<()> {
@@ -454,6 +464,12 @@ impl SeedingCoordinator {
         let mut invalidated_pieces: Vec<i32> = Vec::new();
 
         for f in &layout_after {
+            info!(
+                "detach: file_index={} disk_path={:?} exists={}",
+                f.file_index,
+                f.disk_path,
+                f.disk_path.exists()
+            );
             // Only invalidate pieces for files that have no disk_path (not rerouted)
             if !f.disk_path.as_os_str().is_empty() && f.disk_path.exists() {
                 continue;
@@ -474,8 +490,14 @@ impl SeedingCoordinator {
             self.db.mark_pieces_not_have(info_hash, &invalidated_pieces).await?;
         }
 
+        info!(
+            "detach: rerouted={}, files_detached={}, invalidated={} matching_paths={:?}",
+            rerouted, files_detached, invalidated_pieces.len(), matching_paths
+        );
+
         // Query updated have count
         let (pieces_have, pieces_total_db) = self.db.count_have_pieces(info_hash).await?;
+        info!("detach: pieces_have={}, pieces_total={}", pieces_have, pieces_total_db);
 
         // Stop the active swarm if running — need to restart with updated bitfield
         if self.active_swarms.contains_key(info_hash) {
@@ -996,34 +1018,6 @@ impl SeedingCoordinator {
         Ok(removed)
     }
 
-    /// List all tracked torrents with stats.
-    pub async fn list_torrents(&self) -> Result<Vec<TorrentStatus>> {
-        let rows = self.db.get_all_torrents().await?;
-        let mut result = Vec::new();
-
-        for row in rows {
-            let ih: [u8; 20] = row.info_hash.clone().try_into().unwrap_or([0u8; 20]);
-            let (have, total) = self.db.count_have_pieces(&row.info_hash).await?;
-            let peers_connected = self
-                .active_swarms
-                .get(&ih)
-                .map(|_| 0u32) // We can't easily get count from here without more plumbing
-                .unwrap_or(0);
-
-            result.push(TorrentStatus {
-                info_hash: hex::encode(&row.info_hash),
-                name: row.name,
-                state: row.state,
-                pieces_total: total,
-                pieces_have: have,
-                uploaded: row.uploaded as u64,
-                peers_connected,
-                tracker_urls: row.tracker_urls,
-            });
-        }
-
-        Ok(result)
-    }
 }
 
 pub struct AddTorrentResult {
@@ -1048,13 +1042,3 @@ pub struct DetachResult {
     pub state: String,
 }
 
-pub struct TorrentStatus {
-    pub info_hash: String,
-    pub name: String,
-    pub state: String,
-    pub pieces_total: u32,
-    pub pieces_have: u32,
-    pub uploaded: u64,
-    pub peers_connected: u32,
-    pub tracker_urls: Vec<String>,
-}

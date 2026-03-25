@@ -23,6 +23,8 @@ use crate::api::{BtDefragService, ServerState};
 use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
+use crate::swarm::command_processor::CommandProcessor;
+use crate::swarm::commands::Command;
 use crate::swarm::coordinator::SeedingCoordinator;
 use crate::swarm::download_coordinator::DownloadCoordinator;
 use crate::swarm::listener::{PeerListener, SwarmRoutes};
@@ -90,17 +92,17 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Set up seeding coordinator if database is available
+    // Set up command channel and processor if database is available
     let peer_id = generate_peer_id();
     let routes: SwarmRoutes = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
-    let coordinator = if let Some(ref db) = own_db {
+    let command_tx = if let Some(ref db) = own_db {
         let bt_addr: std::net::SocketAddr = args
             .bt_listen
             .parse()
             .context("invalid bt-listen address")?;
 
-        let coord =
+        let coordinator =
             SeedingCoordinator::new(db.clone(), routes.clone(), peer_id, bt_addr.port());
 
         // Start the BT peer listener
@@ -112,18 +114,16 @@ async fn main() -> Result<()> {
             }
         });
 
-        let arc = Arc::new(tokio::sync::Mutex::new(coord));
+        // Create command channel (buffer 64 for natural backpressure)
+        let (tx, rx) = tokio::sync::mpsc::channel::<Command>(64);
 
-        // Resume seeding in the background so the server starts immediately
-        let bg_coord = arc.clone();
+        // Spawn the command processor actor — it resumes seeding on startup
+        let processor = CommandProcessor::new(coordinator, rx);
         tokio::spawn(async move {
-            let mut coord = bg_coord.lock().await;
-            if let Err(e) = coord.resume_seeding().await {
-                log::warn!("failed to resume seeding: {e}");
-            }
+            processor.run().await;
         });
 
-        Some(arc)
+        Some(tx)
     } else {
         None
     };
@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
         bitmagnet,
         own_db,
         file_store,
-        coordinator,
+        command_tx,
         download_coordinator,
     }));
 

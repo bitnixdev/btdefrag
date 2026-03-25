@@ -1,4 +1,6 @@
 pub mod choking;
+pub mod command_processor;
+pub mod commands;
 pub mod connector;
 pub mod coordinator;
 pub mod download_coordinator;

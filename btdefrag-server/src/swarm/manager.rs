@@ -138,14 +138,8 @@ impl SwarmManager {
             let _ = handle.cmd_tx.send(ManagerCommand::Shutdown).await;
         }
 
-        // Update state in DB
-        if let Err(e) = self
-            .db
-            .update_torrent_state(&self.info_hash, "stopped")
-            .await
-        {
-            warn!("failed to update torrent state: {e}");
-        }
+        // State is managed by the coordinator — don't update here,
+        // as the coordinator may have already restarted a new swarm.
     }
 
     async fn handle_incoming_peer(&mut self, incoming: IncomingPeer) {
@@ -265,6 +259,14 @@ impl SwarmManager {
                 handle.stats.uploaded_since_last_round = stats.uploaded_since_last_round;
             }
         }
+
+        // Update peer_count in DB so list_torrents can read it directly
+        let peer_count = self.peers.len() as i32;
+        let db = self.db.clone();
+        let info_hash = self.info_hash;
+        tokio::spawn(async move {
+            let _ = db.update_peer_count(&info_hash, peer_count).await;
+        });
     }
 
     async fn announce_all(&self, event: AnnounceEvent) {

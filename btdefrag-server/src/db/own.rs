@@ -552,6 +552,17 @@ impl OwnDb {
         Ok(())
     }
 
+    /// Update peer count for a torrent.
+    pub async fn update_peer_count(&self, info_hash: &[u8], peer_count: i32) -> Result<()> {
+        sqlx::query("UPDATE torrents SET peer_count = $2 WHERE info_hash = $1")
+            .bind(info_hash)
+            .bind(peer_count)
+            .execute(&self.pool)
+            .await
+            .context("update_peer_count failed")?;
+        Ok(())
+    }
+
     /// Update announce timing.
     pub async fn update_torrent_announce(
         &self,
@@ -664,15 +675,24 @@ impl OwnDb {
         if detached_paths.is_empty() {
             return Ok(0);
         }
+        // Find alternative file locations by matching content_sha256:
+        // torrent_files → torrent_memberships → managed_files (content_sha256)
+        //   → managed_files (same sha256) → file_locations (any path not being detached)
+        // This finds ANY file_location with the same content, not just ones
+        // that already have torrent_memberships.
         let result = sqlx::query(
             "UPDATE torrent_files tf SET disk_path = alt.path
              FROM (
-                 SELECT DISTINCT ON (tm.file_index) tm.file_index, fl.path
-                 FROM torrent_memberships tm
-                 JOIN file_locations fl ON fl.file_id = tm.file_id
-                 WHERE tm.info_hash = $1
-                   AND fl.path != ALL($2)
-                 ORDER BY tm.file_index, fl.verified_at DESC
+                 SELECT DISTINCT ON (tf2.file_index) tf2.file_index, fl2.path
+                 FROM torrent_files tf2
+                 JOIN torrent_memberships tm ON tm.info_hash = tf2.info_hash
+                     AND tm.file_index = tf2.file_index
+                 JOIN managed_files mf ON mf.id = tm.file_id
+                 JOIN managed_files mf2 ON mf2.content_sha256 = mf.content_sha256
+                 JOIN file_locations fl2 ON fl2.file_id = mf2.id
+                 WHERE tf2.info_hash = $1
+                   AND fl2.path != ALL($2)
+                 ORDER BY tf2.file_index, fl2.verified_at DESC
              ) alt
              WHERE tf.info_hash = $1
                AND tf.file_index = alt.file_index
@@ -886,8 +906,8 @@ impl OwnDb {
 
     /// Get torrents in 'seeding' state for resumption on startup.
     pub async fn get_seeding_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64, i32)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count
              FROM torrents WHERE state = 'seeding'
              ORDER BY name",
         )
@@ -898,7 +918,7 @@ impl OwnDb {
         Ok(rows
             .into_iter()
             .map(
-                |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded)| {
+                |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count)| {
                     TorrentRow {
                         info_hash,
                         name,
@@ -907,6 +927,7 @@ impl OwnDb {
                         tracker_urls,
                         state,
                         uploaded,
+                        peer_count,
                     }
                 },
             )
@@ -915,8 +936,8 @@ impl OwnDb {
 
     /// Get torrents not currently seeding (registered, stopped, etc.) — candidates for resolution.
     pub async fn get_inactive_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64, i32)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count
              FROM torrents WHERE state NOT IN ('seeding', 'verifying')
              ORDER BY name",
         )
@@ -927,7 +948,7 @@ impl OwnDb {
         Ok(rows
             .into_iter()
             .map(
-                |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded)| {
+                |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count)| {
                     TorrentRow {
                         info_hash,
                         name,
@@ -936,6 +957,7 @@ impl OwnDb {
                         tracker_urls,
                         state,
                         uploaded,
+                        peer_count,
                     }
                 },
             )
@@ -944,8 +966,8 @@ impl OwnDb {
 
     /// Get all torrents.
     pub async fn get_all_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64, i32)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count
              FROM torrents ORDER BY added_at DESC",
         )
         .fetch_all(&self.pool)
@@ -955,7 +977,7 @@ impl OwnDb {
         Ok(rows
             .into_iter()
             .map(
-                |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded)| {
+                |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count)| {
                     TorrentRow {
                         info_hash,
                         name,
@@ -964,6 +986,7 @@ impl OwnDb {
                         tracker_urls,
                         state,
                         uploaded,
+                        peer_count,
                     }
                 },
             )
@@ -1163,8 +1186,8 @@ impl OwnDb {
 
     /// Get torrent info by info_hash.
     pub async fn get_torrent_info(&self, info_hash: &[u8]) -> Result<Option<TorrentRow>> {
-        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded
+        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, Vec<String>, String, i64, i32)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count
              FROM torrents WHERE info_hash = $1",
         )
         .bind(info_hash)
@@ -1173,7 +1196,7 @@ impl OwnDb {
         .context("get_torrent_info failed")?;
 
         Ok(row.map(
-            |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded)| {
+            |(info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count)| {
                 TorrentRow {
                     info_hash,
                     name,
@@ -1182,6 +1205,7 @@ impl OwnDb {
                     tracker_urls,
                     state,
                     uploaded,
+                    peer_count,
                 }
             },
         ))
@@ -1327,6 +1351,7 @@ pub struct TorrentRow {
     pub tracker_urls: Vec<String>,
     pub state: String,
     pub uploaded: i64,
+    pub peer_count: i32,
 }
 
 #[derive(Debug, Clone)]

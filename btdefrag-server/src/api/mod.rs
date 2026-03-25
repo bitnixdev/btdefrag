@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
@@ -9,8 +9,7 @@ use btdefrag_proto::btdefrag::*;
 use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
-use crate::storage::scanner::Scanner;
-use crate::swarm::coordinator::SeedingCoordinator;
+use crate::swarm::commands::Command;
 use crate::swarm::download_coordinator::DownloadCoordinator;
 
 /// Shared server state accessible to all API handlers.
@@ -18,12 +17,30 @@ pub struct ServerState {
     pub bitmagnet: Option<BitmagnetDb>,
     pub own_db: Option<OwnDb>,
     pub file_store: Option<FileStore>,
-    pub coordinator: Option<Arc<tokio::sync::Mutex<SeedingCoordinator>>>,
+    pub command_tx: Option<mpsc::Sender<Command>>,
     pub download_coordinator: Option<Arc<tokio::sync::Mutex<DownloadCoordinator>>>,
 }
 
 pub struct BtDefragService {
     pub state: Arc<tokio::sync::RwLock<ServerState>>,
+}
+
+/// Helper to get the command sender from state.
+async fn get_command_tx(
+    state: &tokio::sync::RwLock<ServerState>,
+) -> Result<mpsc::Sender<Command>, Status> {
+    let s = state.read().await;
+    s.command_tx
+        .clone()
+        .ok_or_else(|| Status::unavailable("seeding not configured (requires --db and --bt-listen)"))
+}
+
+/// Helper to get the own_db from state.
+async fn get_db(state: &tokio::sync::RwLock<ServerState>) -> Result<OwnDb, Status> {
+    let s = state.read().await;
+    s.own_db
+        .clone()
+        .ok_or_else(|| Status::unavailable("btdefrag database not configured"))
 }
 
 #[tonic::async_trait]
@@ -56,35 +73,27 @@ impl BtDefrag for BtDefragService {
         &self,
         request: Request<ScanRequest>,
     ) -> Result<Response<ScanResponse>, Status> {
-        let state = self.state.read().await;
-        let file_store = state
-            .file_store
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("btdefrag database not configured"))?;
-
         let req = request.into_inner();
         if req.directories.is_empty() {
             return Err(Status::invalid_argument("at least one directory required"));
         }
 
-        let scanner = Scanner::new(file_store.clone());
-        let result = scanner
-            .scan_directories(&req.directories, req.include_dotfiles)
-            .await
-            .map_err(|e| Status::internal(format!("scan failed: {}", e)))?;
+        let command_tx = get_command_tx(&self.state).await?;
 
-        // Reconcile memberships and check registered torrents after every scan
-        if let Some(ref coordinator) = state.coordinator {
-            let mut coord = coordinator.lock().await;
-            if let Err(e) = coord.reconcile_memberships().await {
-                log::warn!("post-scan membership reconciliation failed: {e}");
-            }
-            if result.files_registered > 0 {
-                if let Err(e) = coord.check_inactive_torrents().await {
-                    log::warn!("post-scan torrent check failed: {e}");
-                }
-            }
-        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(Command::Scan {
+                paths: req.directories,
+                include_dotfiles: req.include_dotfiles,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Status::internal("command processor unavailable"))?;
+
+        let result = reply_rx
+            .await
+            .map_err(|_| Status::internal("command processor dropped reply"))?
+            .map_err(|e| Status::internal(format!("scan failed: {e}")))?;
 
         Ok(Response::new(ScanResponse {
             files_found: result.files_found,
@@ -95,24 +104,22 @@ impl BtDefrag for BtDefragService {
         }))
     }
 
+    // --- Pure DB reads (no command channel needed) ---
+
     async fn status(
         &self,
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
-        let state = self.state.read().await;
-        let (managed_files, tracked_torrents) = if let Some(ref db) = state.own_db {
-            let mf = db
-                .count_managed_files()
-                .await
-                .map_err(|e| Status::internal(format!("count query failed: {}", e)))?;
-            let tt = db
-                .count_tracked_torrents()
-                .await
-                .map_err(|e| Status::internal(format!("count query failed: {}", e)))?;
-            (mf, tt)
-        } else {
-            (0, 0)
-        };
+        let db = get_db(&self.state).await?;
+
+        let managed_files = db
+            .count_managed_files()
+            .await
+            .map_err(|e| Status::internal(format!("count query failed: {e}")))?;
+        let tracked_torrents = db
+            .count_tracked_torrents()
+            .await
+            .map_err(|e| Status::internal(format!("count query failed: {e}")))?;
 
         Ok(Response::new(StatusResponse {
             managed_files,
@@ -368,27 +375,21 @@ impl BtDefrag for BtDefragService {
         }))
     }
 
+    // --- Command-based mutations ---
+
     type AddTorrentStream = ReceiverStream<Result<AddTorrentProgress, Status>>;
 
     async fn add_torrent(
         &self,
         request: Request<AddTorrentRequest>,
     ) -> Result<Response<Self::AddTorrentStream>, Status> {
-        let state = self.state.clone();
         let req = request.into_inner();
 
         if req.torrent_path.is_empty() {
             return Err(Status::invalid_argument("torrent_path required"));
         }
-        // data_directory is optional — primary file resolution is content-based via managed_files
 
-        let coordinator = {
-            let s = state.read().await;
-            s.coordinator
-                .as_ref()
-                .ok_or_else(|| Status::unavailable("seeding not configured (requires --db and --bt-listen)"))?
-                .clone()
-        };
+        let command_tx = get_command_tx(&self.state).await?;
 
         let (resp_tx, resp_rx) = mpsc::channel(64);
 
@@ -405,13 +406,26 @@ impl BtDefrag for BtDefragService {
                 }
             });
 
-            let mut coord = coordinator.lock().await;
-            let result = coord
-                .add_torrent(&req.torrent_path, &req.data_directory, progress_tx)
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let send_result = command_tx
+                .send(Command::AddTorrent {
+                    torrent_path: req.torrent_path,
+                    data_directory: req.data_directory,
+                    progress_tx,
+                    reply: reply_tx,
+                })
                 .await;
 
+            let result = if send_result.is_err() {
+                Err(anyhow::anyhow!("command processor unavailable"))
+            } else {
+                match reply_rx.await {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow::anyhow!("command processor dropped reply")),
+                }
+            };
+
             // Wait for progress forwarder to drain
-            drop(coord);
             let _ = fwd.await;
 
             // Send final message
@@ -439,35 +453,36 @@ impl BtDefrag for BtDefragService {
         Ok(Response::new(ReceiverStream::new(resp_rx)))
     }
 
+    /// list_torrents — pure DB read, no command channel needed.
     async fn list_torrents(
         &self,
         _request: Request<ListTorrentsRequest>,
     ) -> Result<Response<ListTorrentsResponse>, Status> {
-        let state = self.state.read().await;
-        let coordinator = state
-            .coordinator
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("seeding not configured"))?;
+        let db = get_db(&self.state).await?;
 
-        let coord = coordinator.lock().await;
-        let torrents = coord
-            .list_torrents()
+        let rows = db
+            .get_all_torrents()
             .await
             .map_err(|e| Status::internal(format!("list failed: {e}")))?;
 
-        let infos = torrents
-            .into_iter()
-            .map(|t| TorrentInfo {
-                info_hash: t.info_hash,
-                name: t.name,
-                state: t.state,
-                pieces_total: t.pieces_total,
-                pieces_have: t.pieces_have,
-                uploaded: t.uploaded,
-                peers_connected: t.peers_connected,
-                tracker_urls: t.tracker_urls,
-            })
-            .collect();
+        let mut infos = Vec::new();
+        for row in rows {
+            let (have, total) = db
+                .count_have_pieces(&row.info_hash)
+                .await
+                .map_err(|e| Status::internal(format!("count pieces failed: {e}")))?;
+
+            infos.push(TorrentInfo {
+                info_hash: hex::encode(&row.info_hash),
+                name: row.name,
+                state: row.state,
+                pieces_total: total,
+                pieces_have: have,
+                uploaded: row.uploaded as u64,
+                peers_connected: row.peer_count as u32,
+                tracker_urls: row.tracker_urls,
+            });
+        }
 
         Ok(Response::new(ListTorrentsResponse { torrents: infos }))
     }
@@ -476,36 +491,30 @@ impl BtDefrag for BtDefragService {
         &self,
         request: Request<StopTorrentRequest>,
     ) -> Result<Response<StopTorrentResponse>, Status> {
-        let state = self.state.read().await;
-        let coordinator = state
-            .coordinator
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("seeding not configured"))?;
+        let db = get_db(&self.state).await?;
+        let command_tx = get_command_tx(&self.state).await?;
 
         let req = request.into_inner();
         let prefix = req.info_hash.to_lowercase();
 
-        // Resolve prefix to full info_hash by searching tracked torrents
-        let coord = coordinator.lock().await;
-        let torrents = coord
-            .list_torrents()
+        // Resolve prefix to full info_hash by querying DB directly
+        let all_torrents = db
+            .get_all_torrents()
             .await
             .map_err(|e| Status::internal(format!("list failed: {e}")))?;
 
-        let matches: Vec<_> = torrents
+        let matches: Vec<_> = all_torrents
             .iter()
-            .filter(|t| t.info_hash.starts_with(&prefix))
+            .filter(|t| hex::encode(&t.info_hash).starts_with(&prefix))
             .collect();
 
         let info_hash_hex = match matches.len() {
             0 => return Err(Status::not_found(format!("no torrent matching prefix '{prefix}'"))),
-            1 => matches[0].info_hash.clone(),
+            1 => hex::encode(&matches[0].info_hash),
             n => return Err(Status::invalid_argument(
                 format!("prefix '{prefix}' is ambiguous, matches {n} torrents — provide more characters"),
             )),
         };
-        drop(torrents);
-        drop(coord);
 
         let info_hash_bytes = hex::decode(&info_hash_hex)
             .map_err(|e| Status::internal(format!("invalid info_hash hex: {e}")))?;
@@ -513,8 +522,19 @@ impl BtDefrag for BtDefragService {
             .try_into()
             .map_err(|_| Status::internal("info_hash not 20 bytes"))?;
 
-        let mut coord = coordinator.lock().await;
-        match coord.stop_torrent(&info_hash).await {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(Command::StopTorrent {
+                info_hash,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Status::internal("command processor unavailable"))?;
+
+        match reply_rx
+            .await
+            .map_err(|_| Status::internal("command processor dropped reply"))?
+        {
             Ok(()) => Ok(Response::new(StopTorrentResponse {
                 success: true,
                 message: format!("stopped {info_hash_hex}"),
@@ -530,19 +550,26 @@ impl BtDefrag for BtDefragService {
         &self,
         request: Request<StopFileRequest>,
     ) -> Result<Response<StopFileResponse>, Status> {
-        let state = self.state.read().await;
-        let coordinator = state
-            .coordinator
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("seeding not configured"))?;
+        let command_tx = get_command_tx(&self.state).await?;
 
         let req = request.into_inner();
         if req.file_path.is_empty() {
             return Err(Status::invalid_argument("file_path required"));
         }
 
-        let mut coord = coordinator.lock().await;
-        match coord.stop_file(&req.file_path).await {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(Command::StopFile {
+                disk_path: req.file_path,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Status::internal("command processor unavailable"))?;
+
+        match reply_rx
+            .await
+            .map_err(|_| Status::internal("command processor dropped reply"))?
+        {
             Ok(stopped) => Ok(Response::new(StopFileResponse {
                 stopped_info_hashes: stopped,
                 error: String::new(),
@@ -558,19 +585,26 @@ impl BtDefrag for BtDefragService {
         &self,
         request: Request<RemoveFileRequest>,
     ) -> Result<Response<RemoveFileResponse>, Status> {
-        let state = self.state.read().await;
-        let coordinator = state
-            .coordinator
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("seeding not configured"))?;
+        let command_tx = get_command_tx(&self.state).await?;
 
         let req = request.into_inner();
         if req.file_path.is_empty() {
             return Err(Status::invalid_argument("file_path required"));
         }
 
-        let mut coord = coordinator.lock().await;
-        match coord.remove_file(&req.file_path).await {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(Command::RemoveFile {
+                disk_path: req.file_path,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Status::internal("command processor unavailable"))?;
+
+        match reply_rx
+            .await
+            .map_err(|_| Status::internal("command processor dropped reply"))?
+        {
             Ok(removed) => Ok(Response::new(RemoveFileResponse {
                 removed_info_hashes: removed,
                 error: String::new(),
@@ -714,15 +748,12 @@ impl BtDefrag for BtDefragService {
         }
     }
 
+    /// list_files — pure DB read.
     async fn list_files(
         &self,
         _request: Request<ListFilesRequest>,
     ) -> Result<Response<ListFilesResponse>, Status> {
-        let state = self.state.read().await;
-        let db = state
-            .own_db
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("btdefrag database not configured"))?;
+        let db = get_db(&self.state).await?;
 
         let files = db
             .list_managed_files()
@@ -763,27 +794,27 @@ impl BtDefrag for BtDefragService {
         &self,
         request: Request<UnregisterFileRequest>,
     ) -> Result<Response<UnregisterFileResponse>, Status> {
-        let state = self.state.read().await;
-        let db = state
-            .own_db
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("btdefrag database not configured"))?;
+        let command_tx = get_command_tx(&self.state).await?;
 
         let req = request.into_inner();
-
-        let result = if req.file_id != 0 {
-            db.unregister_file_by_id(req.file_id)
-                .await
-                .map(|ok| (ok, format!("file_id={}", req.file_id)))
-        } else if !req.file_path.is_empty() {
-            db.unregister_file_by_path(&req.file_path)
-                .await
-                .map(|ok| (ok, req.file_path.clone()))
-        } else {
+        if req.file_id == 0 && req.file_path.is_empty() {
             return Err(Status::invalid_argument("file_id or file_path required"));
-        };
+        }
 
-        match result {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(Command::UnregisterFile {
+                file_id: req.file_id,
+                file_path: req.file_path,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Status::internal("command processor unavailable"))?;
+
+        match reply_rx
+            .await
+            .map_err(|_| Status::internal("command processor dropped reply"))?
+        {
             Ok((true, label)) => Ok(Response::new(UnregisterFileResponse {
                 success: true,
                 message: format!("unregistered {label}"),
@@ -803,12 +834,7 @@ impl BtDefrag for BtDefragService {
         &self,
         request: Request<AttachPathsRequest>,
     ) -> Result<Response<AttachPathsResponse>, Status> {
-        let state = self.state.read().await;
-        let coordinator = state
-            .coordinator
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("seeding not configured"))?
-            .clone();
+        let command_tx = get_command_tx(&self.state).await?;
 
         let req = request.into_inner();
         if req.info_hash.is_empty() {
@@ -824,8 +850,20 @@ impl BtDefrag for BtDefragService {
             .try_into()
             .map_err(|_| Status::invalid_argument("info_hash must be 20 bytes"))?;
 
-        let mut coord = coordinator.lock().await;
-        match coord.attach_paths(&info_hash, &req.paths).await {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(Command::AttachPaths {
+                info_hash,
+                paths: req.paths,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Status::internal("command processor unavailable"))?;
+
+        match reply_rx
+            .await
+            .map_err(|_| Status::internal("command processor dropped reply"))?
+        {
             Ok(r) => Ok(Response::new(AttachPathsResponse {
                 files_resolved: r.files_resolved,
                 pieces_have: r.pieces_have,
@@ -847,84 +885,52 @@ impl BtDefrag for BtDefragService {
         &self,
         request: Request<DetachPathsRequest>,
     ) -> Result<Response<DetachPathsResponse>, Status> {
-        let state = self.state.read().await;
-        let coordinator = state
-            .coordinator
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("seeding not configured"))?
-            .clone();
+        let command_tx = get_command_tx(&self.state).await?;
 
         let req = request.into_inner();
         if req.paths.is_empty() {
             return Err(Status::invalid_argument("at least one path required"));
         }
 
-        let mut coord = coordinator.lock().await;
-
-        if req.info_hash.is_empty() {
-            // Detach from all torrents containing these paths
-            let state_inner = self.state.read().await;
-            let db = state_inner
-                .own_db
-                .as_ref()
-                .ok_or_else(|| Status::unavailable("database not configured"))?;
-
-            // Find all file_locations paths matching the input
-            let matching_paths = db
-                .find_file_paths_matching(&req.paths)
-                .await
-                .map_err(|e| Status::internal(format!("path lookup failed: {e}")))?;
-
-            // Find torrents via memberships (file_locations → managed_files → torrent_memberships)
-            let all_info_hashes_vec = db
-                .find_torrents_by_file_paths(&matching_paths)
-                .await
-                .map_err(|e| Status::internal(format!("torrent lookup failed: {e}")))?;
-            let all_info_hashes: std::collections::HashSet<Vec<u8>> =
-                all_info_hashes_vec.into_iter().collect();
-
-            let mut total_detached = 0u32;
-            for ih_vec in &all_info_hashes {
-                let info_hash: [u8; 20] = match ih_vec.clone().try_into() {
-                    Ok(h) => h,
-                    Err(_) => continue,
-                };
-                match coord.detach_paths(&info_hash, &req.paths).await {
-                    Ok(r) => total_detached += r.files_detached,
-                    Err(e) => log::warn!("detach from {} failed: {e}", hex::encode(&info_hash)),
-                }
-            }
-
-            Ok(Response::new(DetachPathsResponse {
-                files_detached: total_detached,
-                pieces_have: 0,
-                pieces_total: 0,
-                state: format!("detached from {} torrent(s)", all_info_hashes.len()),
-                error: String::new(),
-            }))
+        let info_hash = if req.info_hash.is_empty() {
+            None
         } else {
             let info_hash_bytes = hex::decode(&req.info_hash)
                 .map_err(|e| Status::invalid_argument(format!("invalid info_hash: {e}")))?;
-            let info_hash: [u8; 20] = info_hash_bytes
+            let ih: [u8; 20] = info_hash_bytes
                 .try_into()
                 .map_err(|_| Status::invalid_argument("info_hash must be 20 bytes"))?;
+            Some(ih)
+        };
 
-            match coord.detach_paths(&info_hash, &req.paths).await {
-                Ok(r) => Ok(Response::new(DetachPathsResponse {
-                    files_detached: r.files_detached,
-                    pieces_have: r.pieces_have,
-                    pieces_total: r.pieces_total,
-                    state: r.state,
-                    error: String::new(),
-                })),
-                Err(e) => Ok(Response::new(DetachPathsResponse {
-                    files_detached: 0,
-                    pieces_have: 0,
-                    pieces_total: 0,
-                    state: String::new(),
-                    error: format!("{e:#}"),
-                })),
-            }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(Command::DetachPaths {
+                info_hash,
+                paths: req.paths,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Status::internal("command processor unavailable"))?;
+
+        match reply_rx
+            .await
+            .map_err(|_| Status::internal("command processor dropped reply"))?
+        {
+            Ok(r) => Ok(Response::new(DetachPathsResponse {
+                files_detached: r.files_detached,
+                pieces_have: r.pieces_have,
+                pieces_total: r.pieces_total,
+                state: r.state,
+                error: String::new(),
+            })),
+            Err(e) => Ok(Response::new(DetachPathsResponse {
+                files_detached: 0,
+                pieces_have: 0,
+                pieces_total: 0,
+                state: String::new(),
+                error: format!("{e:#}"),
+            })),
         }
     }
 }
