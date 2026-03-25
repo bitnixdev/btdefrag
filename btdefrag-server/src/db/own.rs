@@ -1933,5 +1933,92 @@ mod tests {
 
         let (pieces_have, _) = db.count_have_pieces(&info_hash).await.unwrap();
         assert_eq!(pieces_have, num_pieces as u32, "pieces should still be valid");
+
+        // Torrent state should remain "seeding" — no reason to stop
+        let info = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
+        assert_eq!(info.state, "seeding", "torrent should remain seeding after reroute");
+    }
+
+    /// Detaching one of two paths should NOT invalidate any pieces when the torrent
+    /// successfully reroutes to the alternative location. This is the DB-level proof
+    /// that the coordinator should skip stopping the swarm.
+    #[tokio::test]
+    async fn detach_rerouted_path_does_not_invalidate_pieces() {
+        let db = OwnDb::connect_in_memory().await.unwrap();
+
+        let info_hash: [u8; 20] = [0xAA; 20];
+        let sha256: [u8; 32] = [0xBB; 32];
+        let piece_length: i64 = 262144;
+        let file_size: i64 = 1_048_576;
+        let num_pieces = ((file_size + piece_length - 1) / piece_length) as usize;
+
+        // One managed file with TWO locations
+        let file_id = db.upsert_managed_file(&sha256, file_size).await.unwrap();
+        db.upsert_file_location(file_id, "/data/copy-a/test.iso", 1000, 1)
+            .await
+            .unwrap();
+        db.upsert_file_location(file_id, "/data/copy-b/test.iso", 2000, 1)
+            .await
+            .unwrap();
+
+        // Torrent setup: disk_path points to copy-a
+        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881)
+            .await
+            .unwrap();
+        db.update_torrent_state(&info_hash, "seeding").await.unwrap();
+        db.insert_torrent_files(
+            &info_hash,
+            &[TorrentFileInsert {
+                file_index: 0,
+                path: "test.iso".to_string(),
+                size: file_size,
+                disk_path: "/data/copy-a/test.iso".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        let piece_hashes: Vec<[u8; 20]> = (0..num_pieces)
+            .map(|i| {
+                let mut h = [0u8; 20];
+                h[0] = i as u8;
+                h
+            })
+            .collect();
+        db.insert_torrent_pieces(&info_hash, &piece_hashes).await.unwrap();
+        let all_indices: Vec<i32> = (0..num_pieces as i32).collect();
+        db.mark_pieces_have(&info_hash, &all_indices).await.unwrap();
+        db.insert_torrent_membership(file_id, &info_hash, 0, "test.iso")
+            .await
+            .unwrap();
+
+        // Detach copy-a — simulate the coordinator flow step-by-step
+        let detach_paths = vec!["/data/copy-a/test.iso".to_string()];
+        let matching_paths = db.find_file_paths_matching(&detach_paths).await.unwrap();
+
+        let rerouted = db.reroute_torrent_file_paths(&info_hash, &matching_paths).await.unwrap();
+        assert_eq!(rerouted, 1, "should reroute to copy-b");
+
+        let files_detached = db.remove_memberships_by_paths(&info_hash, &matching_paths).await.unwrap();
+        assert_eq!(files_detached, 0, "membership should survive via copy-b");
+
+        db.clear_torrent_file_disk_paths(&info_hash, &matching_paths).await.unwrap();
+        db.remove_file_locations_by_paths(&matching_paths).await.unwrap();
+
+        // After detach: layout should resolve to copy-b with a non-empty disk_path
+        let layout = db.get_torrent_layout(&info_hash).await.unwrap();
+        assert_eq!(layout.len(), 1);
+        assert!(
+            !layout[0].disk_path.as_os_str().is_empty(),
+            "rerouted torrent file should have a disk_path, got empty"
+        );
+
+        // No pieces should have been invalidated — the coordinator should NOT stop the swarm
+        let (pieces_have, pieces_total) = db.count_have_pieces(&info_hash).await.unwrap();
+        assert_eq!(pieces_have, num_pieces as u32, "all pieces should remain valid after reroute");
+        assert_eq!(pieces_total, num_pieces as u32);
+
+        // State should still be seeding
+        let info = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
+        assert_eq!(info.state, "seeding");
     }
 }

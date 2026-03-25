@@ -502,13 +502,20 @@ impl SeedingCoordinator {
         let (pieces_have, pieces_total_db) = self.db.count_have_pieces(info_hash).await?;
         info!("detach: pieces_have={}, pieces_total={}", pieces_have, pieces_total_db);
 
-        // Stop the active swarm if running — need to restart with updated bitfield
-        if self.active_swarms.contains_key(info_hash) {
-            let _ = self.stop_torrent(info_hash).await;
-        }
-
-        let state = if pieces_have > 0 {
+        let state = if pieces_have == 0 {
+            // All pieces lost — stop seeding entirely
+            if self.active_swarms.contains_key(info_hash) {
+                let _ = self.stop_torrent(info_hash).await;
+            }
+            self.db.update_torrent_state(info_hash, "registered").await?;
+            "registered"
+        } else if !invalidated_pieces.is_empty() {
+            // Bitfield changed — restart swarm with updated bitfield
+            if self.active_swarms.contains_key(info_hash) {
+                let _ = self.stop_torrent(info_hash).await;
+            }
             self.db.update_torrent_state(info_hash, "seeding").await?;
+            info!("starting seeding {} ({})", torrent_info.name, hex::encode(info_hash));
             self.start_swarm(
                 *info_hash,
                 &torrent_info.name,
@@ -518,8 +525,9 @@ impl SeedingCoordinator {
             ).await?;
             "seeding"
         } else {
-            self.db.update_torrent_state(info_hash, "registered").await?;
-            "registered"
+            // No pieces invalidated — swarm can keep running as-is
+            info!("detach: no pieces invalidated, seeding continues for {}", hex::encode(info_hash));
+            "seeding"
         };
 
         info!(
@@ -887,11 +895,12 @@ impl SeedingCoordinator {
     async fn start_swarm(
         &mut self,
         info_hash: [u8; 20],
-        _name: &str,
+        name: &str,
         piece_length: i64,
         total_size: i64,
         tracker_urls: Vec<String>,
     ) -> Result<()> {
+        info!("seeding enabled: {} ({})", name, hex::encode(info_hash));
         // Build layout from DB
         let db_files = self.db.get_torrent_layout(&info_hash).await?;
         let layout_files: Vec<LayoutFile> = db_files.into_iter().map(Into::into).collect();
