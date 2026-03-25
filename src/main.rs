@@ -11,10 +11,13 @@ use std::rc::Rc;
 use lava_torrent::bencode::BencodeElem;
 use lava_torrent::torrent::v1::Torrent;
 use multimap::MultiMap;
+use postgres::{Client, NoTls};
 use rusqlite::Connection;
 use sha1::{Digest, Sha1};
 use walkdir::WalkDir;
 use clap::{Parser, Subcommand};
+
+use std::collections::HashMap;
 
 #[derive(Parser, Debug)]
 struct Cli {
@@ -47,6 +50,23 @@ enum Commands {
         #[arg(long, default_value = "1.0")]
         hash_threshold: f32,
     },
+    /// Find alternative seeded torrents containing the same files
+    FindAlternatives {
+        #[arg(long, required = true)]
+        torrent: PathBuf,
+        /// PostgreSQL connection string (e.g. "host=... user=bitmagnet dbname=bitmagnet")
+        #[arg(long, env = "BITMAGNET_DB", required = true)]
+        bitmagnet_db: String,
+        /// Minimum seeders to consider (default 1)
+        #[arg(long, default_value = "1")]
+        min_seeders: i32,
+        /// Skip files smaller than this (avoids noise from .nfo, .txt, etc.)
+        #[arg(long, default_value = "1048576")]
+        min_file_size: i64,
+        /// Filter to specific files within the torrent (substring match)
+        #[arg(long)]
+        filter: Vec<String>,
+    },
     /// Index torrent files into a SQLite database
     IndexTorrents {
         /// Path to SQLite database (created if not exists)
@@ -77,6 +97,13 @@ fn main() {
             filter,
             hash_threshold,
         }),
+        Commands::FindAlternatives {
+            torrent,
+            bitmagnet_db,
+            min_seeders,
+            min_file_size,
+            filter,
+        } => run_find_alternatives(torrent, bitmagnet_db, min_seeders, min_file_size, filter),
         Commands::IndexTorrents { db, paths } => run_index_torrents(db, paths),
     };
     if let Err(e) = result {
@@ -339,6 +366,382 @@ fn run_index_torrents(db: PathBuf, paths: Vec<PathBuf>) -> Result<(), Box<dyn Er
         "{} torrents indexed, {} files recorded",
         torrents_indexed, files_recorded
     );
+    Ok(())
+}
+
+struct FilePieceInfo {
+    path: String,
+    size: i64,
+    piece_length: i64,
+    /// SHA-1 hashes of pieces fully interior to this file
+    interior_piece_hashes: Vec<[u8; 20]>,
+}
+
+/// Compute interior piece info for all files in a torrent.
+/// A piece is "interior" when the file fully covers that piece.
+fn compute_file_piece_info(torrent: &Torrent) -> Vec<FilePieceInfo> {
+    let piece_length = torrent.piece_length;
+    let all_pieces: Vec<[u8; 20]> = torrent.pieces.iter().map(|p| unwrap_piece(p)).collect();
+
+    if let Some(ref files) = torrent.files {
+        let mut result = Vec::new();
+        let mut global_piece_idx = 0usize;
+        let mut file_offset = 0i64;
+
+        for file in files {
+            let mut interior_hashes = Vec::new();
+
+            if file_offset >= file.length {
+                file_offset -= file.length;
+                continue;
+            }
+
+            // Consume interior pieces
+            while file.length - file_offset >= piece_length {
+                if global_piece_idx < all_pieces.len() {
+                    interior_hashes.push(all_pieces[global_piece_idx]);
+                    global_piece_idx += 1;
+                }
+                file_offset += piece_length;
+            }
+
+            result.push(FilePieceInfo {
+                path: file.path.to_string_lossy().into_owned(),
+                size: file.length,
+                piece_length,
+                interior_piece_hashes: interior_hashes,
+            });
+
+            // Handle cross-file boundary piece
+            if file.length - file_offset > 0 {
+                file_offset = piece_length - (file.length - file_offset);
+                global_piece_idx += 1;
+            }
+        }
+        result
+    } else {
+        // Single file torrent — all pieces are interior
+        vec![FilePieceInfo {
+            path: torrent.name.clone(),
+            size: torrent.length,
+            piece_length,
+            interior_piece_hashes: all_pieces,
+        }]
+    }
+}
+
+/// Compute interior piece info for a candidate torrent from database data.
+/// `files` is sorted by index, `pieces_blob` is the concatenated SHA-1 hashes.
+fn compute_candidate_piece_info(
+    piece_length: i64,
+    pieces_blob: &[u8],
+    files: &[(i32, String, i64)], // (index, path, size)
+    target_path: &str,
+    target_size: i64,
+) -> Option<FilePieceInfo> {
+    let total_pieces = pieces_blob.len() / 20;
+    let mut global_piece_idx = 0usize;
+    let mut file_offset = 0i64;
+
+    for (_, path, size) in files {
+        let mut interior_hashes = Vec::new();
+
+        if file_offset >= *size {
+            file_offset -= *size;
+            continue;
+        }
+
+        while *size - file_offset >= piece_length {
+            if global_piece_idx < total_pieces {
+                let start = global_piece_idx * 20;
+                let mut hash = [0u8; 20];
+                hash.copy_from_slice(&pieces_blob[start..start + 20]);
+                interior_hashes.push(hash);
+                global_piece_idx += 1;
+            }
+            file_offset += piece_length;
+        }
+
+        if *size == target_size && path == target_path {
+            return Some(FilePieceInfo {
+                path: path.clone(),
+                size: *size,
+                piece_length,
+                interior_piece_hashes: interior_hashes,
+            });
+        }
+
+        // Cross-file boundary
+        if *size - file_offset > 0 {
+            file_offset = piece_length - (*size - file_offset);
+            global_piece_idx += 1;
+        }
+    }
+    None
+}
+
+fn run_find_alternatives(
+    torrent_path: PathBuf,
+    db_url: String,
+    min_seeders: i32,
+    min_file_size: i64,
+    filter: Vec<String>,
+) -> Result<(), Box<dyn Error>> {
+    // Step 1: Parse source torrent
+    let torrent = Torrent::read_from_file(&torrent_path)?;
+    let info_hash_hex = torrent.info_hash();
+    let source_info_hash = hex::decode(&info_hash_hex)?;
+
+    println!("=== Source: {} (info_hash: {}) ===", torrent.name, info_hash_hex);
+    println!();
+
+    let file_infos = compute_file_piece_info(&torrent);
+
+    // Apply filters
+    let file_infos: Vec<&FilePieceInfo> = file_infos
+        .iter()
+        .filter(|f| {
+            if !filter.is_empty() {
+                filter.iter().any(|flt| f.path.contains(flt))
+            } else {
+                true
+            }
+        })
+        .filter(|f| f.size >= min_file_size)
+        .collect();
+
+    if file_infos.is_empty() {
+        println!("No files match the criteria.");
+        return Ok(());
+    }
+
+    // Connect to PostgreSQL
+    let mut client = Client::connect(&db_url, NoTls)?;
+
+    let mut files_with_alternatives = 0u32;
+    let total_files = file_infos.len();
+
+    for file_info in &file_infos {
+        let size_gb = file_info.size as f64 / (1024.0 * 1024.0 * 1024.0);
+        if size_gb >= 1.0 {
+            println!("--- {} ({:.1} GB) ---", file_info.path, size_gb);
+        } else {
+            let size_mb = file_info.size as f64 / (1024.0 * 1024.0);
+            println!("--- {} ({:.1} MB) ---", file_info.path, size_mb);
+        }
+
+        // Step 2: Query for size-matched candidates
+        let rows = client.query(
+            "SELECT DISTINCT tf.info_hash, tf.path, tf.size, tf.index
+             FROM torrent_files tf
+             WHERE tf.size = $1 AND tf.info_hash != $2",
+            &[&file_info.size, &source_info_hash],
+        )?;
+
+        if rows.is_empty() {
+            println!("  (no alternatives found)");
+            println!();
+            continue;
+        }
+
+        // Collect candidate info_hashes
+        let mut candidate_info: HashMap<Vec<u8>, (String, i32)> = HashMap::new(); // info_hash -> (path, index)
+        for row in &rows {
+            let ih: Vec<u8> = row.get(0);
+            let path: String = row.get(1);
+            let idx: i32 = row.get(3);
+            candidate_info.insert(ih, (path, idx));
+        }
+        let candidate_hashes: Vec<Vec<u8>> = candidate_info.keys().cloned().collect();
+
+        // Step 3: Filter by seeder count
+        // Primary: torrent_contents
+        let seeder_rows = client.query(
+            "SELECT tc.info_hash, COALESCE(tc.seeders, 0) as seeders,
+                    COALESCE(tc.leechers, 0) as leechers
+             FROM torrent_contents tc
+             WHERE tc.info_hash = ANY($1) AND COALESCE(tc.seeders, 0) >= $2",
+            &[&candidate_hashes, &min_seeders],
+        )?;
+
+        let mut seeder_map: HashMap<Vec<u8>, (i32, i32)> = HashMap::new();
+        for row in &seeder_rows {
+            let ih: Vec<u8> = row.get(0);
+            let seeders: i32 = row.get(1);
+            let leechers: i32 = row.get(2);
+            seeder_map.insert(ih, (seeders, leechers));
+        }
+
+        // Fallback: torrents_torrent_sources for any not found
+        let missing: Vec<Vec<u8>> = candidate_hashes
+            .iter()
+            .filter(|h| !seeder_map.contains_key(*h))
+            .cloned()
+            .collect();
+
+        if !missing.is_empty() {
+            let fallback_rows = client.query(
+                "SELECT tts.info_hash, MAX(COALESCE(tts.seeders, 0)) as seeders,
+                        MAX(COALESCE(tts.leechers, 0)) as leechers
+                 FROM torrents_torrent_sources tts
+                 WHERE tts.info_hash = ANY($1)
+                 GROUP BY tts.info_hash
+                 HAVING MAX(COALESCE(tts.seeders, 0)) >= $2",
+                &[&missing, &min_seeders],
+            )?;
+
+            for row in &fallback_rows {
+                let ih: Vec<u8> = row.get(0);
+                let seeders: i32 = row.get(1);
+                let leechers: i32 = row.get(2);
+                seeder_map.insert(ih, (seeders, leechers));
+            }
+        }
+
+        if seeder_map.is_empty() {
+            println!("  (no seeded alternatives found)");
+            println!();
+            continue;
+        }
+
+        let seeded_hashes: Vec<Vec<u8>> = seeder_map.keys().cloned().collect();
+
+        // Fetch torrent names
+        let name_rows = client.query(
+            "SELECT t.info_hash, t.name FROM torrents t WHERE t.info_hash = ANY($1)",
+            &[&seeded_hashes],
+        )?;
+        let mut name_map: HashMap<Vec<u8>, String> = HashMap::new();
+        for row in &name_rows {
+            let ih: Vec<u8> = row.get(0);
+            let name: String = row.get(1);
+            name_map.insert(ih, name);
+        }
+
+        // Step 4: Piece hash verification
+        let piece_rows = client.query(
+            "SELECT tp.info_hash, tp.piece_length, tp.pieces
+             FROM torrent_pieces tp
+             WHERE tp.info_hash = ANY($1)",
+            &[&seeded_hashes],
+        )?;
+        let mut piece_map: HashMap<Vec<u8>, (i64, Vec<u8>)> = HashMap::new();
+        for row in &piece_rows {
+            let ih: Vec<u8> = row.get(0);
+            let pl: i64 = row.get(1);
+            let pieces: Vec<u8> = row.get(2);
+            piece_map.insert(ih, (pl, pieces));
+        }
+
+        // Fetch file lists for candidates that have piece data
+        let hashes_with_pieces: Vec<Vec<u8>> = piece_map.keys().cloned().collect();
+        let mut candidate_files: HashMap<Vec<u8>, Vec<(i32, String, i64)>> = HashMap::new();
+        if !hashes_with_pieces.is_empty() {
+            let file_rows = client.query(
+                "SELECT tf.info_hash, tf.index, tf.path, tf.size
+                 FROM torrent_files tf
+                 WHERE tf.info_hash = ANY($1)
+                 ORDER BY tf.info_hash, tf.index",
+                &[&hashes_with_pieces],
+            )?;
+            for row in &file_rows {
+                let ih: Vec<u8> = row.get(0);
+                let idx: i32 = row.get(1);
+                let path: String = row.get(2);
+                let size: i64 = row.get(3);
+                candidate_files
+                    .entry(ih)
+                    .or_default()
+                    .push((idx, path, size));
+            }
+        }
+
+        let mut found_any = false;
+        // Sort by seeders descending
+        let mut seeded_entries: Vec<_> = seeder_map.iter().collect();
+        seeded_entries.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+
+        for (ih, (seeders, _leechers)) in &seeded_entries {
+            let ih_hex = hex::encode(ih);
+            let name = name_map
+                .get(*ih)
+                .map(|s| s.as_str())
+                .unwrap_or("<unknown>");
+
+            let (cand_path, _) = candidate_info.get(*ih).unwrap();
+
+            if let Some((cand_pl, pieces_blob)) = piece_map.get(*ih) {
+                if *cand_pl == file_info.piece_length {
+                    // Same piece length — can verify
+                    if let Some(cand_files) = candidate_files.get(*ih) {
+                        if let Some(cand_info) = compute_candidate_piece_info(
+                            *cand_pl,
+                            pieces_blob,
+                            cand_files,
+                            cand_path,
+                            file_info.size,
+                        ) {
+                            // Compare interior piece hashes
+                            let src_hashes = &file_info.interior_piece_hashes;
+                            let cand_hashes = &cand_info.interior_piece_hashes;
+                            let comparable = src_hashes.len().min(cand_hashes.len());
+                            if comparable == 0 {
+                                println!(
+                                    "  [SIZE ONLY] {}  {:?} — seeders: {} (no interior pieces)",
+                                    &ih_hex[..16], name, seeders
+                                );
+                            } else {
+                                let matching = src_hashes
+                                    .iter()
+                                    .zip(cand_hashes.iter())
+                                    .filter(|(a, b)| a == b)
+                                    .count();
+                                let pct = matching as f64 / comparable as f64 * 100.0;
+                                println!(
+                                    "  [VERIFIED]  {}  {:?} — seeders: {}, pieces: {}/{} ({:.1}%)",
+                                    &ih_hex[..16], name, seeders, matching, comparable, pct
+                                );
+                            }
+                        } else {
+                            println!(
+                                "  [SIZE ONLY] {}  {:?} — seeders: {} (file layout mismatch)",
+                                &ih_hex[..16], name, seeders
+                            );
+                        }
+                    } else {
+                        println!(
+                            "  [SIZE ONLY] {}  {:?} — seeders: {} (no file list)",
+                            &ih_hex[..16], name, seeders
+                        );
+                    }
+                } else {
+                    println!(
+                        "  [SIZE ONLY] {}  {:?} — seeders: {} (piece_length: {} vs {})",
+                        &ih_hex[..16], name, seeders, cand_pl, file_info.piece_length
+                    );
+                }
+            } else {
+                println!(
+                    "  [SIZE ONLY] {}  {:?} — seeders: {} (piece data unavailable)",
+                    &ih_hex[..16], name, seeders
+                );
+            }
+            found_any = true;
+        }
+
+        if found_any {
+            files_with_alternatives += 1;
+        } else {
+            println!("  (no seeded alternatives found)");
+        }
+        println!();
+    }
+
+    println!(
+        "=== Summary: {}/{} files have seeded alternatives ===",
+        files_with_alternatives, total_files
+    );
+
     Ok(())
 }
 
