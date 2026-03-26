@@ -1,0 +1,1 @@
+ALTER TABLE torrent_files ADD COLUMN is_padding INTEGER NOT NULL DEFAULT 0;

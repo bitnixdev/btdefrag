@@ -13,6 +13,8 @@ pub struct LayoutFile {
     pub size: i64,
     /// Byte offset of this file within the torrent's concatenated data.
     pub offset_in_torrent: i64,
+    /// BEP 47 padding file — content is all zeros, no disk file exists.
+    pub is_padding: bool,
 }
 
 /// Describes the on-disk layout of a torrent's files.
@@ -123,8 +125,16 @@ impl PieceReader {
 
             let overlap_start = abs_start.max(file_start);
             let overlap_end = abs_end.min(file_end);
-            let read_offset = overlap_start - file_start;
             let read_len = (overlap_end - overlap_start) as usize;
+
+            // Padding files (BEP 47) contribute zeros — no disk read needed
+            if file.is_padding {
+                let before = result.len();
+                result.resize(before + read_len, 0);
+                continue;
+            }
+
+            let read_offset = overlap_start - file_start;
 
             let mut f = std::fs::File::open(&file.disk_path)
                 .with_context(|| format!("open {:?}", file.disk_path))?;

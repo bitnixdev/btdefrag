@@ -147,6 +147,7 @@ impl DownloadCoordinator {
                         )),
                         size: f.length,
                         offset_in_torrent: offset,
+                        is_padding: false,
                     });
                     offset += f.length;
                 }
@@ -158,6 +159,7 @@ impl DownloadCoordinator {
                     disk_path: PathBuf::from(target_path),
                     size: torrent.length,
                     offset_in_torrent: 0,
+                    is_padding: false,
                 });
             }
 

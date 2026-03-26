@@ -629,18 +629,20 @@ impl OwnDb {
     ) -> Result<()> {
         for f in files {
             sqlx::query(
-                "INSERT INTO torrent_files (info_hash, file_index, path, size, disk_path)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO torrent_files (info_hash, file_index, path, size, disk_path, is_padding)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (info_hash, file_index) DO UPDATE SET
                     path = EXCLUDED.path,
                     size = EXCLUDED.size,
-                    disk_path = EXCLUDED.disk_path",
+                    disk_path = EXCLUDED.disk_path,
+                    is_padding = EXCLUDED.is_padding",
             )
             .bind(info_hash)
             .bind(f.file_index)
             .bind(&f.path)
             .bind(f.size)
             .bind(&f.disk_path)
+            .bind(f.is_padding)
             .execute(&self.pool)
             .await
             .context("insert_torrent_files failed")?;
@@ -1319,8 +1321,8 @@ impl OwnDb {
     /// 2. Membership join: `torrent_memberships` → `file_locations`
     /// 3. Empty PathBuf (file has no known disk location)
     pub async fn get_torrent_layout(&self, info_hash: &[u8]) -> Result<Vec<TorrentFileLayout>> {
-        let rows = sqlx::query_as::<_, (i32, String, i64, Option<String>)>(
-            "SELECT tf.file_index, tf.path, tf.size, tf.disk_path
+        let rows = sqlx::query_as::<_, (i32, String, i64, Option<String>, bool)>(
+            "SELECT tf.file_index, tf.path, tf.size, tf.disk_path, tf.is_padding
              FROM torrent_files tf
              WHERE tf.info_hash = ?1
              ORDER BY tf.file_index",
@@ -1333,7 +1335,7 @@ impl OwnDb {
         let mut layout = Vec::new();
         let mut offset = 0i64;
 
-        for (file_index, _path, size, stored_disk_path) in rows {
+        for (file_index, _path, size, stored_disk_path, is_padding) in rows {
             let disk_path = match stored_disk_path.filter(|p| !p.is_empty()) {
                 Some(p) => std::path::PathBuf::from(p),
                 None => {
@@ -1362,6 +1364,7 @@ impl OwnDb {
                 disk_path,
                 size,
                 offset_in_torrent: offset,
+                is_padding,
             });
             offset += size;
         }
@@ -1418,6 +1421,7 @@ pub struct TorrentFileLayout {
     pub disk_path: std::path::PathBuf,
     pub size: i64,
     pub offset_in_torrent: i64,
+    pub is_padding: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1426,6 +1430,7 @@ pub struct TorrentFileInsert {
     pub path: String,
     pub size: i64,
     pub disk_path: String,
+    pub is_padding: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1568,6 +1573,7 @@ mod tests {
                     path: "test.iso".to_string(),
                     size: file_size,
                     disk_path: disk_path.to_string(),
+                    is_padding: false,
                 }],
             )
             .await
@@ -1876,6 +1882,7 @@ mod tests {
                 path: "test.iso".to_string(),
                 size: file_size,
                 disk_path: "/data/copy-a/test.iso".to_string(),
+                is_padding: false,
             }],
         )
         .await
@@ -1973,6 +1980,7 @@ mod tests {
                 path: "test.iso".to_string(),
                 size: file_size,
                 disk_path: "/data/copy-a/test.iso".to_string(),
+                is_padding: false,
             }],
         )
         .await

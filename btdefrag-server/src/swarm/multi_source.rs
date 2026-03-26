@@ -533,6 +533,7 @@ impl MultiSourceDownload {
                 disk_path: self.target_path.clone(),
                 size: self.target_size,
                 offset_in_torrent: 0,
+                is_padding: false,
             }],
         )
     }

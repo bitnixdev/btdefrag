@@ -11,9 +11,23 @@ use tokio_util::sync::CancellationToken;
 
 use btdefrag_proto::btdefrag::{AddTorrentProgress, ScanProgress};
 
+use lava_torrent::bencode::BencodeElem;
+
 use crate::db::own::{OwnDb, TorrentFileInsert};
 use crate::storage::file_store::FileStore;
 use crate::storage::piece_reader::{LayoutFile, PieceReader, TorrentLayout};
+
+/// Check if a torrent file is a BEP 47 padding file.
+/// Padding files have an `attr` field containing `"p"` in their extra_fields.
+fn is_padding_file(file: &lava_torrent::torrent::v1::File) -> bool {
+    file.extra_fields.as_ref().is_some_and(|ef| {
+        match ef.get("attr") {
+            Some(BencodeElem::String(s)) => s.contains('p'),
+            Some(BencodeElem::Bytes(b)) => b.contains(&b'p'),
+            _ => false,
+        }
+    })
+}
 use crate::storage::scanner::Scanner;
 
 impl From<crate::db::own::TorrentFileLayout> for LayoutFile {
@@ -23,6 +37,7 @@ impl From<crate::db::own::TorrentFileLayout> for LayoutFile {
             disk_path: f.disk_path,
             size: f.size,
             offset_in_torrent: f.offset_in_torrent,
+            is_padding: f.is_padding,
         }
     }
 }
@@ -590,6 +605,7 @@ impl SeedingCoordinator {
             file_index: i32,
             path: String,
             size: i64,
+            is_padding: bool,
         }
         let file_metas: Vec<TorrentFileMeta> = if let Some(ref files) = torrent.files {
             files
@@ -599,6 +615,7 @@ impl SeedingCoordinator {
                     file_index: i as i32,
                     path: f.path.to_string_lossy().into_owned(),
                     size: f.length,
+                    is_padding: is_padding_file(f),
                 })
                 .collect()
         } else {
@@ -606,6 +623,7 @@ impl SeedingCoordinator {
                 file_index: 0,
                 path: torrent.name.clone(),
                 size: torrent.length,
+                is_padding: false,
             }]
         };
 
@@ -649,6 +667,19 @@ impl SeedingCoordinator {
         let mut memberships: Vec<(i32, i64, String)> = Vec::new(); // (file_index, file_id, path_in_torrent)
 
         for fm in &file_metas {
+            // Padding files are synthetic zero-content files (BEP 47) — skip resolution
+            if fm.is_padding {
+                debug!("padding file {:?} (size={}) — skipping resolution", fm.path, fm.size);
+                torrent_files.push(TorrentFileInsert {
+                    file_index: fm.file_index,
+                    path: fm.path.clone(),
+                    size: fm.size,
+                    disk_path: String::new(),
+                    is_padding: true,
+                });
+                continue;
+            }
+
             // Try content-based resolution first
             let candidates = self.db.find_managed_files_by_size(fm.size).await?;
 
@@ -706,6 +737,7 @@ impl SeedingCoordinator {
                 path: fm.path.clone(),
                 size: fm.size,
                 disk_path: resolved_path,
+                is_padding: false,
             });
         }
 
@@ -762,12 +794,16 @@ impl SeedingCoordinator {
                 disk_path: PathBuf::from(&f.disk_path),
                 size: f.size,
                 offset_in_torrent: offset,
+                is_padding: f.is_padding,
             });
             offset += f.size;
         }
 
-        // Log missing/unresolved files
+        // Log missing/unresolved files (skip padding files — they have no disk content)
         for lf in &layout_files {
+            if lf.is_padding {
+                continue;
+            }
             if lf.disk_path.as_os_str().is_empty() || !lf.disk_path.exists() {
                 warn!("missing file (will skip overlapping pieces): {:?}", lf.disk_path);
             }
