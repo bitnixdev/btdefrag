@@ -502,6 +502,73 @@ impl OwnDb {
             .collect())
     }
 
+    /// Get contributing files for a torrent: which managed files have memberships
+    /// and where they live on disk.
+    pub async fn get_torrent_contributing_files(&self, info_hash: &[u8]) -> Result<Vec<ContributingFile>> {
+        let rows = sqlx::query_as::<_, (i64, i64, i32, String, String)>(
+            "SELECT mf.id, mf.size, tm.file_index, tm.path_in_torrent,
+                    COALESCE(GROUP_CONCAT(fl.path, '\n'), '')
+             FROM torrent_memberships tm
+             JOIN managed_files mf ON mf.id = tm.file_id
+             LEFT JOIN file_locations fl ON fl.file_id = mf.id
+             WHERE tm.info_hash = ?1
+             GROUP BY tm.id
+             ORDER BY tm.file_index",
+        )
+        .bind(info_hash)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_torrent_contributing_files failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(file_id, size, file_index, path_in_torrent, disk_paths)| ContributingFile {
+                file_id,
+                size,
+                file_index,
+                path_in_torrent,
+                disk_paths: disk_paths.split('\n').filter(|s| !s.is_empty()).map(String::from).collect(),
+            })
+            .collect())
+    }
+
+    /// Count have/total pieces in a given piece range for a torrent.
+    pub async fn count_have_pieces_range(
+        &self,
+        info_hash: &[u8],
+        first_piece: u32,
+        last_piece: u32,
+    ) -> Result<(u32, u32)> {
+        let row = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT
+                COALESCE(SUM(CASE WHEN have = 1 THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM torrent_pieces
+             WHERE info_hash = ?1 AND piece_index >= ?2 AND piece_index <= ?3",
+        )
+        .bind(info_hash)
+        .bind(first_piece as i64)
+        .bind(last_piece as i64)
+        .fetch_one(&self.pool)
+        .await
+        .context("count_have_pieces_range failed")?;
+        Ok((row.0 as u32, row.1 as u32))
+    }
+
+    /// Count distinct managed files contributing to a torrent.
+    pub async fn count_torrent_contributing_files(&self, info_hash: &[u8]) -> Result<u64> {
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(DISTINCT tm.file_id)
+             FROM torrent_memberships tm
+             WHERE tm.info_hash = ?1",
+        )
+        .bind(info_hash)
+        .fetch_one(&self.pool)
+        .await
+        .context("count_torrent_contributing_files failed")?;
+        Ok(count as u64)
+    }
+
     /// Count total managed files.
     pub async fn count_managed_files(&self) -> Result<u64> {
         let count =
@@ -1513,6 +1580,15 @@ pub struct UnresolvedTorrentFile {
     pub file_offset: i64, // byte offset of this file within the torrent
     pub file_id: i64,
     pub disk_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContributingFile {
+    pub file_id: i64,
+    pub size: i64,
+    pub file_index: i32,
+    pub path_in_torrent: String,
+    pub disk_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

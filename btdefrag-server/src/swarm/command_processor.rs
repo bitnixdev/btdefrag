@@ -14,18 +14,21 @@ use btdefrag_proto::btdefrag::ScanProgress;
 use crate::storage::scanner::Scanner;
 use crate::swarm::commands::{Command, ScanCommandResult};
 use crate::swarm::coordinator::{DetachResult, SeedingCoordinator};
+use crate::web::events::{EventTx, StateEvent};
 
 pub struct CommandProcessor {
     coordinator: SeedingCoordinator,
     rx: mpsc::Receiver<Command>,
+    event_tx: EventTx,
 }
 
 impl CommandProcessor {
     pub fn new(
         coordinator: SeedingCoordinator,
         rx: mpsc::Receiver<Command>,
+        event_tx: EventTx,
     ) -> Self {
-        Self { coordinator, rx }
+        Self { coordinator, rx, event_tx }
     }
 
     /// Run the actor loop. Resumes seeding on startup, then processes commands.
@@ -42,6 +45,10 @@ impl CommandProcessor {
         info!("command processor shutting down (channel closed)");
     }
 
+    fn emit_event(&self) {
+        let _ = self.event_tx.send(StateEvent::DataChanged);
+    }
+
     async fn handle_command(&mut self, cmd: Command) {
         match cmd {
             Command::AddTorrent {
@@ -54,6 +61,7 @@ impl CommandProcessor {
                     .coordinator
                     .add_torrent(&torrent_path, &data_directory, progress_tx)
                     .await;
+                if result.is_ok() { self.emit_event(); }
                 let _ = reply.send(result);
             }
 
@@ -63,6 +71,7 @@ impl CommandProcessor {
                 reply,
             } => {
                 let result = self.coordinator.attach_paths(&info_hash, &paths).await;
+                if result.is_ok() { self.emit_event(); }
                 let _ = reply.send(result);
             }
 
@@ -75,21 +84,25 @@ impl CommandProcessor {
                     Some(ih) => self.coordinator.detach_paths(&ih, &paths).await,
                     None => self.detach_from_all_torrents(&paths).await,
                 };
+                if result.is_ok() { self.emit_event(); }
                 let _ = reply.send(result);
             }
 
             Command::StopTorrent { info_hash, reply } => {
                 let result = self.coordinator.stop_torrent(&info_hash).await;
+                if result.is_ok() { self.emit_event(); }
                 let _ = reply.send(result);
             }
 
             Command::StopFile { disk_path, reply } => {
                 let result = self.coordinator.stop_file(&disk_path).await;
+                if result.is_ok() { self.emit_event(); }
                 let _ = reply.send(result);
             }
 
             Command::RemoveFile { disk_path, reply } => {
                 let result = self.coordinator.remove_file(&disk_path).await;
+                if result.is_ok() { self.emit_event(); }
                 let _ = reply.send(result);
             }
 
@@ -99,6 +112,7 @@ impl CommandProcessor {
                 reply,
             } => {
                 let result = self.handle_unregister_file(file_id, &file_path).await;
+                if result.is_ok() { self.emit_event(); }
                 let _ = reply.send(result);
             }
 
@@ -109,6 +123,7 @@ impl CommandProcessor {
                 reply,
             } => {
                 let result = self.handle_scan(&paths, include_dotfiles, &progress_tx).await;
+                if result.is_ok() { self.emit_event(); }
                 let _ = reply.send(result);
             }
 
@@ -123,6 +138,7 @@ impl CommandProcessor {
                     &source_info_hash,
                     source_file_index,
                 ).await;
+                if result.is_ok() { self.emit_event(); }
                 let _ = reply.send(result);
             }
         }

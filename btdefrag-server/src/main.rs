@@ -112,6 +112,9 @@ async fn main() -> Result<()> {
     let peer_id = generate_peer_id();
     let routes: SwarmRoutes = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
+    // Create broadcast channel for web UI event notifications
+    let (event_tx, _) = tokio::sync::broadcast::channel::<web::events::StateEvent>(16);
+
     let command_tx = if let Some(ref db) = own_db {
         let bt_addr: std::net::SocketAddr = args
             .bt_listen
@@ -134,7 +137,7 @@ async fn main() -> Result<()> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Command>(64);
 
         // Spawn the command processor actor — it resumes seeding on startup
-        let processor = CommandProcessor::new(coordinator, rx);
+        let processor = CommandProcessor::new(coordinator, rx, event_tx.clone());
         tokio::spawn(async move {
             processor.run().await;
         });
@@ -167,7 +170,7 @@ async fn main() -> Result<()> {
     // Spawn web UI if configured
     if !args.web_listen.is_empty() {
         if let Some(ref db) = own_db {
-            let web_state = web::AppState { db: db.clone() };
+            let web_state = web::AppState { db: db.clone(), events: event_tx.clone(), command_tx: command_tx.clone() };
             let web_app = web::routes(web_state);
             let web_addr: std::net::SocketAddr = args
                 .web_listen

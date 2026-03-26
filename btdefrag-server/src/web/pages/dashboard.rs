@@ -13,12 +13,20 @@ struct Dashboard {
     #[element]
     header: DashboardHeader,
     #[element]
+    toast: Toast,
+    #[element]
     stats: StatsRow,
     #[element]
     torrents: TorrentsSection,
     #[element]
     files: FilesSection,
 }
+
+#[derive(Element)]
+#[element("div")]
+#[attr(id = "toast")]
+#[attr(class = "fixed top-4 right-4 z-50")]
+struct Toast {}
 
 // --- Header ---
 
@@ -54,7 +62,7 @@ struct DashboardSubtitle {
 #[element("div")]
 #[attr(id = "stats")]
 #[attr(class = "grid grid-cols-3 gap-4 mb-8")]
-#[attr("data-on-load" = "@get('/api/stats')")]
+#[attr("data-init" = "@get('/api/stats')")]
 struct StatsRow {
     #[element]
     files: StatCard,
@@ -67,27 +75,27 @@ struct StatsRow {
 #[derive(Element)]
 #[element("div")]
 #[attr(class = "bg-gray-900 rounded-lg p-4")]
-struct StatCard {
+pub(crate) struct StatCard {
     #[element]
-    value: StatValue,
+    pub(crate) value: StatValue,
     #[element]
-    label: StatLabel,
+    pub(crate) label: StatLabel,
 }
 
 #[derive(Element)]
 #[element("div")]
 #[attr(class = "text-2xl font-bold text-white")]
-struct StatValue {
+pub(crate) struct StatValue {
     #[element]
-    text: String,
+    pub(crate) text: String,
 }
 
 #[derive(Element)]
 #[element("div")]
 #[attr(class = "text-sm text-gray-400")]
-struct StatLabel {
+pub(crate) struct StatLabel {
     #[element]
-    text: &'static str,
+    pub(crate) text: &'static str,
 }
 
 // --- Torrents section ---
@@ -113,7 +121,7 @@ struct SectionHeading {
 #[derive(Element)]
 #[element("div")]
 #[attr(class = "bg-gray-900 rounded-lg overflow-hidden")]
-#[attr("data-on-load" = "@get('/api/torrents')")]
+#[attr("data-init" = "@get('/api/torrents')")]
 struct TorrentsTable {
     #[element]
     table: TorrentsTableInner,
@@ -163,17 +171,17 @@ struct TorrentsTableBody {
 #[derive(Element)]
 #[element("tr")]
 #[attr(class = "border-b border-gray-800/50 hover:bg-gray-800/30")]
-struct TorrentRowEl {
+pub(crate) struct TorrentRowEl {
     #[element]
-    cells: Vec<TdCell>,
+    pub(crate) cells: Vec<TdCell>,
 }
 
 #[derive(Element)]
 #[element("td")]
 #[attr(class = "px-4 py-3")]
-struct TdCell {
+pub(crate) struct TdCell {
     #[element]
-    content: String,
+    pub(crate) content: String,
 }
 
 // --- Files section ---
@@ -191,7 +199,7 @@ struct FilesSection {
 #[derive(Element)]
 #[element("div")]
 #[attr(class = "bg-gray-900 rounded-lg overflow-hidden")]
-#[attr("data-on-load" = "@get('/api/files')")]
+#[attr("data-init" = "@get('/api/files')")]
 struct FilesTable {
     #[element]
     table: FilesTableInner,
@@ -238,22 +246,6 @@ struct FileRowEl {
     cells: Vec<TdCell>,
 }
 
-// --- State badge helper ---
-
-pub(crate) fn state_badge(state: &str) -> String {
-    let (bg, text) = match state {
-        "seeding" => ("bg-green-900/50 text-green-400", "seeding"),
-        "registered" => ("bg-gray-800 text-gray-400", "registered"),
-        "verifying" => ("bg-yellow-900/50 text-yellow-400", "verifying"),
-        "stopped" => ("bg-red-900/50 text-red-400", "stopped"),
-        _ => ("bg-gray-800 text-gray-400", state),
-    };
-    format!(
-        "<span class=\"px-2 py-0.5 rounded text-xs font-medium {}\">{}</span>",
-        bg, text
-    )
-}
-
 pub(crate) fn format_bytes(bytes: i64) -> String {
     const KIB: i64 = 1024;
     const MIB: i64 = 1024 * KIB;
@@ -289,6 +281,7 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
                 text: "BitTorrent deduplication daemon",
             },
         },
+        toast: Toast {},
         stats: StatsRow {
             files: StatCard {
                 value: StatValue {
@@ -323,6 +316,7 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
                                 ThCell { text: "Pieces" },
                                 ThCell { text: "Uploaded" },
                                 ThCell { text: "Peers" },
+                                ThCell { text: "Files" },
                             ],
                         },
                     },
@@ -343,6 +337,7 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
                                 ThCell { text: "Size" },
                                 ThCell { text: "Paths" },
                                 ThCell { text: "Torrents" },
+                                ThCell { text: "Actions" },
                             ],
                         },
                     },

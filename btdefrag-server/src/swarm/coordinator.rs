@@ -799,13 +799,14 @@ impl SeedingCoordinator {
             offset += f.size;
         }
 
-        // Log missing/unresolved files (skip padding files — they have no disk content)
-        for lf in &layout_files {
-            if lf.is_padding {
+        // Warn about files that have a disk_path set but the file is missing on disk —
+        // that's unexpected. Unresolved files (empty disk_path) are the normal default state.
+        for tf in &torrent_files {
+            if tf.is_padding || tf.disk_path.is_empty() {
                 continue;
             }
-            if lf.disk_path.as_os_str().is_empty() || !lf.disk_path.exists() {
-                warn!("missing file (will skip overlapping pieces): {:?}", lf.disk_path);
+            if !std::path::Path::new(&tf.disk_path).exists() {
+                warn!("disk path missing for [{}] {:?}: {:?}", tf.file_index, tf.path, tf.disk_path);
             }
         }
 
@@ -1007,6 +1008,7 @@ impl SeedingCoordinator {
         Ok(())
     }
 
+    /// Start (or resume) seeding a torrent that is stopped or registered.
     /// Stop seeding a torrent.
     pub async fn stop_torrent(&mut self, info_hash: &[u8; 20]) -> Result<()> {
         if let Some(swarm) = self.active_swarms.remove(info_hash) {
