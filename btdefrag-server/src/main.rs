@@ -54,6 +54,10 @@ struct Args {
     /// Web UI listen address (empty string to disable)
     #[arg(long, default_value = "[::1]:3000", env = "BTDEFRAG_WEB_LISTEN")]
     web_listen: String,
+
+    /// Default download directory for new file downloads
+    #[arg(long, env = "BTDEFRAG_DOWNLOAD_DIR")]
+    default_download_dir: Option<String>,
 }
 
 /// Generate a BEP 20 Azureus-style peer_id: `-BD0010-` + 12 random alphanumeric.
@@ -147,6 +151,22 @@ async fn main() -> Result<()> {
         None
     };
 
+    // Resolve download directory: CLI flag, or platform default
+    let download_dir = match args.default_download_dir {
+        Some(dir) => dir,
+        None => {
+            let data_dir = dirs::data_dir()
+                .context("could not determine data directory")?
+                .join("btdefrag")
+                .join("downloads");
+            data_dir.to_string_lossy().to_string()
+        }
+    };
+    if let Some(db) = &own_db {
+        db.set_setting("default_download_dir", &download_dir).await?;
+        info!("default download directory: {}", download_dir);
+    }
+
     // Set up download coordinator if database is available
     let download_coordinator = if let Some(ref db) = own_db {
         let bt_addr: std::net::SocketAddr = args
@@ -170,7 +190,12 @@ async fn main() -> Result<()> {
     // Spawn web UI if configured
     if !args.web_listen.is_empty() {
         if let Some(ref db) = own_db {
-            let web_state = web::AppState { db: db.clone(), events: event_tx.clone(), command_tx: command_tx.clone() };
+            let web_state = web::AppState {
+                db: db.clone(),
+                events: event_tx.clone(),
+                command_tx: command_tx.clone(),
+                download_coordinator: download_coordinator.clone(),
+            };
             let web_app = web::routes(web_state);
             let web_addr: std::net::SocketAddr = args
                 .web_listen

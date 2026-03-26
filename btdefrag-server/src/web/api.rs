@@ -468,6 +468,133 @@ pub async fn detach_paths(
     }
 }
 
+pub async fn detach_file_from_torrent(
+    State(state): State<AppState>,
+    Path((hash, file_id)): Path<(String, i64)>,
+) -> Response {
+    let command_tx = match get_command_tx(&state) {
+        Ok(tx) => tx,
+        Err(status) => return status.into_response(),
+    };
+
+    let info_hash_bytes = match hex::decode(&hash) {
+        Ok(b) if b.len() == 20 => {
+            let mut arr = [0u8; 20];
+            arr.copy_from_slice(&b);
+            arr
+        }
+        _ => return toast_response("invalid info_hash", false),
+    };
+
+    // Find disk paths for this managed file
+    let managed_files = state.db.list_managed_files().await.unwrap_or_default();
+    let paths: Vec<String> = managed_files
+        .iter()
+        .filter(|(f, _)| f.id == file_id)
+        .flat_map(|(_, locs)| locs.iter().map(|l| l.path.clone()))
+        .collect();
+
+    if paths.is_empty() {
+        return toast_response(&format!("no paths found for file {file_id}"), false);
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if command_tx
+        .send(Command::DetachPaths {
+            info_hash: Some(info_hash_bytes),
+            paths,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return toast_response("command processor unavailable", false);
+    }
+
+    let events = state.events.clone();
+    match reply_rx.await {
+        Ok(Ok(r)) => {
+            let _ = events.send(super::events::StateEvent::DataChanged);
+            toast_response(
+                &format!("detached {} file(s) from torrent", r.files_detached),
+                true,
+            )
+        }
+        Ok(Err(e)) => toast_response(&format!("{e:#}"), false),
+        Err(_) => toast_response("command processor dropped reply", false),
+    }
+}
+
+pub async fn download_torrent_file(
+    State(state): State<AppState>,
+    Path((hash, file_index)): Path<(String, i32)>,
+) -> Response {
+    let info_hash_bytes = match hex::decode(&hash) {
+        Ok(b) if b.len() == 20 => {
+            let mut arr = [0u8; 20];
+            arr.copy_from_slice(&b);
+            arr
+        }
+        _ => return toast_response("invalid info_hash", false),
+    };
+
+    let dl_coord = match &state.download_coordinator {
+        Some(dc) => dc.clone(),
+        None => return toast_response("download coordinator not available", false),
+    };
+
+    let db = &state.db;
+
+    // Resolve download directory: torrent-specific, then default setting
+    let download_dir = match db.get_torrent_download_dir(&info_hash_bytes).await.unwrap_or(None) {
+        Some(dir) => dir,
+        None => match db.get_setting("default_download_dir").await.unwrap_or(None) {
+            Some(dir) => dir,
+            None => return toast_response("no download directory configured (set --default-download-dir)", false),
+        },
+    };
+
+    // Look up torrent name and file path
+    let torrent = match db.get_torrent_info(&info_hash_bytes).await {
+        Ok(Some(t)) => t,
+        _ => return toast_response("torrent not found", false),
+    };
+
+    let file_path = match db.get_torrent_file_path(&info_hash_bytes, file_index).await {
+        Ok(p) => p,
+        Err(_) => return toast_response("file not found in torrent", false),
+    };
+
+    // Compute target path: download_dir / torrent_name / path_in_torrent
+    let target_path = std::path::Path::new(&download_dir)
+        .join(&torrent.name)
+        .join(&file_path);
+
+    // Create parent directories
+    if let Some(parent) = target_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return toast_response(&format!("failed to create directory: {e}"), false);
+        }
+    }
+
+    let target_str = target_path.to_string_lossy().to_string();
+    let filename = std::path::Path::new(&file_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_path.clone());
+
+    // Start the download
+    let mut coord = dl_coord.lock().await;
+    match coord.start_download_from_db(&info_hash_bytes, file_index, &target_str).await {
+        Ok(_download_id) => {
+            drop(coord);
+            let _ = state.events.send(super::events::StateEvent::DataChanged);
+            toast_response(&format!("Download started: {filename}"), true)
+        }
+        Err(e) => toast_response(&format!("download failed: {e:#}"), false),
+    }
+}
+
 pub async fn unregister_file(
     State(state): State<AppState>,
     Path(id): Path<i64>,

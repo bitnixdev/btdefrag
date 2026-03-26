@@ -1510,6 +1510,80 @@ impl OwnDb {
 
         Ok(removed)
     }
+
+    /// Get inactive files for a torrent: files described in torrent metadata that
+    /// have no membership (we don't have them).
+    pub async fn get_torrent_inactive_files(&self, info_hash: &[u8]) -> Result<Vec<InactiveTorrentFile>> {
+        let rows = sqlx::query_as::<_, (i32, String, i64)>(
+            "SELECT tf.file_index, tf.path, tf.size
+             FROM torrent_files tf
+             LEFT JOIN torrent_memberships tm
+               ON tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index
+             WHERE tf.info_hash = ?1 AND tf.is_padding = 0 AND tm.id IS NULL
+             ORDER BY tf.file_index",
+        )
+        .bind(info_hash)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_torrent_inactive_files failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(file_index, path_in_torrent, size)| InactiveTorrentFile {
+                file_index,
+                path_in_torrent,
+                size,
+            })
+            .collect())
+    }
+
+    /// Get a setting value by key.
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let row = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM settings WHERE key = ?1",
+        )
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .context("get_setting failed")?;
+        Ok(row)
+    }
+
+    /// Set a setting value (upsert).
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at)
+             VALUES (?1, ?2, datetime('now'))
+             ON CONFLICT (key) DO UPDATE SET
+                value = EXCLUDED.value,
+                updated_at = datetime('now')",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await
+        .context("set_setting failed")?;
+        Ok(())
+    }
+
+    /// Get torrent-specific download directory.
+    pub async fn get_torrent_download_dir(&self, info_hash: &[u8]) -> Result<Option<String>> {
+        let row = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT download_dir FROM torrents WHERE info_hash = ?1",
+        )
+        .bind(info_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .context("get_torrent_download_dir failed")?;
+        Ok(row.flatten())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InactiveTorrentFile {
+    pub file_index: i32,
+    pub path_in_torrent: String,
+    pub size: i64,
 }
 
 #[derive(Debug, Clone)]

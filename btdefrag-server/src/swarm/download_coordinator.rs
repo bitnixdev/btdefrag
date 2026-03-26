@@ -253,6 +253,123 @@ impl DownloadCoordinator {
         Ok(download_id)
     }
 
+    /// Start a file download using torrent metadata already stored in the database.
+    pub async fn start_download_from_db(
+        &mut self,
+        info_hash: &[u8; 20],
+        file_index: i32,
+        target_path: &str,
+    ) -> Result<i64> {
+        let torrent = self
+            .db
+            .get_torrent_info(info_hash)
+            .await?
+            .context("torrent not found in DB")?;
+
+        let piece_hashes = self.db.get_piece_hashes(info_hash).await?;
+        let file_sizes = self.db.get_torrent_file_sizes(info_hash).await?;
+
+        // Compute file offset and size from the file list
+        let mut file_offset_in_torrent = 0i64;
+        let mut target_file_size = 0i64;
+        let mut layout_files = Vec::new();
+        let mut offset = 0i64;
+
+        for (idx, size) in &file_sizes {
+            if *idx == file_index {
+                file_offset_in_torrent = offset;
+                target_file_size = *size;
+            }
+            layout_files.push(LayoutFile {
+                file_index: *idx,
+                disk_path: if *idx == file_index {
+                    PathBuf::from(target_path)
+                } else {
+                    PathBuf::new()
+                },
+                size: *size,
+                offset_in_torrent: offset,
+                is_padding: false,
+            });
+            offset += size;
+        }
+
+        if target_file_size == 0 {
+            anyhow::bail!("file_index {} not found in torrent", file_index);
+        }
+
+        let download_id = self.db.create_download(target_path, target_file_size).await?;
+
+        let layout = TorrentLayout::new(
+            *info_hash,
+            torrent.piece_length,
+            torrent.total_size,
+            layout_files,
+        );
+
+        self.db
+            .create_download_source(
+                download_id,
+                info_hash,
+                file_index,
+                file_offset_in_torrent,
+            )
+            .await?;
+
+        let source = DownloadSource {
+            info_hash: *info_hash,
+            piece_length: torrent.piece_length,
+            total_size: torrent.total_size,
+            file_index,
+            file_offset_in_torrent,
+            file_size: target_file_size,
+            tracker_urls: torrent.tracker_urls,
+            piece_hashes,
+            layout,
+        };
+
+        let sources = vec![source];
+        let source_count = sources.len();
+        let cancel = CancellationToken::new();
+
+        let download = MultiSourceDownload::new(
+            download_id,
+            PathBuf::from(target_path),
+            target_file_size,
+            self.db.clone(),
+            self.piece_writer.clone(),
+            cancel.clone(),
+            sources,
+            self.tracker_client.clone(),
+            self.routes.clone(),
+            self.peer_id,
+            self.listen_port,
+        );
+
+        self.active_downloads.insert(
+            download_id,
+            ActiveDownload {
+                download_id,
+                cancel,
+                target_path: target_path.to_string(),
+                target_size: target_file_size,
+            },
+        );
+
+        tokio::spawn(async move {
+            if let Err(e) = download.run().await {
+                log::error!("download {} failed: {e:#}", download_id);
+            }
+        });
+
+        info!(
+            "started DB download {} -> {} ({} sources)",
+            download_id, target_path, source_count
+        );
+
+        Ok(download_id)
+    }
+
     /// List all downloads with status.
     pub async fn list_downloads(&self) -> Result<Vec<DownloadStatus>> {
         let rows = self.db.get_active_downloads().await?;

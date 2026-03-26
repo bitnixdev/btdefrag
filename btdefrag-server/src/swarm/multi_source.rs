@@ -501,6 +501,26 @@ impl MultiSourceDownload {
             .upsert_managed_file(&sha256, self.target_size)
             .await?;
 
+        // Register file location so the downloaded file is tracked
+        let target_path = self.target_path.clone();
+        let (inode, device) = tokio::task::spawn_blocking(move || -> Result<(i64, i64)> {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&target_path)
+                .with_context(|| format!("metadata for {:?}", target_path))?;
+            Ok((meta.ino() as i64, meta.dev() as i64))
+        })
+        .await
+        .context("spawn_blocking join error")??;
+
+        self.db
+            .upsert_file_location(
+                file_id,
+                self.target_path.to_str().unwrap_or_default(),
+                inode,
+                device,
+            )
+            .await?;
+
         // Complete the download
         self.db
             .complete_download(self.download_id, file_id)

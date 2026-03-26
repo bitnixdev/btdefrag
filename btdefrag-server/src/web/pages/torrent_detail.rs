@@ -23,6 +23,8 @@ struct TorrentDetailPage {
     trackers: TrackersCard,
     #[element]
     files_section: FilesSection,
+    #[element]
+    inactive_section: InactiveFilesSection,
 }
 
 #[derive(Element)]
@@ -148,6 +150,38 @@ struct FileCard {
     details: FileCardDetails,
     #[element]
     disk_paths: FileCardDiskPaths,
+    #[element]
+    actions: FileCardActions,
+}
+
+#[derive(Element)]
+#[element("div")]
+#[attr(class = "flex gap-2 mt-3")]
+struct FileCardActions {
+    #[element]
+    detach: FileDetachButton,
+    #[element]
+    unregister: FileUnregisterButton,
+}
+
+#[derive(Element)]
+#[element("button")]
+#[attr(class = "px-2 py-1 text-xs rounded bg-yellow-900/50 text-yellow-300 hover:bg-yellow-800/50")]
+struct FileDetachButton {
+    #[attr("data-on:click")]
+    action: String,
+    #[element]
+    text: &'static str,
+}
+
+#[derive(Element)]
+#[element("button")]
+#[attr(class = "px-2 py-1 text-xs rounded bg-red-900/50 text-red-300 hover:bg-red-800/50")]
+struct FileUnregisterButton {
+    #[attr("data-on:click")]
+    action: String,
+    #[element]
+    text: &'static str,
 }
 
 #[derive(Element)]
@@ -225,6 +259,48 @@ struct DiskPathLabel {
 struct DiskPathDiv {
     #[element]
     text: String,
+}
+
+// --- Inactive files section ---
+
+#[derive(Element)]
+#[element("section")]
+#[attr(class = "mt-8")]
+struct InactiveFilesSection {
+    #[element]
+    heading: SectionHeading,
+    #[element]
+    content: Vec<InactiveFileCard>,
+}
+
+#[derive(Element)]
+#[element("div")]
+#[attr(class = "bg-gray-900 rounded-lg p-4 mb-3")]
+struct InactiveFileCard {
+    #[element]
+    header: FileCardHeader,
+    #[element]
+    details: FileCardDetails,
+    #[element]
+    actions: InactiveFileActions,
+}
+
+#[derive(Element)]
+#[element("div")]
+#[attr(class = "mt-2")]
+struct InactiveFileActions {
+    #[element]
+    button: DownloadButton,
+}
+
+#[derive(Element)]
+#[element("button")]
+#[attr(class = "px-3 py-1.5 text-sm rounded bg-blue-900/50 text-blue-300 hover:bg-blue-800/50")]
+struct DownloadButton {
+    #[attr("data-on:click")]
+    action: String,
+    #[element]
+    text: &'static str,
 }
 
 // --- Empty label ---
@@ -350,6 +426,16 @@ pub async fn torrent_detail(
                 label: DiskPathLabel { text: "Disk path" },
                 paths: disk_paths,
             },
+            actions: FileCardActions {
+                detach: FileDetachButton {
+                    action: format!("@post('/api/torrents/{}/files/{}/detach')", hash, cf.file_id),
+                    text: "Detach",
+                },
+                unregister: FileUnregisterButton {
+                    action: format!("@delete('/api/files/{}')", cf.file_id),
+                    text: "Unregister",
+                },
+            },
         });
     }
 
@@ -398,6 +484,48 @@ pub async fn torrent_detail(
         files_section: FilesSection {
             heading: SectionHeading { text: "Contributing Files" },
             cards: file_cards,
+        },
+        inactive_section: {
+            let inactive_files = db.get_torrent_inactive_files(&info_hash_bytes).await.unwrap_or_default();
+
+            let detail_label = |label: &'static str| -> String {
+                DetailLabel { text: label }.to_string()
+            };
+
+            let inactive_cards: Vec<InactiveFileCard> = inactive_files
+                .iter()
+                .map(|f| {
+                    InactiveFileCard {
+                        header: FileCardHeader {
+                            path: FileCardPath { text: f.path_in_torrent.clone() },
+                            index: FileCardIndex { text: format!("#{}", f.file_index) },
+                        },
+                        details: FileCardDetails {
+                            items: vec![
+                                DetailItem { content: format!("{} {}", detail_label("Size"), format_bytes(f.size)) },
+                            ],
+                        },
+                        actions: InactiveFileActions {
+                            button: DownloadButton {
+                                action: format!("@post('/api/torrents/{}/files/{}/download')", hash, f.file_index),
+                                text: "Download",
+                            },
+                        },
+                    }
+                })
+                .collect();
+
+            if inactive_cards.is_empty() {
+                InactiveFilesSection {
+                    heading: SectionHeading { text: "Inactive Files" },
+                    content: vec![],
+                }
+            } else {
+                InactiveFilesSection {
+                    heading: SectionHeading { text: "Inactive Files" },
+                    content: inactive_cards,
+                }
+            }
         },
     };
 
