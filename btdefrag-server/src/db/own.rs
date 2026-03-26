@@ -1511,15 +1511,19 @@ impl OwnDb {
         Ok(removed)
     }
 
-    /// Get inactive files for a torrent: files described in torrent metadata that
-    /// have no membership (we don't have them).
+    /// Get available files for a torrent: files described in torrent metadata that
+    /// have no membership AND no active download in progress.
     pub async fn get_torrent_inactive_files(&self, info_hash: &[u8]) -> Result<Vec<InactiveTorrentFile>> {
         let rows = sqlx::query_as::<_, (i32, String, i64)>(
             "SELECT tf.file_index, tf.path, tf.size
              FROM torrent_files tf
              LEFT JOIN torrent_memberships tm
                ON tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index
-             WHERE tf.info_hash = ?1 AND tf.is_padding = 0 AND tm.id IS NULL
+             LEFT JOIN download_sources ds
+               ON ds.info_hash = tf.info_hash AND ds.file_index = tf.file_index
+               AND ds.state = 'active'
+             WHERE tf.info_hash = ?1 AND tf.is_padding = 0
+               AND tm.id IS NULL AND ds.id IS NULL
              ORDER BY tf.file_index",
         )
         .bind(info_hash)
@@ -1533,6 +1537,39 @@ impl OwnDb {
                 file_index,
                 path_in_torrent,
                 size,
+            })
+            .collect())
+    }
+
+    /// Get files currently being downloaded for a torrent.
+    pub async fn get_torrent_downloading_files(&self, info_hash: &[u8]) -> Result<Vec<DownloadingTorrentFile>> {
+        let rows = sqlx::query_as::<_, (i32, String, i64, i64, i64, i64)>(
+            "SELECT tf.file_index, tf.path, tf.size,
+                    d.id, d.bytes_downloaded, d.bytes_verified
+             FROM torrent_files tf
+             JOIN download_sources ds
+               ON ds.info_hash = tf.info_hash AND ds.file_index = tf.file_index
+             JOIN downloads d ON d.id = ds.download_id
+             WHERE tf.info_hash = ?1 AND tf.is_padding = 0
+               AND d.state NOT IN ('complete', 'cancelled')
+             ORDER BY tf.file_index",
+        )
+        .bind(info_hash)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_torrent_downloading_files failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(file_index, path_in_torrent, size, download_id, bytes_downloaded, bytes_verified)| {
+                DownloadingTorrentFile {
+                    file_index,
+                    path_in_torrent,
+                    size,
+                    download_id,
+                    bytes_downloaded,
+                    bytes_verified,
+                }
             })
             .collect())
     }
@@ -1584,6 +1621,16 @@ pub struct InactiveTorrentFile {
     pub file_index: i32,
     pub path_in_torrent: String,
     pub size: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadingTorrentFile {
+    pub file_index: i32,
+    pub path_in_torrent: String,
+    pub size: i64,
+    pub download_id: i64,
+    pub bytes_downloaded: i64,
+    pub bytes_verified: i64,
 }
 
 #[derive(Debug, Clone)]

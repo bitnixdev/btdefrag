@@ -316,34 +316,6 @@ impl DownloadCoordinator {
             )
             .await?;
 
-        // Create managed_file + file_location + membership immediately so the UI
-        // reflects the download in progress (file moves from "inactive" to "tracked"
-        // with 0/N pieces). finalize() will update the sha256 to the real hash.
-        let path_in_torrent = self
-            .db
-            .get_torrent_file_path(info_hash, file_index)
-            .await?;
-
-        // Placeholder sha256 derived from info_hash + file_index — guaranteed unique per
-        // torrent file, will be replaced by real hash in finalize().
-        let mut placeholder_sha256 = [0u8; 32];
-        placeholder_sha256[..20].copy_from_slice(info_hash);
-        placeholder_sha256[20..24].copy_from_slice(&file_index.to_le_bytes());
-
-        let file_id = self
-            .db
-            .upsert_managed_file(&placeholder_sha256, target_file_size)
-            .await?;
-        self.db
-            .upsert_file_location(file_id, target_path, 0, 0)
-            .await?;
-        self.db
-            .insert_torrent_membership(file_id, info_hash, file_index, &path_in_torrent)
-            .await?;
-        self.db
-            .update_torrent_file_disk_path(info_hash, file_index, target_path)
-            .await?;
-
         let source = DownloadSource {
             info_hash: *info_hash,
             piece_length: torrent.piece_length,

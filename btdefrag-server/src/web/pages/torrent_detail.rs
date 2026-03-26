@@ -24,6 +24,8 @@ struct TorrentDetailPage {
     #[element]
     files_section: FilesSection,
     #[element]
+    downloading_section: DownloadingFilesSection,
+    #[element]
     inactive_section: InactiveFilesSection,
 }
 
@@ -261,6 +263,67 @@ struct DiskPathDiv {
     text: String,
 }
 
+// --- Downloading files section ---
+
+#[derive(Element)]
+#[element("section")]
+#[attr(class = "mt-8")]
+struct DownloadingFilesSection {
+    #[element]
+    heading: SectionHeading,
+    #[element]
+    content: Vec<DownloadingFileCard>,
+}
+
+#[derive(Element)]
+#[element("div")]
+#[attr(class = "bg-gray-900 rounded-lg p-4 mb-3")]
+struct DownloadingFileCard {
+    #[element]
+    header: FileCardHeader,
+    #[element]
+    details: FileCardDetails,
+    #[element]
+    progress: DownloadProgress,
+}
+
+#[derive(Element)]
+#[element("div")]
+#[attr(class = "mt-2")]
+struct DownloadProgress {
+    #[element]
+    bar: ProgressBar,
+    #[element]
+    label: ProgressLabel,
+}
+
+#[derive(Element)]
+#[element("div")]
+#[attr(class = "w-full bg-gray-800 rounded-full h-2")]
+struct ProgressBar {
+    #[element]
+    fill: ProgressFill,
+}
+
+#[derive(Element)]
+#[element("div")]
+struct ProgressFill {
+    #[attr]
+    class: String,
+    #[attr]
+    style: String,
+    #[element]
+    text: &'static str,
+}
+
+#[derive(Element)]
+#[element("div")]
+#[attr(class = "text-xs text-gray-400 mt-1")]
+struct ProgressLabel {
+    #[element]
+    text: String,
+}
+
 // --- Inactive files section ---
 
 #[derive(Element)]
@@ -484,6 +547,55 @@ pub async fn torrent_detail(
         files_section: FilesSection {
             heading: SectionHeading { text: "Tracked Files" },
             cards: file_cards,
+        },
+        downloading_section: {
+            let downloading_files = db.get_torrent_downloading_files(&info_hash_bytes).await.unwrap_or_default();
+
+            let detail_label = |label: &'static str| -> String {
+                DetailLabel { text: label }.to_string()
+            };
+
+            let downloading_cards: Vec<DownloadingFileCard> = downloading_files
+                .iter()
+                .map(|f| {
+                    let pct = if f.size > 0 {
+                        (f.bytes_verified as f64 / f.size as f64 * 100.0).min(100.0)
+                    } else {
+                        0.0
+                    };
+
+                    DownloadingFileCard {
+                        header: FileCardHeader {
+                            path: FileCardPath { text: f.path_in_torrent.clone() },
+                            index: FileCardIndex { text: format!("#{}", f.file_index) },
+                        },
+                        details: FileCardDetails {
+                            items: vec![
+                                DetailItem { content: format!("{} {}", detail_label("Size"), format_bytes(f.size)) },
+                                DetailItem { content: format!("{} {}", detail_label("Downloaded"), format_bytes(f.bytes_downloaded)) },
+                                DetailItem { content: format!("{} {}", detail_label("Verified"), format_bytes(f.bytes_verified)) },
+                            ],
+                        },
+                        progress: DownloadProgress {
+                            bar: ProgressBar {
+                                fill: ProgressFill {
+                                    class: "bg-blue-500 h-2 rounded-full".to_string(),
+                                    style: format!("width: {:.1}%", pct),
+                                    text: "",
+                                },
+                            },
+                            label: ProgressLabel {
+                                text: format!("{:.1}% — {} / {}", pct, format_bytes(f.bytes_verified), format_bytes(f.size)),
+                            },
+                        },
+                    }
+                })
+                .collect();
+
+            DownloadingFilesSection {
+                heading: SectionHeading { text: "Downloading" },
+                content: downloading_cards,
+            }
         },
         inactive_section: {
             let inactive_files = db.get_torrent_inactive_files(&info_hash_bytes).await.unwrap_or_default();
