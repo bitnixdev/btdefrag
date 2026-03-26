@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use btdefrag_proto::btdefrag::{AddTorrentProgress, ScanProgress};
 
-use crate::swarm::coordinator::{AddTorrentResult, AttachResult, DetachResult};
+use crate::swarm::coordinator::{AddTorrentResult, AttachResult, DetachResult, FillFileResult};
 
 /// Commands that mutate seeding state. Each variant carries a oneshot sender
 /// for the reply so the API handler can await the result.
@@ -51,6 +51,12 @@ pub enum Command {
         include_dotfiles: bool,
         progress_tx: mpsc::Sender<ScanProgress>,
         reply: oneshot::Sender<Result<ScanCommandResult>>,
+    },
+    FillFile {
+        target_path: String,
+        source_info_hash: [u8; 20],
+        source_file_index: i32,
+        reply: oneshot::Sender<Result<FillFileResult>>,
     },
 }
 

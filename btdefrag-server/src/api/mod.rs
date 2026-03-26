@@ -920,6 +920,57 @@ impl BtDefrag for BtDefragService {
         }
     }
 
+    async fn fill_file(
+        &self,
+        request: Request<FillFileRequest>,
+    ) -> Result<Response<FillFileResponse>, Status> {
+        let command_tx = get_command_tx(&self.state).await?;
+
+        let req = request.into_inner();
+        if req.target_path.is_empty() {
+            return Err(Status::invalid_argument("target_path required"));
+        }
+        if req.source_info_hash.is_empty() {
+            return Err(Status::invalid_argument("source_info_hash required"));
+        }
+
+        let info_hash_bytes = hex::decode(&req.source_info_hash)
+            .map_err(|e| Status::invalid_argument(format!("invalid source_info_hash: {e}")))?;
+        let source_info_hash: [u8; 20] = info_hash_bytes
+            .try_into()
+            .map_err(|_| Status::invalid_argument("source_info_hash must be 20 bytes"))?;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(Command::FillFile {
+                target_path: req.target_path,
+                source_info_hash,
+                source_file_index: req.source_file_index,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Status::internal("command processor unavailable"))?;
+
+        match reply_rx
+            .await
+            .map_err(|_| Status::internal("command processor dropped reply"))?
+        {
+            Ok(r) => Ok(Response::new(FillFileResponse {
+                pieces_checked: r.pieces_checked,
+                pieces_filled: r.pieces_filled,
+                pieces_already_ok: r.pieces_already_ok,
+                pieces_failed: r.pieces_failed,
+                file_registered: r.file_registered,
+                file_id: r.file_id,
+                error: String::new(),
+            })),
+            Err(e) => Ok(Response::new(FillFileResponse {
+                error: format!("{e:#}"),
+                ..Default::default()
+            })),
+        }
+    }
+
     async fn detach_paths(
         &self,
         request: Request<DetachPathsRequest>,

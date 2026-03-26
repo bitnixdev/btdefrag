@@ -83,6 +83,36 @@ impl OwnDb {
         Ok(Self { pool })
     }
 
+    /// Create an OwnDb from an existing pool (for testing).
+    #[cfg(test)]
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    /// Connect to an in-memory SQLite database with migrations (for testing).
+    #[cfg(test)]
+    pub async fn connect_in_memory() -> Result<Self> {
+        let pool = sqlx::pool::PoolOptions::<sqlx::Sqlite>::new()
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA foreign_keys = ON")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect("sqlite::memory:")
+            .await
+            .context("failed to connect to in-memory database")?;
+
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .context("failed to run database migrations")?;
+
+        Ok(Self { pool })
+    }
+
     /// Check database connectivity.
     pub async fn ping(&self) -> Result<()> {
         sqlx::query("SELECT 1")
@@ -1497,30 +1527,6 @@ pub struct FileTorrentRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    impl OwnDb {
-        async fn connect_in_memory() -> Result<Self> {
-            let pool = sqlx::pool::PoolOptions::<sqlx::Sqlite>::new()
-                .after_connect(|conn, _meta| {
-                    Box::pin(async move {
-                        sqlx::query("PRAGMA foreign_keys = ON")
-                            .execute(&mut *conn)
-                            .await?;
-                        Ok(())
-                    })
-                })
-                .connect("sqlite::memory:")
-                .await
-                .context("failed to connect to in-memory database")?;
-
-            sqlx::migrate!("./migrations")
-                .run(&pool)
-                .await
-                .context("failed to run database migrations")?;
-
-            Ok(Self { pool })
-        }
-    }
 
     /// Helper: set up a single-file torrent scenario with one managed file,
     /// one file_location, one torrent (seeding), one torrent_file, pieces (all have),

@@ -111,6 +111,20 @@ impl CommandProcessor {
                 let result = self.handle_scan(&paths, include_dotfiles, &progress_tx).await;
                 let _ = reply.send(result);
             }
+
+            Command::FillFile {
+                target_path,
+                source_info_hash,
+                source_file_index,
+                reply,
+            } => {
+                let result = self.coordinator.fill_file(
+                    &target_path,
+                    &source_info_hash,
+                    source_file_index,
+                ).await;
+                let _ = reply.send(result);
+            }
         }
     }
 

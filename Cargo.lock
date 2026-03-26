@@ -356,6 +356,7 @@ dependencies = [
  "sha-1",
  "sha2",
  "sqlx",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tokio-stream",

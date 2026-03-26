@@ -1074,6 +1074,248 @@ impl SeedingCoordinator {
         Ok(removed)
     }
 
+    /// Fill a partial file from a seeding torrent's verified source.
+    /// Copies missing piece data from the source layout into the target file.
+    pub async fn fill_file(
+        &self,
+        target_path: &str,
+        source_info_hash: &[u8; 20],
+        source_file_index: i32,
+    ) -> Result<FillFileResult> {
+        // 1. Validate source torrent exists and is seeding
+        let torrent_info = self.db.get_torrent_info(source_info_hash).await?
+            .ok_or_else(|| anyhow::anyhow!("source torrent not found"))?;
+
+        if torrent_info.state != "seeding" {
+            bail!("source torrent is not seeding (state: {})", torrent_info.state);
+        }
+
+        // 2. Get source layout and find the target file entry
+        let db_files = self.db.get_torrent_layout(source_info_hash).await?;
+        let source_file = db_files.iter()
+            .find(|f| f.file_index == source_file_index)
+            .ok_or_else(|| anyhow::anyhow!("file_index {} not found in torrent", source_file_index))?;
+
+        let expected_size = source_file.size;
+
+        // Validate target file exists and has correct size
+        let target = PathBuf::from(target_path);
+        let target_meta = std::fs::metadata(&target)
+            .with_context(|| format!("cannot stat target file: {target_path}"))?;
+
+        if target_meta.len() as i64 != expected_size {
+            bail!(
+                "target file size mismatch: expected {} but got {}",
+                expected_size,
+                target_meta.len()
+            );
+        }
+
+        // 3. Build source layout (uses complete copy's disk_paths)
+        let source_layout_files: Vec<LayoutFile> = db_files.into_iter().map(Into::into).collect();
+        let source_layout = TorrentLayout::new(
+            *source_info_hash,
+            torrent_info.piece_length,
+            torrent_info.total_size,
+            source_layout_files,
+        );
+
+        // 4. Build target layout: clone source, replace disk_path for target file_index
+        let target_layout_files: Vec<LayoutFile> = source_layout.files.iter().map(|f| {
+            if f.file_index == source_file_index {
+                LayoutFile {
+                    file_index: f.file_index,
+                    disk_path: target.clone(),
+                    size: f.size,
+                    offset_in_torrent: f.offset_in_torrent,
+                    is_padding: f.is_padding,
+                }
+            } else {
+                f.clone()
+            }
+        }).collect();
+        let target_layout = TorrentLayout::new(
+            *source_info_hash,
+            torrent_info.piece_length,
+            torrent_info.total_size,
+            target_layout_files,
+        );
+
+        // 5. Compute piece range overlapping the target file
+        let file_abs_start = source_layout.files.iter()
+            .find(|f| f.file_index == source_file_index)
+            .unwrap()
+            .offset_in_torrent;
+        let file_abs_end = file_abs_start + expected_size;
+        let piece_length = torrent_info.piece_length;
+        let first_piece = (file_abs_start / piece_length) as u32;
+        let last_piece = (((file_abs_end - 1).max(0)) / piece_length) as u32;
+
+        // Get piece hashes
+        let piece_hashes = self.db.get_piece_hashes(source_info_hash).await?;
+        let expected_hashes: Vec<[u8; 20]> = piece_hashes.into_iter().map(|(_, h)| h).collect();
+
+        // 6. PRE-CHECK: verify pieces from target, track nonzero and verified counts
+        let mut pieces_nonzero = 0u32;
+        let mut pieces_verified = 0u32;
+        let mut failed_pieces: Vec<u32> = Vec::new();
+
+        for piece_idx in first_piece..=last_piece {
+            let data = match self.piece_reader.read_piece(&target_layout, piece_idx).await {
+                Ok(data) => data,
+                Err(_) => {
+                    failed_pieces.push(piece_idx);
+                    continue;
+                }
+            };
+
+            // Check if data is all zeros
+            let is_zero = data.iter().all(|&b| b == 0);
+            if !is_zero {
+                pieces_nonzero += 1;
+            }
+
+            // SHA-1 verify
+            let mut hasher = Sha1::new();
+            hasher.update(&data);
+            let hash: [u8; 20] = hasher.finalize().into();
+
+            if hash == expected_hashes[piece_idx as usize] {
+                pieces_verified += 1;
+            } else {
+                failed_pieces.push(piece_idx);
+            }
+        }
+
+        let pieces_checked = last_piece - first_piece + 1;
+
+        // Safety check: if file has non-zero data but insufficient piece overlap, reject
+        if pieces_nonzero > 0 {
+            let threshold = ((pieces_nonzero as f64) * 0.01).ceil() as u32;
+            if pieces_verified < threshold {
+                bail!(
+                    "target file has data ({} non-zero pieces) but insufficient piece overlap \
+                     ({} verified, need at least {})",
+                    pieces_nonzero, pieces_verified, threshold
+                );
+            }
+        }
+
+        // 7. FILL: for each piece that failed verification, copy from source
+        let mut pieces_filled = 0u32;
+        let mut pieces_failed = 0u32;
+
+        for &piece_idx in &failed_pieces {
+            // Read full piece from source layout
+            let source_data = match self.piece_reader.read_piece(&source_layout, piece_idx).await {
+                Ok(data) => data,
+                Err(e) => {
+                    warn!("fill: cannot read source piece {}: {e}", piece_idx);
+                    pieces_failed += 1;
+                    continue;
+                }
+            };
+
+            // Verify source piece hash
+            let mut hasher = Sha1::new();
+            hasher.update(&source_data);
+            let source_hash: [u8; 20] = hasher.finalize().into();
+
+            if source_hash != expected_hashes[piece_idx as usize] {
+                warn!("fill: source piece {} hash mismatch, skipping", piece_idx);
+                pieces_failed += 1;
+                continue;
+            }
+
+            // Write ONLY the bytes overlapping the target file
+            let piece_abs_start = piece_idx as i64 * piece_length;
+            let tp = target.clone();
+            let sd = source_data;
+            let fas = file_abs_start;
+            let fs = expected_size;
+
+            let write_result = tokio::task::spawn_blocking(move || {
+                write_piece_to_file(&tp, &sd, piece_abs_start, fas, fs)
+            }).await.context("spawn_blocking join error")?;
+
+            match write_result {
+                Ok(()) => pieces_filled += 1,
+                Err(e) => {
+                    warn!("fill: write piece {} failed: {e}", piece_idx);
+                    pieces_failed += 1;
+                }
+            }
+        }
+
+        // 8. RE-VERIFY: read each filled piece from target_layout, confirm hash
+        let mut all_verified = true;
+        for piece_idx in first_piece..=last_piece {
+            let data = match self.piece_reader.read_piece(&target_layout, piece_idx).await {
+                Ok(data) => data,
+                Err(e) => {
+                    warn!("fill: re-verify piece {} unreadable: {e}", piece_idx);
+                    all_verified = false;
+                    continue;
+                }
+            };
+
+            let mut hasher = Sha1::new();
+            hasher.update(&data);
+            let hash: [u8; 20] = hasher.finalize().into();
+
+            if hash != expected_hashes[piece_idx as usize] {
+                warn!("fill: re-verify piece {} hash mismatch", piece_idx);
+                all_verified = false;
+            }
+        }
+
+        // 9. REGISTER: if all pieces pass, register target file
+        let mut file_registered = false;
+        let mut file_id = 0i64;
+
+        if all_verified {
+            match self.file_store.register_file(&target).await {
+                Ok(result) => {
+                    file_registered = true;
+                    file_id = match result {
+                        crate::storage::file_store::RegisterResult::Registered(id) => id,
+                        crate::storage::file_store::RegisterResult::AlreadyKnown(id) => id,
+                    };
+                    info!(
+                        "fill_file: registered {} (file_id={})",
+                        target_path, file_id
+                    );
+                }
+                Err(e) => {
+                    warn!("fill_file: failed to register {}: {e}", target_path);
+                }
+            }
+        }
+
+        info!(
+            "fill_file: checked={}, filled={}, already_ok={}, failed={}, registered={}",
+            pieces_checked, pieces_filled, pieces_verified, pieces_failed, file_registered
+        );
+
+        Ok(FillFileResult {
+            pieces_checked,
+            pieces_filled,
+            pieces_already_ok: pieces_verified,
+            pieces_failed,
+            file_registered,
+            file_id,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct FillFileResult {
+    pub pieces_checked: u32,
+    pub pieces_filled: u32,
+    pub pieces_already_ok: u32,
+    pub pieces_failed: u32,
+    pub file_registered: bool,
+    pub file_id: i64,
 }
 
 pub struct AddTorrentResult {
@@ -1096,5 +1338,248 @@ pub struct DetachResult {
     pub pieces_have: u32,
     pub pieces_total: u32,
     pub state: String,
+}
+
+/// Write only the bytes of a piece that overlap a specific file.
+/// `piece_data` is the full piece content.
+/// `piece_abs_start` is the piece's byte offset within the torrent.
+/// `file_abs_start` / `file_size` define the file's position within the torrent.
+fn write_piece_to_file(
+    target_path: &std::path::Path,
+    piece_data: &[u8],
+    piece_abs_start: i64,
+    file_abs_start: i64,
+    file_size: i64,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let piece_abs_end = piece_abs_start + piece_data.len() as i64;
+    let file_abs_end = file_abs_start + file_size;
+
+    let overlap_start = piece_abs_start.max(file_abs_start);
+    let overlap_end = piece_abs_end.min(file_abs_end);
+
+    if overlap_start >= overlap_end {
+        return Ok(()); // no overlap
+    }
+
+    // Offset within piece_data where the overlap begins
+    let data_offset = (overlap_start - piece_abs_start) as usize;
+    let data_len = (overlap_end - overlap_start) as usize;
+
+    // Offset within the target file where we write
+    let file_write_offset = overlap_start - file_abs_start;
+
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(target_path)
+        .with_context(|| format!("open {:?} for writing", target_path))?;
+    f.seek(SeekFrom::Start(file_write_offset as u64))?;
+    f.write_all(&piece_data[data_offset..data_offset + data_len])?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::own::TorrentFileInsert;
+    use sha1::{Digest, Sha1};
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    /// Build a SeedingCoordinator backed by an in-memory DB (no real networking).
+    async fn test_coordinator() -> SeedingCoordinator {
+        let db = OwnDb::connect_in_memory().await.unwrap();
+        let routes: SwarmRoutes = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        SeedingCoordinator::new(db, routes, [0u8; 20], 0)
+    }
+
+    /// Helper: compute SHA-1 of a chunk.
+    fn sha1_hash(data: &[u8]) -> [u8; 20] {
+        let mut h = Sha1::new();
+        h.update(data);
+        h.finalize().into()
+    }
+
+    #[tokio::test]
+    async fn fill_file_copies_missing_pieces() {
+        let coord = test_coordinator().await;
+        let db = coord.db();
+        let tmp = TempDir::new().unwrap();
+
+        // Parameters
+        let piece_length: i64 = 1024;
+        let file_size: i64 = 4096; // 4 pieces exactly
+        let num_pieces = 4usize;
+
+        // Create source file with deterministic content
+        let source_path = tmp.path().join("source.bin");
+        let mut source_data = vec![0u8; file_size as usize];
+        for i in 0..file_size as usize {
+            source_data[i] = ((i % 251) + 1) as u8; // non-zero pattern
+        }
+        std::fs::write(&source_path, &source_data).unwrap();
+
+        // Compute piece hashes from source
+        let piece_hashes: Vec<[u8; 20]> = (0..num_pieces)
+            .map(|i| {
+                let start = i * piece_length as usize;
+                let end = ((i + 1) * piece_length as usize).min(file_size as usize);
+                sha1_hash(&source_data[start..end])
+            })
+            .collect();
+
+        // Set up torrent in DB
+        let info_hash: [u8; 20] = [0xDD; 20];
+        db.upsert_torrent(
+            &info_hash,
+            "test-fill",
+            piece_length,
+            file_size,
+            &[],
+            &[0u8; 20],
+            6881,
+        ).await.unwrap();
+
+        db.insert_torrent_files(
+            &info_hash,
+            &[TorrentFileInsert {
+                file_index: 0,
+                path: "source.bin".to_string(),
+                size: file_size,
+                disk_path: source_path.to_string_lossy().into_owned(),
+                is_padding: false,
+            }],
+        ).await.unwrap();
+
+        db.insert_torrent_pieces(&info_hash, &piece_hashes).await.unwrap();
+        let all_indices: Vec<i32> = (0..num_pieces as i32).collect();
+        db.mark_pieces_have(&info_hash, &all_indices).await.unwrap();
+        db.update_torrent_state(&info_hash, "seeding").await.unwrap();
+
+        // Register source file so it gets a managed_file entry
+        let sha256 = {
+            use sha2::{Sha256, Digest as _};
+            let mut h = Sha256::new();
+            h.update(&source_data);
+            let r: [u8; 32] = h.finalize().into();
+            r
+        };
+        let file_id = db.upsert_managed_file(&sha256, file_size).await.unwrap();
+        db.upsert_file_location(
+            file_id,
+            &source_path.to_string_lossy(),
+            1,
+            1,
+        ).await.unwrap();
+        db.insert_torrent_membership(file_id, &info_hash, 0, "source.bin")
+            .await
+            .unwrap();
+
+        // Create partial target file: pieces 0 and 1 are correct, pieces 2 and 3 are zeroed
+        let target_path = tmp.path().join("target.bin");
+        let mut target_data = vec![0u8; file_size as usize];
+        // Copy first two pieces from source
+        target_data[..2048].copy_from_slice(&source_data[..2048]);
+        {
+            let mut f = std::fs::File::create(&target_path).unwrap();
+            f.write_all(&target_data).unwrap();
+        }
+
+        // Call fill_file
+        let result = coord
+            .fill_file(
+                &target_path.to_string_lossy(),
+                &info_hash,
+                0,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.pieces_checked, 4);
+        assert_eq!(result.pieces_already_ok, 2, "pieces 0 and 1 should already match");
+        assert_eq!(result.pieces_filled, 2, "pieces 2 and 3 should be filled");
+        assert_eq!(result.pieces_failed, 0);
+        assert!(result.file_registered, "completed file should be registered");
+        assert!(result.file_id > 0);
+
+        // Verify the target file now matches the source
+        let final_data = std::fs::read(&target_path).unwrap();
+        assert_eq!(final_data, source_data, "target should match source after fill");
+    }
+
+    #[tokio::test]
+    async fn fill_file_rejects_unrelated_file() {
+        let coord = test_coordinator().await;
+        let db = coord.db();
+        let tmp = TempDir::new().unwrap();
+
+        let piece_length: i64 = 1024;
+        let file_size: i64 = 4096;
+        let num_pieces = 4usize;
+
+        // Create source file
+        let source_path = tmp.path().join("source.bin");
+        let source_data: Vec<u8> = (0..file_size as usize).map(|i| ((i % 251) + 1) as u8).collect();
+        std::fs::write(&source_path, &source_data).unwrap();
+
+        let piece_hashes: Vec<[u8; 20]> = (0..num_pieces)
+            .map(|i| {
+                let start = i * piece_length as usize;
+                let end = ((i + 1) * piece_length as usize).min(file_size as usize);
+                sha1_hash(&source_data[start..end])
+            })
+            .collect();
+
+        let info_hash: [u8; 20] = [0xEE; 20];
+        db.upsert_torrent(&info_hash, "test-reject", piece_length, file_size, &[], &[0u8; 20], 6881)
+            .await.unwrap();
+        db.insert_torrent_files(&info_hash, &[TorrentFileInsert {
+            file_index: 0,
+            path: "source.bin".to_string(),
+            size: file_size,
+            disk_path: source_path.to_string_lossy().into_owned(),
+            is_padding: false,
+        }]).await.unwrap();
+        db.insert_torrent_pieces(&info_hash, &piece_hashes).await.unwrap();
+        let all_indices: Vec<i32> = (0..num_pieces as i32).collect();
+        db.mark_pieces_have(&info_hash, &all_indices).await.unwrap();
+        db.update_torrent_state(&info_hash, "seeding").await.unwrap();
+
+        // Create target with completely different (non-zero) content — no pieces match
+        let target_path = tmp.path().join("unrelated.bin");
+        let unrelated_data: Vec<u8> = (0..file_size as usize).map(|i| ((i % 97) + 100) as u8).collect();
+        std::fs::write(&target_path, &unrelated_data).unwrap();
+
+        let result = coord.fill_file(&target_path.to_string_lossy(), &info_hash, 0).await;
+        assert!(result.is_err(), "should reject unrelated file");
+        let err_msg = format!("{}", result.unwrap_err());
+        assert!(
+            err_msg.contains("insufficient piece overlap"),
+            "error should mention insufficient overlap, got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn write_piece_to_file_handles_boundary() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("test.bin");
+
+        // Create a 100-byte file filled with zeros
+        std::fs::write(&path, vec![0u8; 100]).unwrap();
+
+        // Simulate writing a piece that starts 10 bytes before the file
+        // piece_abs_start = 90 (in torrent), file_abs_start = 100, file_size = 100
+        // So the overlap is [100, 110) → first 10 bytes of the file
+        let piece_data: Vec<u8> = (0..20).collect();
+        write_piece_to_file(&path, &piece_data, 90, 100, 100).unwrap();
+
+        let result = std::fs::read(&path).unwrap();
+        // Bytes [100..110) of torrent = piece_data[10..20] written to file offset 0..10
+        assert_eq!(&result[0..10], &(10..20u8).collect::<Vec<u8>>());
+        // Rest should still be zeros
+        assert!(result[10..].iter().all(|&b| b == 0));
+    }
 }
 
