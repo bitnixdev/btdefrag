@@ -472,7 +472,7 @@ pub async fn torrent_detail(
                     value: InfoValue { content: format_bytes(torrent.total_size) },
                 },
                 InfoCard {
-                    label: InfoLabel { text: "Contributing Files" },
+                    label: InfoLabel { text: "Tracked Files" },
                     value: InfoValue { content: contributing.len().to_string() },
                 },
             ],
@@ -482,7 +482,7 @@ pub async fn torrent_detail(
             urls: tracker_urls,
         },
         files_section: FilesSection {
-            heading: SectionHeading { text: "Contributing Files" },
+            heading: SectionHeading { text: "Tracked Files" },
             cards: file_cards,
         },
         inactive_section: {
@@ -517,12 +517,12 @@ pub async fn torrent_detail(
 
             if inactive_cards.is_empty() {
                 InactiveFilesSection {
-                    heading: SectionHeading { text: "Inactive Files" },
+                    heading: SectionHeading { text: "Available Files" },
                     content: vec![],
                 }
             } else {
                 InactiveFilesSection {
-                    heading: SectionHeading { text: "Inactive Files" },
+                    heading: SectionHeading { text: "Available Files" },
                     content: inactive_cards,
                 }
             }
