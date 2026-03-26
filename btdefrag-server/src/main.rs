@@ -7,6 +7,7 @@ mod storage;
 mod swarm;
 mod torrent;
 mod tracker;
+mod web;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -49,6 +50,10 @@ struct Args {
     /// BitTorrent peer listen address
     #[arg(long, default_value = "[::]:6881", env = "BTDEFRAG_BT_LISTEN")]
     bt_listen: String,
+
+    /// Web UI listen address (empty string to disable)
+    #[arg(long, default_value = "[::1]:3000", env = "BTDEFRAG_WEB_LISTEN")]
+    web_listen: String,
 }
 
 /// Generate a BEP 20 Azureus-style peer_id: `-BD0010-` + 12 random alphanumeric.
@@ -158,6 +163,23 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    // Spawn web UI if configured
+    if !args.web_listen.is_empty() {
+        if let Some(ref db) = own_db {
+            let web_state = web::AppState { db: db.clone() };
+            let web_app = web::routes(web_state);
+            let web_addr: std::net::SocketAddr = args
+                .web_listen
+                .parse()
+                .context("invalid web-listen address")?;
+            info!("web UI listening on http://{}", web_addr);
+            tokio::spawn(async move {
+                let listener = tokio::net::TcpListener::bind(web_addr).await.unwrap();
+                axum::serve(listener, web_app).await.unwrap();
+            });
+        }
+    }
 
     let state = Arc::new(RwLock::new(ServerState {
         bitmagnet,
