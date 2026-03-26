@@ -233,10 +233,12 @@ async fn build_torrents_patch(db: &OwnDb) -> Frame<Bytes> {
             let hex_hash = hex::encode(&torrent.info_hash);
 
             let file_count = db.count_torrent_contributing_files(&torrent.info_hash).await.unwrap_or(0);
-            let files_display = if file_count == 0 {
-                EmptyLabel { text: "none" }.to_string()
-            } else {
-                format!("{} file{}", file_count, if file_count == 1 { "" } else { "s" })
+            let downloading_count = db.count_torrent_downloading_files(&torrent.info_hash).await.unwrap_or(0);
+            let files_display = match (file_count, downloading_count) {
+                (0, 0) => EmptyLabel { text: "none" }.to_string(),
+                (0, dl) => format!("{} downloading", dl),
+                (f, 0) => format!("{} file{}", f, if f == 1 { "" } else { "s" }),
+                (f, dl) => format!("{} file{} + {} downloading", f, if f == 1 { "" } else { "s" }, dl),
             };
 
             let name_link = TorrentNameLink {

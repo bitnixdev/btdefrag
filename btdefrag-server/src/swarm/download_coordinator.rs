@@ -370,6 +370,139 @@ impl DownloadCoordinator {
         Ok(download_id)
     }
 
+    /// Resume all downloads that are in "downloading" state.
+    pub async fn resume_downloads(&mut self) -> Result<usize> {
+        let rows = self.db.get_active_downloads().await?;
+        let mut resumed = 0;
+
+        for row in &rows {
+            if row.state != "downloading" {
+                continue;
+            }
+            if self.active_downloads.contains_key(&row.id) {
+                continue;
+            }
+
+            let sources_rows = self.db.get_download_sources(row.id).await?;
+            if sources_rows.is_empty() {
+                info!("download {} has no sources, skipping resume", row.id);
+                continue;
+            }
+
+            let mut sources = Vec::new();
+            for sr in &sources_rows {
+                let mut info_hash = [0u8; 20];
+                if sr.info_hash.len() == 20 {
+                    info_hash.copy_from_slice(&sr.info_hash);
+                } else {
+                    continue;
+                }
+
+                let torrent = match self.db.get_torrent_info(&info_hash).await? {
+                    Some(t) => t,
+                    None => {
+                        info!("download {}: torrent {} not found, skipping source",
+                            row.id, hex::encode(info_hash));
+                        continue;
+                    }
+                };
+
+                let piece_hashes = self.db.get_piece_hashes(&info_hash).await?;
+                let file_sizes = self.db.get_torrent_file_sizes(&info_hash).await?;
+
+                let mut layout_files = Vec::new();
+                let mut offset = 0i64;
+                let mut target_file_size = 0i64;
+                let mut file_offset_in_torrent = 0i64;
+
+                for (idx, size) in &file_sizes {
+                    if *idx == sr.file_index {
+                        file_offset_in_torrent = offset;
+                        target_file_size = *size;
+                    }
+                    layout_files.push(LayoutFile {
+                        file_index: *idx,
+                        disk_path: if *idx == sr.file_index {
+                            PathBuf::from(&row.target_path)
+                        } else {
+                            PathBuf::new()
+                        },
+                        size: *size,
+                        offset_in_torrent: offset,
+                        is_padding: false,
+                    });
+                    offset += size;
+                }
+
+                let layout = TorrentLayout::new(
+                    info_hash,
+                    torrent.piece_length,
+                    torrent.total_size,
+                    layout_files,
+                );
+
+                sources.push(DownloadSource {
+                    info_hash,
+                    piece_length: torrent.piece_length,
+                    total_size: torrent.total_size,
+                    file_index: sr.file_index,
+                    file_offset_in_torrent,
+                    file_size: target_file_size,
+                    tracker_urls: torrent.tracker_urls,
+                    piece_hashes,
+                    layout,
+                });
+            }
+
+            if sources.is_empty() {
+                info!("download {} has no valid sources, skipping resume", row.id);
+                continue;
+            }
+
+            let source_count = sources.len();
+            let cancel = CancellationToken::new();
+            let download_id = row.id;
+
+            let download = MultiSourceDownload::new(
+                download_id,
+                PathBuf::from(&row.target_path),
+                row.target_size,
+                self.db.clone(),
+                self.piece_writer.clone(),
+                cancel.clone(),
+                sources,
+                self.tracker_client.clone(),
+                self.routes.clone(),
+                self.peer_id,
+                self.listen_port,
+            );
+
+            self.active_downloads.insert(
+                download_id,
+                ActiveDownload {
+                    download_id,
+                    cancel,
+                    target_path: row.target_path.clone(),
+                    target_size: row.target_size,
+                },
+            );
+
+            tokio::spawn(async move {
+                if let Err(e) = download.run().await {
+                    log::error!("download {} failed: {e:#}", download_id);
+                }
+            });
+
+            info!(
+                "resumed download {} -> {} ({} sources)",
+                download_id, row.target_path, source_count
+            );
+            resumed += 1;
+        }
+
+        Ok(resumed)
+    }
+
     /// List all downloads with status.
     pub async fn list_downloads(&self) -> Result<Vec<DownloadStatus>> {
         let rows = self.db.get_active_downloads().await?;

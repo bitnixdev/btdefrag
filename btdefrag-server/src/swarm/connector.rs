@@ -4,7 +4,7 @@
 // BEP 3 handshake. Returns an established TCP stream ready for framing.
 
 use anyhow::{Context, Result, bail};
-use log::debug;
+use log::info;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -65,8 +65,8 @@ impl OutboundConnector {
             bail!("connected to ourselves at {addr}");
         }
 
-        debug!(
-            "outbound connection to {} established, peer_id={}",
+        info!(
+            "outbound handshake with {} complete, peer_id={}",
             addr,
             hex::encode(their_handshake.peer_id)
         );

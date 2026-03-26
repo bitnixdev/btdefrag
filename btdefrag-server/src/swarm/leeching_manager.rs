@@ -23,6 +23,11 @@ const MAX_PEERS: usize = 30;
 const CONNECT_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_INFLIGHT_PER_PEER: usize = 10;
 
+/// Count set bits in a bitfield.
+fn count_bits(bitfield: &[u8]) -> u32 {
+    bitfield.iter().map(|b| b.count_ones()).sum()
+}
+
 /// Events sent upstream from a leeching swarm to the multi-source download.
 #[derive(Debug)]
 pub enum SwarmEvent {
@@ -68,6 +73,13 @@ struct LeechingPeerHandle {
     inflight: usize,
 }
 
+/// Registration message sent from outbound connection tasks back to the main loop.
+struct OutboundPeerReady {
+    peer_id: [u8; 20],
+    addr: SocketAddr,
+    cmd_tx: mpsc::Sender<ManagerCommand>,
+}
+
 pub struct LeechingSwarmManager {
     info_hash: [u8; 20],
     peer_id: [u8; 20],
@@ -78,7 +90,6 @@ pub struct LeechingSwarmManager {
     cancel: CancellationToken,
     incoming_rx: mpsc::Receiver<IncomingPeer>,
     peers: HashMap<[u8; 20], LeechingPeerHandle>,
-    connector: OutboundConnector,
     event_tx: mpsc::Sender<PeerEvent>,
     event_rx: mpsc::Receiver<PeerEvent>,
     piece_count: u32,
@@ -91,6 +102,8 @@ pub struct LeechingSwarmManager {
     left: u64,
     uploaded: u64,
     downloaded: u64,
+    outbound_ready_tx: mpsc::Sender<OutboundPeerReady>,
+    outbound_ready_rx: mpsc::Receiver<OutboundPeerReady>,
 }
 
 impl LeechingSwarmManager {
@@ -110,7 +123,7 @@ impl LeechingSwarmManager {
         swarm_command_rx: mpsc::Receiver<SwarmCommand>,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
-        let connector = OutboundConnector::new(peer_id, info_hash);
+        let (outbound_ready_tx, outbound_ready_rx) = mpsc::channel(64);
         Self {
             info_hash,
             peer_id,
@@ -121,7 +134,6 @@ impl LeechingSwarmManager {
             cancel,
             incoming_rx,
             peers: HashMap::new(),
-            connector,
             event_tx,
             event_rx,
             piece_count,
@@ -134,6 +146,8 @@ impl LeechingSwarmManager {
             left,
             uploaded: 0,
             downloaded: 0,
+            outbound_ready_tx,
+            outbound_ready_rx,
         }
     }
 
@@ -148,8 +162,15 @@ impl LeechingSwarmManager {
 
     /// Run the leeching swarm manager loop. Blocks until cancelled or shutdown.
     pub async fn run(mut self) {
+        let hash_hex = hex::encode(self.info_hash);
+        info!("leeching swarm starting for {} ({} trackers, {} pieces)",
+            hash_hex, self.tracker_urls.len(), self.piece_count);
+
         // Announce Started
         self.announce_all(AnnounceEvent::Started).await;
+
+        // Immediately try connecting to any peers discovered from announce
+        self.connect_to_new_peers().await;
 
         let mut connect_timer = interval(CONNECT_INTERVAL);
         connect_timer.tick().await;
@@ -161,8 +182,11 @@ impl LeechingSwarmManager {
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => {
-                    info!("leeching swarm shutting down for {}", hex::encode(self.info_hash));
+                    info!("leeching swarm shutting down for {}", hash_hex);
                     break;
+                }
+                Some(ready) = self.outbound_ready_rx.recv() => {
+                    self.register_outbound_peer(ready).await;
                 }
                 Some(event) = self.event_rx.recv() => {
                     self.handle_peer_event(event).await;
@@ -176,7 +200,7 @@ impl LeechingSwarmManager {
                             self.dispatch_cancel(piece_index, offset, length).await;
                         }
                         SwarmCommand::Shutdown => {
-                            info!("leeching swarm received shutdown for {}", hex::encode(self.info_hash));
+                            info!("leeching swarm received shutdown for {}", hash_hex);
                             break;
                         }
                     }
@@ -200,6 +224,36 @@ impl LeechingSwarmManager {
         for (_pid, handle) in self.peers.drain() {
             let _ = handle.cmd_tx.send(ManagerCommand::Shutdown).await;
         }
+    }
+
+    /// Register an outbound peer that connected successfully from a spawned task.
+    async fn register_outbound_peer(&mut self, ready: OutboundPeerReady) {
+        if self.peers.contains_key(&ready.peer_id) {
+            info!("outbound peer {} already registered, skipping", ready.addr);
+            return;
+        }
+
+        self.peers.insert(
+            ready.peer_id,
+            LeechingPeerHandle {
+                cmd_tx: ready.cmd_tx,
+                addr: ready.addr,
+                choking_us: true,
+                inflight: 0,
+            },
+        );
+
+        info!("outbound peer {} registered (peer_id={}), {} peers total",
+            ready.addr, hex::encode(ready.peer_id), self.peers.len());
+
+        self.update_peer_count_in_db();
+
+        let _ = self
+            .swarm_event_tx
+            .send(SwarmEvent::PeerConnected {
+                info_hash: self.info_hash,
+            })
+            .await;
     }
 
     async fn handle_incoming_peer(&mut self, incoming: IncomingPeer) {
@@ -234,6 +288,11 @@ impl LeechingSwarmManager {
 
         self.connected_addrs.insert(addr);
 
+        info!("incoming peer {} connected (peer_id={}), {} peers total",
+            addr, hex::encode(remote_peer_id), self.peers.len());
+
+        self.update_peer_count_in_db();
+
         tokio::spawn(async move {
             if let Err(e) = peer_conn.run().await {
                 debug!("leeching peer error for {addr}: {e}");
@@ -257,7 +316,10 @@ impl LeechingSwarmManager {
             PeerEvent::Interested { .. } | PeerEvent::NotInterested { .. } => {}
             PeerEvent::Disconnected { peer_id } => {
                 if let Some(handle) = self.peers.remove(&peer_id) {
+                    info!("peer {} disconnected, {} peers remain",
+                        handle.addr, self.peers.len());
                     self.connected_addrs.remove(&handle.addr);
+                    self.update_peer_count_in_db();
                     // Remove from bitfields and update availability
                     if let Some(bitfield) = self.peer_bitfields.remove(&peer_id) {
                         self.remove_availability(&bitfield);
@@ -289,6 +351,11 @@ impl LeechingSwarmManager {
                     .await;
             }
             PeerEvent::PeerBitfield { peer_id, bitfield } => {
+                let have_count = count_bits(&bitfield);
+                if let Some(handle) = self.peers.get(&peer_id) {
+                    info!("peer {} sent bitfield: has {}/{} pieces",
+                        handle.addr, have_count, self.piece_count);
+                }
                 self.add_availability(&bitfield);
                 self.peer_bitfields.insert(peer_id, bitfield);
             }
@@ -326,12 +393,14 @@ impl LeechingSwarmManager {
             }
             PeerEvent::PeerChoked { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
+                    info!("peer {} choked us", handle.addr);
                     handle.choking_us = true;
                     handle.inflight = 0;
                 }
             }
             PeerEvent::PeerUnchoked { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
+                    info!("peer {} unchoked us", handle.addr);
                     handle.choking_us = false;
                 }
             }
@@ -386,6 +455,17 @@ impl LeechingSwarmManager {
                     })
                     .await;
             }
+        } else {
+            // Log why we couldn't dispatch
+            let total = self.peers.len();
+            let unchoked = self.peers.values().filter(|h| !h.choking_us).count();
+            let has_piece = self.peers.iter()
+                .filter(|(pid, _)| self.peer_has_piece(pid, piece_index))
+                .count();
+            debug!(
+                "no peer available for piece {}: {} peers ({} unchoked, {} have piece)",
+                piece_index, total, unchoked, has_piece
+            );
         }
     }
 
@@ -426,12 +506,16 @@ impl LeechingSwarmManager {
             .copied()
             .collect();
 
+        if !to_connect.is_empty() {
+            info!("connecting to {} new peers ({} known, {} connected)",
+                to_connect.len(), self.known_peers.len(), self.peers.len());
+        }
+
         for addr in to_connect {
             let connector_peer_id = self.peer_id;
             let connector_info_hash = self.info_hash;
             let event_tx = self.event_tx.clone();
-            let swarm_event_tx = self.swarm_event_tx.clone();
-            let info_hash = self.info_hash;
+            let outbound_ready_tx = self.outbound_ready_tx.clone();
 
             // Track the address so we don't try again while connecting
             self.connected_addrs.insert(addr);
@@ -445,41 +529,52 @@ impl LeechingSwarmManager {
                             remote_peer_id,
                             addr,
                             stream,
-                            event_tx.clone(),
+                            event_tx,
                             cmd_rx,
                         );
 
-                        // Send Interested
+                        // Send Interested immediately
                         let _ = cmd_tx.send(ManagerCommand::SendInterested).await;
 
-                        // Notify upstream
-                        let _ = swarm_event_tx
-                            .send(SwarmEvent::PeerConnected { info_hash })
+                        // Register the peer handle in the main loop so dispatch_request can use it
+                        let _ = outbound_ready_tx
+                            .send(OutboundPeerReady {
+                                peer_id: remote_peer_id,
+                                addr,
+                                cmd_tx,
+                            })
                             .await;
 
-                        // We can't insert into self.peers from spawned task,
-                        // so use a Connected event + cmd_tx channel trick.
-                        // Actually, we send a PeerEvent::Connected which the main loop handles.
-                        // But PeerConnection already sends Connected in run().
-                        // The issue is we need to store the cmd_tx. We'll use a separate
-                        // channel for new outbound peers.
-
-                        // For simplicity, send PeerConnected event and run the peer.
-                        // The handle is created via the Connected event path.
-                        // Since we can't add to peers HashMap from here, we route through
-                        // the event_tx and handle it in the main loop.
-                        // Actually PeerConnection::run already sends Connected event.
-
+                        // Run the peer connection (blocks until disconnect)
                         if let Err(e) = peer_conn.run().await {
                             debug!("outbound peer error for {addr}: {e}");
                         }
                     }
                     Err(e) => {
-                        debug!("outbound connect to {addr} failed: {e}");
+                        info!("outbound connect to {addr} failed: {e}");
                     }
                 }
             });
         }
+    }
+
+    fn update_peer_count_in_db(&self) {
+        let db = self.db.clone();
+        let info_hash = self.info_hash;
+        let peer_count = self.peers.len() as i32;
+        tokio::spawn(async move {
+            let _ = db.update_peer_count(&info_hash, peer_count).await;
+        });
+    }
+
+    fn log_swarm_summary(&self) {
+        let total = self.peers.len();
+        let unchoked = self.peers.values().filter(|h| !h.choking_us).count();
+        let with_pieces = self.peer_bitfields.len();
+        info!(
+            "swarm status: {} peers ({} unchoked, {} with bitfields), {} known addrs",
+            total, unchoked, with_pieces, self.known_peers.len()
+        );
     }
 
     async fn announce_all(&mut self, event: AnnounceEvent) {
@@ -498,17 +593,20 @@ impl LeechingSwarmManager {
 
             match self.tracker_client.announce(&req).await {
                 Ok(resp) => {
+                    let new_peers: Vec<_> = resp.peers.iter()
+                        .filter(|addr| !self.known_peers.contains(addr))
+                        .copied()
+                        .collect();
                     info!(
-                        "leeching tracker {} announced: interval={}, peers={}",
+                        "tracker {} responded: interval={}s, {} peers ({} new), {} known total",
                         tracker_url,
                         resp.interval,
-                        resp.peers.len()
+                        resp.peers.len(),
+                        new_peers.len(),
+                        self.known_peers.len() + new_peers.len(),
                     );
-                    // Add new peers to known list
-                    for peer_addr in resp.peers {
-                        if !self.known_peers.contains(&peer_addr) {
-                            self.known_peers.push(peer_addr);
-                        }
+                    for peer_addr in new_peers {
+                        self.known_peers.push(peer_addr);
                     }
                     let _ = self
                         .db
@@ -516,9 +614,13 @@ impl LeechingSwarmManager {
                         .await;
                 }
                 Err(e) => {
-                    warn!("leeching tracker announce to {} failed: {e}", tracker_url);
+                    warn!("tracker announce to {} failed: {e}", tracker_url);
                 }
             }
         }
+        if self.known_peers.is_empty() {
+            warn!("no external peers available — this torrent may have no seeders");
+        }
+        self.log_swarm_summary();
     }
 }

@@ -574,6 +574,7 @@ pub async fn torrent_detail(
                                 DetailItem { content: format!("{} {}", detail_label("Size"), format_bytes(f.size)) },
                                 DetailItem { content: format!("{} {}", detail_label("Downloaded"), format_bytes(f.bytes_downloaded)) },
                                 DetailItem { content: format!("{} {}", detail_label("Verified"), format_bytes(f.bytes_verified)) },
+                                DetailItem { content: format!("{} {}", detail_label("Peers"), torrent.peer_count) },
                             ],
                         },
                         progress: DownloadProgress {

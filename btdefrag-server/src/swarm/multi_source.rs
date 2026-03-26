@@ -5,7 +5,7 @@
 // mismatches between different torrents via file-relative byte ranges.
 
 use anyhow::{Context, Result};
-use log::{debug, info, warn};
+use log::{info, warn};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -207,11 +207,15 @@ impl MultiSourceDownload {
                         SwarmEvent::PieceAvailabilityChanged { .. } => {
                             // Could trigger re-scheduling, but for now just continue
                         }
-                        SwarmEvent::PeerConnected { .. } => {
-                            // New peer — try to schedule more pieces
+                        SwarmEvent::PeerConnected { info_hash } => {
+                            info!("download {}: peer connected on swarm {}",
+                                self.download_id, hex::encode(info_hash));
                             self.schedule_pieces().await;
                         }
-                        SwarmEvent::PeerDisconnected { .. } => {}
+                        SwarmEvent::PeerDisconnected { info_hash } => {
+                            info!("download {}: peer disconnected from swarm {}",
+                                self.download_id, hex::encode(info_hash));
+                        }
                     }
 
                     // Check if complete
@@ -223,6 +227,25 @@ impl MultiSourceDownload {
                     }
                 }
                 _ = progress_timer.tick() => {
+                    let verified_count = self.source_pieces.values()
+                        .filter(|s| **s == SourcePieceState::Verified).count();
+                    let downloading_count = self.source_pieces.values()
+                        .filter(|s| **s == SourcePieceState::Downloading).count();
+                    let pct = if self.target_size > 0 {
+                        self.bytes_verified as f64 / self.target_size as f64 * 100.0
+                    } else { 0.0 };
+                    info!(
+                        "download {}: {:.1}% ({}/{} pieces, {} downloaded, {} verified)",
+                        self.download_id, pct,
+                        verified_count, self.source_pieces.len(),
+                        self.bytes_downloaded, self.bytes_verified,
+                    );
+                    if downloading_count > 0 && self.bytes_downloaded == 0 {
+                        info!(
+                            "download {}: {} pieces in Downloading state but 0 bytes received — check peer connections",
+                            self.download_id, downloading_count
+                        );
+                    }
                     let _ = self.db.update_download_progress(
                         self.download_id,
                         self.bytes_downloaded,
@@ -305,11 +328,15 @@ impl MultiSourceDownload {
                     .mark_pieces_have(&info_hash, &[piece_index as i32])
                     .await;
 
-                debug!(
-                    "download {}: piece {}:{} verified ({} bytes verified total)",
+                let verified_count = self.source_pieces.values()
+                    .filter(|s| **s == SourcePieceState::Verified).count();
+                let total_count = self.source_pieces.len();
+                info!(
+                    "download {}: piece {} verified ({}/{} pieces, {} bytes verified)",
                     self.download_id,
-                    hex::encode(info_hash),
                     piece_index,
+                    verified_count,
+                    total_count,
                     self.bytes_verified
                 );
 
@@ -420,6 +447,17 @@ impl MultiSourceDownload {
             .filter(|(_, state)| **state == SourcePieceState::Pending)
             .map(|(key, _)| key.clone())
             .collect();
+
+        if !pending.is_empty() {
+            let downloading = self.source_pieces.values()
+                .filter(|s| **s == SourcePieceState::Downloading).count();
+            let verified = self.source_pieces.values()
+                .filter(|s| **s == SourcePieceState::Verified).count();
+            info!(
+                "download {}: scheduling {} pending pieces ({} downloading, {}/{} verified)",
+                self.download_id, pending.len(), downloading, verified, self.source_pieces.len()
+            );
+        }
 
         for key in pending {
             // Skip if already downloading from another source for same byte range

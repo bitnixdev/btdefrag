@@ -569,6 +569,21 @@ impl OwnDb {
         Ok(count as u64)
     }
 
+    /// Count files currently being downloaded for a torrent.
+    pub async fn count_torrent_downloading_files(&self, info_hash: &[u8]) -> Result<u64> {
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(DISTINCT d.id)
+             FROM downloads d
+             JOIN download_sources ds ON ds.download_id = d.id
+             WHERE ds.info_hash = ?1 AND d.state NOT IN ('complete', 'cancelled')",
+        )
+        .bind(info_hash)
+        .fetch_one(&self.pool)
+        .await
+        .context("count_torrent_downloading_files failed")?;
+        Ok(count as u64)
+    }
+
     /// Count total managed files.
     pub async fn count_managed_files(&self) -> Result<u64> {
         let count =

@@ -182,7 +182,19 @@ async fn main() -> Result<()> {
             peer_id,
             bt_addr.port(),
         );
-        Some(Arc::new(tokio::sync::Mutex::new(dl_coord)))
+        let dl_coord = Arc::new(tokio::sync::Mutex::new(dl_coord));
+
+        // Resume any in-progress downloads from previous session
+        {
+            let mut coord = dl_coord.lock().await;
+            match coord.resume_downloads().await {
+                Ok(0) => {}
+                Ok(n) => info!("resumed {} active downloads", n),
+                Err(e) => log::error!("failed to resume downloads: {e:#}"),
+            }
+        }
+
+        Some(dl_coord)
     } else {
         None
     };
