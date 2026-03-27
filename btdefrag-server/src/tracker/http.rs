@@ -4,48 +4,12 @@ use anyhow::{Context, Result, bail};
 use log::{debug, warn};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AnnounceEvent {
-    Started,
-    Stopped,
-    Completed,
-    None,
-}
-
-impl AnnounceEvent {
-    fn as_str(&self) -> Option<&'static str> {
-        match self {
-            Self::Started => Some("started"),
-            Self::Stopped => Some("stopped"),
-            Self::Completed => Some("completed"),
-            Self::None => None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct AnnounceRequest {
-    pub tracker_url: String,
-    pub info_hash: [u8; 20],
-    pub peer_id: [u8; 20],
-    pub port: u16,
-    pub uploaded: u64,
-    pub downloaded: u64,
-    pub left: u64,
-    pub event: AnnounceEvent,
-    pub compact: bool,
-}
-
-#[derive(Debug)]
-pub struct AnnounceResponse {
-    pub interval: u32,
-    pub peers: Vec<SocketAddr>,
-    pub warning_message: Option<String>,
-    pub tracker_id: Option<String>,
-}
+use super::{AnnounceEvent, AnnounceRequest, AnnounceResponse};
+use super::udp::UdpTrackerClient;
 
 pub struct TrackerClient {
     client: reqwest::Client,
+    udp_client: tokio::sync::OnceCell<UdpTrackerClient>,
 }
 
 impl TrackerClient {
@@ -54,10 +18,24 @@ impl TrackerClient {
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("failed to build reqwest client");
-        Self { client }
+        Self {
+            client,
+            udp_client: tokio::sync::OnceCell::new(),
+        }
     }
 
     pub async fn announce(&self, req: &AnnounceRequest) -> Result<AnnounceResponse> {
+        if req.tracker_url.starts_with("udp://") {
+            let udp: &UdpTrackerClient = self
+                .udp_client
+                .get_or_try_init(|| async { UdpTrackerClient::new() })
+                .await?;
+            return udp.announce(req).await;
+        }
+        self.announce_http(req).await
+    }
+
+    async fn announce_http(&self, req: &AnnounceRequest) -> Result<AnnounceResponse> {
         // Build URL manually to avoid double-encoding of binary info_hash/peer_id.
         let url_str = build_announce_url(&req.tracker_url, req)?;
 

@@ -17,7 +17,8 @@ use crate::protocol::peer::{ManagerCommand, PeerConnection, PeerEvent};
 use crate::swarm::connector::OutboundConnector;
 use crate::swarm::manager::IncomingPeer;
 use crate::tracker::announce_list::{AnnounceList, AnnounceOutcome};
-use crate::tracker::http::{AnnounceEvent, AnnounceRequest, TrackerClient};
+use crate::tracker::http::TrackerClient;
+use crate::tracker::{AnnounceEvent, AnnounceRequest};
 
 const PEER_CHANNEL_SIZE: usize = 64;
 const MAX_PEERS: usize = 30;

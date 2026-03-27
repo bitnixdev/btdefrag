@@ -104,6 +104,20 @@ Migration of existing call sites to the new type can be incremental.
 
 **Fully wired**: `SwarmManager` and `LeechingSwarmManager` accept `AnnounceList` directly. Their `announce_all()` methods iterate URLs in BEP 12 tier order and feed back `AnnounceOutcome::Success`/`Failure` events to update tier ordering. The database stores tiers as `Vec<Vec<String>>` JSON (with backward-compatible parsing of the legacy flat `Vec<String>` format). The coordinator and download coordinator construct `AnnounceList::from_tiers()` when building managers.
 
+## BEP 15 UDP Tracker Protocol (implemented)
+
+`tracker::udp` — BEP 15 binary UDP connect-announce protocol. Three layers:
+
+1. **Wire codec** (pure, no I/O): `encode_connect_request()`, `encode_announce_request()`, `encode_scrape_request()`, `decode_response()`. `UdpResponse` enum with `Connect`/`Announce`/`Scrape`/`Error` variants. IPv4 peers are 6-byte stride, IPv6 peers are 18-byte stride (determined by address family). `parse_udp_tracker_url()` handles `udp://host:port/announce` and `udp://[::1]:port` formats.
+
+2. **CQRS state machine** (`UdpAnnounce`): states `NeedConnect` → `WaitingConnect` → `NeedAnnounce` → `WaitingAnnounce` → `Done`/`Failed`. `apply(UdpAnnounceEvent) → Vec<UdpAnnounceAction>`. Handles connect/announce phases, timeout retries with exponential backoff (15 × 2^n seconds, max n=8), and error responses. Skips connect phase when a cached connection ID is provided.
+
+3. **Async client** (`UdpTrackerClient`): owns a `UdpSocket` bound to `0.0.0.0:0`, caches connection IDs per tracker address with 60-second TTL (uses `tokio::time::Instant` for testability with paused time). Filters incoming packets by source IP and transaction ID. Random `key` field consistent across announces per BEP 15.
+
+**Shared types**: `AnnounceEvent`, `AnnounceRequest`, `AnnounceResponse` live in `tracker/mod.rs` (not `http.rs`) since they're used by both HTTP and UDP clients. `AnnounceEvent::to_udp_event_id()` maps to BEP 15 event codes (0=none, 1=completed, 2=started, 3=stopped).
+
+**Transparent dispatch**: `TrackerClient` in `tracker/http.rs` checks `tracker_url.starts_with("udp://")` and delegates to a lazily-initialized `UdpTrackerClient` (via `tokio::sync::OnceCell`). Swarm managers gain UDP tracker support with zero constructor changes.
+
 ## BEP 5 DHT (implemented)
 
 `protocol::node_id::NodeId` — 160-bit Kademlia node ID (wraps `[u8; 20]`, has `generate()`, `distance()` XOR metric, `leading_zeros()` for bucket indexing).
@@ -262,11 +276,13 @@ Protocol code that touches the network is generified over `AsyncRead + AsyncWrit
 - **Deterministic test constructors**: when a type randomizes on construction (e.g., shuffling), provide a `#[cfg(test)]` constructor that skips randomization (e.g., `from_tiers_unshuffled`). This keeps tests deterministic while production code shuffles per spec.
 - **Feature-flag test helpers**: rather than creating constructor variants for every feature combination (`_with_extensions_and_fast`, etc.), create a base peer with `make_seeding_peer()` / `make_leeching_peer()` then mutate the feature flag fields directly (e.g., `peer.peer_supports_fast_extension = true`). Keep dedicated `make_*_with_fast_extension()` helpers in the test module for readability when a feature needs more than one field set.
 - **Storage / disk-IO tests**: use `tempfile::tempdir()` (already a dev-dep) for real files. Build `LayoutFile` values directly — use `is_padding: true` with an empty `disk_path` for padding files, or write content with `std::fs::File::create` + `write_all` for real files. Test `read_range_sync` (private, in-module) directly for piece reader logic.
-- **UDP-based protocols** (like DHT KRPC): use `UdpSocket::bind("127.0.0.1:0")` for both the node under test and mock peers. Send/receive real datagrams over loopback. Wrap `recv_from` in `tokio::time::timeout()` to avoid hanging on missed responses. Use `local_addr().unwrap().port()` for dynamic port assignment. Unlike TCP tests, UDP tests must handle message ordering — use transaction IDs to correlate request/response pairs.
+- **UDP-based protocols** (like DHT KRPC, BEP 15 UDP tracker): use `UdpSocket::bind("127.0.0.1:0")` for both the node under test and mock peers. Send/receive real datagrams over loopback. Wrap `recv_from` in `tokio::time::timeout()` to avoid hanging on missed responses. Use `local_addr().unwrap().port()` for dynamic port assignment. Unlike TCP tests, UDP tests must handle message ordering — use transaction IDs to correlate request/response pairs. **Mock buffer sizes**: always use `[0u8; 128]` or larger for mock recv buffers — a buffer too small (e.g., 64) silently truncates the datagram and causes confusing assertion failures downstream.
 - **Async background tasks** (like `DhtNode`): provide a `start_with_socket()` `#[cfg(test)]` constructor that accepts a pre-bound socket, avoiding port conflicts. Return both the handle and any generated IDs (e.g., `NodeId`) so tests can verify responses. Use `CancellationToken` for clean shutdown — call `cancel()` at end of each test to avoid leaked tasks. Test through the public command channel (`DhtHandle`) for black-box tests, and through the raw UDP socket for protocol-level tests.
 - **KRPC/bencode roundtrip tests**: test encode→decode roundtrip for every message type. Be aware that some response types are ambiguous on the wire (e.g., `announce_peer` response is identical to `ping` response — just `{"id": ...}`). Test the disambiguated forms and document which types collapse together.
 - **Routing table tests**: use deterministic node IDs constructed at known XOR distances from the own_id. Provide `new_with_time(own_id, now)` constructors to control `Instant`-based staleness checks. Use `apply_at(event, now)` to test time-dependent behavior without sleeping.
 - **lava_torrent test file construction**: `lava_torrent::torrent::v1::File { length, path: PathBuf::from("..."), extra_fields: Some(HashMap) }`. Extension fields use `HashMap<String, BencodeElem>` (note: `String` keys, not `Vec<u8>` — unlike `serde_bencode::Value::Dict`).
+- **Tokio time manipulation in tests**: `tokio::time::pause()`/`advance()` require the `test-util` feature on tokio (added as a dev-dependency in `btdefrag-server/Cargo.toml`; the workspace `features = ["full"]` does **not** include `test-util`). Prefer `#[tokio::test(start_paused = true)]` over calling `tokio::time::pause()` mid-test — the latter is fragile when tests run in parallel. **Critical**: `std::time::Instant` is NOT affected by tokio's paused clock — any code that needs to interact correctly with `tokio::time::advance()` must use `tokio::time::Instant` instead. If testing cache expiry is impractical with paused time (real I/O + auto-advance conflicts), manipulate the cache directly (remove entries or backdate timestamps) rather than fighting the time system.
+- **Shared types across protocol variants**: when HTTP and UDP (or v1 and v2) variants of a protocol share request/response types, put them in the parent module (`tracker/mod.rs`) rather than in one variant's file. This avoids awkward re-exports and makes import paths cleaner (`use crate::tracker::AnnounceRequest` vs `use crate::tracker::http::AnnounceRequest`).
 
 ## Torrent Metadata Extraction Pattern
 
@@ -310,6 +326,19 @@ When a protocol operation requires multiple network round-trips (iterative looku
 2. **Async host** that owns the state machine instance, routes network responses to it, and executes its actions. Uses a `HashMap<TransactionId, StateMachineId>` to correlate responses to the right instance when multiple are active concurrently. See `DhtNode::active_lookups` + `tid_to_lookup` (BEP 5).
 
 This pattern will recur for BEP 9 (metadata piece requests across peers), BEP 11 (PEX message accumulation), and BEP 15 (UDP tracker with concurrent announces).
+
+### Transparent Protocol Dispatch
+
+When a BEP adds an alternative transport for an existing protocol (UDP tracker vs HTTP tracker, uTP vs TCP), integrate via lazy dispatch in the existing client rather than adding constructor parameters to all call sites:
+
+```rust
+pub struct FooClient {
+    http: HttpImpl,
+    udp: tokio::sync::OnceCell<UdpImpl>,  // lazy, initialized on first use
+}
+```
+
+`announce()` checks the URL scheme and delegates. `OnceCell` avoids binding sockets when no UDP trackers are configured. This pattern lets all existing call sites (`SwarmManager`, `LeechingSwarmManager`, coordinators) gain new transport support with zero changes.
 
 ## Background Task Pattern (DhtNode, future PEX manager, etc.)
 

@@ -131,7 +131,7 @@ Legend: [x] implemented — [~] partial — [ ] not implemented
 | 5   | [x]  | [x]   | DHT Protocol -- KRPC, routing table, iterative lookup, token management, peer store                 |
 | 6   | [x]  | [x]   | Fast Extension (Have All/None, Reject, Allowed Fast, Suggest)                                       |
 | 9   | [x]  | [x]   | Extension for Peers to Send Metadata Files -- ut_metadata messages, CQRS download state machine     |
-| 15  | [ ]  | [ ]   | UDP Tracker Protocol -- skeleton only, planned Phase 5                                              |
+| 15  | [x]  | [x]   | UDP Tracker Protocol                                                                               |
 | 52  | [ ]  | [ ]   | BitTorrent Protocol Specification v2 (merkle trees, SHA-256 piece hashes)                           |
 
 ### Widely Adopted Extensions (most mainstream clients implement these)

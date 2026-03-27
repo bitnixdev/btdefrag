@@ -18,7 +18,8 @@ use crate::protocol::peer::{ManagerCommand, PeerConnection, PeerEvent};
 use crate::storage::piece_reader::{PieceReader, TorrentLayout};
 use crate::swarm::choking::{ChokingAlgorithm, PeerStats};
 use crate::tracker::announce_list::{AnnounceList, AnnounceOutcome};
-use crate::tracker::http::{AnnounceEvent, AnnounceRequest, TrackerClient};
+use crate::tracker::http::TrackerClient;
+use crate::tracker::{AnnounceEvent, AnnounceRequest};
 
 const CHOKING_INTERVAL: Duration = Duration::from_secs(10);
 const PEER_CHANNEL_SIZE: usize = 64;
