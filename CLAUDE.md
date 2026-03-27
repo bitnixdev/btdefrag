@@ -119,6 +119,18 @@ Key invariants:
 - Subsequent handshakes are additive (per BEP 10 spec). `PeerExtensionMap::update()` handles this.
 - Unknown ext_ids are logged and ignored — never disconnect.
 
+## BEP 47 Padding Files and Extended File Attributes (implemented)
+
+`torrent::file_attributes::FileAttributes` — parses the `attr` field from torrent file entries. Attribute characters: `p` (padding), `h` (hidden), `x` (executable), `l` (symlink).
+
+Uses a two-layer parsing pattern for `lava_torrent` extension data:
+1. `from_attr_elem(Option<&BencodeElem>)` — parses raw bencode, handles both `String` and `Bytes` variants, returns defaults on missing/wrong type.
+2. `from_lava_file(&lava_torrent::torrent::v1::File)` — extracts `extra_fields["attr"]` and delegates to `from_attr_elem`.
+
+This pattern (raw bencode parser + lava_torrent convenience wrapper) should be reused for any future BEP that adds fields to torrent file entries via `extra_fields`.
+
+Padding files produce zeros in `PieceReader::read_range_sync` — no disk file is opened. The `is_padding` flag flows from `FileAttributes` through `TorrentFileMeta` into `LayoutFile` and the `torrent_files` DB table.
+
 ## Adding New Enum Variants (PeerMessage, PeerEvent, ManagerCommand)
 
 Adding a variant to any of the core enums causes match exhaustiveness errors across multiple files. The full ripple:
@@ -153,6 +165,8 @@ Protocol code that touches the network is generified over `AsyncRead + AsyncWrit
 - **Bencode construction in tests**: use `serde_bencode::value::Value::Dict(HashMap<Vec<u8>, Value>)` to build test payloads, then `serde_bencode::to_bytes()` to serialize. Keys are `b"key".to_vec()`, strings are `Value::Bytes(b"str".to_vec())`, ints are `Value::Int(n)`.
 - **Deterministic test constructors**: when a type randomizes on construction (e.g., shuffling), provide a `#[cfg(test)]` constructor that skips randomization (e.g., `from_tiers_unshuffled`). This keeps tests deterministic while production code shuffles per spec.
 - **Feature-flag test helpers**: rather than creating constructor variants for every feature combination (`_with_extensions_and_fast`, etc.), create a base peer with `make_seeding_peer()` / `make_leeching_peer()` then mutate the feature flag fields directly (e.g., `peer.peer_supports_fast_extension = true`). Keep dedicated `make_*_with_fast_extension()` helpers in the test module for readability when a feature needs more than one field set.
+- **Storage / disk-IO tests**: use `tempfile::tempdir()` (already a dev-dep) for real files. Build `LayoutFile` values directly — use `is_padding: true` with an empty `disk_path` for padding files, or write content with `std::fs::File::create` + `write_all` for real files. Test `read_range_sync` (private, in-module) directly for piece reader logic.
+- **lava_torrent test file construction**: `lava_torrent::torrent::v1::File { length, path: PathBuf::from("..."), extra_fields: Some(HashMap) }`. Extension fields use `HashMap<String, BencodeElem>` (note: `String` keys, not `Vec<u8>` — unlike `serde_bencode::Value::Dict`).
 
 ## CQRS Pattern for Stateful BEP Types
 
@@ -166,5 +180,5 @@ This keeps mutation explicit and testable — tests construct the type, apply a 
 ## Dependency Notes
 
 - **rand 0.9**: use `rand::rng()` (not the deprecated `thread_rng()`). `SliceRandom::shuffle(&mut rng)` for in-place shuffle.
-- **lava_torrent 0.11**: used directly, no wrapper types. Piece hashes require manual unwrap: `h.copy_from_slice(&p[..20])`. Fields: `announce`, `announce_list`, `pieces`, `piece_length`, `files`, `length`, `name`.
+- **lava_torrent 0.11**: used directly, no wrapper types. Piece hashes require manual unwrap: `h.copy_from_slice(&p[..20])`. Fields: `announce`, `announce_list`, `pieces`, `piece_length`, `files`, `length`, `name`. Extension data lives in `File::extra_fields: Option<HashMap<String, BencodeElem>>` — note `String` keys (not `Vec<u8>`).
 - **serde_bencode 0.2**: `Value::Dict` takes `HashMap<Vec<u8>, Value>` (not `BTreeMap`).

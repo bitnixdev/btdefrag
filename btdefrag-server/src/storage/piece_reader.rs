@@ -150,3 +150,104 @@ impl PieceReader {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_padding(offset: i64, size: i64) -> LayoutFile {
+        LayoutFile {
+            file_index: 0,
+            disk_path: PathBuf::new(),
+            size,
+            offset_in_torrent: offset,
+            is_padding: true,
+        }
+    }
+
+    fn make_real_file(path: &std::path::Path, offset: i64, content: &[u8]) -> LayoutFile {
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(content).unwrap();
+        LayoutFile {
+            file_index: 0,
+            disk_path: path.to_path_buf(),
+            size: content.len() as i64,
+            offset_in_torrent: offset,
+            is_padding: false,
+        }
+    }
+
+    #[test]
+    fn read_entirely_padding() {
+        let files = vec![make_padding(0, 1024)];
+        let data = PieceReader::read_range_sync(&files, 0, 1024).unwrap();
+        assert_eq!(data.len(), 1024);
+        assert!(data.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn read_real_then_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = vec![0xABu8; 512];
+        let real = make_real_file(&dir.path().join("real.bin"), 0, &content);
+        let pad = make_padding(512, 512);
+
+        let data = PieceReader::read_range_sync(&[real, pad], 0, 1024).unwrap();
+        assert_eq!(&data[..512], &content[..]);
+        assert!(data[512..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn read_padding_then_real() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = vec![0xCDu8; 512];
+        let pad = make_padding(0, 512);
+        let real = make_real_file(&dir.path().join("real.bin"), 512, &content);
+
+        let data = PieceReader::read_range_sync(&[pad, real], 0, 1024).unwrap();
+        assert!(data[..512].iter().all(|&b| b == 0));
+        assert_eq!(&data[512..], &content[..]);
+    }
+
+    #[test]
+    fn read_partial_padding_range() {
+        let files = vec![make_padding(0, 1024)];
+        let data = PieceReader::read_range_sync(&files, 100, 300).unwrap();
+        assert_eq!(data.len(), 200);
+        assert!(data.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn read_multi_file_middle_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let content_a = vec![0x11u8; 256];
+        let content_b = vec![0x22u8; 256];
+        let real_a = make_real_file(&dir.path().join("a.bin"), 0, &content_a);
+        let pad = make_padding(256, 512);
+        let real_b = make_real_file(&dir.path().join("b.bin"), 768, &content_b);
+
+        let data = PieceReader::read_range_sync(&[real_a, pad, real_b], 0, 1024).unwrap();
+        assert_eq!(&data[..256], &content_a[..]);
+        assert!(data[256..768].iter().all(|&b| b == 0));
+        assert_eq!(&data[768..], &content_b[..]);
+    }
+
+    #[test]
+    fn total_pieces_exact() {
+        let layout = TorrentLayout::new([0u8; 20], 1024, 2048, vec![]);
+        assert_eq!(layout.total_pieces, 2);
+    }
+
+    #[test]
+    fn total_pieces_remainder() {
+        let layout = TorrentLayout::new([0u8; 20], 1024, 1025, vec![]);
+        assert_eq!(layout.total_pieces, 2);
+    }
+
+    #[test]
+    fn total_pieces_zero() {
+        let layout = TorrentLayout::new([0u8; 20], 1024, 0, vec![]);
+        assert_eq!(layout.total_pieces, 0);
+    }
+}

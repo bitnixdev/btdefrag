@@ -11,23 +11,10 @@ use tokio_util::sync::CancellationToken;
 
 use btdefrag_proto::btdefrag::{AddTorrentProgress, ScanProgress};
 
-use lava_torrent::bencode::BencodeElem;
-
 use crate::db::own::{OwnDb, TorrentFileInsert};
 use crate::storage::file_store::FileStore;
 use crate::storage::piece_reader::{LayoutFile, PieceReader, TorrentLayout};
-
-/// Check if a torrent file is a BEP 47 padding file.
-/// Padding files have an `attr` field containing `"p"` in their extra_fields.
-fn is_padding_file(file: &lava_torrent::torrent::v1::File) -> bool {
-    file.extra_fields.as_ref().is_some_and(|ef| {
-        match ef.get("attr") {
-            Some(BencodeElem::String(s)) => s.contains('p'),
-            Some(BencodeElem::Bytes(b)) => b.contains(&b'p'),
-            _ => false,
-        }
-    })
-}
+use crate::torrent::file_attributes::FileAttributes;
 use crate::storage::scanner::Scanner;
 
 impl From<crate::db::own::TorrentFileLayout> for LayoutFile {
@@ -615,7 +602,7 @@ impl SeedingCoordinator {
                     file_index: i as i32,
                     path: f.path.to_string_lossy().into_owned(),
                     size: f.length,
-                    is_padding: is_padding_file(f),
+                    is_padding: FileAttributes::from_lava_file(f).is_padding(),
                 })
                 .collect()
         } else {
