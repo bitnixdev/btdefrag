@@ -33,8 +33,22 @@ pub struct DedupGroup {
     pub locations: Vec<FileLocation>,
 }
 
-fn parse_tracker_urls(json: &str) -> Vec<String> {
-    serde_json::from_str(json).unwrap_or_default()
+/// Parse tracker URLs from JSON stored in the database.
+/// Handles both the current tiered format `[["url1","url2"],["backup"]]`
+/// and the legacy flat format `["url1","url2","backup"]`.
+fn parse_tracker_urls(json: &str) -> Vec<Vec<String>> {
+    // Try tiered format first
+    if let Ok(tiers) = serde_json::from_str::<Vec<Vec<String>>>(json) {
+        return tiers;
+    }
+    // Fall back to legacy flat format — wrap in a single tier
+    if let Ok(flat) = serde_json::from_str::<Vec<String>>(json) {
+        if flat.is_empty() {
+            return vec![];
+        }
+        return vec![flat];
+    }
+    vec![]
 }
 
 fn torrent_row_from_db(
@@ -45,7 +59,7 @@ fn torrent_row_from_db(
         name: row.1,
         piece_length: row.2,
         total_size: row.3,
-        tracker_urls: parse_tracker_urls(&row.4),
+        tracker_url_tiers: parse_tracker_urls(&row.4),
         state: row.5,
         uploaded: row.6,
         peer_count: row.7,
@@ -641,11 +655,11 @@ impl OwnDb {
         name: &str,
         piece_length: i64,
         total_size: i64,
-        tracker_urls: &[String],
+        tracker_url_tiers: &[Vec<String>],
         our_peer_id: &[u8],
         listen_port: i32,
     ) -> Result<()> {
-        let tracker_json = serde_json::to_string(tracker_urls)
+        let tracker_json = serde_json::to_string(tracker_url_tiers)
             .unwrap_or_else(|_| "[]".to_string());
         sqlx::query(
             "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, our_peer_id, listen_port)
@@ -1672,7 +1686,8 @@ pub struct TorrentRow {
     pub name: String,
     pub piece_length: i64,
     pub total_size: i64,
-    pub tracker_urls: Vec<String>,
+    /// Tracker URLs stored as tiers (BEP 12). Each inner Vec is a tier.
+    pub tracker_url_tiers: Vec<Vec<String>>,
     pub state: String,
     pub uploaded: i64,
     pub peer_count: i32,
@@ -2246,5 +2261,86 @@ mod tests {
         // State should still be seeding
         let info = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
         assert_eq!(info.state, "seeding");
+    }
+
+    // -----------------------------------------------------------------------
+    // BEP 12: tracker URL tier storage and backward compatibility
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_tracker_urls_tiered_format() {
+        let json = r#"[["http://t1.example.com","http://t2.example.com"],["http://backup.example.com"]]"#;
+        let tiers = parse_tracker_urls(json);
+        assert_eq!(tiers.len(), 2);
+        assert_eq!(tiers[0], vec!["http://t1.example.com", "http://t2.example.com"]);
+        assert_eq!(tiers[1], vec!["http://backup.example.com"]);
+    }
+
+    #[test]
+    fn parse_tracker_urls_legacy_flat_format() {
+        // Legacy format: flat array wraps into a single tier
+        let json = r#"["http://t1.example.com","http://t2.example.com"]"#;
+        let tiers = parse_tracker_urls(json);
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0], vec!["http://t1.example.com", "http://t2.example.com"]);
+    }
+
+    #[test]
+    fn parse_tracker_urls_empty_array() {
+        let tiers = parse_tracker_urls("[]");
+        assert!(tiers.is_empty());
+    }
+
+    #[test]
+    fn parse_tracker_urls_invalid_json() {
+        let tiers = parse_tracker_urls("not json");
+        assert!(tiers.is_empty());
+    }
+
+    #[test]
+    fn parse_tracker_urls_empty_string() {
+        let tiers = parse_tracker_urls("");
+        assert!(tiers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn upsert_torrent_stores_tiered_tracker_urls() {
+        let db = OwnDb::connect_in_memory().await.unwrap();
+        let info_hash = [0xBBu8; 20];
+        let tiers = vec![
+            vec!["http://t1.example.com".to_string(), "http://t2.example.com".to_string()],
+            vec!["http://backup.example.com".to_string()],
+        ];
+
+        db.upsert_torrent(
+            &info_hash,
+            "test",
+            262144,
+            1048576,
+            &tiers,
+            &[0u8; 20],
+            6881,
+        )
+        .await
+        .unwrap();
+
+        let row = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
+        assert_eq!(row.tracker_url_tiers.len(), 2);
+        assert_eq!(row.tracker_url_tiers[0], vec!["http://t1.example.com", "http://t2.example.com"]);
+        assert_eq!(row.tracker_url_tiers[1], vec!["http://backup.example.com"]);
+    }
+
+    #[tokio::test]
+    async fn upsert_torrent_empty_tiers() {
+        let db = OwnDb::connect_in_memory().await.unwrap();
+        let info_hash = [0xCCu8; 20];
+        let tiers: Vec<Vec<String>> = vec![];
+
+        db.upsert_torrent(&info_hash, "test", 262144, 1048576, &tiers, &[0u8; 20], 6881)
+            .await
+            .unwrap();
+
+        let row = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
+        assert!(row.tracker_url_tiers.is_empty());
     }
 }

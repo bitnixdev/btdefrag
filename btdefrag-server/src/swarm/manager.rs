@@ -17,6 +17,7 @@ use crate::db::own::OwnDb;
 use crate::protocol::peer::{ManagerCommand, PeerConnection, PeerEvent};
 use crate::storage::piece_reader::{PieceReader, TorrentLayout};
 use crate::swarm::choking::{ChokingAlgorithm, PeerStats};
+use crate::tracker::announce_list::{AnnounceList, AnnounceOutcome};
 use crate::tracker::http::{AnnounceEvent, AnnounceRequest, TrackerClient};
 
 const CHOKING_INTERVAL: Duration = Duration::from_secs(10);
@@ -43,7 +44,7 @@ pub struct SwarmManager {
     layout: Arc<TorrentLayout>,
     piece_reader: PieceReader,
     tracker_client: Arc<TrackerClient>,
-    tracker_urls: Vec<String>,
+    announce_list: AnnounceList,
     db: OwnDb,
     listen_port: u16,
     cancel: CancellationToken,
@@ -64,7 +65,7 @@ impl SwarmManager {
         layout: TorrentLayout,
         piece_reader: PieceReader,
         tracker_client: Arc<TrackerClient>,
-        tracker_urls: Vec<String>,
+        announce_list: AnnounceList,
         db: OwnDb,
         listen_port: u16,
         cancel: CancellationToken,
@@ -79,7 +80,7 @@ impl SwarmManager {
             layout: Arc::new(layout),
             piece_reader,
             tracker_client,
-            tracker_urls,
+            announce_list,
             db,
             listen_port,
             cancel,
@@ -302,8 +303,16 @@ impl SwarmManager {
         });
     }
 
-    async fn announce_all(&self, event: AnnounceEvent) {
-        for tracker_url in &self.tracker_urls {
+    async fn announce_all(&mut self, event: AnnounceEvent) {
+        // BEP 12: process tiers sequentially, all URLs in each tier before next tier.
+        // Collect URLs first since we mutate announce_list via apply().
+        let urls: Vec<(usize, String)> = self
+            .announce_list
+            .iter_urls()
+            .map(|(tier, url)| (tier, url.to_string()))
+            .collect();
+
+        for (tier_idx, tracker_url) in urls {
             let req = AnnounceRequest {
                 tracker_url: tracker_url.clone(),
                 info_hash: self.info_hash,
@@ -319,11 +328,15 @@ impl SwarmManager {
             match self.tracker_client.announce(&req).await {
                 Ok(resp) => {
                     info!(
-                        "tracker {} announced: interval={}, peers={}",
+                        "tracker {} (tier {}) announced: interval={}, peers={}",
                         tracker_url,
+                        tier_idx,
                         resp.interval,
                         resp.peers.len()
                     );
+                    self.announce_list.apply(AnnounceOutcome::Success {
+                        url: tracker_url,
+                    });
                     // Update announce timing in DB
                     let _ = self
                         .db
@@ -334,7 +347,10 @@ impl SwarmManager {
                         .await;
                 }
                 Err(e) => {
-                    warn!("tracker announce to {} failed: {e}", tracker_url);
+                    warn!("tracker announce to {} (tier {}) failed: {e}", tracker_url, tier_idx);
+                    self.announce_list.apply(AnnounceOutcome::Failure {
+                        url: tracker_url,
+                    });
                 }
             }
         }

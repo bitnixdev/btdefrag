@@ -109,21 +109,24 @@ impl DownloadCoordinator {
                 })
                 .collect();
 
-            let tracker_urls = {
-                let mut urls = Vec::new();
-                if let Some(ref announce) = torrent.announce {
-                    urls.push(announce.clone());
+            // BEP 12: preserve tier structure for proper announce ordering
+            let tracker_url_tiers: Vec<Vec<String>> = if let Some(ref announce_list) = torrent.announce_list {
+                let tiers: Vec<Vec<String>> = announce_list
+                    .iter()
+                    .filter(|tier| !tier.is_empty())
+                    .cloned()
+                    .collect();
+                if !tiers.is_empty() {
+                    tiers
+                } else if let Some(ref announce) = torrent.announce {
+                    vec![vec![announce.clone()]]
+                } else {
+                    vec![]
                 }
-                if let Some(ref announce_list) = torrent.announce_list {
-                    for tier in announce_list {
-                        for url in tier {
-                            if !urls.contains(url) {
-                                urls.push(url.clone());
-                            }
-                        }
-                    }
-                }
-                urls
+            } else if let Some(ref announce) = torrent.announce {
+                vec![vec![announce.clone()]]
+            } else {
+                vec![]
             };
 
             // Build file layout
@@ -187,7 +190,7 @@ impl DownloadCoordinator {
                     &torrent.name,
                     piece_length,
                     total_size,
-                    &tracker_urls,
+                    &tracker_url_tiers,
                     &self.peer_id,
                     self.listen_port as i32,
                 )
@@ -205,7 +208,7 @@ impl DownloadCoordinator {
                 file_index: membership.file_index,
                 file_offset_in_torrent,
                 file_size,
-                tracker_urls,
+                tracker_url_tiers,
                 piece_hashes,
                 layout,
             });
@@ -323,7 +326,7 @@ impl DownloadCoordinator {
             file_index,
             file_offset_in_torrent,
             file_size: target_file_size,
-            tracker_urls: torrent.tracker_urls,
+            tracker_url_tiers: torrent.tracker_url_tiers,
             piece_hashes,
             layout,
         };
@@ -448,7 +451,7 @@ impl DownloadCoordinator {
                     file_index: sr.file_index,
                     file_offset_in_torrent,
                     file_size: target_file_size,
-                    tracker_urls: torrent.tracker_urls,
+                    tracker_url_tiers: torrent.tracker_url_tiers,
                     piece_hashes,
                     layout,
                 });

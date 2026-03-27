@@ -23,6 +23,7 @@ use crate::swarm::leeching_manager::{
 use crate::swarm::listener::SwarmRoutes;
 use crate::swarm::piece_assembler::PieceAssembler;
 use crate::torrent::piece_map::file_byte_range_to_pieces;
+use crate::tracker::announce_list::AnnounceList;
 use crate::tracker::http::TrackerClient;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
@@ -36,7 +37,7 @@ pub struct DownloadSource {
     pub file_index: i32,
     pub file_offset_in_torrent: i64,
     pub file_size: i64,
-    pub tracker_urls: Vec<String>,
+    pub tracker_url_tiers: Vec<Vec<String>>,
     pub piece_hashes: Vec<(i32, [u8; 20])>, // (piece_index, sha1_hash)
     pub layout: TorrentLayout,
 }
@@ -132,7 +133,7 @@ impl MultiSourceDownload {
                 source.info_hash,
                 peer_id,
                 tracker_client.clone(),
-                source.tracker_urls.clone(),
+                AnnounceList::from_tiers(source.tracker_url_tiers.clone()),
                 db.clone(),
                 listen_port,
                 cancel.clone(),

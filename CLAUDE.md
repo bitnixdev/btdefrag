@@ -90,7 +90,7 @@ Migration of existing call sites to the new type can be incremental.
 
 `tracker::announce_list::AnnounceList` — tiered announce list with BEP 12 semantics (tier-sequential processing, within-tier shuffling, success-to-front reordering). Uses CQRS pattern: queries (`iter_urls`, `tier_urls`) for reading state, `apply(AnnounceOutcome)` for mutations.
 
-**Integration seam**: `SwarmManager` and `LeechingSwarmManager` still accept flat `Vec<String>` tracker_urls. Wiring `AnnounceList` through requires changing their constructors and `announce_all()` methods to use tier-aware iteration and feed back `AnnounceOutcome` events.
+**Fully wired**: `SwarmManager` and `LeechingSwarmManager` accept `AnnounceList` directly. Their `announce_all()` methods iterate URLs in BEP 12 tier order and feed back `AnnounceOutcome::Success`/`Failure` events to update tier ordering. The database stores tiers as `Vec<Vec<String>>` JSON (with backward-compatible parsing of the legacy flat `Vec<String>` format). The coordinator and download coordinator construct `AnnounceList::from_tiers()` when building managers.
 
 ## BEP 6 Fast Extension (implemented)
 
@@ -141,6 +141,24 @@ Adding a variant to any of the core enums causes match exhaustiveness errors acr
 
 When adding variants for a negotiated feature (BEP 6 fast extension, future DHT/encryption BEPs), the `handle_message` arm should `bail!` if the feature wasn't negotiated — per spec, receiving a feature-gated message without negotiation means the peer MUST close the connection. For swarm manager match arms on new events, log-and-ignore is fine initially; wire up real behavior as a follow-up.
 
+## Adding New Fields to SwarmManager / LeechingSwarmManager
+
+These constructors are called from multiple sites and changes ripple widely:
+
+**`SwarmManager::new()`** is called from `SeedingCoordinator::start_swarm()`, which is called from:
+- `resume_all()` (startup resume of seeding torrents)
+- `check_inactive_torrents()` → `try_resolve_and_seed()` (promote registered → seeding)
+- `add_torrent_load()` (new torrent added)
+- `attach_paths()` (files attached to existing torrent)
+- `detach_paths()` (bitfield changed, swarm restarted)
+
+**`LeechingSwarmManager::new()`** is called from `MultiSourceDownload::new()`, which is called from:
+- `DownloadCoordinator::start_download()` (new download from torrent file)
+- `DownloadCoordinator::start_download_from_db()` (new download from DB torrent)
+- `DownloadCoordinator::resume_downloads()` (restart in-progress downloads)
+
+When adding a field: update the struct, constructor, and all call sites above. The data typically flows from `TorrentRow` (DB) through the coordinator into the manager constructor. Use raw/serializable types in `TorrentRow` and `DownloadSource`, construct domain types at the manager boundary.
+
 ## Adding New Fields to PeerConnection
 
 `PeerConnection` constructors propagate through the swarm layer. When adding a field:
@@ -167,6 +185,31 @@ Protocol code that touches the network is generified over `AsyncRead + AsyncWrit
 - **Feature-flag test helpers**: rather than creating constructor variants for every feature combination (`_with_extensions_and_fast`, etc.), create a base peer with `make_seeding_peer()` / `make_leeching_peer()` then mutate the feature flag fields directly (e.g., `peer.peer_supports_fast_extension = true`). Keep dedicated `make_*_with_fast_extension()` helpers in the test module for readability when a feature needs more than one field set.
 - **Storage / disk-IO tests**: use `tempfile::tempdir()` (already a dev-dep) for real files. Build `LayoutFile` values directly — use `is_padding: true` with an empty `disk_path` for padding files, or write content with `std::fs::File::create` + `write_all` for real files. Test `read_range_sync` (private, in-module) directly for piece reader logic.
 - **lava_torrent test file construction**: `lava_torrent::torrent::v1::File { length, path: PathBuf::from("..."), extra_fields: Some(HashMap) }`. Extension fields use `HashMap<String, BencodeElem>` (note: `String` keys, not `Vec<u8>` — unlike `serde_bencode::Value::Dict`).
+
+## Torrent Metadata Extraction Pattern
+
+Torrent metadata fields (from `lava_torrent::torrent::v1::Torrent`) are extracted in **two independent locations** that must stay in sync:
+
+1. `swarm/coordinator.rs` — `add_torrent_load()` for seeding
+2. `swarm/download_coordinator.rs` — `start_download()` for downloading
+
+When a BEP adds or changes how a torrent metadata field is interpreted (e.g., BEP 12 changed `announce_list` from flat-dedup to tier-preserving, BEP 47 added `attr` parsing), **both extraction sites must be updated**. Search for the field name across both coordinators to find all sites.
+
+Fields extracted today: `announce`, `announce_list` (BEP 12 tiers), `pieces`, `piece_length`, `files`/`length`/`name`, `extra_fields["attr"]` (BEP 47).
+
+## Data Flow: Torrent Metadata → DB → Swarm Managers
+
+New BEP data that needs to survive across restarts follows this path:
+
+1. **Extract** from `lava_torrent` in coordinator (raw data)
+2. **Store** in SQLite via `db/own.rs` (JSON or typed column in `torrents` table)
+3. **Load** via `TorrentRow` fields in `get_torrent_info()` / `get_seeding_torrents()` / `get_inactive_torrents()`
+4. **Construct** domain type at the manager boundary (e.g., `AnnounceList::from_tiers()`)
+5. **Pass** to `SwarmManager::new()` or `LeechingSwarmManager::new()`
+
+When changing a DB column's JSON format, provide backward-compatible parsing in the deserializer (see `parse_tracker_urls` handling both `Vec<Vec<String>>` and legacy `Vec<String>`). The API layer (`api/mod.rs`) and web UI (`web/pages/`) may need to flatten or adapt the new structure for display — they consume `TorrentRow` directly.
+
+The `DownloadSource` struct in `multi_source.rs` carries per-source metadata to `LeechingSwarmManager`. When adding a new field that differs per-torrent (like tracker tiers), add it to `DownloadSource` and construct the domain type in `MultiSourceDownload::new()`.
 
 ## CQRS Pattern for Stateful BEP Types
 

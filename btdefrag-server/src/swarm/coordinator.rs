@@ -31,6 +31,7 @@ impl From<crate::db::own::TorrentFileLayout> for LayoutFile {
 use crate::swarm::listener::SwarmRoutes;
 use crate::protocol::peer::make_bitfield;
 use crate::swarm::manager::{IncomingPeer, SwarmManager};
+use crate::tracker::announce_list::AnnounceList;
 use crate::tracker::http::TrackerClient;
 
 struct ActiveSwarm {
@@ -101,7 +102,7 @@ impl SeedingCoordinator {
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
 
-            match self.start_swarm(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_urls).await {
+            match self.start_swarm(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers).await {
                 Ok(()) => info!("resumed seeding: {} ({})", t.name, hex::encode(info_hash)),
                 Err(e) => warn!("failed to resume {}: {e}", t.name),
             }
@@ -132,7 +133,7 @@ impl SeedingCoordinator {
                 continue;
             }
 
-            match self.try_resolve_and_seed(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_urls).await {
+            match self.try_resolve_and_seed(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers).await {
                 Ok(true) => info!("promoted registered → seeding: {} ({})", t.name, hex::encode(info_hash)),
                 Ok(false) => debug!("still no files for: {} ({})", t.name, hex::encode(info_hash)),
                 Err(e) => warn!("failed to check {}: {e}", t.name),
@@ -271,7 +272,7 @@ impl SeedingCoordinator {
         name: &str,
         piece_length: i64,
         total_size: i64,
-        tracker_urls: Vec<String>,
+        tracker_url_tiers: Vec<Vec<String>>,
     ) -> Result<bool> {
         // Get torrent file list from DB
         let db_file_layout = self.db.get_torrent_layout(&info_hash).await?;
@@ -336,7 +337,7 @@ impl SeedingCoordinator {
 
         if pieces_have > 0 {
             self.db.update_torrent_state(&info_hash, "seeding").await?;
-            self.start_swarm(info_hash, name, piece_length, total_size, tracker_urls).await?;
+            self.start_swarm(info_hash, name, piece_length, total_size, tracker_url_tiers).await?;
             Ok(true)
         } else {
             // Back to registered
@@ -414,7 +415,7 @@ impl SeedingCoordinator {
                 &torrent_info.name,
                 torrent_info.piece_length,
                 torrent_info.total_size,
-                torrent_info.tracker_urls,
+                torrent_info.tracker_url_tiers,
             ).await?;
             "seeding"
         } else {
@@ -524,7 +525,7 @@ impl SeedingCoordinator {
                 &torrent_info.name,
                 torrent_info.piece_length,
                 torrent_info.total_size,
-                torrent_info.tracker_urls,
+                torrent_info.tracker_url_tiers,
             ).await?;
             "seeding"
         } else {
@@ -616,21 +617,25 @@ impl SeedingCoordinator {
 
         let total_size: i64 = file_metas.iter().map(|f| f.size).sum();
 
-        let tracker_urls: Vec<String> = {
-            let mut urls = Vec::new();
-            if let Some(ref announce) = torrent.announce {
-                urls.push(announce.clone());
+        // BEP 12: if announce_list is present, announce is ignored.
+        // Store the tier structure for proper BEP 12 announce ordering.
+        let tracker_url_tiers: Vec<Vec<String>> = if let Some(ref announce_list) = torrent.announce_list {
+            let tiers: Vec<Vec<String>> = announce_list
+                .iter()
+                .filter(|tier| !tier.is_empty())
+                .cloned()
+                .collect();
+            if !tiers.is_empty() {
+                tiers
+            } else if let Some(ref announce) = torrent.announce {
+                vec![vec![announce.clone()]]
+            } else {
+                vec![]
             }
-            if let Some(ref announce_list) = torrent.announce_list {
-                for tier in announce_list {
-                    for url in tier {
-                        if !urls.contains(url) {
-                            urls.push(url.clone());
-                        }
-                    }
-                }
-            }
-            urls
+        } else if let Some(ref announce) = torrent.announce {
+            vec![vec![announce.clone()]]
+        } else {
+            vec![]
         };
 
         let _ = progress_tx.send(AddTorrentProgress {
@@ -743,7 +748,7 @@ impl SeedingCoordinator {
                 &name,
                 piece_length,
                 total_size,
-                &tracker_urls,
+                &tracker_url_tiers,
                 &self.peer_id,
                 self.listen_port as i32,
             )
@@ -821,7 +826,7 @@ impl SeedingCoordinator {
                 .update_torrent_state(&info_hash, "seeding")
                 .await?;
 
-            self.start_swarm(info_hash, &name, piece_length, total_size, tracker_urls.clone())
+            self.start_swarm(info_hash, &name, piece_length, total_size, tracker_url_tiers.clone())
                 .await?;
 
             "seeding"
@@ -923,7 +928,7 @@ impl SeedingCoordinator {
         name: &str,
         piece_length: i64,
         total_size: i64,
-        tracker_urls: Vec<String>,
+        tracker_url_tiers: Vec<Vec<String>>,
     ) -> Result<()> {
         info!("seeding enabled: {} ({})", name, hex::encode(info_hash));
         // Build layout from DB
@@ -964,7 +969,7 @@ impl SeedingCoordinator {
             layout,
             self.piece_reader.clone(),
             self.tracker_client.clone(),
-            tracker_urls,
+            AnnounceList::from_tiers(tracker_url_tiers),
             self.db.clone(),
             self.listen_port,
             cancel.clone(),

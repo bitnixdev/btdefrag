@@ -127,7 +127,7 @@ Legend: [x] implemented — [~] partial — [ ] not implemented
 | 20  | [x]  | [x]   | Peer ID Conventions -- Azureus-style `-BD0010-`, client identification parsing                      |
 | 23  | [x]  | [x]   | Tracker Returns Compact Peer Lists -- 6-byte compact format with dictionary fallback                |
 | 10  | [x]  | [x]   | Extension Protocol -- handshake, Extended message (ID 20), per-peer extension maps, event plumbing  |
-| 12  | [~]  | [ ]   | Multitracker Metadata Extension -- reads `announce_list` but no tier-based failover                 |
+| 12  | [x]  | [x]   | Multitracker Metadata Extension -- tiered announce list, shuffle, success-to-front reordering       |
 | 5   | [ ]  | [ ]   | DHT Protocol -- skeleton files only, planned Phase 5                                                |
 | 6   | [ ]  | [ ]   | Fast Extension (Have All/None, Reject, Allowed Fast, Suggest)                                       |
 | 9   | [ ]  | [ ]   | Extension for Peers to Send Metadata Files (magnet link metadata download)                          |

@@ -519,7 +519,7 @@ impl BtDefrag for BtDefragService {
                 pieces_have: have,
                 uploaded: row.uploaded as u64,
                 peers_connected: row.peer_count as u32,
-                tracker_urls: row.tracker_urls,
+                tracker_urls: row.tracker_url_tiers.into_iter().flatten().collect(),
             });
         }
 

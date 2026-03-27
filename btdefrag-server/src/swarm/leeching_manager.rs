@@ -16,6 +16,7 @@ use crate::db::own::OwnDb;
 use crate::protocol::peer::{ManagerCommand, PeerConnection, PeerEvent};
 use crate::swarm::connector::OutboundConnector;
 use crate::swarm::manager::IncomingPeer;
+use crate::tracker::announce_list::{AnnounceList, AnnounceOutcome};
 use crate::tracker::http::{AnnounceEvent, AnnounceRequest, TrackerClient};
 
 const PEER_CHANNEL_SIZE: usize = 64;
@@ -84,7 +85,7 @@ pub struct LeechingSwarmManager {
     info_hash: [u8; 20],
     peer_id: [u8; 20],
     tracker_client: Arc<TrackerClient>,
-    tracker_urls: Vec<String>,
+    announce_list: AnnounceList,
     db: OwnDb,
     listen_port: u16,
     cancel: CancellationToken,
@@ -112,7 +113,7 @@ impl LeechingSwarmManager {
         info_hash: [u8; 20],
         peer_id: [u8; 20],
         tracker_client: Arc<TrackerClient>,
-        tracker_urls: Vec<String>,
+        announce_list: AnnounceList,
         db: OwnDb,
         listen_port: u16,
         cancel: CancellationToken,
@@ -128,7 +129,7 @@ impl LeechingSwarmManager {
             info_hash,
             peer_id,
             tracker_client,
-            tracker_urls,
+            announce_list,
             db,
             listen_port,
             cancel,
@@ -164,7 +165,7 @@ impl LeechingSwarmManager {
     pub async fn run(mut self) {
         let hash_hex = hex::encode(self.info_hash);
         info!("leeching swarm starting for {} ({} trackers, {} pieces)",
-            hash_hex, self.tracker_urls.len(), self.piece_count);
+            hash_hex, self.announce_list.url_count(), self.piece_count);
 
         // Announce Started
         self.announce_all(AnnounceEvent::Started).await;
@@ -629,7 +630,14 @@ impl LeechingSwarmManager {
     }
 
     async fn announce_all(&mut self, event: AnnounceEvent) {
-        for tracker_url in &self.tracker_urls.clone() {
+        // BEP 12: process tiers sequentially, all URLs in each tier before next tier.
+        let urls: Vec<(usize, String)> = self
+            .announce_list
+            .iter_urls()
+            .map(|(tier, url)| (tier, url.to_string()))
+            .collect();
+
+        for (tier_idx, tracker_url) in urls {
             let req = AnnounceRequest {
                 tracker_url: tracker_url.clone(),
                 info_hash: self.info_hash,
@@ -649,13 +657,17 @@ impl LeechingSwarmManager {
                         .copied()
                         .collect();
                     info!(
-                        "tracker {} responded: interval={}s, {} peers ({} new), {} known total",
+                        "tracker {} (tier {}) responded: interval={}s, {} peers ({} new), {} known total",
                         tracker_url,
+                        tier_idx,
                         resp.interval,
                         resp.peers.len(),
                         new_peers.len(),
                         self.known_peers.len() + new_peers.len(),
                     );
+                    self.announce_list.apply(AnnounceOutcome::Success {
+                        url: tracker_url,
+                    });
                     for peer_addr in new_peers {
                         self.known_peers.push(peer_addr);
                     }
@@ -665,7 +677,10 @@ impl LeechingSwarmManager {
                         .await;
                 }
                 Err(e) => {
-                    warn!("tracker announce to {} failed: {e}", tracker_url);
+                    warn!("tracker announce to {} (tier {}) failed: {e}", tracker_url, tier_idx);
+                    self.announce_list.apply(AnnounceOutcome::Failure {
+                        url: tracker_url,
+                    });
                 }
             }
         }

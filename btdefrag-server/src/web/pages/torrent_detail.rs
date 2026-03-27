@@ -431,10 +431,11 @@ pub async fn torrent_detail(
 
     let piece_length = torrent.piece_length;
 
-    let tracker_urls: Vec<TrackerUrlDiv> = if torrent.tracker_urls.is_empty() {
+    let flat_tracker_urls: Vec<String> = torrent.tracker_url_tiers.iter().flatten().cloned().collect();
+    let tracker_urls: Vec<TrackerUrlDiv> = if flat_tracker_urls.is_empty() {
         vec![TrackerUrlDiv { text: EmptyLabel { text: "none" }.to_string() }]
     } else {
-        torrent.tracker_urls.iter()
+        flat_tracker_urls.iter()
             .map(|u| TrackerUrlDiv { text: u.clone() })
             .collect()
     };
