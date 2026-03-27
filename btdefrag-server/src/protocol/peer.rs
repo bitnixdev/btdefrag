@@ -21,6 +21,7 @@ use crate::protocol::extensions::{
 };
 use crate::protocol::fast_extension::AllowedFastSet;
 use crate::protocol::messages::{PeerCodec, PeerMessage};
+use crate::protocol::metadata::UtMetadataMessage;
 use crate::storage::piece_reader::{PieceReader, TorrentLayout};
 
 const MAX_BLOCK_SIZE: u32 = 16 * 1024; // 16 KiB
@@ -74,6 +75,22 @@ pub enum PeerEvent {
         listen_port: Option<u16>,
         max_requests: Option<u32>,
         your_ip: Option<Vec<u8>>,
+        metadata_size: Option<u64>,
+    },
+    // BEP 9 ut_metadata events
+    MetadataRequest {
+        peer_id: [u8; 20],
+        piece: u32,
+    },
+    MetadataData {
+        peer_id: [u8; 20],
+        piece: u32,
+        total_size: u64,
+        data: Vec<u8>,
+    },
+    MetadataRejected {
+        peer_id: [u8; 20],
+        piece: u32,
     },
     // BEP 6 Fast Extension events
     PeerHaveAll {
@@ -134,6 +151,18 @@ pub enum ManagerCommand {
     SendSuggestPiece {
         piece_index: u32,
     },
+    // BEP 9 ut_metadata commands
+    SendMetadataRequest {
+        piece: u32,
+    },
+    SendMetadataData {
+        piece: u32,
+        total_size: u64,
+        data: Vec<u8>,
+    },
+    SendMetadataReject {
+        piece: u32,
+    },
 }
 
 /// Per-peer connection state machine for seeding.
@@ -160,6 +189,10 @@ pub struct PeerConnection<S = TcpStream> {
     our_allowed_fast_set: Option<AllowedFastSet>,
     pending_inbound_requests: Vec<(u32, u32, u32)>,
     peer_has_all: bool,
+    // BEP 9 ut_metadata
+    /// Complete info dictionary bytes for serving metadata requests.
+    /// When set, we advertise metadata_size in the extension handshake.
+    info_metadata: Option<Arc<Vec<u8>>>,
 }
 
 impl PeerConnection<TcpStream> {
@@ -174,6 +207,7 @@ impl PeerConnection<TcpStream> {
         cmd_rx: mpsc::Receiver<ManagerCommand>,
         peer_supports_extensions: bool,
         listen_port: Option<u16>,
+        info_metadata: Option<Arc<Vec<u8>>>,
     ) -> Self {
         Self {
             peer_id,
@@ -197,6 +231,7 @@ impl PeerConnection<TcpStream> {
             our_allowed_fast_set: None,
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
+            info_metadata,
         }
     }
 
@@ -233,6 +268,7 @@ impl PeerConnection<TcpStream> {
             our_allowed_fast_set: None,
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
+            info_metadata: None,
         }
     }
 }
@@ -268,6 +304,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             our_allowed_fast_set: None,
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
+            info_metadata: None,
         }
     }
 
@@ -302,6 +339,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             our_allowed_fast_set: None,
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
+            info_metadata: None,
         }
     }
 
@@ -338,6 +376,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             our_allowed_fast_set: None,
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
+            info_metadata: None,
         }
     }
 
@@ -373,6 +412,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             our_allowed_fast_set: None,
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
+            info_metadata: None,
         }
     }
 
@@ -423,7 +463,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
 
         // BEP 10: send extension handshake immediately after BT handshake/bitfield
         if self.peer_supports_extensions {
-            let hs = ExtensionHandshake::ours(self.listen_port, &self.local_extensions);
+            let metadata_size = self.info_metadata.as_ref().map(|m| m.len() as u64);
+            let hs = ExtensionHandshake::ours(self.listen_port, &self.local_extensions, metadata_size);
             let payload = hs.encode();
             if let Err(e) = self.framed.send(PeerMessage::Extended { ext_id: 0, payload }).await {
                 debug!("failed to send extension handshake to {}: {e}", self.addr);
@@ -529,6 +570,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                             if let Err(e) = self.framed.send(PeerMessage::SuggestPiece { piece_index }).await {
                                 debug!("failed to send suggest piece to {}: {e}", self.addr);
                                 break;
+                            }
+                        }
+                        // BEP 9 ut_metadata commands
+                        Some(ManagerCommand::SendMetadataRequest { piece }) => {
+                            if let Some(remote_id) = self.peer_extensions.id_for("ut_metadata") {
+                                let msg = UtMetadataMessage::Request { piece };
+                                if let Err(e) = self.framed.send(PeerMessage::Extended { ext_id: remote_id, payload: msg.encode() }).await {
+                                    debug!("failed to send metadata request to {}: {e}", self.addr);
+                                    break;
+                                }
+                            }
+                        }
+                        Some(ManagerCommand::SendMetadataData { piece, total_size, data }) => {
+                            if let Some(remote_id) = self.peer_extensions.id_for("ut_metadata") {
+                                let msg = UtMetadataMessage::Data { piece, total_size, data };
+                                if let Err(e) = self.framed.send(PeerMessage::Extended { ext_id: remote_id, payload: msg.encode() }).await {
+                                    debug!("failed to send metadata data to {}: {e}", self.addr);
+                                    break;
+                                }
+                            }
+                        }
+                        Some(ManagerCommand::SendMetadataReject { piece }) => {
+                            if let Some(remote_id) = self.peer_extensions.id_for("ut_metadata") {
+                                let msg = UtMetadataMessage::Reject { piece };
+                                if let Err(e) = self.framed.send(PeerMessage::Extended { ext_id: remote_id, payload: msg.encode() }).await {
+                                    debug!("failed to send metadata reject to {}: {e}", self.addr);
+                                    break;
+                                }
                             }
                         }
                         Some(ManagerCommand::Shutdown) | None => {
@@ -769,6 +838,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                             listen_port: hs.listen_port,
                             max_requests: hs.max_requests,
                             your_ip: hs.your_ip,
+                            metadata_size: hs.metadata_size,
                         })
                         .await;
                 }
@@ -779,6 +849,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         } else {
             // Known extension message — look up by our local ID assignment
             match self.local_extensions.name_for(ext_id) {
+                Some("ut_metadata") => {
+                    self.handle_ut_metadata(payload).await?;
+                }
                 Some(name) => {
                     debug!(
                         "extension message '{}' (id={}) from {} ({} bytes) — not yet handled",
@@ -791,6 +864,97 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                         ext_id, self.addr, payload.len()
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle an incoming BEP 9 ut_metadata message.
+    async fn handle_ut_metadata(&mut self, payload: &[u8]) -> Result<()> {
+        match UtMetadataMessage::decode(payload) {
+            Ok(UtMetadataMessage::Request { piece }) => {
+                // If we have metadata, serve it; otherwise reject.
+                if let Some(ref metadata) = self.info_metadata {
+                    if let Some(data) = crate::protocol::metadata::metadata_piece_data(metadata, piece) {
+                        let total_size = metadata.len() as u64;
+                        let msg = UtMetadataMessage::Data {
+                            piece,
+                            total_size,
+                            data: data.to_vec(),
+                        };
+                        if let Some(remote_id) = self.peer_extensions.id_for("ut_metadata") {
+                            let _ = self
+                                .framed
+                                .send(PeerMessage::Extended {
+                                    ext_id: remote_id,
+                                    payload: msg.encode(),
+                                })
+                                .await;
+                        }
+                    } else {
+                        // Piece index out of range — reject
+                        let msg = UtMetadataMessage::Reject { piece };
+                        if let Some(remote_id) = self.peer_extensions.id_for("ut_metadata") {
+                            let _ = self
+                                .framed
+                                .send(PeerMessage::Extended {
+                                    ext_id: remote_id,
+                                    payload: msg.encode(),
+                                })
+                                .await;
+                        }
+                    }
+                } else {
+                    // We don't have metadata — reject per BEP 9
+                    let msg = UtMetadataMessage::Reject { piece };
+                    if let Some(remote_id) = self.peer_extensions.id_for("ut_metadata") {
+                        let _ = self
+                            .framed
+                            .send(PeerMessage::Extended {
+                                ext_id: remote_id,
+                                payload: msg.encode(),
+                            })
+                            .await;
+                    }
+                }
+                // Also emit event so manager knows about the request
+                let _ = self
+                    .event_tx
+                    .send(PeerEvent::MetadataRequest {
+                        peer_id: self.peer_id,
+                        piece,
+                    })
+                    .await;
+            }
+            Ok(UtMetadataMessage::Data {
+                piece,
+                total_size,
+                data,
+            }) => {
+                let _ = self
+                    .event_tx
+                    .send(PeerEvent::MetadataData {
+                        peer_id: self.peer_id,
+                        piece,
+                        total_size,
+                        data,
+                    })
+                    .await;
+            }
+            Ok(UtMetadataMessage::Reject { piece }) => {
+                let _ = self
+                    .event_tx
+                    .send(PeerEvent::MetadataRejected {
+                        peer_id: self.peer_id,
+                        piece,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                debug!(
+                    "invalid ut_metadata message from {}: {e}",
+                    self.addr
+                );
             }
         }
         Ok(())
@@ -1187,6 +1351,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: Some(100),
+            metadata_size: None,
         };
         let payload = remote_hs.encode();
         remote_framed
@@ -1272,6 +1437,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size: None,
         };
         remote_framed
             .send(PeerMessage::Extended { ext_id: 0, payload: hs1.encode() })
@@ -1294,6 +1460,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size: None,
         };
         remote_framed
             .send(PeerMessage::Extended { ext_id: 0, payload: hs2.encode() })
@@ -1760,6 +1927,293 @@ mod tests {
                 assert_eq!(piece_index, 20);
             }
             other => panic!("expected PeerAllowedFast, got {:?}", other),
+        }
+
+        drop(remote_framed);
+        let _ = handle.await;
+    }
+
+    // -- BEP 9 ut_metadata tests --
+
+    /// Build a seeding peer with extension support and an info_metadata blob.
+    fn make_seeding_peer_with_metadata(
+        info_metadata: Option<Arc<Vec<u8>>>,
+    ) -> (
+        PeerConnection<DuplexStream>,
+        DuplexStream,
+        mpsc::Receiver<PeerEvent>,
+        mpsc::Sender<ManagerCommand>,
+    ) {
+        let (local, remote) = tokio::io::duplex(8192);
+        let (event_tx, event_rx) = mpsc::channel(32);
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let mut peer = PeerConnection::new_test_seeding_with_extensions(
+            test_peer_id(),
+            test_addr(),
+            local,
+            Vec::new(),
+            event_tx,
+            cmd_rx,
+            true,
+            Some(6881),
+        );
+        peer.info_metadata = info_metadata;
+        (peer, remote, event_rx, cmd_tx)
+    }
+
+    /// Send an extension handshake from remote that advertises ut_metadata.
+    /// Returns the ext_id the remote assigned for ut_metadata (so we can decode responses).
+    async fn send_remote_extension_handshake(
+        remote_framed: &mut Framed<DuplexStream, PeerCodec>,
+    ) {
+        let mut m = std::collections::HashMap::new();
+        m.insert("ut_metadata".to_string(), 3u8); // remote assigns id=3
+        let hs = ExtensionHandshake {
+            extensions: m,
+            listen_port: None,
+            client_version: Some("TestPeer".to_string()),
+            your_ip: None,
+            ipv6: None,
+            ipv4: None,
+            max_requests: None,
+            metadata_size: None,
+        };
+        remote_framed
+            .send(PeerMessage::Extended { ext_id: 0, payload: hs.encode() })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ut_metadata_seeding_peer_serves_single_piece() {
+        let metadata = vec![0xAB; 500];
+        let (peer, remote, mut event_rx, _cmd_tx) =
+            make_seeding_peer_with_metadata(Some(Arc::new(metadata.clone())));
+        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let handle = tokio::spawn(peer.run());
+
+        let _ = event_rx.recv().await; // Connected
+
+        // Read our extension handshake — should advertise metadata_size
+        let msg = remote_framed.next().await.unwrap().unwrap();
+        match &msg {
+            PeerMessage::Extended { ext_id, payload } => {
+                assert_eq!(*ext_id, 0);
+                let hs = ExtensionHandshake::decode(payload).unwrap();
+                assert_eq!(hs.metadata_size, Some(500));
+                // ut_metadata should be in the m dict
+                assert!(hs.extensions.contains_key("ut_metadata"));
+            }
+            other => panic!("expected Extended handshake, got {:?}", other),
+        }
+
+        // Send remote extension handshake advertising ut_metadata
+        send_remote_extension_handshake(&mut remote_framed).await;
+
+        // Wait for extension handshake event
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::ExtensionHandshake { .. } => {}
+            other => panic!("expected ExtensionHandshake event, got {:?}", other),
+        }
+
+        // Send metadata request for piece 0
+        // Our local ut_metadata ID is 1 (from LocalExtensionMap::default())
+        let request = crate::protocol::metadata::UtMetadataMessage::Request { piece: 0 };
+        remote_framed
+            .send(PeerMessage::Extended { ext_id: 1, payload: request.encode() })
+            .await
+            .unwrap();
+
+        // Should receive Data response on remote's ut_metadata ID (3)
+        let resp = remote_framed.next().await.unwrap().unwrap();
+        match resp {
+            PeerMessage::Extended { ext_id, payload } => {
+                assert_eq!(ext_id, 3); // remote's ut_metadata ID
+                let msg = crate::protocol::metadata::UtMetadataMessage::decode(&payload).unwrap();
+                match msg {
+                    crate::protocol::metadata::UtMetadataMessage::Data { piece, total_size, data } => {
+                        assert_eq!(piece, 0);
+                        assert_eq!(total_size, 500);
+                        assert_eq!(data, metadata);
+                    }
+                    other => panic!("expected Data, got {:?}", other),
+                }
+            }
+            other => panic!("expected Extended, got {:?}", other),
+        }
+
+        // Should also get MetadataRequest event
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::MetadataRequest { piece, .. } => assert_eq!(piece, 0),
+            other => panic!("expected MetadataRequest event, got {:?}", other),
+        }
+
+        drop(remote_framed);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn ut_metadata_rejects_when_no_metadata() {
+        let (peer, remote, mut event_rx, _cmd_tx) =
+            make_seeding_peer_with_metadata(None);
+        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let handle = tokio::spawn(peer.run());
+
+        let _ = event_rx.recv().await; // Connected
+
+        // Read our extension handshake — should NOT have metadata_size
+        let msg = remote_framed.next().await.unwrap().unwrap();
+        match &msg {
+            PeerMessage::Extended { ext_id, payload } => {
+                assert_eq!(*ext_id, 0);
+                let hs = ExtensionHandshake::decode(payload).unwrap();
+                assert_eq!(hs.metadata_size, None);
+            }
+            other => panic!("expected Extended handshake, got {:?}", other),
+        }
+
+        // Send remote extension handshake
+        send_remote_extension_handshake(&mut remote_framed).await;
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::ExtensionHandshake { .. } => {}
+            other => panic!("expected ExtensionHandshake event, got {:?}", other),
+        }
+
+        // Request metadata piece 0 — should get Reject
+        let request = crate::protocol::metadata::UtMetadataMessage::Request { piece: 0 };
+        remote_framed
+            .send(PeerMessage::Extended { ext_id: 1, payload: request.encode() })
+            .await
+            .unwrap();
+
+        let resp = remote_framed.next().await.unwrap().unwrap();
+        match resp {
+            PeerMessage::Extended { ext_id, payload } => {
+                assert_eq!(ext_id, 3);
+                let msg = crate::protocol::metadata::UtMetadataMessage::decode(&payload).unwrap();
+                assert!(matches!(msg, crate::protocol::metadata::UtMetadataMessage::Reject { piece: 0 }));
+            }
+            other => panic!("expected Extended Reject, got {:?}", other),
+        }
+
+        drop(remote_framed);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn ut_metadata_multi_piece_serving() {
+        use crate::protocol::metadata::METADATA_PIECE_SIZE;
+
+        // Create metadata that spans 2.5 pieces
+        let total_size = METADATA_PIECE_SIZE * 2 + 100;
+        let metadata: Vec<u8> = (0..total_size).map(|i| (i % 256) as u8).collect();
+        let (peer, remote, mut event_rx, _cmd_tx) =
+            make_seeding_peer_with_metadata(Some(Arc::new(metadata.clone())));
+        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let handle = tokio::spawn(peer.run());
+
+        let _ = event_rx.recv().await; // Connected
+
+        // Read our handshake
+        let _ = remote_framed.next().await;
+
+        // Send remote extension handshake
+        send_remote_extension_handshake(&mut remote_framed).await;
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::ExtensionHandshake { .. } => {}
+            other => panic!("expected ExtensionHandshake event, got {:?}", other),
+        }
+
+        // Request all 3 pieces and verify correct slicing
+        for piece_idx in 0u32..3 {
+            let request = crate::protocol::metadata::UtMetadataMessage::Request { piece: piece_idx };
+            remote_framed
+                .send(PeerMessage::Extended { ext_id: 1, payload: request.encode() })
+                .await
+                .unwrap();
+
+            let resp = remote_framed.next().await.unwrap().unwrap();
+            match resp {
+                PeerMessage::Extended { ext_id, payload } => {
+                    assert_eq!(ext_id, 3);
+                    let msg = crate::protocol::metadata::UtMetadataMessage::decode(&payload).unwrap();
+                    match msg {
+                        crate::protocol::metadata::UtMetadataMessage::Data { piece, total_size: ts, data } => {
+                            assert_eq!(piece, piece_idx);
+                            assert_eq!(ts, total_size as u64);
+                            let start = piece_idx as usize * METADATA_PIECE_SIZE;
+                            let end = std::cmp::min(start + METADATA_PIECE_SIZE, total_size);
+                            assert_eq!(data, &metadata[start..end]);
+                        }
+                        other => panic!("expected Data for piece {}, got {:?}", piece_idx, other),
+                    }
+                }
+                other => panic!("expected Extended for piece {}, got {:?}", piece_idx, other),
+            }
+
+            // Consume the MetadataRequest event
+            match event_rx.recv().await.unwrap() {
+                PeerEvent::MetadataRequest { piece, .. } => assert_eq!(piece, piece_idx),
+                other => panic!("expected MetadataRequest event, got {:?}", other),
+            }
+        }
+
+        drop(remote_framed);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn ut_metadata_data_and_reject_events_emitted() {
+        // Test that receiving metadata Data and Reject from remote emits the right events
+        let (peer, remote, mut event_rx, _cmd_tx) =
+            make_seeding_peer_with_metadata(None);
+        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let handle = tokio::spawn(peer.run());
+
+        let _ = event_rx.recv().await; // Connected
+
+        // Read our extension handshake
+        let _ = remote_framed.next().await;
+
+        // Send remote extension handshake
+        send_remote_extension_handshake(&mut remote_framed).await;
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::ExtensionHandshake { .. } => {}
+            other => panic!("expected ExtensionHandshake event, got {:?}", other),
+        }
+
+        // Remote sends us a metadata Data message (simulating us as a leecher receiving data)
+        let data_msg = crate::protocol::metadata::UtMetadataMessage::Data {
+            piece: 0,
+            total_size: 5000,
+            data: vec![0xDE; 100],
+        };
+        remote_framed
+            .send(PeerMessage::Extended { ext_id: 1, payload: data_msg.encode() })
+            .await
+            .unwrap();
+
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::MetadataData { piece, total_size, data, .. } => {
+                assert_eq!(piece, 0);
+                assert_eq!(total_size, 5000);
+                assert_eq!(data, vec![0xDE; 100]);
+            }
+            other => panic!("expected MetadataData event, got {:?}", other),
+        }
+
+        // Remote sends us a metadata Reject
+        let reject_msg = crate::protocol::metadata::UtMetadataMessage::Reject { piece: 2 };
+        remote_framed
+            .send(PeerMessage::Extended { ext_id: 1, payload: reject_msg.encode() })
+            .await
+            .unwrap();
+
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::MetadataRejected { piece, .. } => {
+                assert_eq!(piece, 2);
+            }
+            other => panic!("expected MetadataRejected event, got {:?}", other),
         }
 
         drop(remote_framed);

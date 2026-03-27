@@ -56,6 +56,8 @@ pub struct SwarmManager {
     uploaded_total: u64,
     have_bitfield: Vec<u8>,
     left: u64,
+    /// BEP 9: raw info dict bytes for serving metadata to peers.
+    info_metadata: Option<Arc<Vec<u8>>>,
 }
 
 impl SwarmManager {
@@ -72,6 +74,7 @@ impl SwarmManager {
         incoming_rx: mpsc::Receiver<IncomingPeer>,
         have_bitfield: Vec<u8>,
         left: u64,
+        info_metadata: Option<Arc<Vec<u8>>>,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
         Self {
@@ -92,6 +95,7 @@ impl SwarmManager {
             uploaded_total: 0,
             have_bitfield,
             left,
+            info_metadata,
         }
     }
 
@@ -176,6 +180,7 @@ impl SwarmManager {
             cmd_rx,
             supports_extensions,
             Some(self.listen_port),
+            self.info_metadata.clone(),
         );
 
         self.peers.insert(
@@ -268,6 +273,16 @@ impl SwarmManager {
             // BEP 5 DHT port — logged and ignored for now
             PeerEvent::DhtPort { peer_id, port } => {
                 debug!("peer {} sent DHT port {} (ignored)", hex::encode(peer_id), port);
+            }
+            // BEP 9 ut_metadata events — logged and ignored for seeding manager
+            PeerEvent::MetadataRequest { peer_id, piece } => {
+                debug!("peer {} requested metadata piece {} (handled by peer connection)", hex::encode(peer_id), piece);
+            }
+            PeerEvent::MetadataData { peer_id, piece, .. } => {
+                debug!("peer {} sent metadata piece {} (ignored in seeding manager)", hex::encode(peer_id), piece);
+            }
+            PeerEvent::MetadataRejected { peer_id, piece } => {
+                debug!("peer {} rejected metadata piece {} (ignored in seeding manager)", hex::encode(peer_id), piece);
             }
         }
     }

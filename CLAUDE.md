@@ -150,6 +150,33 @@ Key invariants:
 - Subsequent handshakes are additive (per BEP 10 spec). `PeerExtensionMap::update()` handles this.
 - Unknown ext_ids are logged and ignored — never disconnect.
 
+## BEP 9 Metadata Transfer (implemented)
+
+`protocol::metadata::UtMetadataMessage` — BEP 9 message types (`Request`, `Data`, `Reject`) with encode/decode. Data messages have metadata bytes appended after the bencoded dictionary (not inside it). `find_bencode_dict_end()` parses the boundary.
+
+`protocol::metadata::MetadataDownload` — CQRS state machine for downloading metadata from peers. `apply(MetadataEvent) → Vec<MetadataAction>`. Events: `PeerHasMetadata`, `PieceReceived`, `PieceRejected`, `RequestTimedOut`, `PeerDisconnected`. Actions: `SendRequest`, `MetadataComplete`, `VerificationFailed`. Assembles 16 KiB pieces, verifies SHA-1 against info_hash, retries on failure.
+
+Helper functions: `metadata_num_pieces()`, `metadata_piece_data()` — for serving metadata from complete info dictionaries.
+
+Wire integration:
+- `ExtensionHandshake` has `metadata_size: Option<u64>` field (top-level, not in `m` dict).
+- `LocalExtensionMap::default()` registers `ut_metadata` at ID 1 (`UT_METADATA_ID`).
+- `PeerConnection` has `info_metadata: Option<Arc<Vec<u8>>>` for serving metadata requests.
+- `handle_ut_metadata()` handles incoming messages: serves Data from `info_metadata` or sends Reject.
+- `PeerEvent::MetadataRequest`, `MetadataData`, `MetadataRejected` propagate to swarm managers.
+- `ManagerCommand::SendMetadataRequest`, `SendMetadataData`, `SendMetadataReject` for outbound messages.
+
+**Metadata serving (fully wired)**:
+- `torrent::info_dict::extract_raw_info_dict()` extracts the raw bencoded info dictionary from `.torrent` file bytes.
+- Both `SeedingCoordinator::add_torrent()` and `DownloadCoordinator::start_download()` extract the info dict at torrent-add time and persist it via `upsert_torrent(info_dict: Option<&[u8]>)`.
+- DB migration `20260327000001_add_info_dict.sql` adds nullable `info_dict BLOB` column. The `COALESCE` in upsert preserves existing values when re-upserting with `None`.
+- `TorrentRow.info_dict` flows from DB through `start_swarm()` → `SwarmManager::new(info_metadata)` → `PeerConnection::new(info_metadata)`.
+- Seeding peers advertise `metadata_size` in their extension handshake and serve metadata pieces to requesting peers.
+
+**Integration seams (not yet wired)**:
+- `MetadataDownload` state machine is not yet hosted by any async task — future: leeching manager or a dedicated metadata download coordinator feeds events to it. btdefrag currently always starts from `.torrent` files (metadata always available locally).
+- Magnet link URI parsing not implemented.
+
 ## BEP 47 Padding Files and Extended File Attributes (implemented)
 
 `torrent::file_attributes::FileAttributes` — parses the `attr` field from torrent file entries. Attribute characters: `p` (padding), `h` (hidden), `x` (executable), `l` (symlink).
@@ -190,6 +217,25 @@ These constructors are called from multiple sites and changes ripple widely:
 
 When adding a field: update the struct, constructor, and all call sites above. The data typically flows from `TorrentRow` (DB) through the coordinator into the manager constructor. Use raw/serializable types in `TorrentRow` and `DownloadSource`, construct domain types at the manager boundary.
 
+Note: `start_swarm()` itself has parameters that must match the data it threads to `SwarmManager::new()`. Adding a param to `SwarmManager::new()` usually means adding one to `start_swarm()` too, which ripples to all 5 call sites above.
+
+## Adding a Column to the `torrents` Table
+
+Adding a column requires touching 6 places in `db/own.rs` plus a migration:
+
+1. **Migration file** in `migrations/` — `ALTER TABLE torrents ADD COLUMN ...`
+2. **`TorrentRow` struct** — add the new field
+3. **`torrent_row_from_db()`** — extend the tuple type (e.g., 8-element → 9-element) and map the new element
+4. **All 4 SELECT queries** — `get_seeding_torrents`, `get_inactive_torrents`, `get_all_torrents`, `get_torrent_info` must include the new column. Missing one causes a runtime row-decode error, not a compile error.
+5. **`upsert_torrent()`** — add param, update INSERT column list, add `.bind()`, and update the ON CONFLICT clause
+6. **All `upsert_torrent` call sites** — currently in:
+   - `coordinator.rs` `add_torrent()` (~line 752)
+   - `download_coordinator.rs` `start_download()` (~line 188)
+   - `db/own.rs` tests (~5 call sites)
+   - `coordinator.rs` tests (~2 call sites)
+
+For **nullable optional columns** that shouldn't be overwritten when re-upserting with `None`, use `COALESCE(EXCLUDED.col, torrents.col)` in the ON CONFLICT clause. See `info_dict` as the reference.
+
 ## Adding New Fields to PeerConnection
 
 `PeerConnection` constructors propagate through the swarm layer. When adding a field:
@@ -209,6 +255,7 @@ Protocol code that touches the network is generified over `AsyncRead + AsyncWrit
 - **Outbound connectors / listeners**: use `TcpListener::bind("127.0.0.1:0")` as a mock peer for integration tests that need real TCP (handshake verification, self-connection rejection, etc.).
 - **Tracker pure functions** (`build_announce_url`, `parse_compact_peers`, `parse_announce_response`): test in-module since they're private. `serde_bencode::value::Value::Dict` takes `HashMap<Vec<u8>, Value>`, not `BTreeMap`.
 - **BEP 10 extension handshake/messages**: test encode/decode in `protocol/extensions.rs` with `#[test]`. Test state machine behavior (handshake sent/received, events emitted, unknown IDs tolerated) in `protocol/peer.rs` with `#[tokio::test]`.
+- **Extension wire test boilerplate** (ut_metadata, ut_pex, etc.): every extension test over `PeerConnection` needs a 4-step setup: (1) read our extension handshake from the stream, (2) send a remote extension handshake that advertises the extension with a chosen ID, (3) consume the `PeerEvent::ExtensionHandshake` event, (4) now send/receive extension messages. The remote's chosen ID is what the peer uses for *outbound* messages to us; our `LocalExtensionMap` ID is what the remote uses for *inbound* messages to us. See `make_seeding_peer_with_metadata()` and `send_remote_extension_handshake()` in `protocol/peer.rs` tests as the reference pattern.
 - **Pure logic / value types** (like `PeerId`): test with `#[test]` (not `#[tokio::test]`) since they don't need async. Split tests into command-side (generation/encoding) and query-side (parsing/decoding) sections.
 - **Multi-format specs**: when a BEP defines overlapping formats (e.g., BEP 20 Azureus vs Shadow vs Opera), test each format explicitly and verify that more-specific formats are tried before more-general ones.
 - **Bencode construction in tests**: use `serde_bencode::value::Value::Dict(HashMap<Vec<u8>, Value>)` to build test payloads, then `serde_bencode::to_bytes()` to serialize. Keys are `b"key".to_vec()`, strings are `Value::Bytes(b"str".to_vec())`, ints are `Value::Int(n)`.
@@ -230,7 +277,7 @@ Torrent metadata fields (from `lava_torrent::torrent::v1::Torrent`) are extracte
 
 When a BEP adds or changes how a torrent metadata field is interpreted (e.g., BEP 12 changed `announce_list` from flat-dedup to tier-preserving, BEP 47 added `attr` parsing), **both extraction sites must be updated**. Search for the field name across both coordinators to find all sites.
 
-Fields extracted today: `announce`, `announce_list` (BEP 12 tiers), `pieces`, `piece_length`, `files`/`length`/`name`, `extra_fields["attr"]` (BEP 47).
+Fields extracted today: `announce`, `announce_list` (BEP 12 tiers), `pieces`, `piece_length`, `files`/`length`/`name`, `extra_fields["attr"]` (BEP 47), raw info dict bytes (BEP 9, via `torrent::info_dict::extract_raw_info_dict()` on the raw `.torrent` file bytes — not from `lava_torrent`).
 
 ## Data Flow: Torrent Metadata → DB → Swarm Managers
 

@@ -102,7 +102,7 @@ impl SeedingCoordinator {
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
 
-            match self.start_swarm(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers).await {
+            match self.start_swarm(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers, t.info_dict).await {
                 Ok(()) => info!("resumed seeding: {} ({})", t.name, hex::encode(info_hash)),
                 Err(e) => warn!("failed to resume {}: {e}", t.name),
             }
@@ -133,7 +133,7 @@ impl SeedingCoordinator {
                 continue;
             }
 
-            match self.try_resolve_and_seed(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers).await {
+            match self.try_resolve_and_seed(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers, t.info_dict).await {
                 Ok(true) => info!("promoted registered → seeding: {} ({})", t.name, hex::encode(info_hash)),
                 Ok(false) => debug!("still no files for: {} ({})", t.name, hex::encode(info_hash)),
                 Err(e) => warn!("failed to check {}: {e}", t.name),
@@ -273,6 +273,7 @@ impl SeedingCoordinator {
         piece_length: i64,
         total_size: i64,
         tracker_url_tiers: Vec<Vec<String>>,
+        info_dict: Option<Vec<u8>>,
     ) -> Result<bool> {
         // Get torrent file list from DB
         let db_file_layout = self.db.get_torrent_layout(&info_hash).await?;
@@ -337,7 +338,7 @@ impl SeedingCoordinator {
 
         if pieces_have > 0 {
             self.db.update_torrent_state(&info_hash, "seeding").await?;
-            self.start_swarm(info_hash, name, piece_length, total_size, tracker_url_tiers).await?;
+            self.start_swarm(info_hash, name, piece_length, total_size, tracker_url_tiers, info_dict).await?;
             Ok(true)
         } else {
             // Back to registered
@@ -416,6 +417,7 @@ impl SeedingCoordinator {
                 torrent_info.piece_length,
                 torrent_info.total_size,
                 torrent_info.tracker_url_tiers,
+                torrent_info.info_dict,
             ).await?;
             "seeding"
         } else {
@@ -526,6 +528,7 @@ impl SeedingCoordinator {
                 torrent_info.piece_length,
                 torrent_info.total_size,
                 torrent_info.tracker_url_tiers,
+                torrent_info.info_dict,
             ).await?;
             "seeding"
         } else {
@@ -741,6 +744,12 @@ impl SeedingCoordinator {
             ..Default::default()
         }).await;
 
+        // BEP 9: extract raw info dict for metadata serving
+        let raw_torrent_bytes = std::fs::read(torrent_path)
+            .with_context(|| format!("failed to re-read torrent file: {torrent_path}"))?;
+        let info_dict_bytes = crate::torrent::info_dict::extract_raw_info_dict(&raw_torrent_bytes)
+            .context("failed to extract info dict from torrent")?;
+
         // Insert torrent into DB
         self.db
             .upsert_torrent(
@@ -751,6 +760,7 @@ impl SeedingCoordinator {
                 &tracker_url_tiers,
                 &self.peer_id,
                 self.listen_port as i32,
+                Some(&info_dict_bytes),
             )
             .await?;
 
@@ -826,7 +836,7 @@ impl SeedingCoordinator {
                 .update_torrent_state(&info_hash, "seeding")
                 .await?;
 
-            self.start_swarm(info_hash, &name, piece_length, total_size, tracker_url_tiers.clone())
+            self.start_swarm(info_hash, &name, piece_length, total_size, tracker_url_tiers.clone(), Some(info_dict_bytes.clone()))
                 .await?;
 
             "seeding"
@@ -929,6 +939,7 @@ impl SeedingCoordinator {
         piece_length: i64,
         total_size: i64,
         tracker_url_tiers: Vec<Vec<String>>,
+        info_dict: Option<Vec<u8>>,
     ) -> Result<()> {
         info!("seeding enabled: {} ({})", name, hex::encode(info_hash));
         // Build layout from DB
@@ -963,6 +974,8 @@ impl SeedingCoordinator {
         let cancel = CancellationToken::new();
         let (incoming_tx, incoming_rx) = mpsc::channel(64);
 
+        let info_metadata = info_dict.map(|v| Arc::new(v));
+
         let manager = SwarmManager::new(
             info_hash,
             self.peer_id,
@@ -976,6 +989,7 @@ impl SeedingCoordinator {
             incoming_rx,
             have_bitfield,
             left,
+            info_metadata,
         );
 
         // Register route for incoming connections
@@ -1434,6 +1448,7 @@ mod tests {
             &[],
             &[0u8; 20],
             6881,
+            None,
         ).await.unwrap();
 
         db.insert_torrent_files(
@@ -1527,7 +1542,7 @@ mod tests {
             .collect();
 
         let info_hash: [u8; 20] = [0xEE; 20];
-        db.upsert_torrent(&info_hash, "test-reject", piece_length, file_size, &[], &[0u8; 20], 6881)
+        db.upsert_torrent(&info_hash, "test-reject", piece_length, file_size, &[], &[0u8; 20], 6881, None)
             .await.unwrap();
         db.insert_torrent_files(&info_hash, &[TorrentFileInsert {
             file_index: 0,

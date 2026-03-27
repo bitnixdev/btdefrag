@@ -24,11 +24,13 @@ pub struct ExtensionHandshake {
     pub ipv4: Option<[u8; 4]>,
     /// `reqq` — max outstanding requests.
     pub max_requests: Option<u32>,
+    /// `metadata_size` — BEP 9: total size of the info dictionary in bytes.
+    pub metadata_size: Option<u64>,
 }
 
 impl ExtensionHandshake {
     /// Build our outgoing handshake.
-    pub fn ours(listen_port: Option<u16>, local: &LocalExtensionMap) -> Self {
+    pub fn ours(listen_port: Option<u16>, local: &LocalExtensionMap, metadata_size: Option<u64>) -> Self {
         let mut extensions = HashMap::new();
         for (&id, name) in &local.id_to_name {
             extensions.insert(name.clone(), id);
@@ -41,6 +43,7 @@ impl ExtensionHandshake {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size,
         }
     }
 
@@ -72,6 +75,9 @@ impl ExtensionHandshake {
         }
         if let Some(reqq) = self.max_requests {
             dict.insert(b"reqq".to_vec(), Value::Int(reqq as i64));
+        }
+        if let Some(size) = self.metadata_size {
+            dict.insert(b"metadata_size".to_vec(), Value::Int(size as i64));
         }
 
         serde_bencode::to_bytes(&Value::Dict(dict)).expect("bencode encoding should not fail")
@@ -139,6 +145,10 @@ impl ExtensionHandshake {
             .get(&b"reqq".to_vec())
             .and_then(|v| if let Value::Int(i) = v { Some(*i as u32) } else { None });
 
+        let metadata_size = dict
+            .get(&b"metadata_size".to_vec())
+            .and_then(|v| if let Value::Int(i) = v { Some(*i as u64) } else { None });
+
         Ok(Self {
             extensions,
             listen_port,
@@ -147,6 +157,7 @@ impl ExtensionHandshake {
             ipv6,
             ipv4,
             max_requests,
+            metadata_size,
         })
     }
 }
@@ -193,9 +204,20 @@ impl PeerExtensionMap {
 }
 
 /// Our local extension ID→name mapping. Defines what IDs we assign to incoming messages.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LocalExtensionMap {
     id_to_name: HashMap<u8, String>,
+}
+
+/// The local ID we assign to ut_metadata (BEP 9).
+pub const UT_METADATA_ID: u8 = 1;
+
+impl Default for LocalExtensionMap {
+    fn default() -> Self {
+        let mut id_to_name = HashMap::new();
+        id_to_name.insert(UT_METADATA_ID, "ut_metadata".to_string());
+        Self { id_to_name }
+    }
 }
 
 impl LocalExtensionMap {
@@ -221,6 +243,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size: None,
         };
         let bytes = hs.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -242,6 +265,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size: None,
         };
         let bytes = hs.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -259,6 +283,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: Some(250),
+            metadata_size: None,
         };
         let bytes = hs.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -277,6 +302,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size: None,
         };
         let bytes = hs.encode();
         // Only `m` key should be present — the encoded dict should be small
@@ -293,9 +319,10 @@ mod tests {
     #[test]
     fn ours_includes_version_string() {
         let local = LocalExtensionMap::default();
-        let hs = ExtensionHandshake::ours(Some(6881), &local);
+        let hs = ExtensionHandshake::ours(Some(6881), &local, None);
         assert_eq!(hs.client_version.as_deref(), Some("btdefrag 0.1.0"));
         assert_eq!(hs.listen_port, Some(6881));
+        assert_eq!(hs.extensions.get("ut_metadata"), Some(&UT_METADATA_ID));
     }
 
     // ── Query-side tests ──
@@ -394,6 +421,7 @@ mod tests {
             ipv6: Some([1; 16]),
             ipv4: Some([10, 0, 0, 1]),
             max_requests: Some(250),
+            metadata_size: Some(31235),
         };
         let bytes = original.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -412,6 +440,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size: None,
         };
         map.update(&hs1);
         assert_eq!(map.id_for("ut_metadata"), Some(1));
@@ -425,6 +454,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size: None,
         };
         map.update(&hs2);
         assert_eq!(map.id_for("ut_metadata"), Some(1));
@@ -448,6 +478,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size: None,
         };
         map.update(&hs1);
 
@@ -460,6 +491,7 @@ mod tests {
             ipv6: None,
             ipv4: None,
             max_requests: None,
+            metadata_size: None,
         };
         map.update(&hs2);
 
@@ -468,10 +500,11 @@ mod tests {
     }
 
     #[test]
-    fn local_extension_map_empty_initially() {
+    fn local_extension_map_has_ut_metadata() {
         let local = LocalExtensionMap::default();
-        assert_eq!(local.name_for(1), None);
+        assert_eq!(local.name_for(UT_METADATA_ID), Some("ut_metadata"));
         assert_eq!(local.name_for(0), None);
+        assert_eq!(local.name_for(255), None);
     }
 
     #[test]
@@ -498,5 +531,64 @@ mod tests {
         assert_eq!(hs.extensions.get("ut_pex"), Some(&2));
         assert_eq!(hs.listen_port, Some(6881));
         assert_eq!(hs.client_version.as_deref(), Some("µTorrent 1.2"));
+    }
+
+    // ── BEP 9 metadata_size tests ──
+
+    #[test]
+    fn encode_decode_metadata_size() {
+        let hs = ExtensionHandshake {
+            extensions: [("ut_metadata".to_string(), 3u8)].into_iter().collect(),
+            listen_port: None,
+            client_version: None,
+            your_ip: None,
+            ipv6: None,
+            ipv4: None,
+            max_requests: None,
+            metadata_size: Some(31235),
+        };
+        let bytes = hs.encode();
+        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
+        assert_eq!(decoded.metadata_size, Some(31235));
+        assert_eq!(decoded.extensions.get("ut_metadata"), Some(&3));
+    }
+
+    #[test]
+    fn decode_bep9_spec_example() {
+        // BEP 9: {'m': {'ut_metadata': 3}, 'metadata_size': 31235}
+        let mut m: HashMap<Vec<u8>, Value> = HashMap::new();
+        m.insert(b"ut_metadata".to_vec(), Value::Int(3));
+        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
+        dict.insert(b"m".to_vec(), Value::Dict(m));
+        dict.insert(b"metadata_size".to_vec(), Value::Int(31235));
+
+        let bytes = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
+        let hs = ExtensionHandshake::decode(&bytes).unwrap();
+        assert_eq!(hs.extensions.get("ut_metadata"), Some(&3));
+        assert_eq!(hs.metadata_size, Some(31235));
+    }
+
+    #[test]
+    fn ours_with_metadata_size() {
+        let local = LocalExtensionMap::default();
+        let hs = ExtensionHandshake::ours(Some(6881), &local, Some(99999));
+        assert_eq!(hs.metadata_size, Some(99999));
+        let bytes = hs.encode();
+        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
+        assert_eq!(decoded.metadata_size, Some(99999));
+    }
+
+    #[test]
+    fn ours_without_metadata_size_omits_field() {
+        let local = LocalExtensionMap::default();
+        let hs = ExtensionHandshake::ours(Some(6881), &local, None);
+        assert!(hs.metadata_size.is_none());
+        let bytes = hs.encode();
+        let value: Value = serde_bencode::from_bytes(&bytes).unwrap();
+        if let Value::Dict(d) = value {
+            assert!(!d.contains_key(&b"metadata_size".to_vec()));
+        } else {
+            panic!("expected dict");
+        }
     }
 }

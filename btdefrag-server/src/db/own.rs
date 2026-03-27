@@ -52,7 +52,7 @@ fn parse_tracker_urls(json: &str) -> Vec<Vec<String>> {
 }
 
 fn torrent_row_from_db(
-    row: (Vec<u8>, String, i64, i64, String, String, i64, i32),
+    row: (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>),
 ) -> TorrentRow {
     TorrentRow {
         info_hash: row.0,
@@ -63,6 +63,7 @@ fn torrent_row_from_db(
         state: row.5,
         uploaded: row.6,
         peer_count: row.7,
+        info_dict: row.8,
     }
 }
 
@@ -658,17 +659,19 @@ impl OwnDb {
         tracker_url_tiers: &[Vec<String>],
         our_peer_id: &[u8],
         listen_port: i32,
+        info_dict: Option<&[u8]>,
     ) -> Result<()> {
         let tracker_json = serde_json::to_string(tracker_url_tiers)
             .unwrap_or_else(|_| "[]".to_string());
         sqlx::query(
-            "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, our_peer_id, listen_port)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, our_peer_id, listen_port, info_dict)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (info_hash) DO UPDATE SET
                 name = EXCLUDED.name,
                 tracker_urls = EXCLUDED.tracker_urls,
                 our_peer_id = EXCLUDED.our_peer_id,
-                listen_port = EXCLUDED.listen_port",
+                listen_port = EXCLUDED.listen_port,
+                info_dict = COALESCE(EXCLUDED.info_dict, torrents.info_dict)",
         )
         .bind(info_hash)
         .bind(name)
@@ -677,6 +680,7 @@ impl OwnDb {
         .bind(&tracker_json)
         .bind(our_peer_id)
         .bind(listen_port)
+        .bind(info_dict)
         .execute(&self.pool)
         .await
         .context("upsert_torrent failed")?;
@@ -1150,8 +1154,8 @@ impl OwnDb {
 
     /// Get torrents in 'seeding' state for resumption on startup.
     pub async fn get_seeding_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict
              FROM torrents WHERE state = 'seeding'
              ORDER BY name",
         )
@@ -1164,8 +1168,8 @@ impl OwnDb {
 
     /// Get torrents not currently seeding (registered, stopped, etc.) — candidates for resolution.
     pub async fn get_inactive_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict
              FROM torrents WHERE state NOT IN ('seeding', 'verifying')
              ORDER BY name",
         )
@@ -1178,8 +1182,8 @@ impl OwnDb {
 
     /// Get all torrents.
     pub async fn get_all_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict
              FROM torrents ORDER BY added_at DESC",
         )
         .fetch_all(&self.pool)
@@ -1382,8 +1386,8 @@ impl OwnDb {
 
     /// Get torrent info by info_hash.
     pub async fn get_torrent_info(&self, info_hash: &[u8]) -> Result<Option<TorrentRow>> {
-        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count
+        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict
              FROM torrents WHERE info_hash = ?1",
         )
         .bind(info_hash)
@@ -1691,6 +1695,8 @@ pub struct TorrentRow {
     pub state: String,
     pub uploaded: i64,
     pub peer_count: i32,
+    /// BEP 9: raw bencoded info dictionary for serving metadata to peers.
+    pub info_dict: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1793,6 +1799,7 @@ mod tests {
                 &[],
                 &[0u8; 20],
                 6881,
+                None,
             )
             .await
             .unwrap();
@@ -2104,7 +2111,7 @@ mod tests {
             .unwrap();
 
         // Torrent setup
-        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881)
+        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None)
             .await
             .unwrap();
         db.update_torrent_state(&info_hash, "seeding").await.unwrap();
@@ -2202,7 +2209,7 @@ mod tests {
             .unwrap();
 
         // Torrent setup: disk_path points to copy-a
-        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881)
+        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None)
             .await
             .unwrap();
         db.update_torrent_state(&info_hash, "seeding").await.unwrap();
@@ -2320,6 +2327,7 @@ mod tests {
             &tiers,
             &[0u8; 20],
             6881,
+            None,
         )
         .await
         .unwrap();
@@ -2336,7 +2344,7 @@ mod tests {
         let info_hash = [0xCCu8; 20];
         let tiers: Vec<Vec<String>> = vec![];
 
-        db.upsert_torrent(&info_hash, "test", 262144, 1048576, &tiers, &[0u8; 20], 6881)
+        db.upsert_torrent(&info_hash, "test", 262144, 1048576, &tiers, &[0u8; 20], 6881, None)
             .await
             .unwrap();
 

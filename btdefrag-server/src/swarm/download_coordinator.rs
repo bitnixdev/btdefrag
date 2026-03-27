@@ -183,6 +183,11 @@ impl DownloadCoordinator {
                 )
                 .await?;
 
+            // BEP 9: extract raw info dict for metadata serving
+            let raw_torrent_bytes = std::fs::read(&membership.torrent_path)
+                .with_context(|| format!("failed to re-read torrent file: {}", membership.torrent_path))?;
+            let info_dict_bytes = crate::torrent::info_dict::extract_raw_info_dict(&raw_torrent_bytes).ok();
+
             // Ensure torrent is in DB
             self.db
                 .upsert_torrent(
@@ -193,6 +198,7 @@ impl DownloadCoordinator {
                     &tracker_url_tiers,
                     &self.peer_id,
                     self.listen_port as i32,
+                    info_dict_bytes.as_deref(),
                 )
                 .await?;
 

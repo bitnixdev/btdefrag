@@ -457,6 +457,17 @@ impl LeechingSwarmManager {
             PeerEvent::DhtPort { peer_id, port } => {
                 debug!("peer {} sent DHT port {} (ignored)", hex::encode(peer_id), port);
             }
+            // BEP 9 ut_metadata events — logged and ignored for leeching manager
+            // (metadata download state machine would be wired here in the future)
+            PeerEvent::MetadataRequest { peer_id, piece } => {
+                debug!("peer {} requested metadata piece {} (handled by peer connection)", hex::encode(peer_id), piece);
+            }
+            PeerEvent::MetadataData { peer_id, piece, .. } => {
+                debug!("peer {} sent metadata piece {} (logged for future metadata download)", hex::encode(peer_id), piece);
+            }
+            PeerEvent::MetadataRejected { peer_id, piece } => {
+                debug!("peer {} rejected metadata piece {} (logged for future metadata download)", hex::encode(peer_id), piece);
+            }
         }
     }
 
