@@ -64,6 +64,19 @@ disk paths (file_locations) →many:1→ files (managed_files) ←many:many→ t
 - **attach**: resolves files → creates memberships → sets disk_path → verifies pieces → seeds
 - **detach**: removes memberships → clears disk_path → removes orphaned locations/files → invalidates pieces → updates state
 
+## BEP Reference Specs
+
+The `bittorrent.org/` submodule contains the full BEP specification documents (`.rst` and `.html`). Always read the relevant `bittorrent.org/beps/bep_NNNN.rst` before implementing or testing a BEP — the specs contain edge cases and format details that are easy to miss.
+
+## Protocol Types
+
+Protocol primitives should be proper value types in `protocol/`, not raw byte arrays scattered across the codebase:
+
+- `protocol::peer_id::PeerId` — BEP 20 peer ID (wraps `[u8; 20]`, has `generate()` and `identify_client()`)
+- `protocol::handshake::Handshake` — BEP 3 handshake with BEP 10 extension bit
+
+When adding a new BEP, create a dedicated type in `protocol/` if the BEP introduces a wire-format primitive. Implement `From<[u8; N]>` / `Into<[u8; N]>` for interop with code that still uses raw arrays. Migration of existing call sites to the new type can be incremental.
+
 ## Protocol Testing Patterns
 
 Protocol code that touches the network is generified over `AsyncRead + AsyncWrite` so tests use `tokio::io::duplex()` instead of real TCP. When adding new BEP implementations:
@@ -74,3 +87,5 @@ Protocol code that touches the network is generified over `AsyncRead + AsyncWrit
 - **Outbound connectors / listeners**: use `TcpListener::bind("127.0.0.1:0")` as a mock peer for integration tests that need real TCP (handshake verification, self-connection rejection, etc.).
 - **Tracker pure functions** (`build_announce_url`, `parse_compact_peers`, `parse_announce_response`): test in-module since they're private. `serde_bencode::value::Value::Dict` takes `HashMap<Vec<u8>, Value>`, not `BTreeMap`.
 - **BEP 10 extensions**: the handshake extension bit is set and `supports_extensions()` exists, but no extension messages are implemented yet. Extension message tests will go in `protocol/extensions.rs`.
+- **Pure logic / value types** (like `PeerId`): test with `#[test]` (not `#[tokio::test]`) since they don't need async. Split tests into command-side (generation/encoding) and query-side (parsing/decoding) sections.
+- **Multi-format specs**: when a BEP defines overlapping formats (e.g., BEP 20 Azureus vs Shadow vs Opera), test each format explicitly and verify that more-specific formats are tried before more-general ones.

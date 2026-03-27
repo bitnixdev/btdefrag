@@ -29,6 +29,7 @@ use crate::swarm::command_processor::CommandProcessor;
 use crate::swarm::commands::Command;
 use crate::swarm::coordinator::SeedingCoordinator;
 use crate::swarm::download_coordinator::DownloadCoordinator;
+use crate::protocol::peer_id::PeerId;
 use crate::swarm::listener::{PeerListener, SwarmRoutes};
 
 #[derive(Parser, Debug)]
@@ -58,19 +59,6 @@ struct Args {
     /// Default download directory for new file downloads
     #[arg(long, env = "BTDEFRAG_DOWNLOAD_DIR")]
     default_download_dir: Option<String>,
-}
-
-/// Generate a BEP 20 Azureus-style peer_id: `-BD0010-` + 12 random alphanumeric.
-fn generate_peer_id() -> [u8; 20] {
-    use rand::Rng;
-    let mut peer_id = [0u8; 20];
-    peer_id[..8].copy_from_slice(b"-BD0010-");
-    let charset = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let mut rng = rand::rng();
-    for byte in &mut peer_id[8..] {
-        *byte = charset[rng.random_range(0..charset.len())];
-    }
-    peer_id
 }
 
 #[tokio::main]
@@ -113,7 +101,7 @@ async fn main() -> Result<()> {
     };
 
     // Set up command channel and processor if database is available
-    let peer_id = generate_peer_id();
+    let peer_id: [u8; 20] = PeerId::generate().into();
     let routes: SwarmRoutes = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
     // Create broadcast channel for web UI event notifications
