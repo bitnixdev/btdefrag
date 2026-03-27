@@ -19,6 +19,8 @@ pub struct Handshake {
 impl Handshake {
     pub fn new(info_hash: [u8; 20], peer_id: [u8; 20]) -> Self {
         let mut reserved = [0u8; 8];
+        // BEP 5 DHT support bit
+        reserved[7] |= 0x01;
         // BEP 10 extension protocol support bit
         reserved[5] |= 0x10;
         // BEP 6 fast extension bit
@@ -78,6 +80,10 @@ impl Handshake {
 
     pub fn supports_fast_extension(&self) -> bool {
         self.reserved[7] & 0x04 != 0
+    }
+
+    pub fn supports_dht(&self) -> bool {
+        self.reserved[7] & 0x01 != 0
     }
 }
 
@@ -150,6 +156,23 @@ mod tests {
             peer_id: [0; 20],
         };
         assert!(!hs.supports_fast_extension());
+    }
+
+    #[tokio::test]
+    async fn handshake_bep5_dht_bit() {
+        let hs = Handshake::new([0; 20], [0; 20]);
+        assert!(hs.reserved[7] & 0x01 != 0);
+        assert!(hs.supports_dht());
+    }
+
+    #[tokio::test]
+    async fn handshake_dht_not_set_by_old_peer() {
+        let hs = Handshake {
+            reserved: [0u8; 8],
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+        };
+        assert!(!hs.supports_dht());
     }
 
     #[tokio::test]

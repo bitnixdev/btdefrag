@@ -265,6 +265,10 @@ impl SwarmManager {
             PeerEvent::PeerAllowedFast { peer_id, piece_index } => {
                 debug!("peer {} allowed fast piece {} (ignored in seeding manager)", hex::encode(peer_id), piece_index);
             }
+            // BEP 5 DHT port — logged and ignored for now
+            PeerEvent::DhtPort { peer_id, port } => {
+                debug!("peer {} sent DHT port {} (ignored)", hex::encode(peer_id), port);
+            }
         }
     }
 

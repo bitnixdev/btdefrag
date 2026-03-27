@@ -15,6 +15,7 @@ const MSG_BITFIELD: u8 = 5;
 const MSG_REQUEST: u8 = 6;
 const MSG_PIECE: u8 = 7;
 const MSG_CANCEL: u8 = 8;
+const MSG_PORT: u8 = 0x09;
 const MSG_SUGGEST_PIECE: u8 = 0x0D;
 const MSG_HAVE_ALL: u8 = 0x0E;
 const MSG_HAVE_NONE: u8 = 0x0F;
@@ -38,6 +39,8 @@ pub enum PeerMessage {
     Piece { index: u32, begin: u32, data: Vec<u8> },
     Cancel { index: u32, begin: u32, length: u32 },
     Extended { ext_id: u8, payload: Vec<u8> },
+    // BEP 5 DHT
+    Port { port: u16 },
     // BEP 6 Fast Extension
     SuggestPiece { piece_index: u32 },
     HaveAll,
@@ -144,6 +147,16 @@ impl Decoder for PeerCodec {
                     begin,
                     length,
                 }
+            }
+            MSG_PORT => {
+                if payload_len < 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "port too short",
+                    ));
+                }
+                let port = src.get_u16();
+                PeerMessage::Port { port }
             }
             MSG_SUGGEST_PIECE => {
                 if payload_len < 4 {
@@ -276,6 +289,11 @@ impl Encoder<PeerMessage> for PeerCodec {
                 dst.put_u8(MSG_EXTENDED);
                 dst.put_u8(ext_id);
                 dst.extend_from_slice(&payload);
+            }
+            PeerMessage::Port { port } => {
+                dst.put_u32(3);
+                dst.put_u8(MSG_PORT);
+                dst.put_u16(port);
             }
             PeerMessage::SuggestPiece { piece_index } => {
                 dst.put_u32(5);
@@ -550,6 +568,35 @@ mod tests {
         assert_eq!(buf[5], 7);
         // payload
         assert_eq!(&buf[6..], &payload[..]);
+    }
+
+    // -- BEP 5 DHT PORT message --
+
+    #[test]
+    fn port_roundtrip() {
+        let msg = PeerMessage::Port { port: 6881 };
+        let mut buf = encode(msg.clone());
+        assert_eq!(&buf[..4], &3u32.to_be_bytes()); // length=3
+        assert_eq!(buf[4], MSG_PORT);
+        assert_eq!(&buf[5..7], &6881u16.to_be_bytes());
+        assert_eq!(decode(&mut buf), Some(msg));
+    }
+
+    #[test]
+    fn port_wire_format() {
+        let buf = encode(PeerMessage::Port { port: 0x1AE1 });
+        assert_eq!(&buf[..], &[0, 0, 0, 3, 0x09, 0x1A, 0xE1]);
+    }
+
+    #[test]
+    fn port_too_short() {
+        let mut buf = BytesMut::new();
+        buf.put_u32(2); // length=2: 1 byte id + 1 byte (need 2)
+        buf.put_u8(MSG_PORT);
+        buf.extend_from_slice(&[0]);
+        let result = PeerCodec.decode(&mut buf);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("too short"));
     }
 
     // -- BEP 6 Fast Extension messages --

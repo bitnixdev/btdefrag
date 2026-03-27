@@ -96,6 +96,11 @@ pub enum PeerEvent {
         peer_id: [u8; 20],
         piece_index: u32,
     },
+    // BEP 5 DHT
+    DhtPort {
+        peer_id: [u8; 20],
+        port: u16,
+    },
 }
 
 /// Commands sent from the swarm manager to a peer connection.
@@ -733,6 +738,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 let _ = self.event_tx.send(PeerEvent::PeerAllowedFast {
                     peer_id: self.peer_id,
                     piece_index,
+                }).await;
+            }
+            PeerMessage::Port { port } => {
+                let _ = self.event_tx.send(PeerEvent::DhtPort {
+                    peer_id: self.peer_id,
+                    port,
                 }).await;
             }
         }

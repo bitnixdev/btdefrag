@@ -78,6 +78,18 @@ Protocol primitives should be proper value types in `protocol/`, not raw byte ar
 - `protocol::extensions::PeerExtensionMap` — remote peer's name→ID mapping (additive updates, ID 0 disables)
 - `protocol::extensions::LocalExtensionMap` — our ID→name mapping (populated when adding ut_metadata, ut_pex, etc.)
 
+### Handshake Reserved Bits Registry
+
+The 8-byte `reserved` field in `Handshake::new()` has allocated bits for feature negotiation. Check here before adding new bits to avoid collisions:
+
+| Byte | Bit mask | BEP | Feature |
+|------|----------|-----|---------|
+| `reserved[5]` | `0x10` | BEP 10 | Extension protocol |
+| `reserved[7]` | `0x04` | BEP 6 | Fast extension |
+| `reserved[7]` | `0x01` | BEP 5 | DHT |
+
+Future candidates: `reserved[7] & 0x02` is unused, BEP 29 (uTP) uses `reserved[7] & 0x08`. Always check the BEP spec for the canonical bit assignment.
+
 When adding a new BEP, create a dedicated type in the appropriate module based on what the BEP describes:
 
 - **Wire-format primitives** (peer messages, handshakes, IDs) → `protocol/` with `From<[u8; N]>` / `Into<[u8; N]>` for interop with raw arrays.
@@ -91,6 +103,25 @@ Migration of existing call sites to the new type can be incremental.
 `tracker::announce_list::AnnounceList` — tiered announce list with BEP 12 semantics (tier-sequential processing, within-tier shuffling, success-to-front reordering). Uses CQRS pattern: queries (`iter_urls`, `tier_urls`) for reading state, `apply(AnnounceOutcome)` for mutations.
 
 **Fully wired**: `SwarmManager` and `LeechingSwarmManager` accept `AnnounceList` directly. Their `announce_all()` methods iterate URLs in BEP 12 tier order and feed back `AnnounceOutcome::Success`/`Failure` events to update tier ordering. The database stores tiers as `Vec<Vec<String>>` JSON (with backward-compatible parsing of the legacy flat `Vec<String>` format). The coordinator and download coordinator construct `AnnounceList::from_tiers()` when building managers.
+
+## BEP 5 DHT (implemented)
+
+`protocol::node_id::NodeId` — 160-bit Kademlia node ID (wraps `[u8; 20]`, has `generate()`, `distance()` XOR metric, `leading_zeros()` for bucket indexing).
+
+`dht::rpc` — KRPC encode/decode over UDP. `KrpcMessage` enum with `Query`/`Response`/`Error`, `QueryKind` (ping/find_node/get_peers/announce_peer/unknown), `ResponseKind`, `CompactNodeInfo` (26-byte), `CompactPeerInfo` (6-byte), `TransactionId`. All messages include a "v" key with client version `BD01`. Unknown query methods are parsed as `QueryKind::Unknown` and replied to with `ERR_METHOD_UNKNOWN` (204).
+
+`dht::routing::RoutingTable` — 160 k-buckets with k=8, each with a replacement cache. CQRS pattern: `apply(RoutingEvent::NodeResponded|NodeFailed)` → `Vec<RoutingAction::PingNode>`. Queries: `closest_nodes()`, `buckets_needing_refresh()`, `random_id_in_bucket()`. Node status per BEP 5: Good (recent activity, no failures), Questionable (stale or 1 failure), Bad (≥2 failures). Nodes removed after 3 failures; replacement cache candidates auto-promote on removal.
+
+`dht::lookup::IterativeLookup` — Kademlia convergent lookup state machine. CQRS pattern: `apply(LookupEvent::Response|Timeout)` → `Vec<LookupAction::SendQuery>`. Queries: `is_converged()`, `collected_peers()`, `closest_responded()`, `tokens()`. Maintains sorted shortlist by XOR distance, deduplicates seen nodes, queries alpha=3 at a time from K closest, converges when all K closest are queried with nothing in-flight.
+
+`dht::node::DhtNode` — async task with `DhtHandle` command channel. Handles incoming KRPC queries (ping/find_node/get_peers/announce_peer), token management (SHA-1, 5-min rotation), peer store with TTL, transaction tracking with `NodeFailed` on timeout. Commands: `GetPeers` (iterative lookup → peer list), `Announce` (iterative get_peers for tokens → announce_peer to K closest), `Ping`, `AddBootstrapNode` (find_node for own ID). Active lookups tracked as state machines fed by response events. Bucket refresh uses `random_id_in_bucket()` for proper Kademlia range targeting.
+
+Wire integration: `PeerMessage::Port { port }` (0x09), `PeerEvent::DhtPort`, `Handshake` sets `reserved[7] |= 0x01` and has `supports_dht()`. Swarm managers log-and-ignore DhtPort events.
+
+**Integration seams (not yet wired)**:
+- `DhtHandle` is not passed to swarm managers yet (avoids constructor ripple). Future: managers forward `DhtPort` events to DHT node, DHT node feeds discovered peers back to managers.
+- No DB persistence of routing table or node ID. Future: save/restore on startup for faster bootstrap.
+- `peer_supports_dht` field not added to `PeerConnection` — PORT messages are not feature-gated (any peer can send them), unlike BEP 6 messages which require negotiation.
 
 ## BEP 6 Fast Extension (implemented)
 
@@ -139,7 +170,7 @@ Adding a variant to any of the core enums causes match exhaustiveness errors acr
 - **`PeerEvent`**: `protocol/peer.rs` (emit site), `swarm/manager.rs` (event match), `swarm/leeching_manager.rs` (event match).
 - **`ManagerCommand`**: `protocol/peer.rs` (`run()` command match). Swarm managers construct commands but don't match on them, so no update needed there.
 
-When adding variants for a negotiated feature (BEP 6 fast extension, future DHT/encryption BEPs), the `handle_message` arm should `bail!` if the feature wasn't negotiated — per spec, receiving a feature-gated message without negotiation means the peer MUST close the connection. For swarm manager match arms on new events, log-and-ignore is fine initially; wire up real behavior as a follow-up.
+When adding variants for a negotiated feature (BEP 6 fast extension, future encryption BEPs), the `handle_message` arm should `bail!` if the feature wasn't negotiated — per spec, receiving a feature-gated message without negotiation means the peer MUST close the connection. **Exception**: some messages like PORT (BEP 5) are not feature-gated — any peer may send them regardless of reserved bits. Check the specific BEP to determine whether a message requires prior negotiation before adding a bail guard. For swarm manager match arms on new events, log-and-ignore is fine initially; wire up real behavior as a follow-up.
 
 ## Adding New Fields to SwarmManager / LeechingSwarmManager
 
@@ -184,6 +215,10 @@ Protocol code that touches the network is generified over `AsyncRead + AsyncWrit
 - **Deterministic test constructors**: when a type randomizes on construction (e.g., shuffling), provide a `#[cfg(test)]` constructor that skips randomization (e.g., `from_tiers_unshuffled`). This keeps tests deterministic while production code shuffles per spec.
 - **Feature-flag test helpers**: rather than creating constructor variants for every feature combination (`_with_extensions_and_fast`, etc.), create a base peer with `make_seeding_peer()` / `make_leeching_peer()` then mutate the feature flag fields directly (e.g., `peer.peer_supports_fast_extension = true`). Keep dedicated `make_*_with_fast_extension()` helpers in the test module for readability when a feature needs more than one field set.
 - **Storage / disk-IO tests**: use `tempfile::tempdir()` (already a dev-dep) for real files. Build `LayoutFile` values directly — use `is_padding: true` with an empty `disk_path` for padding files, or write content with `std::fs::File::create` + `write_all` for real files. Test `read_range_sync` (private, in-module) directly for piece reader logic.
+- **UDP-based protocols** (like DHT KRPC): use `UdpSocket::bind("127.0.0.1:0")` for both the node under test and mock peers. Send/receive real datagrams over loopback. Wrap `recv_from` in `tokio::time::timeout()` to avoid hanging on missed responses. Use `local_addr().unwrap().port()` for dynamic port assignment. Unlike TCP tests, UDP tests must handle message ordering — use transaction IDs to correlate request/response pairs.
+- **Async background tasks** (like `DhtNode`): provide a `start_with_socket()` `#[cfg(test)]` constructor that accepts a pre-bound socket, avoiding port conflicts. Return both the handle and any generated IDs (e.g., `NodeId`) so tests can verify responses. Use `CancellationToken` for clean shutdown — call `cancel()` at end of each test to avoid leaked tasks. Test through the public command channel (`DhtHandle`) for black-box tests, and through the raw UDP socket for protocol-level tests.
+- **KRPC/bencode roundtrip tests**: test encode→decode roundtrip for every message type. Be aware that some response types are ambiguous on the wire (e.g., `announce_peer` response is identical to `ping` response — just `{"id": ...}`). Test the disambiguated forms and document which types collapse together.
+- **Routing table tests**: use deterministic node IDs constructed at known XOR distances from the own_id. Provide `new_with_time(own_id, now)` constructors to control `Instant`-based staleness checks. Use `apply_at(event, now)` to test time-dependent behavior without sleeping.
 - **lava_torrent test file construction**: `lava_torrent::torrent::v1::File { length, path: PathBuf::from("..."), extra_fields: Some(HashMap) }`. Extension fields use `HashMap<String, BencodeElem>` (note: `String` keys, not `Vec<u8>` — unlike `serde_bencode::Value::Dict`).
 
 ## Torrent Metadata Extraction Pattern
@@ -220,8 +255,35 @@ When a BEP type accumulates state from protocol events (tracker responses, peer 
 
 This keeps mutation explicit and testable — tests construct the type, apply a sequence of events, then assert on query results. See `AnnounceList` (BEP 12) as the reference implementation.
 
+### Multi-Step Protocol State Machines
+
+When a protocol operation requires multiple network round-trips (iterative lookup, metadata download, multi-peer exchange), split it into two layers:
+
+1. **Pure state machine** (CQRS type): `apply(Event) → Vec<Action>`, query methods, no async, no I/O. Fully unit-testable. See `IterativeLookup` (BEP 5).
+2. **Async host** that owns the state machine instance, routes network responses to it, and executes its actions. Uses a `HashMap<TransactionId, StateMachineId>` to correlate responses to the right instance when multiple are active concurrently. See `DhtNode::active_lookups` + `tid_to_lookup` (BEP 5).
+
+This pattern will recur for BEP 9 (metadata piece requests across peers), BEP 11 (PEX message accumulation), and BEP 15 (UDP tracker with concurrent announces).
+
+## Background Task Pattern (DhtNode, future PEX manager, etc.)
+
+Long-running async tasks that own a resource (UDP socket, connection pool) and accept commands follow this pattern:
+
+```
+pub struct FooNode { ... }        // owns the resource, not Clone
+pub struct FooHandle { tx }       // Clone, Send — command channel sender
+enum FooCommand { ... }           // commands with oneshot reply channels for request/response
+```
+
+- `FooNode::start()` binds the resource, spawns `tokio::spawn(node.run())`, returns `FooHandle`.
+- `run()` uses `tokio::select!` over: cancellation token, socket recv, command channel, periodic timers.
+- `FooHandle` methods are async and return `Result` (channel send can fail if task died).
+- For testing: provide `start_with_socket()` accepting a pre-bound resource to avoid port conflicts and return internal state (like generated IDs) for assertions.
+
+See `dht::node::DhtNode` as the reference implementation.
+
 ## Dependency Notes
 
 - **rand 0.9**: use `rand::rng()` (not the deprecated `thread_rng()`). `SliceRandom::shuffle(&mut rng)` for in-place shuffle.
 - **lava_torrent 0.11**: used directly, no wrapper types. Piece hashes require manual unwrap: `h.copy_from_slice(&p[..20])`. Fields: `announce`, `announce_list`, `pieces`, `piece_length`, `files`, `length`, `name`. Extension data lives in `File::extra_fields: Option<HashMap<String, BencodeElem>>` — note `String` keys (not `Vec<u8>`).
+- **sha-1 / sha2**: `sha-1` (crate `sha1`) is used for BitTorrent-specific hashing (piece verification, DHT tokens, BEP 6 allowed fast sets). `sha2` is used for content-addressable file identity (SHA-256). Import as `use sha1::{Digest, Sha1}` and `use sha2::{Digest, Sha256}` respectively — both use the `Digest` trait from the `digest` crate.
 - **serde_bencode 0.2**: `Value::Dict` takes `HashMap<Vec<u8>, Value>` (not `BTreeMap`).

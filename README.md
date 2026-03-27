@@ -128,8 +128,8 @@ Legend: [x] implemented — [~] partial — [ ] not implemented
 | 23  | [x]  | [x]   | Tracker Returns Compact Peer Lists -- 6-byte compact format with dictionary fallback                |
 | 10  | [x]  | [x]   | Extension Protocol -- handshake, Extended message (ID 20), per-peer extension maps, event plumbing  |
 | 12  | [x]  | [x]   | Multitracker Metadata Extension -- tiered announce list, shuffle, success-to-front reordering       |
-| 5   | [ ]  | [ ]   | DHT Protocol -- skeleton files only, planned Phase 5                                                |
-| 6   | [ ]  | [ ]   | Fast Extension (Have All/None, Reject, Allowed Fast, Suggest)                                       |
+| 5   | [x]  | [x]   | DHT Protocol -- KRPC, routing table, iterative lookup, token management, peer store                 |
+| 6   | [x]  | [x]   | Fast Extension (Have All/None, Reject, Allowed Fast, Suggest)                                       |
 | 9   | [ ]  | [ ]   | Extension for Peers to Send Metadata Files (magnet link metadata download)                          |
 | 15  | [ ]  | [ ]   | UDP Tracker Protocol -- skeleton only, planned Phase 5                                              |
 | 52  | [ ]  | [ ]   | BitTorrent Protocol Specification v2 (merkle trees, SHA-256 piece hashes)                           |
@@ -138,7 +138,7 @@ Legend: [x] implemented — [~] partial — [ ] not implemented
 
 | BEP | Impl | Tests | Description                                                                        |
 | --- | ---- | ----- | ---------------------------------------------------------------------------------- |
-| 47  | [x]  | [ ]   | Padding files and extended file attributes -- padding file detection/handling      |
+| 47  | [x]  | [x]   | Padding files and extended file attributes -- padding file detection/handling      |
 | 7   | [~]  | [ ]   | IPv6 Tracker Extension -- dual-stack socket, but no IPv6-specific protocol support |
 | 11  | [ ]  | [ ]   | Peer Exchange (PEX)                                                                |
 | 14  | [ ]  | [ ]   | Local Service Discovery (LSD) -- planned Phase 6                                   |
