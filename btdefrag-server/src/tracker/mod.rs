@@ -10,6 +10,8 @@ pub enum AnnounceEvent {
     Stopped,
     Completed,
     None,
+    /// BEP 21: partial seed — sent on every announce while peer is upload-only.
+    Paused,
 }
 
 impl AnnounceEvent {
@@ -19,6 +21,7 @@ impl AnnounceEvent {
             Self::Stopped => Some("stopped"),
             Self::Completed => Some("completed"),
             Self::None => None,
+            Self::Paused => Some("paused"),
         }
     }
 
@@ -29,6 +32,8 @@ impl AnnounceEvent {
             Self::Completed => 1,
             Self::Started => 2,
             Self::Stopped => 3,
+            // BEP 21 doesn't define a UDP event ID for paused; treat as no-event.
+            Self::Paused => 0,
         }
     }
 }
@@ -53,4 +58,19 @@ pub struct AnnounceResponse {
     pub warning_message: Option<String>,
     pub tracker_id: Option<String>,
     pub external_ip: Option<IpAddr>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_event_as_str() {
+        assert_eq!(AnnounceEvent::Paused.as_str(), Some("paused"));
+    }
+
+    #[test]
+    fn paused_event_udp_id() {
+        assert_eq!(AnnounceEvent::Paused.to_udp_event_id(), 0);
+    }
 }

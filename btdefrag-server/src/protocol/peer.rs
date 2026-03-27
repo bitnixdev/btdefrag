@@ -76,6 +76,7 @@ pub enum PeerEvent {
         max_requests: Option<u32>,
         your_ip: Option<Vec<u8>>,
         metadata_size: Option<u64>,
+        upload_only: Option<bool>,
     },
     // BEP 9 ut_metadata events
     MetadataRequest {
@@ -193,6 +194,9 @@ pub struct PeerConnection<S = TcpStream> {
     /// Complete info dictionary bytes for serving metadata requests.
     /// When set, we advertise metadata_size in the extension handshake.
     info_metadata: Option<Arc<Vec<u8>>>,
+    // BEP 21 partial seeds
+    /// When true, advertise `upload_only: 1` in the extension handshake.
+    upload_only: bool,
 }
 
 impl PeerConnection<TcpStream> {
@@ -208,6 +212,7 @@ impl PeerConnection<TcpStream> {
         peer_supports_extensions: bool,
         listen_port: Option<u16>,
         info_metadata: Option<Arc<Vec<u8>>>,
+        upload_only: bool,
     ) -> Self {
         Self {
             peer_id,
@@ -232,6 +237,7 @@ impl PeerConnection<TcpStream> {
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
             info_metadata,
+            upload_only,
         }
     }
 
@@ -269,6 +275,7 @@ impl PeerConnection<TcpStream> {
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
             info_metadata: None,
+            upload_only: false,
         }
     }
 }
@@ -305,6 +312,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
             info_metadata: None,
+            upload_only: false,
         }
     }
 
@@ -340,6 +348,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
             info_metadata: None,
+            upload_only: false,
         }
     }
 
@@ -377,6 +386,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
             info_metadata: None,
+            upload_only: false,
         }
     }
 
@@ -413,6 +423,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             pending_inbound_requests: Vec::new(),
             peer_has_all: false,
             info_metadata: None,
+            upload_only: false,
         }
     }
 
@@ -464,7 +475,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         // BEP 10: send extension handshake immediately after BT handshake/bitfield
         if self.peer_supports_extensions {
             let metadata_size = self.info_metadata.as_ref().map(|m| m.len() as u64);
-            let hs = ExtensionHandshake::ours(self.listen_port, &self.local_extensions, metadata_size);
+            let hs = ExtensionHandshake::ours(self.listen_port, &self.local_extensions, metadata_size, self.upload_only);
             let payload = hs.encode();
             if let Err(e) = self.framed.send(PeerMessage::Extended { ext_id: 0, payload }).await {
                 debug!("failed to send extension handshake to {}: {e}", self.addr);
@@ -839,6 +850,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                             max_requests: hs.max_requests,
                             your_ip: hs.your_ip,
                             metadata_size: hs.metadata_size,
+                            upload_only: hs.upload_only,
                         })
                         .await;
                 }
@@ -1352,6 +1364,7 @@ mod tests {
             ipv4: None,
             max_requests: Some(100),
             metadata_size: None,
+            upload_only: None,
         };
         let payload = remote_hs.encode();
         remote_framed
@@ -1438,6 +1451,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         remote_framed
             .send(PeerMessage::Extended { ext_id: 0, payload: hs1.encode() })
@@ -1461,6 +1475,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         remote_framed
             .send(PeerMessage::Extended { ext_id: 0, payload: hs2.encode() })
@@ -1977,6 +1992,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         remote_framed
             .send(PeerMessage::Extended { ext_id: 0, payload: hs.encode() })

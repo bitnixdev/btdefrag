@@ -26,11 +26,13 @@ pub struct ExtensionHandshake {
     pub max_requests: Option<u32>,
     /// `metadata_size` — BEP 9: total size of the info dictionary in bytes.
     pub metadata_size: Option<u64>,
+    /// `upload_only` — BEP 21: peer is a partial seed (not downloading anything).
+    pub upload_only: Option<bool>,
 }
 
 impl ExtensionHandshake {
     /// Build our outgoing handshake.
-    pub fn ours(listen_port: Option<u16>, local: &LocalExtensionMap, metadata_size: Option<u64>) -> Self {
+    pub fn ours(listen_port: Option<u16>, local: &LocalExtensionMap, metadata_size: Option<u64>, upload_only: bool) -> Self {
         let mut extensions = HashMap::new();
         for (&id, name) in &local.id_to_name {
             extensions.insert(name.clone(), id);
@@ -44,6 +46,7 @@ impl ExtensionHandshake {
             ipv4: None,
             max_requests: None,
             metadata_size,
+            upload_only: if upload_only { Some(true) } else { None },
         }
     }
 
@@ -78,6 +81,9 @@ impl ExtensionHandshake {
         }
         if let Some(size) = self.metadata_size {
             dict.insert(b"metadata_size".to_vec(), Value::Int(size as i64));
+        }
+        if let Some(val) = self.upload_only {
+            dict.insert(b"upload_only".to_vec(), Value::Int(if val { 1 } else { 0 }));
         }
 
         serde_bencode::to_bytes(&Value::Dict(dict)).expect("bencode encoding should not fail")
@@ -149,6 +155,10 @@ impl ExtensionHandshake {
             .get(&b"metadata_size".to_vec())
             .and_then(|v| if let Value::Int(i) = v { Some(*i as u64) } else { None });
 
+        let upload_only = dict
+            .get(&b"upload_only".to_vec())
+            .and_then(|v| if let Value::Int(i) = v { Some(*i != 0) } else { None });
+
         Ok(Self {
             extensions,
             listen_port,
@@ -158,6 +168,7 @@ impl ExtensionHandshake {
             ipv4,
             max_requests,
             metadata_size,
+            upload_only,
         })
     }
 }
@@ -244,6 +255,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         let bytes = hs.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -266,6 +278,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         let bytes = hs.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -284,6 +297,7 @@ mod tests {
             ipv4: None,
             max_requests: Some(250),
             metadata_size: None,
+            upload_only: None,
         };
         let bytes = hs.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -303,6 +317,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         let bytes = hs.encode();
         // Only `m` key should be present — the encoded dict should be small
@@ -319,7 +334,7 @@ mod tests {
     #[test]
     fn ours_includes_version_string() {
         let local = LocalExtensionMap::default();
-        let hs = ExtensionHandshake::ours(Some(6881), &local, None);
+        let hs = ExtensionHandshake::ours(Some(6881), &local, None, false);
         assert_eq!(hs.client_version.as_deref(), Some("btdefrag 0.1.0"));
         assert_eq!(hs.listen_port, Some(6881));
         assert_eq!(hs.extensions.get("ut_metadata"), Some(&UT_METADATA_ID));
@@ -422,6 +437,7 @@ mod tests {
             ipv4: Some([10, 0, 0, 1]),
             max_requests: Some(250),
             metadata_size: Some(31235),
+            upload_only: Some(true),
         };
         let bytes = original.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -441,6 +457,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         map.update(&hs1);
         assert_eq!(map.id_for("ut_metadata"), Some(1));
@@ -455,6 +472,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         map.update(&hs2);
         assert_eq!(map.id_for("ut_metadata"), Some(1));
@@ -479,6 +497,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         map.update(&hs1);
 
@@ -492,6 +511,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: None,
+            upload_only: None,
         };
         map.update(&hs2);
 
@@ -546,6 +566,7 @@ mod tests {
             ipv4: None,
             max_requests: None,
             metadata_size: Some(31235),
+            upload_only: None,
         };
         let bytes = hs.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -571,7 +592,7 @@ mod tests {
     #[test]
     fn ours_with_metadata_size() {
         let local = LocalExtensionMap::default();
-        let hs = ExtensionHandshake::ours(Some(6881), &local, Some(99999));
+        let hs = ExtensionHandshake::ours(Some(6881), &local, Some(99999), false);
         assert_eq!(hs.metadata_size, Some(99999));
         let bytes = hs.encode();
         let decoded = ExtensionHandshake::decode(&bytes).unwrap();
@@ -581,12 +602,111 @@ mod tests {
     #[test]
     fn ours_without_metadata_size_omits_field() {
         let local = LocalExtensionMap::default();
-        let hs = ExtensionHandshake::ours(Some(6881), &local, None);
+        let hs = ExtensionHandshake::ours(Some(6881), &local, None, false);
         assert!(hs.metadata_size.is_none());
         let bytes = hs.encode();
         let value: Value = serde_bencode::from_bytes(&bytes).unwrap();
         if let Value::Dict(d) = value {
             assert!(!d.contains_key(&b"metadata_size".to_vec()));
+        } else {
+            panic!("expected dict");
+        }
+    }
+
+    // ── BEP 21 upload_only tests ──
+
+    #[test]
+    fn encode_decode_upload_only_true() {
+        let hs = ExtensionHandshake {
+            extensions: HashMap::new(),
+            listen_port: None,
+            client_version: None,
+            your_ip: None,
+            ipv6: None,
+            ipv4: None,
+            max_requests: None,
+            metadata_size: None,
+            upload_only: Some(true),
+        };
+        let bytes = hs.encode();
+        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
+        assert_eq!(decoded.upload_only, Some(true));
+    }
+
+    #[test]
+    fn encode_decode_upload_only_false() {
+        let hs = ExtensionHandshake {
+            extensions: HashMap::new(),
+            listen_port: None,
+            client_version: None,
+            your_ip: None,
+            ipv6: None,
+            ipv4: None,
+            max_requests: None,
+            metadata_size: None,
+            upload_only: Some(false),
+        };
+        let bytes = hs.encode();
+        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
+        assert_eq!(decoded.upload_only, Some(false));
+    }
+
+    #[test]
+    fn upload_only_none_omits_field() {
+        let hs = ExtensionHandshake {
+            extensions: HashMap::new(),
+            listen_port: None,
+            client_version: None,
+            your_ip: None,
+            ipv6: None,
+            ipv4: None,
+            max_requests: None,
+            metadata_size: None,
+            upload_only: None,
+        };
+        let bytes = hs.encode();
+        let value: Value = serde_bencode::from_bytes(&bytes).unwrap();
+        if let Value::Dict(d) = value {
+            assert!(!d.contains_key(&b"upload_only".to_vec()));
+        } else {
+            panic!("expected dict");
+        }
+    }
+
+    #[test]
+    fn decode_bep21_spec_example() {
+        // BEP 21: {'m': {'ut_metadata': 3}, 'upload_only': 1}
+        let mut m: HashMap<Vec<u8>, Value> = HashMap::new();
+        m.insert(b"ut_metadata".to_vec(), Value::Int(3));
+        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
+        dict.insert(b"m".to_vec(), Value::Dict(m));
+        dict.insert(b"upload_only".to_vec(), Value::Int(1));
+
+        let bytes = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
+        let hs = ExtensionHandshake::decode(&bytes).unwrap();
+        assert_eq!(hs.extensions.get("ut_metadata"), Some(&3));
+        assert_eq!(hs.upload_only, Some(true));
+    }
+
+    #[test]
+    fn ours_with_upload_only_true() {
+        let local = LocalExtensionMap::default();
+        let hs = ExtensionHandshake::ours(Some(6881), &local, None, true);
+        assert_eq!(hs.upload_only, Some(true));
+        let bytes = hs.encode();
+        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
+        assert_eq!(decoded.upload_only, Some(true));
+    }
+
+    #[test]
+    fn ours_with_upload_only_false_omits_field() {
+        let local = LocalExtensionMap::default();
+        let hs = ExtensionHandshake::ours(Some(6881), &local, None, false);
+        assert!(hs.upload_only.is_none());
+        let bytes = hs.encode();
+        let value: Value = serde_bencode::from_bytes(&bytes).unwrap();
+        if let Value::Dict(d) = value {
+            assert!(!d.contains_key(&b"upload_only".to_vec()));
         } else {
             panic!("expected dict");
         }

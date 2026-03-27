@@ -182,6 +182,7 @@ impl SwarmManager {
             supports_extensions,
             Some(self.listen_port),
             self.info_metadata.clone(),
+            self.is_partial_seed(),
         );
 
         self.peers.insert(
@@ -323,7 +324,24 @@ impl SwarmManager {
         });
     }
 
+    /// BEP 21: returns true when we have some pieces but not all (partial seed).
+    fn is_partial_seed(&self) -> bool {
+        if self.have_bitfield.is_empty() {
+            return false;
+        }
+        let have_count: u32 = self.have_bitfield.iter().map(|b| b.count_ones()).sum();
+        let total_bits = self.have_bitfield.len() as u32 * 8;
+        have_count > 0 && have_count < total_bits
+    }
+
     async fn announce_all(&mut self, event: AnnounceEvent) {
+        // BEP 21: partial seeds send event=paused on every announce (except stopped).
+        let event = if self.is_partial_seed() && event != AnnounceEvent::Stopped {
+            AnnounceEvent::Paused
+        } else {
+            event
+        };
+
         // BEP 12: process tiers sequentially, all URLs in each tier before next tier.
         // Collect URLs first since we mutate announce_list via apply().
         let urls: Vec<(usize, String)> = self

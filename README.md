@@ -131,7 +131,7 @@ Legend: [x] implemented — [~] partial — [ ] not implemented
 | 5   | [x]  | [x]   | DHT Protocol -- KRPC, routing table, iterative lookup, token management, peer store                 |
 | 6   | [x]  | [x]   | Fast Extension (Have All/None, Reject, Allowed Fast, Suggest)                                       |
 | 9   | [x]  | [x]   | Extension for Peers to Send Metadata Files -- ut_metadata messages, CQRS download state machine     |
-| 15  | [x]  | [x]   | UDP Tracker Protocol                                                                               |
+| 15  | [x]  | [x]   | UDP Tracker Protocol                                                                                |
 | 52  | [ ]  | [ ]   | BitTorrent Protocol Specification v2 (merkle trees, SHA-256 piece hashes)                           |
 
 ### Widely Adopted Extensions (most mainstream clients implement these)
@@ -155,7 +155,7 @@ Legend: [x] implemented — [~] partial — [ ] not implemented
 | 16  | [ ]  | [ ]   | Superseeding                                       |
 | 17  | [ ]  | [ ]   | HTTP Seeding (Hoffman-style)                       |
 | 19  | [ ]  | [ ]   | HTTP/FTP Seeding (GetRight-style)                  |
-| 21  | [ ]  | [ ]   | Extension for Partial Seeds                        |
+| 21  | [x]  | [x]   | Extension for Partial Seeds                        |
 | 24  | [x]  | [x]   | Tracker Returns External IP                        |
 | 53  | [ ]  | [ ]   | Magnet URI extension: Select specific file indices |
 | 54  | [ ]  | [ ]   | The lt_donthave extension                          |

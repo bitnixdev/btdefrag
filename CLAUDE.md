@@ -203,6 +203,28 @@ This pattern (raw bencode parser + lava_torrent convenience wrapper) should be r
 
 Padding files produce zeros in `PieceReader::read_range_sync` — no disk file is opened. The `is_padding` flag flows from `FileAttributes` through `TorrentFileMeta` into `LayoutFile` and the `torrent_files` DB table.
 
+## Adding Fields to `ExtensionHandshake`
+
+BEPs frequently add top-level keys to the BEP 10 extension handshake dict (BEP 9 added `metadata_size`, BEP 21 added `upload_only`). The full ripple:
+
+1. **`protocol/extensions.rs` struct** — add `pub field_name: Option<Type>` to `ExtensionHandshake`
+2. **`encode()`** — add `if let Some(val) = self.field_name { dict.insert(...) }` block
+3. **`decode()`** — add `let field_name = dict.get(...).and_then(...)` and include in the `Ok(Self { ... })` return
+4. **`ours()`** — add parameter if we need to control the value (not all fields are outgoing; some are receive-only like `yourip`). If it's a boolean toggle, prefer a `bool` param that maps to `Some(true)` / `None` rather than `Option<bool>`, since callers shouldn't need to think about the None-vs-false distinction.
+5. **All struct literals in tests** — every `ExtensionHandshake { ... }` in `extensions.rs` tests AND `peer.rs` tests needs the new field. Use `None` for tests unrelated to the new field. There are ~15 struct literals across both files.
+6. **`PeerEvent::ExtensionHandshake`** — add the field to the variant in `protocol/peer.rs`, map it from `hs.field_name` in `handle_extended()`. Both swarm managers use `..` in their match destructuring so they don't need updating unless they consume the new field.
+7. **`PeerConnection` struct** — if we advertise this field outbound, add a field to `PeerConnection` and thread it through `new()`, `new_leeching()`, all 4 test constructors, and both swarm managers' `handle_incoming_peer()` + `connect_to_new_peers()`.
+
+This is the most common ripple pattern for BEP work — expect ~20 sites to touch for a single new handshake field.
+
+## Adding Variants to `AnnounceEvent`
+
+`AnnounceEvent` in `tracker/mod.rs` is matched in two methods (`as_str()`, `to_udp_event_id()`) plus any external match sites. When adding a variant:
+
+1. **`as_str()`** — return the HTTP query string value (e.g., `Some("paused")`), or `None` if omitted from the URL
+2. **`to_udp_event_id()`** — return the BEP 15 UDP integer code. If the BEP doesn't define a UDP code, use `0` (no-event)
+3. **Swarm manager announce loops** — `SwarmManager::announce_all()` and `LeechingSwarmManager::announce_all()` pass `AnnounceEvent` through to `AnnounceRequest`. If the new event should be sent conditionally (like BEP 21's `Paused` overriding the normal event for partial seeds), add logic in `announce_all()` before the request is built
+
 ## Adding New Enum Variants (PeerMessage, PeerEvent, ManagerCommand)
 
 Adding a variant to any of the core enums causes match exhaustiveness errors across multiple files. The full ripple:
@@ -279,6 +301,21 @@ Wire integration: `AnnounceResponse.external_ip: Option<IpAddr>` is populated by
 **Integration seams (not yet wired)**:
 - `ExternalIpObserver` is not hosted by any manager yet. Future: swarm managers feed tracker `external_ip` and BEP 10 `yourip` events into a shared observer.
 - BEP 10 `yourip` is parsed in `PeerEvent::ExtensionHandshake` but only logged — not yet fed to the observer.
+
+## BEP 21 Extension for Partial Seeds (implemented)
+
+Three components:
+
+1. **Extension handshake**: `ExtensionHandshake.upload_only: Option<bool>` — set to `Some(true)` when a peer is a partial seed (has some files but isn't downloading more). Encoded as `upload_only` integer key (1/0) in the BEP 10 extension handshake dict. `ExtensionHandshake::ours()` accepts `upload_only: bool` parameter; `false` omits the key entirely.
+
+2. **Tracker announce**: `AnnounceEvent::Paused` — partial seeds send `event=paused` on every announce per BEP 21. `SwarmManager::announce_all()` overrides the event to `Paused` when `is_partial_seed()` returns true (some pieces have, not all) and the event is not `Stopped`. `to_udp_event_id()` maps `Paused` to 0 (BEP 21 doesn't define a UDP event ID).
+
+3. **Wire integration**: `PeerConnection.upload_only: bool` field controls whether `upload_only: 1` is advertised in our extension handshake. `PeerEvent::ExtensionHandshake.upload_only: Option<bool>` propagates the remote peer's upload_only status to swarm managers (currently logged, not acted upon).
+
+`SwarmManager::is_partial_seed()` is computed from the bitfield — returns true when some bits are set but not all. `PeerConnection::new()` accepts `upload_only: bool`; leeching connections hardcode `false`.
+
+**Deferred to BEP 48 (scrape)**:
+- BEP 21 also defines a `downloaders` field in tracker scrape responses (number of active downloaders, excluding partial seeds). This should be parsed when implementing BEP 48's scrape response format — `incomplete - downloaders` gives the partial seed count.
 
 ## Protocol Testing Patterns
 
