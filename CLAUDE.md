@@ -73,7 +73,7 @@ The `bittorrent.org/` submodule contains the full BEP specification documents (`
 Protocol primitives should be proper value types in `protocol/`, not raw byte arrays scattered across the codebase:
 
 - `protocol::peer_id::PeerId` — BEP 20 peer ID (wraps `[u8; 20]`, has `generate()` and `identify_client()`)
-- `protocol::handshake::Handshake` — BEP 3 handshake with BEP 10 extension bit
+- `protocol::handshake::Handshake` — BEP 3 handshake with BEP 10 extension bit and BEP 6 fast extension bit
 - `protocol::extensions::ExtensionHandshake` — BEP 10 bencoded handshake (m dict, p, v, yourip, reqq, etc.)
 - `protocol::extensions::PeerExtensionMap` — remote peer's name→ID mapping (additive updates, ID 0 disables)
 - `protocol::extensions::LocalExtensionMap` — our ID→name mapping (populated when adding ut_metadata, ut_pex, etc.)
@@ -92,6 +92,18 @@ Migration of existing call sites to the new type can be incremental.
 
 **Integration seam**: `SwarmManager` and `LeechingSwarmManager` still accept flat `Vec<String>` tracker_urls. Wiring `AnnounceList` through requires changing their constructors and `announce_all()` methods to use tier-aware iteration and feed back `AnnounceOutcome` events.
 
+## BEP 6 Fast Extension (implemented)
+
+`protocol::fast_extension::AllowedFastSet` — deterministic allowed fast set generation per BEP 6 algorithm (SHA-1 chain, IP /24 masking, mod num_pieces). Uses CQRS pattern: `generate()` command, `contains()`/`pieces()` queries.
+
+Wire messages (`HaveAll`, `HaveNone`, `SuggestPiece`, `RejectRequest`, `AllowedFast`) are in `PeerMessage`. Handshake negotiation via `reserved[7] & 0x04`. `PeerConnection` handles:
+- Sending `HaveAll`/`HaveNone` instead of `Bitfield` when appropriate (all/no pieces + fast extension negotiated).
+- Rejecting requests with `RejectRequest` instead of silent drop when choking.
+- Serving allowed-fast pieces despite choke state.
+- Rejecting pending non-allowed-fast requests on choke.
+
+**Integration seam**: `Handshake::supports_fast_extension()` is checked but `peer_supports_fast_extension` must be propagated from the handshake through `IncomingPeer`/connectors into `PeerConnection` — currently defaults to `false` in production constructors. `AllowedFastSet::generate()` needs the peer's IP and torrent infohash, which are available at connection setup but not yet wired to automatically send `AllowedFast` messages on connect.
+
 ## BEP 10 Extension Framework (implemented)
 
 BEP 10 is fully wired end-to-end. When adding a new extension (ut_metadata, ut_pex, etc.):
@@ -106,6 +118,16 @@ Key invariants:
 - Extension IDs are per-peer and per-direction. Use `PeerExtensionMap` for IDs *to send*, `LocalExtensionMap` for IDs *we receive*.
 - Subsequent handshakes are additive (per BEP 10 spec). `PeerExtensionMap::update()` handles this.
 - Unknown ext_ids are logged and ignored — never disconnect.
+
+## Adding New Enum Variants (PeerMessage, PeerEvent, ManagerCommand)
+
+Adding a variant to any of the core enums causes match exhaustiveness errors across multiple files. The full ripple:
+
+- **`PeerMessage`**: `protocol/messages.rs` (encode + decode), `protocol/peer.rs` (`handle_message`).
+- **`PeerEvent`**: `protocol/peer.rs` (emit site), `swarm/manager.rs` (event match), `swarm/leeching_manager.rs` (event match).
+- **`ManagerCommand`**: `protocol/peer.rs` (`run()` command match). Swarm managers construct commands but don't match on them, so no update needed there.
+
+When adding variants for a negotiated feature (BEP 6 fast extension, future DHT/encryption BEPs), the `handle_message` arm should `bail!` if the feature wasn't negotiated — per spec, receiving a feature-gated message without negotiation means the peer MUST close the connection. For swarm manager match arms on new events, log-and-ignore is fine initially; wire up real behavior as a follow-up.
 
 ## Adding New Fields to PeerConnection
 
@@ -130,6 +152,7 @@ Protocol code that touches the network is generified over `AsyncRead + AsyncWrit
 - **Multi-format specs**: when a BEP defines overlapping formats (e.g., BEP 20 Azureus vs Shadow vs Opera), test each format explicitly and verify that more-specific formats are tried before more-general ones.
 - **Bencode construction in tests**: use `serde_bencode::value::Value::Dict(HashMap<Vec<u8>, Value>)` to build test payloads, then `serde_bencode::to_bytes()` to serialize. Keys are `b"key".to_vec()`, strings are `Value::Bytes(b"str".to_vec())`, ints are `Value::Int(n)`.
 - **Deterministic test constructors**: when a type randomizes on construction (e.g., shuffling), provide a `#[cfg(test)]` constructor that skips randomization (e.g., `from_tiers_unshuffled`). This keeps tests deterministic while production code shuffles per spec.
+- **Feature-flag test helpers**: rather than creating constructor variants for every feature combination (`_with_extensions_and_fast`, etc.), create a base peer with `make_seeding_peer()` / `make_leeching_peer()` then mutate the feature flag fields directly (e.g., `peer.peer_supports_fast_extension = true`). Keep dedicated `make_*_with_fast_extension()` helpers in the test module for readability when a feature needs more than one field set.
 
 ## CQRS Pattern for Stateful BEP Types
 

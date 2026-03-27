@@ -420,6 +420,38 @@ impl LeechingSwarmManager {
                     );
                 }
             }
+            // BEP 6 Fast Extension events — logged and ignored for now
+            PeerEvent::PeerHaveAll { peer_id } => {
+                // Treat as having all pieces: create a full bitfield
+                let num_bytes = ((self.piece_count as usize) + 7) / 8;
+                let bf = vec![0xFFu8; num_bytes];
+                self.add_availability(&bf);
+                self.peer_bitfields.insert(peer_id, bf);
+                if let Some(handle) = self.peers.get(&peer_id) {
+                    debug!("peer {} sent HaveAll ({} pieces)", handle.addr, self.piece_count);
+                }
+            }
+            PeerEvent::PeerHaveNone { peer_id } => {
+                if let Some(handle) = self.peers.get(&peer_id) {
+                    debug!("peer {} sent HaveNone", handle.addr);
+                }
+            }
+            PeerEvent::SuggestPiece { peer_id, piece_index } => {
+                if let Some(handle) = self.peers.get(&peer_id) {
+                    debug!("peer {} suggested piece {} (ignored)", handle.addr, piece_index);
+                }
+            }
+            PeerEvent::RequestRejected { peer_id, index, .. } => {
+                if let Some(handle) = self.peers.get_mut(&peer_id) {
+                    debug!("peer {} rejected request for piece {}", handle.addr, index);
+                    handle.inflight = handle.inflight.saturating_sub(1);
+                }
+            }
+            PeerEvent::PeerAllowedFast { peer_id, piece_index } => {
+                if let Some(handle) = self.peers.get(&peer_id) {
+                    debug!("peer {} allowed fast piece {} (ignored)", handle.addr, piece_index);
+                }
+            }
         }
     }
 

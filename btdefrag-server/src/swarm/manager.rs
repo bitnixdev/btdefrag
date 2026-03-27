@@ -248,6 +248,22 @@ impl SwarmManager {
             | PeerEvent::PeerHave { .. }
             | PeerEvent::PeerChoked { .. }
             | PeerEvent::PeerUnchoked { .. } => {}
+            // BEP 6 Fast Extension events — logged and ignored for now
+            PeerEvent::PeerHaveAll { peer_id } => {
+                debug!("peer {} sent HaveAll (ignored in seeding manager)", hex::encode(peer_id));
+            }
+            PeerEvent::PeerHaveNone { peer_id } => {
+                debug!("peer {} sent HaveNone (ignored in seeding manager)", hex::encode(peer_id));
+            }
+            PeerEvent::SuggestPiece { peer_id, piece_index } => {
+                debug!("peer {} suggested piece {} (ignored)", hex::encode(peer_id), piece_index);
+            }
+            PeerEvent::RequestRejected { peer_id, index, .. } => {
+                debug!("peer {} rejected request for piece {} (ignored in seeding manager)", hex::encode(peer_id), index);
+            }
+            PeerEvent::PeerAllowedFast { peer_id, piece_index } => {
+                debug!("peer {} allowed fast piece {} (ignored in seeding manager)", hex::encode(peer_id), piece_index);
+            }
         }
     }
 

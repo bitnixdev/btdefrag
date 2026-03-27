@@ -1,4 +1,5 @@
 pub mod extensions;
+pub mod fast_extension;
 pub mod handshake;
 pub mod messages;
 pub mod peer;

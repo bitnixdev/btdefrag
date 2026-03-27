@@ -21,6 +21,8 @@ impl Handshake {
         let mut reserved = [0u8; 8];
         // BEP 10 extension protocol support bit
         reserved[5] |= 0x10;
+        // BEP 6 fast extension bit
+        reserved[7] |= 0x04;
         Self {
             reserved,
             info_hash,
@@ -72,6 +74,10 @@ impl Handshake {
 
     pub fn supports_extensions(&self) -> bool {
         self.reserved[5] & 0x10 != 0
+    }
+
+    pub fn supports_fast_extension(&self) -> bool {
+        self.reserved[7] & 0x04 != 0
     }
 }
 
@@ -127,6 +133,23 @@ mod tests {
         let hs = Handshake::new([0; 20], [0; 20]);
         assert!(hs.reserved[5] & 0x10 != 0);
         assert!(hs.supports_extensions());
+    }
+
+    #[tokio::test]
+    async fn handshake_bep6_fast_extension_bit() {
+        let hs = Handshake::new([0; 20], [0; 20]);
+        assert!(hs.reserved[7] & 0x04 != 0);
+        assert!(hs.supports_fast_extension());
+    }
+
+    #[tokio::test]
+    async fn handshake_fast_extension_not_set_by_old_peer() {
+        let hs = Handshake {
+            reserved: [0u8; 8],
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+        };
+        assert!(!hs.supports_fast_extension());
     }
 
     #[tokio::test]
