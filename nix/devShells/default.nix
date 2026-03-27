@@ -1,6 +1,30 @@
 {pkgs, ...}: let
-  udptConfig = pkgs.writeText "udpt.conf" ''
+  udptConfig = pkgs.writeText "udpt.toml" ''
     mode = "dynamic"
+
+    [udp]
+    announce_interval = 120
+    bind_address = "0.0.0.0:9001"
+  '';
+
+  qbittorrentWebUIPort = "18080";
+
+  qbittorrentConfig = pkgs.writeText "qBittorrent.ini" ''
+    [Preferences]
+    WebUI\LocalHostAuth=false
+  '';
+
+  qbittorrent = pkgs.writeShellScriptBin "qbittorrent-dev" ''
+    PROFILE="''${SUPERVISORD_CWD:-.}/.dev/qbittorrent"
+    CONF_DIR="$PROFILE/qBittorrent/config"
+    mkdir -p "$CONF_DIR"
+    if [ ! -f "$CONF_DIR/qBittorrent.ini" ]; then
+      cp ${qbittorrentConfig} "$CONF_DIR/qBittorrent.ini"
+    fi
+    exec ${pkgs.qbittorrent-nox}/Applications/qbittorrent-nox.app/Contents/MacOS/qbittorrent-nox \
+      --confirm-legal-notice \
+      --profile="$PROFILE" \
+      --webui-port=${qbittorrentWebUIPort}
   '';
 in {
   config = {
@@ -17,10 +41,14 @@ in {
     programs.supervisord.enable = true;
     programs.supervisord.programs = {
       btdefrag = {
-        command = "./target/debug/btdefrag";
+        command = "./target/release/btdefrag-server";
+        restart_when_binary_changed = true;
       };
       udpt = {
-        command = "${pkgs.udpt}/bin/udpt -c ${udptConfig}";
+        command = "${pkgs.udpt}/bin/udpt-rs -c ${udptConfig}";
+      };
+      qbittorrent = {
+        command = "${qbittorrent}/bin/qbittorrent-dev";
       };
     };
   };
