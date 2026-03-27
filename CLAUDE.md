@@ -63,3 +63,14 @@ disk paths (file_locations) →many:1→ files (managed_files) ←many:many→ t
 
 - **attach**: resolves files → creates memberships → sets disk_path → verifies pieces → seeds
 - **detach**: removes memberships → clears disk_path → removes orphaned locations/files → invalidates pieces → updates state
+
+## Protocol Testing Patterns
+
+Protocol code that touches the network is generified over `AsyncRead + AsyncWrite` so tests use `tokio::io::duplex()` instead of real TCP. When adding new BEP implementations:
+
+- **Wire-level codecs** (like `PeerCodec`): test encode/decode directly on `BytesMut` — no async, no network.
+- **Handshake / framed connections**: use `tokio::io::duplex()` with the generic read/write methods.
+- **`PeerConnection`**: generic over stream type (`PeerConnection<S = TcpStream>`). Use `new_test_seeding()` / `new_test_leeching()` constructors with `DuplexStream` + `mpsc` channels to test state machine behavior without a real peer.
+- **Outbound connectors / listeners**: use `TcpListener::bind("127.0.0.1:0")` as a mock peer for integration tests that need real TCP (handshake verification, self-connection rejection, etc.).
+- **Tracker pure functions** (`build_announce_url`, `parse_compact_peers`, `parse_announce_response`): test in-module since they're private. `serde_bencode::value::Value::Dict` takes `HashMap<Vec<u8>, Value>`, not `BTreeMap`.
+- **BEP 10 extensions**: the handshake extension bit is set and `supports_extensions()` exists, but no extension messages are implemented yet. Extension message tests will go in `protocol/extensions.rs`.

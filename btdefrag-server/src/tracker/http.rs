@@ -211,3 +211,172 @@ fn parse_dict_peers(list: &[serde_bencode::value::Value]) -> Vec<SocketAddr> {
     }
     peers
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_encode_unreserved_passthrough() {
+        let input = b"abcXYZ019-_.~";
+        let encoded = url_encode_bytes(input);
+        assert_eq!(encoded, "abcXYZ019-_.~");
+    }
+
+    #[test]
+    fn url_encode_binary_percent() {
+        assert_eq!(url_encode_bytes(&[0x00]), "%00");
+        assert_eq!(url_encode_bytes(&[0xFF]), "%FF");
+        assert_eq!(url_encode_bytes(&[0x20]), "%20");
+    }
+
+    #[test]
+    fn build_announce_url_all_params() {
+        let req = AnnounceRequest {
+            tracker_url: "http://tracker.example.com/announce".to_string(),
+            info_hash: [0xAA; 20],
+            peer_id: [0xBB; 20],
+            port: 6881,
+            uploaded: 100,
+            downloaded: 200,
+            left: 300,
+            event: AnnounceEvent::Started,
+            compact: true,
+        };
+        let url = build_announce_url(&req.tracker_url, &req).unwrap();
+        assert!(url.contains("info_hash="));
+        assert!(url.contains("peer_id="));
+        assert!(url.contains("port=6881"));
+        assert!(url.contains("uploaded=100"));
+        assert!(url.contains("downloaded=200"));
+        assert!(url.contains("left=300"));
+        assert!(url.contains("compact=1"));
+        assert!(url.contains("event=started"));
+    }
+
+    #[test]
+    fn build_announce_url_no_event() {
+        let req = AnnounceRequest {
+            tracker_url: "http://tracker.example.com/announce".to_string(),
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+            event: AnnounceEvent::None,
+            compact: false,
+        };
+        let url = build_announce_url(&req.tracker_url, &req).unwrap();
+        assert!(!url.contains("event="));
+    }
+
+    #[test]
+    fn build_announce_url_existing_query() {
+        let req = AnnounceRequest {
+            tracker_url: "http://tracker.example.com/announce?passkey=abc".to_string(),
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+            event: AnnounceEvent::None,
+            compact: false,
+        };
+        let url = build_announce_url(&req.tracker_url, &req).unwrap();
+        // Should use & not ? since base URL already has ?
+        assert!(url.contains("passkey=abc&info_hash="));
+    }
+
+    #[test]
+    fn parse_compact_peers_basic() {
+        // 2 peers: 192.168.1.1:6881 and 10.0.0.1:8080
+        let mut data = Vec::new();
+        data.extend_from_slice(&[192, 168, 1, 1]);
+        data.extend_from_slice(&6881u16.to_be_bytes());
+        data.extend_from_slice(&[10, 0, 0, 1]);
+        data.extend_from_slice(&8080u16.to_be_bytes());
+
+        let peers = parse_compact_peers(&data);
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0], SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 6881)));
+        assert_eq!(peers[1], SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8080)));
+    }
+
+    #[test]
+    fn parse_compact_peers_zero_port_skipped() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[192, 168, 1, 1]);
+        data.extend_from_slice(&0u16.to_be_bytes()); // port 0 — should be filtered
+        let peers = parse_compact_peers(&data);
+        assert!(peers.is_empty());
+    }
+
+    #[test]
+    fn parse_compact_peers_odd_length() {
+        // 7 bytes — only first 6 form a valid peer, trailing byte ignored
+        let mut data = vec![192, 168, 1, 1];
+        data.extend_from_slice(&6881u16.to_be_bytes());
+        data.push(0xFF); // trailing
+
+        let peers = parse_compact_peers(&data);
+        assert_eq!(peers.len(), 1);
+    }
+
+    #[test]
+    fn parse_announce_response_failure() {
+        use std::collections::HashMap;
+        let mut dict = HashMap::new();
+        dict.insert(b"failure reason".to_vec(), serde_bencode::value::Value::Bytes(b"banned".to_vec()));
+        let resp = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
+
+        let result = parse_announce_response(&resp);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("banned"));
+    }
+
+    #[test]
+    fn parse_announce_response_compact() {
+        use std::collections::HashMap;
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&[10, 0, 0, 1]);
+        data.extend_from_slice(&6881u16.to_be_bytes());
+
+        let mut dict = HashMap::new();
+        dict.insert(b"interval".to_vec(), serde_bencode::value::Value::Int(900));
+        dict.insert(b"peers".to_vec(), serde_bencode::value::Value::Bytes(data));
+
+        let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
+        let resp = parse_announce_response(&encoded).unwrap();
+
+        assert_eq!(resp.interval, 900);
+        assert_eq!(resp.peers.len(), 1);
+        assert_eq!(resp.peers[0], SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 6881)));
+    }
+
+    #[test]
+    fn parse_announce_response_dict_peers() {
+        use std::collections::HashMap;
+
+        let mut peer_dict = HashMap::new();
+        peer_dict.insert(b"ip".to_vec(), serde_bencode::value::Value::Bytes(b"192.168.1.1".to_vec()));
+        peer_dict.insert(b"port".to_vec(), serde_bencode::value::Value::Int(6881));
+        // peer id often present too
+        peer_dict.insert(b"peer id".to_vec(), serde_bencode::value::Value::Bytes(vec![0u8; 20]));
+
+        let mut dict = HashMap::new();
+        dict.insert(b"interval".to_vec(), serde_bencode::value::Value::Int(1800));
+        dict.insert(b"peers".to_vec(), serde_bencode::value::Value::List(vec![
+            serde_bencode::value::Value::Dict(peer_dict),
+        ]));
+
+        let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
+        let resp = parse_announce_response(&encoded).unwrap();
+
+        assert_eq!(resp.interval, 1800);
+        assert_eq!(resp.peers.len(), 1);
+        assert_eq!(resp.peers[0], SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 6881)));
+    }
+}

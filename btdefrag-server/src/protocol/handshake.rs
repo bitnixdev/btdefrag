@@ -4,7 +4,6 @@
 
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 const PSTR: &[u8] = b"BitTorrent protocol";
 const PSTR_LEN: u8 = 19;
@@ -29,7 +28,7 @@ impl Handshake {
         }
     }
 
-    pub async fn write(&self, stream: &mut TcpStream) -> Result<()> {
+    pub async fn write<W: AsyncWriteExt + Unpin>(&self, stream: &mut W) -> Result<()> {
         let mut buf = [0u8; HANDSHAKE_LEN];
         buf[0] = PSTR_LEN;
         buf[1..20].copy_from_slice(PSTR);
@@ -43,7 +42,7 @@ impl Handshake {
         Ok(())
     }
 
-    pub async fn read(stream: &mut TcpStream) -> Result<Self> {
+    pub async fn read<R: AsyncReadExt + Unpin>(stream: &mut R) -> Result<Self> {
         let mut buf = [0u8; HANDSHAKE_LEN];
         stream
             .read_exact(&mut buf)
@@ -73,5 +72,112 @@ impl Handshake {
 
     pub fn supports_extensions(&self) -> bool {
         self.reserved[5] & 0x10 != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handshake_roundtrip() {
+        let info_hash = [0xAA; 20];
+        let peer_id = [0xBB; 20];
+        let hs = Handshake::new(info_hash, peer_id);
+
+        let (client, mut server) = tokio::io::duplex(256);
+        let mut client = client;
+
+        let write_handle = tokio::spawn(async move {
+            hs.write(&mut client).await.unwrap();
+        });
+
+        let read_hs = Handshake::read(&mut server).await.unwrap();
+        write_handle.await.unwrap();
+
+        assert_eq!(read_hs.info_hash, info_hash);
+        assert_eq!(read_hs.peer_id, peer_id);
+    }
+
+    #[tokio::test]
+    async fn handshake_wire_format_68_bytes() {
+        let info_hash = [0x01; 20];
+        let peer_id = [0x02; 20];
+        let hs = Handshake::new(info_hash, peer_id);
+
+        let (client, mut server) = tokio::io::duplex(256);
+        let mut client = client;
+
+        tokio::spawn(async move {
+            hs.write(&mut client).await.unwrap();
+        });
+
+        let mut buf = [0u8; HANDSHAKE_LEN];
+        server.read_exact(&mut buf).await.unwrap();
+
+        assert_eq!(buf.len(), 68);
+        assert_eq!(buf[0], 19);
+        assert_eq!(&buf[1..20], b"BitTorrent protocol");
+        assert_eq!(&buf[28..48], &info_hash);
+        assert_eq!(&buf[48..68], &peer_id);
+    }
+
+    #[tokio::test]
+    async fn handshake_bep10_extension_bit() {
+        let hs = Handshake::new([0; 20], [0; 20]);
+        assert!(hs.reserved[5] & 0x10 != 0);
+        assert!(hs.supports_extensions());
+    }
+
+    #[tokio::test]
+    async fn handshake_read_invalid_pstrlen() {
+        let mut buf = [0u8; HANDSHAKE_LEN];
+        buf[0] = 20; // wrong pstrlen
+        buf[1..20].copy_from_slice(b"BitTorrent protocol");
+
+        let mut cursor = &buf[..];
+        let result = Handshake::read(&mut cursor).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("pstrlen"));
+    }
+
+    #[tokio::test]
+    async fn handshake_read_invalid_protocol_string() {
+        let mut buf = [0u8; HANDSHAKE_LEN];
+        buf[0] = 19;
+        buf[1..20].copy_from_slice(b"NotTorrent protocol");
+
+        let mut cursor = &buf[..];
+        let result = Handshake::read(&mut cursor).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("protocol string"));
+    }
+
+    #[tokio::test]
+    async fn handshake_read_truncated() {
+        let buf = [0u8; 30]; // too short
+        let mut cursor = &buf[..];
+        let result = Handshake::read(&mut cursor).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn handshake_reserved_bytes_preserved() {
+        let info_hash = [0xCC; 20];
+        let peer_id = [0xDD; 20];
+        let mut hs = Handshake::new(info_hash, peer_id);
+        hs.reserved[0] = 0xFF;
+        hs.reserved[7] = 0x42;
+
+        let (client, mut server) = tokio::io::duplex(256);
+        let mut client = client;
+
+        let reserved_copy = hs.reserved;
+        tokio::spawn(async move {
+            hs.write(&mut client).await.unwrap();
+        });
+
+        let read_hs = Handshake::read(&mut server).await.unwrap();
+        assert_eq!(read_hs.reserved, reserved_copy);
     }
 }
