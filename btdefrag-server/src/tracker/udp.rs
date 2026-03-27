@@ -309,6 +309,7 @@ impl UdpAnnounce {
                         peers,
                         warning_message: None,
                         tracker_id: None,
+                        external_ip: None,
                     },
                 }]
             }
@@ -817,6 +818,7 @@ mod tests {
             UdpAnnounceAction::Complete { response } => {
                 assert_eq!(response.interval, 900);
                 assert_eq!(response.peers, peers);
+                assert_eq!(response.external_ip, None); // UDP has no BEP 24 support
             }
             _ => panic!("expected Complete"),
         }

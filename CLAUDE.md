@@ -259,6 +259,27 @@ For **nullable optional columns** that shouldn't be overwritten when re-upsertin
 3. Update `SwarmManager::handle_incoming_peer` and `LeechingSwarmManager::handle_incoming_peer` + the spawned outbound connect in `connect_to_new_peers`.
 4. If the field comes from the handshake, update `IncomingPeer` struct, `listener.rs` (incoming), and `connector.rs` return type (outbound).
 
+## Adding Fields to `AnnounceResponse`
+
+`AnnounceResponse` in `tracker/mod.rs` is the unified return type for both HTTP and UDP tracker announces. Adding a field ripples to:
+
+1. **`tracker/http.rs` `parse_announce_response()`** — add the field to the inner `TrackerResponse` serde struct and map it into the `AnnounceResponse` construction. For bencode keys with spaces, use `#[serde(default, rename = "key name")]`. For fields needing custom parsing (e.g., packed binary IPs), deserialize as `Option<serde_bencode::value::Value>` and match on `Value::Bytes` post-deserialization.
+2. **`tracker/udp.rs` `UdpAnnounce::apply()`** — set the new field (usually `None` — BEP 15 UDP responses have a fixed binary format with no extensibility).
+3. **Swarm manager announce loops** — `SwarmManager::announce_all()` (~line 326 in `swarm/manager.rs`) and `LeechingSwarmManager::announce_all()` (~line 648 in `swarm/leeching_manager.rs`) consume `AnnounceResponse`. Currently only `interval` and `peers` are used; other fields (`warning_message`, `tracker_id`, `external_ip`) are parsed but not acted upon. Wire up consumption as a follow-up.
+4. **Tests** — HTTP tracker tests in `tracker/http.rs` (add test with field present + test with field absent), UDP state machine tests in `tracker/udp.rs` (assert new field is `None` in existing `Complete` action tests).
+
+## BEP 24 Tracker Returns External IP (implemented)
+
+`protocol::external_ip::parse_packed_ip(bytes)` — pure function, 4 bytes → IPv4, 16 bytes → IPv6, anything else → None.
+
+`protocol::external_ip::ExternalIpObserver` — CQRS accumulator for external IP observations from multiple sources (trackers via BEP 24, peers via BEP 10 `yourip`). `apply(ExternalIpEvent)` records observations, `external_ip()` returns majority-vote consensus.
+
+Wire integration: `AnnounceResponse.external_ip: Option<IpAddr>` is populated by HTTP tracker responses (parsed from `external ip` bencode key) and set to `None` for UDP tracker responses (BEP 15 has no external IP field).
+
+**Integration seams (not yet wired)**:
+- `ExternalIpObserver` is not hosted by any manager yet. Future: swarm managers feed tracker `external_ip` and BEP 10 `yourip` events into a shared observer.
+- BEP 10 `yourip` is parsed in `PeerEvent::ExtensionHandshake` but only logged — not yet fed to the observer.
+
 ## Protocol Testing Patterns
 
 Protocol code that touches the network is generified over `AsyncRead + AsyncWrite` so tests use `tokio::io::duplex()` instead of real TCP. When adding new BEP implementations:

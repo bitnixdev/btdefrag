@@ -115,6 +115,8 @@ fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse> {
         tracker_id: Option<String>,
         #[serde(default, rename = "failure reason")]
         failure_reason: Option<String>,
+        #[serde(default, rename = "external ip")]
+        external_ip: Option<serde_bencode::value::Value>,
     }
 
     let resp: TrackerResponse =
@@ -143,11 +145,19 @@ fn parse_announce_response(data: &[u8]) -> Result<AnnounceResponse> {
         warn!("tracker warning: {warning}");
     }
 
+    let external_ip = match resp.external_ip {
+        Some(serde_bencode::value::Value::Bytes(ref b)) => {
+            crate::protocol::external_ip::parse_packed_ip(b)
+        }
+        _ => None,
+    };
+
     Ok(AnnounceResponse {
         interval,
         peers,
         warning_message: resp.warning_message,
         tracker_id: resp.tracker_id,
+        external_ip,
     })
 }
 
@@ -356,5 +366,64 @@ mod tests {
         assert_eq!(resp.interval, 1800);
         assert_eq!(resp.peers.len(), 1);
         assert_eq!(resp.peers[0], SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 6881)));
+    }
+
+    #[test]
+    fn parse_announce_response_external_ip_ipv4() {
+        use std::collections::HashMap;
+        use std::net::IpAddr;
+
+        let mut dict = HashMap::new();
+        dict.insert(b"interval".to_vec(), serde_bencode::value::Value::Int(900));
+        dict.insert(b"peers".to_vec(), serde_bencode::value::Value::Bytes(vec![]));
+        // BEP 24: 4-byte packed IPv4
+        dict.insert(
+            b"external ip".to_vec(),
+            serde_bencode::value::Value::Bytes(vec![203, 0, 113, 42]),
+        );
+
+        let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
+        let resp = parse_announce_response(&encoded).unwrap();
+
+        assert_eq!(
+            resp.external_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)))
+        );
+    }
+
+    #[test]
+    fn parse_announce_response_external_ip_ipv6() {
+        use std::collections::HashMap;
+        use std::net::{IpAddr, Ipv6Addr};
+
+        let mut dict = HashMap::new();
+        dict.insert(b"interval".to_vec(), serde_bencode::value::Value::Int(900));
+        dict.insert(b"peers".to_vec(), serde_bencode::value::Value::Bytes(vec![]));
+        // BEP 24: 16-byte packed IPv6 (::1)
+        let mut ipv6_bytes = [0u8; 16];
+        ipv6_bytes[15] = 1;
+        dict.insert(
+            b"external ip".to_vec(),
+            serde_bencode::value::Value::Bytes(ipv6_bytes.to_vec()),
+        );
+
+        let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
+        let resp = parse_announce_response(&encoded).unwrap();
+
+        assert_eq!(resp.external_ip, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn parse_announce_response_no_external_ip() {
+        use std::collections::HashMap;
+
+        let mut dict = HashMap::new();
+        dict.insert(b"interval".to_vec(), serde_bencode::value::Value::Int(900));
+        dict.insert(b"peers".to_vec(), serde_bencode::value::Value::Bytes(vec![]));
+
+        let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
+        let resp = parse_announce_response(&encoded).unwrap();
+
+        assert_eq!(resp.external_ip, None);
     }
 }

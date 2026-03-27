@@ -156,7 +156,7 @@ Legend: [x] implemented — [~] partial — [ ] not implemented
 | 17  | [ ]  | [ ]   | HTTP Seeding (Hoffman-style)                       |
 | 19  | [ ]  | [ ]   | HTTP/FTP Seeding (GetRight-style)                  |
 | 21  | [ ]  | [ ]   | Extension for Partial Seeds                        |
-| 24  | [ ]  | [ ]   | Tracker Returns External IP                        |
+| 24  | [x]  | [x]   | Tracker Returns External IP                        |
 | 53  | [ ]  | [ ]   | Magnet URI extension: Select specific file indices |
 | 54  | [ ]  | [ ]   | The lt_donthave extension                          |
 

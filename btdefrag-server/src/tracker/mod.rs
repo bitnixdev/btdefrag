@@ -2,7 +2,7 @@ pub mod announce_list;
 pub mod http;
 pub mod udp;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AnnounceEvent {
@@ -52,4 +52,5 @@ pub struct AnnounceResponse {
     pub peers: Vec<SocketAddr>,
     pub warning_message: Option<String>,
     pub tracker_id: Option<String>,
+    pub external_ip: Option<IpAddr>,
 }
