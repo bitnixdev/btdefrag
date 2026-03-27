@@ -14,6 +14,9 @@ use tokio::time::{Duration, interval};
 use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 
+use crate::protocol::extensions::{
+    ExtensionHandshake, LocalExtensionMap, PeerExtensionMap,
+};
 use crate::protocol::messages::{PeerCodec, PeerMessage};
 use crate::storage::piece_reader::{PieceReader, TorrentLayout};
 
@@ -61,6 +64,14 @@ pub enum PeerEvent {
     PeerUnchoked {
         peer_id: [u8; 20],
     },
+    ExtensionHandshake {
+        peer_id: [u8; 20],
+        extensions: std::collections::HashMap<String, u8>,
+        client_version: Option<String>,
+        listen_port: Option<u16>,
+        max_requests: Option<u32>,
+        your_ip: Option<Vec<u8>>,
+    },
 }
 
 /// Commands sent from the swarm manager to a peer connection.
@@ -98,6 +109,10 @@ pub struct PeerConnection<S = TcpStream> {
     have_bitfield: Vec<u8>,
     event_tx: mpsc::Sender<PeerEvent>,
     cmd_rx: mpsc::Receiver<ManagerCommand>,
+    peer_supports_extensions: bool,
+    local_extensions: LocalExtensionMap,
+    peer_extensions: PeerExtensionMap,
+    listen_port: Option<u16>,
 }
 
 impl PeerConnection<TcpStream> {
@@ -110,6 +125,8 @@ impl PeerConnection<TcpStream> {
         have_bitfield: Vec<u8>,
         event_tx: mpsc::Sender<PeerEvent>,
         cmd_rx: mpsc::Receiver<ManagerCommand>,
+        peer_supports_extensions: bool,
+        listen_port: Option<u16>,
     ) -> Self {
         Self {
             peer_id,
@@ -124,6 +141,10 @@ impl PeerConnection<TcpStream> {
             have_bitfield,
             event_tx,
             cmd_rx,
+            peer_supports_extensions,
+            local_extensions: LocalExtensionMap::default(),
+            peer_extensions: PeerExtensionMap::default(),
+            listen_port,
         }
     }
 
@@ -135,6 +156,8 @@ impl PeerConnection<TcpStream> {
         stream: TcpStream,
         event_tx: mpsc::Sender<PeerEvent>,
         cmd_rx: mpsc::Receiver<ManagerCommand>,
+        peer_supports_extensions: bool,
+        listen_port: Option<u16>,
     ) -> Self {
         Self {
             peer_id,
@@ -149,6 +172,10 @@ impl PeerConnection<TcpStream> {
             have_bitfield: Vec::new(),
             event_tx,
             cmd_rx,
+            peer_supports_extensions,
+            local_extensions: LocalExtensionMap::default(),
+            peer_extensions: PeerExtensionMap::default(),
+            listen_port,
         }
     }
 }
@@ -175,6 +202,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             have_bitfield: Vec::new(),
             event_tx,
             cmd_rx,
+            peer_supports_extensions: false,
+            local_extensions: LocalExtensionMap::default(),
+            peer_extensions: PeerExtensionMap::default(),
+            listen_port: None,
         }
     }
 
@@ -200,6 +231,71 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             have_bitfield,
             event_tx,
             cmd_rx,
+            peer_supports_extensions: false,
+            local_extensions: LocalExtensionMap::default(),
+            peer_extensions: PeerExtensionMap::default(),
+            listen_port: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_test_seeding_with_extensions(
+        peer_id: [u8; 20],
+        addr: SocketAddr,
+        stream: S,
+        have_bitfield: Vec<u8>,
+        event_tx: mpsc::Sender<PeerEvent>,
+        cmd_rx: mpsc::Receiver<ManagerCommand>,
+        peer_supports_extensions: bool,
+        listen_port: Option<u16>,
+    ) -> Self {
+        Self {
+            peer_id,
+            addr,
+            am_choking: true,
+            peer_choking: true,
+            am_interested: false,
+            leeching_mode: false,
+            framed: Framed::new(stream, PeerCodec),
+            layout: None,
+            piece_reader: None,
+            have_bitfield,
+            event_tx,
+            cmd_rx,
+            peer_supports_extensions,
+            local_extensions: LocalExtensionMap::default(),
+            peer_extensions: PeerExtensionMap::default(),
+            listen_port,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_test_leeching_with_extensions(
+        peer_id: [u8; 20],
+        addr: SocketAddr,
+        stream: S,
+        event_tx: mpsc::Sender<PeerEvent>,
+        cmd_rx: mpsc::Receiver<ManagerCommand>,
+        peer_supports_extensions: bool,
+        listen_port: Option<u16>,
+    ) -> Self {
+        Self {
+            peer_id,
+            addr,
+            am_choking: true,
+            peer_choking: true,
+            am_interested: false,
+            leeching_mode: true,
+            framed: Framed::new(stream, PeerCodec),
+            layout: None,
+            piece_reader: None,
+            have_bitfield: Vec::new(),
+            event_tx,
+            cmd_rx,
+            peer_supports_extensions,
+            local_extensions: LocalExtensionMap::default(),
+            peer_extensions: PeerExtensionMap::default(),
+            listen_port,
         }
     }
 
@@ -218,6 +314,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         if !self.have_bitfield.is_empty() {
             if let Err(e) = self.framed.send(PeerMessage::Bitfield { bitfield: self.have_bitfield.clone() }).await {
                 debug!("failed to send bitfield to {}: {e}", self.addr);
+                self.send_disconnected().await;
+                return Ok(());
+            }
+        }
+
+        // BEP 10: send extension handshake immediately after BT handshake/bitfield
+        if self.peer_supports_extensions {
+            let hs = ExtensionHandshake::ours(self.listen_port, &self.local_extensions);
+            let payload = hs.encode();
+            if let Err(e) = self.framed.send(PeerMessage::Extended { ext_id: 0, payload }).await {
+                debug!("failed to send extension handshake to {}: {e}", self.addr);
                 self.send_disconnected().await;
                 return Ok(());
             }
@@ -433,7 +540,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                         .await;
                 }
             }
+            PeerMessage::Extended { ext_id, payload } => {
+                self.handle_extended(ext_id, &payload).await?;
+            }
             PeerMessage::KeepAlive => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_extended(&mut self, ext_id: u8, payload: &[u8]) -> Result<()> {
+        if ext_id == 0 {
+            // Extension handshake
+            match ExtensionHandshake::decode(payload) {
+                Ok(hs) => {
+                    self.peer_extensions.update(&hs);
+                    debug!(
+                        "extension handshake from {}: v={:?}, extensions={:?}",
+                        self.addr, hs.client_version, hs.extensions
+                    );
+                    let _ = self
+                        .event_tx
+                        .send(PeerEvent::ExtensionHandshake {
+                            peer_id: self.peer_id,
+                            extensions: hs.extensions,
+                            client_version: hs.client_version,
+                            listen_port: hs.listen_port,
+                            max_requests: hs.max_requests,
+                            your_ip: hs.your_ip,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    warn!("invalid extension handshake from {}: {e}", self.addr);
+                }
+            }
+        } else {
+            // Known extension message — look up by our local ID assignment
+            match self.local_extensions.name_for(ext_id) {
+                Some(name) => {
+                    debug!(
+                        "extension message '{}' (id={}) from {} ({} bytes) — not yet handled",
+                        name, ext_id, self.addr, payload.len()
+                    );
+                }
+                None => {
+                    debug!(
+                        "unknown extension id {} from {} ({} bytes) — ignoring",
+                        ext_id, self.addr, payload.len()
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -722,6 +878,237 @@ mod tests {
                 assert_eq!(piece_index, 42);
             }
             other => panic!("expected PeerHave, got {:?}", other),
+        }
+
+        drop(remote_framed);
+        let _ = handle.await;
+    }
+
+    // -- Extension tests --
+
+    fn make_seeding_peer_with_extensions(
+        have_bitfield: Vec<u8>,
+        peer_supports_extensions: bool,
+        listen_port: Option<u16>,
+    ) -> (
+        PeerConnection<DuplexStream>,
+        DuplexStream,
+        mpsc::Receiver<PeerEvent>,
+        mpsc::Sender<ManagerCommand>,
+    ) {
+        let (local, remote) = tokio::io::duplex(8192);
+        let (event_tx, event_rx) = mpsc::channel(32);
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let peer = PeerConnection::new_test_seeding_with_extensions(
+            test_peer_id(),
+            test_addr(),
+            local,
+            have_bitfield,
+            event_tx,
+            cmd_rx,
+            peer_supports_extensions,
+            listen_port,
+        );
+        (peer, remote, event_rx, cmd_tx)
+    }
+
+    #[tokio::test]
+    async fn extension_handshake_sent_when_supported() {
+        let (peer, remote, mut event_rx, _cmd_tx) =
+            make_seeding_peer_with_extensions(Vec::new(), true, Some(6881));
+        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let handle = tokio::spawn(peer.run());
+
+        let _ = event_rx.recv().await; // Connected
+
+        // First message should be Extended{ext_id=0} (no bitfield since empty)
+        let msg = remote_framed.next().await.unwrap().unwrap();
+        match msg {
+            PeerMessage::Extended { ext_id, payload } => {
+                assert_eq!(ext_id, 0);
+                let hs = ExtensionHandshake::decode(&payload).unwrap();
+                assert_eq!(hs.client_version.as_deref(), Some("btdefrag 0.1.0"));
+                assert_eq!(hs.listen_port, Some(6881));
+            }
+            other => panic!("expected Extended, got {:?}", other),
+        }
+
+        drop(remote_framed);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn extension_handshake_not_sent_when_unsupported() {
+        let (peer, remote, mut event_rx, cmd_tx) =
+            make_seeding_peer_with_extensions(Vec::new(), false, None);
+        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let handle = tokio::spawn(peer.run());
+
+        let _ = event_rx.recv().await; // Connected
+
+        // No bitfield (empty), no extension handshake — send shutdown to end the loop
+        cmd_tx.send(ManagerCommand::Shutdown).await.unwrap();
+
+        // Should not receive any Extended message before disconnect
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Try to read — should get None (connection closed) without any Extended
+        match tokio::time::timeout(Duration::from_millis(100), remote_framed.next()).await {
+            Ok(Some(Ok(PeerMessage::Extended { .. }))) => {
+                panic!("should not send extension handshake when unsupported")
+            }
+            _ => {} // Expected: either None or timeout
+        }
+
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn extension_handshake_event_emitted() {
+        let (peer, remote, mut event_rx, _cmd_tx) =
+            make_seeding_peer_with_extensions(Vec::new(), true, None);
+        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let handle = tokio::spawn(peer.run());
+
+        let _ = event_rx.recv().await; // Connected
+
+        // Read our extension handshake first
+        let _ = remote_framed.next().await;
+
+        // Now send an extension handshake from the "remote" peer
+        let mut m = std::collections::HashMap::new();
+        m.insert("ut_pex".to_string(), 2u8);
+        let remote_hs = ExtensionHandshake {
+            extensions: m,
+            listen_port: Some(9999),
+            client_version: Some("TestPeer 2.0".to_string()),
+            your_ip: None,
+            ipv6: None,
+            ipv4: None,
+            max_requests: Some(100),
+        };
+        let payload = remote_hs.encode();
+        remote_framed
+            .send(PeerMessage::Extended { ext_id: 0, payload })
+            .await
+            .unwrap();
+
+        // Should receive ExtensionHandshake event
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::ExtensionHandshake {
+                peer_id,
+                extensions,
+                client_version,
+                listen_port,
+                max_requests,
+                ..
+            } => {
+                assert_eq!(peer_id, test_peer_id());
+                assert_eq!(extensions.get("ut_pex"), Some(&2));
+                assert_eq!(client_version.as_deref(), Some("TestPeer 2.0"));
+                assert_eq!(listen_port, Some(9999));
+                assert_eq!(max_requests, Some(100));
+            }
+            other => panic!("expected ExtensionHandshake, got {:?}", other),
+        }
+
+        drop(remote_framed);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn unknown_ext_id_does_not_disconnect() {
+        let (peer, remote, mut event_rx, _cmd_tx) =
+            make_seeding_peer_with_extensions(Vec::new(), true, None);
+        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let handle = tokio::spawn(peer.run());
+
+        let _ = event_rx.recv().await; // Connected
+
+        // Read our extension handshake
+        let _ = remote_framed.next().await;
+
+        // Send an Extended message with unknown ext_id=99
+        remote_framed
+            .send(PeerMessage::Extended {
+                ext_id: 99,
+                payload: vec![0xDE, 0xAD],
+            })
+            .await
+            .unwrap();
+
+        // Peer should still be alive — send Interested and check for event
+        remote_framed
+            .send(PeerMessage::Interested)
+            .await
+            .unwrap();
+
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::Interested { peer_id } => assert_eq!(peer_id, test_peer_id()),
+            other => panic!("expected Interested, got {:?}", other),
+        }
+
+        drop(remote_framed);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn subsequent_handshake_updates_map() {
+        let (peer, remote, mut event_rx, _cmd_tx) =
+            make_seeding_peer_with_extensions(Vec::new(), true, None);
+        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let handle = tokio::spawn(peer.run());
+
+        let _ = event_rx.recv().await; // Connected
+        let _ = remote_framed.next().await; // Our extension handshake
+
+        // First remote handshake: ut_metadata=1
+        let hs1 = ExtensionHandshake {
+            extensions: [("ut_metadata".to_string(), 1u8)].into_iter().collect(),
+            listen_port: None,
+            client_version: None,
+            your_ip: None,
+            ipv6: None,
+            ipv4: None,
+            max_requests: None,
+        };
+        remote_framed
+            .send(PeerMessage::Extended { ext_id: 0, payload: hs1.encode() })
+            .await
+            .unwrap();
+
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::ExtensionHandshake { extensions, .. } => {
+                assert_eq!(extensions.get("ut_metadata"), Some(&1));
+            }
+            other => panic!("expected ExtensionHandshake, got {:?}", other),
+        }
+
+        // Second remote handshake: adds ut_pex=2
+        let hs2 = ExtensionHandshake {
+            extensions: [("ut_pex".to_string(), 2u8)].into_iter().collect(),
+            listen_port: None,
+            client_version: Some("Updated 3.0".to_string()),
+            your_ip: None,
+            ipv6: None,
+            ipv4: None,
+            max_requests: None,
+        };
+        remote_framed
+            .send(PeerMessage::Extended { ext_id: 0, payload: hs2.encode() })
+            .await
+            .unwrap();
+
+        match event_rx.recv().await.unwrap() {
+            PeerEvent::ExtensionHandshake {
+                extensions,
+                client_version,
+                ..
+            } => {
+                // This event contains the *new* handshake's extensions only
+                assert_eq!(extensions.get("ut_pex"), Some(&2));
+                assert_eq!(client_version.as_deref(), Some("Updated 3.0"));
+            }
+            other => panic!("expected ExtensionHandshake, got {:?}", other),
         }
 
         drop(remote_framed);

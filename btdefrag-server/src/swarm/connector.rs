@@ -25,12 +25,12 @@ impl OutboundConnector {
     }
 
     /// Connect to a peer, perform handshake, verify info_hash.
-    /// Returns (stream, remote_peer_id).
+    /// Returns (stream, remote_peer_id, supports_extensions).
     pub async fn connect(
         &self,
         addr: SocketAddr,
         timeout: Duration,
-    ) -> Result<(TcpStream, [u8; 20])> {
+    ) -> Result<(TcpStream, [u8; 20], bool)> {
         let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
             .await
             .context("connect timeout")?
@@ -65,13 +65,16 @@ impl OutboundConnector {
             bail!("connected to ourselves at {addr}");
         }
 
+        let supports_extensions = their_handshake.supports_extensions();
+
         info!(
-            "outbound handshake with {} complete, peer_id={}",
+            "outbound handshake with {} complete, peer_id={}, extensions={}",
             addr,
-            hex::encode(their_handshake.peer_id)
+            hex::encode(their_handshake.peer_id),
+            supports_extensions,
         );
 
-        Ok((stream, their_handshake.peer_id))
+        Ok((stream, their_handshake.peer_id, supports_extensions))
     }
 }
 
@@ -111,7 +114,7 @@ mod tests {
         let (addr, mock_handle) = mock_peer(info_hash, remote_peer_id).await;
 
         let connector = OutboundConnector::new(our_peer_id, info_hash);
-        let (_stream, returned_peer_id) = connector.connect(addr, TIMEOUT).await.unwrap();
+        let (_stream, returned_peer_id, _supports_ext) = connector.connect(addr, TIMEOUT).await.unwrap();
 
         assert_eq!(returned_peer_id, remote_peer_id);
         mock_handle.await.unwrap();

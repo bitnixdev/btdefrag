@@ -15,6 +15,7 @@ const MSG_BITFIELD: u8 = 5;
 const MSG_REQUEST: u8 = 6;
 const MSG_PIECE: u8 = 7;
 const MSG_CANCEL: u8 = 8;
+const MSG_EXTENDED: u8 = 20;
 
 /// Maximum message size: 16 KiB block + 13 bytes overhead, plus margin.
 const MAX_MESSAGE_LEN: u32 = 1 + 4 + 4 + 16 * 1024 + 128;
@@ -31,6 +32,7 @@ pub enum PeerMessage {
     Request { index: u32, begin: u32, length: u32 },
     Piece { index: u32, begin: u32, data: Vec<u8> },
     Cancel { index: u32, begin: u32, length: u32 },
+    Extended { ext_id: u8, payload: Vec<u8> },
 }
 
 pub struct PeerCodec;
@@ -132,6 +134,20 @@ impl Decoder for PeerCodec {
                     length,
                 }
             }
+            MSG_EXTENDED => {
+                if payload_len < 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "extended too short",
+                    ));
+                }
+                let ext_id = src[0];
+                src.advance(1);
+                let ext_payload_len = payload_len - 1;
+                let payload = src[..ext_payload_len].to_vec();
+                src.advance(ext_payload_len);
+                PeerMessage::Extended { ext_id, payload }
+            }
             _ => {
                 // Unknown message — skip payload
                 src.advance(payload_len);
@@ -205,6 +221,12 @@ impl Encoder<PeerMessage> for PeerCodec {
                 dst.put_u32(index);
                 dst.put_u32(begin);
                 dst.put_u32(length);
+            }
+            PeerMessage::Extended { ext_id, payload } => {
+                dst.put_u32(2 + payload.len() as u32);
+                dst.put_u8(MSG_EXTENDED);
+                dst.put_u8(ext_id);
+                dst.extend_from_slice(&payload);
             }
         }
         Ok(())
@@ -398,6 +420,58 @@ mod tests {
         let result = PeerCodec.decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
+    }
+
+    #[test]
+    fn extended_handshake_roundtrip() {
+        // ext_id=0, realistic bencoded payload
+        let payload = b"d1:md11:ut_metadatai1e6:ut_pexi2ee1:pi6881ee".to_vec();
+        let msg = PeerMessage::Extended { ext_id: 0, payload: payload.clone() };
+        let decoded = roundtrip(msg.clone());
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn extended_message_roundtrip() {
+        // ext_id=1, arbitrary payload
+        let payload = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03];
+        let msg = PeerMessage::Extended { ext_id: 1, payload: payload.clone() };
+        let decoded = roundtrip(msg.clone());
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn extended_too_short() {
+        // length=1 means just msg_id byte, no ext_id
+        let mut buf = BytesMut::new();
+        buf.put_u32(1); // length = 1 (only msg_id, no ext_id)
+        buf.put_u8(20); // MSG_EXTENDED
+
+        let result = PeerCodec.decode(&mut buf);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("too short"));
+    }
+
+    #[test]
+    fn extended_empty_payload() {
+        // ext_id present but zero-length extension payload
+        let msg = PeerMessage::Extended { ext_id: 5, payload: Vec::new() };
+        let decoded = roundtrip(msg.clone());
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn extended_wire_format() {
+        let payload = vec![0x01, 0x02, 0x03];
+        let buf = encode(PeerMessage::Extended { ext_id: 7, payload: payload.clone() });
+        // length prefix: 2 + payload.len() = 5
+        assert_eq!(&buf[..4], &5u32.to_be_bytes());
+        // msg_id = 20
+        assert_eq!(buf[4], 20);
+        // ext_id = 7
+        assert_eq!(buf[5], 7);
+        // payload
+        assert_eq!(&buf[6..], &payload[..]);
     }
 
     #[test]

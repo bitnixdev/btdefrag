@@ -34,6 +34,7 @@ pub struct IncomingPeer {
     pub stream: TcpStream,
     pub addr: SocketAddr,
     pub peer_id: [u8; 20],
+    pub supports_extensions: bool,
 }
 
 pub struct SwarmManager {
@@ -147,6 +148,7 @@ impl SwarmManager {
             stream,
             addr,
             peer_id: remote_peer_id,
+            supports_extensions,
         } = incoming;
 
         if self.peers.contains_key(&remote_peer_id) {
@@ -171,6 +173,8 @@ impl SwarmManager {
             self.have_bitfield.clone(),
             self.event_tx.clone(),
             cmd_rx,
+            supports_extensions,
+            Some(self.listen_port),
         );
 
         self.peers.insert(
@@ -224,6 +228,19 @@ impl SwarmManager {
                     .db
                     .update_torrent_uploaded(&self.info_hash, self.uploaded_total)
                     .await;
+            }
+            PeerEvent::ExtensionHandshake {
+                peer_id,
+                client_version,
+                extensions,
+                ..
+            } => {
+                if let Some(handle) = self.peers.get(&peer_id) {
+                    debug!(
+                        "peer {} extension handshake: v={:?}, ext={:?}",
+                        handle.addr, client_version, extensions
+                    );
+                }
             }
             // Leeching events — not applicable for seeding swarm manager
             PeerEvent::BlockDownloaded { .. }

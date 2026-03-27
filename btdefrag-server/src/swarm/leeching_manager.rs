@@ -261,6 +261,7 @@ impl LeechingSwarmManager {
             stream,
             addr,
             peer_id: remote_peer_id,
+            supports_extensions,
         } = incoming;
 
         if self.peers.contains_key(&remote_peer_id) {
@@ -274,6 +275,8 @@ impl LeechingSwarmManager {
             stream,
             self.event_tx.clone(),
             cmd_rx,
+            supports_extensions,
+            Some(self.listen_port),
         );
 
         self.peers.insert(
@@ -404,6 +407,19 @@ impl LeechingSwarmManager {
                     handle.choking_us = false;
                 }
             }
+            PeerEvent::ExtensionHandshake {
+                peer_id,
+                client_version,
+                extensions,
+                ..
+            } => {
+                if let Some(handle) = self.peers.get(&peer_id) {
+                    debug!(
+                        "peer {} extension handshake: v={:?}, ext={:?}",
+                        handle.addr, client_version, extensions
+                    );
+                }
+            }
         }
     }
 
@@ -520,10 +536,11 @@ impl LeechingSwarmManager {
             // Track the address so we don't try again while connecting
             self.connected_addrs.insert(addr);
 
+            let listen_port = self.listen_port;
             tokio::spawn(async move {
                 let connector = OutboundConnector::new(connector_peer_id, connector_info_hash);
                 match connector.connect(addr, Duration::from_secs(10)).await {
-                    Ok((stream, remote_peer_id)) => {
+                    Ok((stream, remote_peer_id, supports_extensions)) => {
                         let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);
                         let peer_conn = PeerConnection::new_leeching(
                             remote_peer_id,
@@ -531,6 +548,8 @@ impl LeechingSwarmManager {
                             stream,
                             event_tx,
                             cmd_rx,
+                            supports_extensions,
+                            Some(listen_port),
                         );
 
                         // Send Interested immediately

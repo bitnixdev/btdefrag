@@ -74,8 +74,35 @@ Protocol primitives should be proper value types in `protocol/`, not raw byte ar
 
 - `protocol::peer_id::PeerId` — BEP 20 peer ID (wraps `[u8; 20]`, has `generate()` and `identify_client()`)
 - `protocol::handshake::Handshake` — BEP 3 handshake with BEP 10 extension bit
+- `protocol::extensions::ExtensionHandshake` — BEP 10 bencoded handshake (m dict, p, v, yourip, reqq, etc.)
+- `protocol::extensions::PeerExtensionMap` — remote peer's name→ID mapping (additive updates, ID 0 disables)
+- `protocol::extensions::LocalExtensionMap` — our ID→name mapping (populated when adding ut_metadata, ut_pex, etc.)
 
 When adding a new BEP, create a dedicated type in `protocol/` if the BEP introduces a wire-format primitive. Implement `From<[u8; N]>` / `Into<[u8; N]>` for interop with code that still uses raw arrays. Migration of existing call sites to the new type can be incremental.
+
+## BEP 10 Extension Framework (implemented)
+
+BEP 10 is fully wired end-to-end. When adding a new extension (ut_metadata, ut_pex, etc.):
+
+1. **Register the extension in `LocalExtensionMap`**: add an entry to `id_to_name` in `Default` impl (pick a stable u8 ID). This automatically advertises it in the outgoing handshake `m` dict.
+2. **Handle incoming messages in `PeerConnection::handle_extended()`**: the `ext_id > 0` branch already looks up `local_extensions.name_for(ext_id)` — add a match arm for the new name.
+3. **Send outgoing extension messages**: use `peer_extensions.id_for("ut_metadata")` to get the remote peer's assigned ID, then send `PeerMessage::Extended { ext_id, payload }`.
+4. **Add a `PeerEvent` variant** if the swarm layer needs to react (e.g., metadata pieces, PEX updates).
+5. **Tests**: extension encode/decode goes in `protocol/extensions.rs`; state machine behavior goes in `protocol/peer.rs` using `new_test_*_with_extensions()` constructors.
+
+Key invariants:
+- Extension IDs are per-peer and per-direction. Use `PeerExtensionMap` for IDs *to send*, `LocalExtensionMap` for IDs *we receive*.
+- Subsequent handshakes are additive (per BEP 10 spec). `PeerExtensionMap::update()` handles this.
+- Unknown ext_ids are logged and ignored — never disconnect.
+
+## Adding New Fields to PeerConnection
+
+`PeerConnection` constructors propagate through the swarm layer. When adding a field:
+
+1. Add to the struct and both `TcpStream` constructors (`new`, `new_leeching`).
+2. Add to all `#[cfg(test)]` constructors (`new_test_seeding`, `new_test_leeching`, and any `_with_extensions` variants). Use sensible defaults (false/None) for backward compat in existing test helpers.
+3. Update `SwarmManager::handle_incoming_peer` and `LeechingSwarmManager::handle_incoming_peer` + the spawned outbound connect in `connect_to_new_peers`.
+4. If the field comes from the handshake, update `IncomingPeer` struct, `listener.rs` (incoming), and `connector.rs` return type (outbound).
 
 ## Protocol Testing Patterns
 
@@ -83,9 +110,10 @@ Protocol code that touches the network is generified over `AsyncRead + AsyncWrit
 
 - **Wire-level codecs** (like `PeerCodec`): test encode/decode directly on `BytesMut` — no async, no network.
 - **Handshake / framed connections**: use `tokio::io::duplex()` with the generic read/write methods.
-- **`PeerConnection`**: generic over stream type (`PeerConnection<S = TcpStream>`). Use `new_test_seeding()` / `new_test_leeching()` constructors with `DuplexStream` + `mpsc` channels to test state machine behavior without a real peer.
+- **`PeerConnection`**: generic over stream type (`PeerConnection<S = TcpStream>`). Use `new_test_seeding()` / `new_test_leeching()` constructors with `DuplexStream` + `mpsc` channels to test state machine behavior without a real peer. Use `_with_extensions` variants when testing BEP 10+ features.
 - **Outbound connectors / listeners**: use `TcpListener::bind("127.0.0.1:0")` as a mock peer for integration tests that need real TCP (handshake verification, self-connection rejection, etc.).
 - **Tracker pure functions** (`build_announce_url`, `parse_compact_peers`, `parse_announce_response`): test in-module since they're private. `serde_bencode::value::Value::Dict` takes `HashMap<Vec<u8>, Value>`, not `BTreeMap`.
-- **BEP 10 extensions**: the handshake extension bit is set and `supports_extensions()` exists, but no extension messages are implemented yet. Extension message tests will go in `protocol/extensions.rs`.
+- **BEP 10 extension handshake/messages**: test encode/decode in `protocol/extensions.rs` with `#[test]`. Test state machine behavior (handshake sent/received, events emitted, unknown IDs tolerated) in `protocol/peer.rs` with `#[tokio::test]`.
 - **Pure logic / value types** (like `PeerId`): test with `#[test]` (not `#[tokio::test]`) since they don't need async. Split tests into command-side (generation/encoding) and query-side (parsing/decoding) sections.
 - **Multi-format specs**: when a BEP defines overlapping formats (e.g., BEP 20 Azureus vs Shadow vs Opera), test each format explicitly and verify that more-specific formats are tried before more-general ones.
+- **Bencode construction in tests**: use `serde_bencode::value::Value::Dict(HashMap<Vec<u8>, Value>)` to build test payloads, then `serde_bencode::to_bytes()` to serialize. Keys are `b"key".to_vec()`, strings are `Value::Bytes(b"str".to_vec())`, ints are `Value::Int(n)`.

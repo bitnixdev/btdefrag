@@ -111,6 +111,7 @@ async fn handle_incoming(
             stream,
             addr,
             peer_id: their_handshake.peer_id,
+            supports_extensions: their_handshake.supports_extensions(),
         })
         .await
         .context("swarm manager channel closed")?;

@@ -126,7 +126,7 @@ Legend: [x] implemented — [~] partial — [ ] not implemented
 | 3   | [x]  | [x]   | The BitTorrent Protocol Specification -- peer wire protocol, HTTP tracker, SHA-1 piece verification |
 | 20  | [x]  | [x]   | Peer ID Conventions -- Azureus-style `-BD0010-`, client identification parsing                      |
 | 23  | [x]  | [x]   | Tracker Returns Compact Peer Lists -- 6-byte compact format with dictionary fallback                |
-| 10  | [~]  | [ ]   | Extension Protocol -- handshake bit set, but no extension messages implemented (skeleton only)      |
+| 10  | [x]  | [x]   | Extension Protocol -- handshake, Extended message (ID 20), per-peer extension maps, event plumbing  |
 | 12  | [~]  | [ ]   | Multitracker Metadata Extension -- reads `announce_list` but no tier-based failover                 |
 | 5   | [ ]  | [ ]   | DHT Protocol -- skeleton files only, planned Phase 5                                                |
 | 6   | [ ]  | [ ]   | Fast Extension (Have All/None, Reject, Allowed Fast, Suggest)                                       |
