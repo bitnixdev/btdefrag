@@ -199,6 +199,8 @@ impl DownloadCoordinator {
                     &self.peer_id,
                     self.listen_port as i32,
                     info_dict_bytes.as_deref(),
+                    None,
+                    1,
                 )
                 .await?;
 

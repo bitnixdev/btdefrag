@@ -49,6 +49,36 @@ impl FileAttributes {
         Self::from_attr_elem(elem)
     }
 
+    /// Parse attributes from raw bytes (e.g., from serde_bencode values).
+    pub fn from_attr_bytes(bytes: &[u8]) -> Self {
+        let mut attrs = Self {
+            padding: false,
+            executable: false,
+            hidden: false,
+            symlink: false,
+        };
+        for &ch in bytes {
+            match ch {
+                b'p' => attrs.padding = true,
+                b'h' => attrs.hidden = true,
+                b'x' => attrs.executable = true,
+                b'l' => attrs.symlink = true,
+                _ => {}
+            }
+        }
+        attrs
+    }
+
+    /// Returns an empty set of attributes (all false).
+    pub fn empty() -> Self {
+        Self {
+            padding: false,
+            executable: false,
+            hidden: false,
+            symlink: false,
+        }
+    }
+
     pub fn is_padding(&self) -> bool {
         self.padding
     }

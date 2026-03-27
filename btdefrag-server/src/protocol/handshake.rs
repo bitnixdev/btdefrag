@@ -85,6 +85,16 @@ impl Handshake {
     pub fn supports_dht(&self) -> bool {
         self.reserved[7] & 0x01 != 0
     }
+
+    /// BEP 52: set the v2 upgrade bit. Only set when connecting for a hybrid torrent.
+    pub fn set_v2_upgrade(&mut self) {
+        self.reserved[7] |= 0x10;
+    }
+
+    /// BEP 52: check if peer supports v2 upgrade.
+    pub fn supports_v2_upgrade(&self) -> bool {
+        self.reserved[7] & 0x10 != 0
+    }
 }
 
 #[cfg(test)]
@@ -225,5 +235,33 @@ mod tests {
 
         let read_hs = Handshake::read(&mut server).await.unwrap();
         assert_eq!(read_hs.reserved, reserved_copy);
+    }
+
+    // -- BEP 52 v2 upgrade bit --
+
+    #[tokio::test]
+    async fn handshake_v2_upgrade_bit() {
+        let mut hs = Handshake::new([0; 20], [0; 20]);
+        assert!(!hs.supports_v2_upgrade());
+
+        hs.set_v2_upgrade();
+        assert!(hs.supports_v2_upgrade());
+        assert!(hs.reserved[7] & 0x10 != 0);
+    }
+
+    #[tokio::test]
+    async fn handshake_v2_upgrade_not_set_by_default() {
+        let hs = Handshake::new([0; 20], [0; 20]);
+        assert!(!hs.supports_v2_upgrade());
+    }
+
+    #[tokio::test]
+    async fn handshake_v2_upgrade_does_not_interfere_with_other_bits() {
+        let mut hs = Handshake::new([0; 20], [0; 20]);
+        hs.set_v2_upgrade();
+        // Other bits should still be set
+        assert!(hs.supports_extensions());
+        assert!(hs.supports_fast_extension());
+        assert!(hs.supports_dht());
     }
 }

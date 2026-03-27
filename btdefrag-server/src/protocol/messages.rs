@@ -22,9 +22,13 @@ const MSG_HAVE_NONE: u8 = 0x0F;
 const MSG_REJECT_REQUEST: u8 = 0x10;
 const MSG_ALLOWED_FAST: u8 = 0x11;
 const MSG_EXTENDED: u8 = 20;
+// BEP 52 v2 hash messages
+const MSG_HASH_REQUEST: u8 = 21;
+const MSG_HASHES: u8 = 22;
+const MSG_HASH_REJECT: u8 = 23;
 
-/// Maximum message size: 16 KiB block + 13 bytes overhead, plus margin.
-const MAX_MESSAGE_LEN: u32 = 1 + 4 + 4 + 16 * 1024 + 128;
+/// Maximum message size: large enough for Hashes response (512 base hashes + proof layers).
+const MAX_MESSAGE_LEN: u32 = 1 + 48 + 512 * 32 + 32 * 32;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PeerMessage {
@@ -47,6 +51,29 @@ pub enum PeerMessage {
     HaveNone,
     RejectRequest { index: u32, begin: u32, length: u32 },
     AllowedFast { piece_index: u32 },
+    // BEP 52 v2 hash messages
+    HashRequest {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
+    Hashes {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+        hashes: Vec<u8>,
+    },
+    HashReject {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
 }
 
 pub struct PeerCodec;
@@ -210,6 +237,76 @@ impl Decoder for PeerCodec {
                 src.advance(ext_payload_len);
                 PeerMessage::Extended { ext_id, payload }
             }
+            MSG_HASH_REQUEST => {
+                if payload_len < 48 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "hash request too short",
+                    ));
+                }
+                let mut pieces_root = [0u8; 32];
+                pieces_root.copy_from_slice(&src[..32]);
+                src.advance(32);
+                let base_layer = src.get_u32();
+                let index = src.get_u32();
+                let length = src.get_u32();
+                let proof_layers = src.get_u32();
+                PeerMessage::HashRequest {
+                    pieces_root,
+                    base_layer,
+                    index,
+                    length,
+                    proof_layers,
+                }
+            }
+            MSG_HASHES => {
+                if payload_len < 48 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "hashes too short",
+                    ));
+                }
+                let mut pieces_root = [0u8; 32];
+                pieces_root.copy_from_slice(&src[..32]);
+                src.advance(32);
+                let base_layer = src.get_u32();
+                let index = src.get_u32();
+                let length = src.get_u32();
+                let proof_layers = src.get_u32();
+                let hash_data_len = payload_len - 48;
+                let hashes = src[..hash_data_len].to_vec();
+                src.advance(hash_data_len);
+                PeerMessage::Hashes {
+                    pieces_root,
+                    base_layer,
+                    index,
+                    length,
+                    proof_layers,
+                    hashes,
+                }
+            }
+            MSG_HASH_REJECT => {
+                if payload_len < 48 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "hash reject too short",
+                    ));
+                }
+                let mut pieces_root = [0u8; 32];
+                pieces_root.copy_from_slice(&src[..32]);
+                src.advance(32);
+                let base_layer = src.get_u32();
+                let index = src.get_u32();
+                let length = src.get_u32();
+                let proof_layers = src.get_u32();
+                PeerMessage::HashReject {
+                    pieces_root,
+                    base_layer,
+                    index,
+                    length,
+                    proof_layers,
+                }
+            }
             _ => {
                 // Unknown message — skip payload
                 src.advance(payload_len);
@@ -323,6 +420,54 @@ impl Encoder<PeerMessage> for PeerCodec {
                 dst.put_u32(5);
                 dst.put_u8(MSG_ALLOWED_FAST);
                 dst.put_u32(piece_index);
+            }
+            // BEP 52 v2 hash messages
+            PeerMessage::HashRequest {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+            } => {
+                dst.put_u32(49); // 1 + 32 + 4*4
+                dst.put_u8(MSG_HASH_REQUEST);
+                dst.extend_from_slice(&pieces_root);
+                dst.put_u32(base_layer);
+                dst.put_u32(index);
+                dst.put_u32(length);
+                dst.put_u32(proof_layers);
+            }
+            PeerMessage::Hashes {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+                hashes,
+            } => {
+                dst.put_u32(49 + hashes.len() as u32);
+                dst.put_u8(MSG_HASHES);
+                dst.extend_from_slice(&pieces_root);
+                dst.put_u32(base_layer);
+                dst.put_u32(index);
+                dst.put_u32(length);
+                dst.put_u32(proof_layers);
+                dst.extend_from_slice(&hashes);
+            }
+            PeerMessage::HashReject {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+            } => {
+                dst.put_u32(49); // 1 + 32 + 4*4
+                dst.put_u8(MSG_HASH_REJECT);
+                dst.extend_from_slice(&pieces_root);
+                dst.put_u32(base_layer);
+                dst.put_u32(index);
+                dst.put_u32(length);
+                dst.put_u32(proof_layers);
             }
         }
         Ok(())
@@ -692,5 +837,122 @@ mod tests {
             PeerCodec.decode(&mut buf).unwrap(),
             Some(PeerMessage::Have { piece_index: 7 })
         );
+    }
+
+    // -- BEP 52 v2 hash messages --
+
+    #[test]
+    fn hash_request_roundtrip() {
+        let msg = PeerMessage::HashRequest {
+            pieces_root: [0xAA; 32],
+            base_layer: 3,
+            index: 0,
+            length: 8,
+            proof_layers: 2,
+        };
+        let mut buf = encode(msg.clone());
+        // length = 1 (msg_id) + 32 (root) + 4*4 (fields) = 49
+        assert_eq!(&buf[..4], &49u32.to_be_bytes());
+        assert_eq!(buf[4], MSG_HASH_REQUEST);
+        assert_eq!(decode(&mut buf), Some(msg));
+    }
+
+    #[test]
+    fn hash_request_wire_format() {
+        let root = [0xBB; 32];
+        let buf = encode(PeerMessage::HashRequest {
+            pieces_root: root,
+            base_layer: 1,
+            index: 2,
+            length: 4,
+            proof_layers: 3,
+        });
+        assert_eq!(&buf[..4], &49u32.to_be_bytes());
+        assert_eq!(buf[4], MSG_HASH_REQUEST);
+        assert_eq!(&buf[5..37], &root);
+        assert_eq!(&buf[37..41], &1u32.to_be_bytes()); // base_layer
+        assert_eq!(&buf[41..45], &2u32.to_be_bytes()); // index
+        assert_eq!(&buf[45..49], &4u32.to_be_bytes()); // length
+        assert_eq!(&buf[49..53], &3u32.to_be_bytes()); // proof_layers
+    }
+
+    #[test]
+    fn hashes_roundtrip() {
+        let hash_data = vec![0xCC; 64]; // 2 hashes
+        let msg = PeerMessage::Hashes {
+            pieces_root: [0xDD; 32],
+            base_layer: 0,
+            index: 0,
+            length: 2,
+            proof_layers: 1,
+            hashes: hash_data.clone(),
+        };
+        let mut buf = encode(msg.clone());
+        let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        assert_eq!(len, 49 + hash_data.len() as u32);
+        assert_eq!(buf[4], MSG_HASHES);
+        assert_eq!(decode(&mut buf), Some(msg));
+    }
+
+    #[test]
+    fn hashes_empty_hash_data() {
+        let msg = PeerMessage::Hashes {
+            pieces_root: [0xEE; 32],
+            base_layer: 0,
+            index: 0,
+            length: 0,
+            proof_layers: 0,
+            hashes: Vec::new(),
+        };
+        let decoded = roundtrip(msg.clone());
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn hash_reject_roundtrip() {
+        let msg = PeerMessage::HashReject {
+            pieces_root: [0xFF; 32],
+            base_layer: 5,
+            index: 10,
+            length: 16,
+            proof_layers: 4,
+        };
+        let mut buf = encode(msg.clone());
+        assert_eq!(&buf[..4], &49u32.to_be_bytes());
+        assert_eq!(buf[4], MSG_HASH_REJECT);
+        assert_eq!(decode(&mut buf), Some(msg));
+    }
+
+    #[test]
+    fn hash_request_too_short() {
+        let mut buf = BytesMut::new();
+        buf.put_u32(40); // length=40: 1 byte id + 39 bytes (need 48)
+        buf.put_u8(MSG_HASH_REQUEST);
+        buf.extend_from_slice(&[0u8; 39]);
+        let result = PeerCodec.decode(&mut buf);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("too short"));
+    }
+
+    #[test]
+    fn hashes_too_short() {
+        let mut buf = BytesMut::new();
+        buf.put_u32(40);
+        buf.put_u8(MSG_HASHES);
+        buf.extend_from_slice(&[0u8; 39]);
+        let result = PeerCodec.decode(&mut buf);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("too short"));
+    }
+
+    #[test]
+    fn hash_reject_too_short() {
+        let mut buf = BytesMut::new();
+        buf.put_u32(40);
+        buf.put_u8(MSG_HASH_REJECT);
+        buf.extend_from_slice(&[0u8; 39]);
+        let result = PeerCodec.decode(&mut buf);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("too short"));
     }
 }

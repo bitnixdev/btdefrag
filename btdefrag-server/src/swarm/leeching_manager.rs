@@ -469,6 +469,16 @@ impl LeechingSwarmManager {
             PeerEvent::MetadataRejected { peer_id, piece } => {
                 debug!("peer {} rejected metadata piece {} (logged for future metadata download)", hex::encode(peer_id), piece);
             }
+            // BEP 52 v2 hash events — logged and ignored for now
+            PeerEvent::HashRequestReceived { peer_id, .. } => {
+                debug!("peer {} sent hash request (ignored in leeching manager)", hex::encode(peer_id));
+            }
+            PeerEvent::HashesReceived { peer_id, .. } => {
+                debug!("peer {} sent hashes (logged for future v2 download)", hex::encode(peer_id));
+            }
+            PeerEvent::HashRejectReceived { peer_id, .. } => {
+                debug!("peer {} sent hash reject (logged for future v2 download)", hex::encode(peer_id));
+            }
         }
     }
 

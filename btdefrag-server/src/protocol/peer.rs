@@ -119,6 +119,32 @@ pub enum PeerEvent {
         peer_id: [u8; 20],
         port: u16,
     },
+    // BEP 52 v2 hash messages
+    HashRequestReceived {
+        peer_id: [u8; 20],
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
+    HashesReceived {
+        peer_id: [u8; 20],
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+        hashes: Vec<u8>,
+    },
+    HashRejectReceived {
+        peer_id: [u8; 20],
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
 }
 
 /// Commands sent from the swarm manager to a peer connection.
@@ -163,6 +189,29 @@ pub enum ManagerCommand {
     },
     SendMetadataReject {
         piece: u32,
+    },
+    // BEP 52 v2 hash commands
+    SendHashRequest {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    },
+    SendHashes {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+        hashes: Vec<u8>,
+    },
+    SendHashReject {
+        pieces_root: [u8; 32],
+        base_layer: u32,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
     },
 }
 
@@ -611,6 +660,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                                 }
                             }
                         }
+                        // BEP 52 v2 hash commands
+                        Some(ManagerCommand::SendHashRequest { pieces_root, base_layer, index, length, proof_layers }) => {
+                            if let Err(e) = self.framed.send(PeerMessage::HashRequest { pieces_root, base_layer, index, length, proof_layers }).await {
+                                debug!("failed to send hash request to {}: {e}", self.addr);
+                                break;
+                            }
+                        }
+                        Some(ManagerCommand::SendHashes { pieces_root, base_layer, index, length, proof_layers, hashes }) => {
+                            if let Err(e) = self.framed.send(PeerMessage::Hashes { pieces_root, base_layer, index, length, proof_layers, hashes }).await {
+                                debug!("failed to send hashes to {}: {e}", self.addr);
+                                break;
+                            }
+                        }
+                        Some(ManagerCommand::SendHashReject { pieces_root, base_layer, index, length, proof_layers }) => {
+                            if let Err(e) = self.framed.send(PeerMessage::HashReject { pieces_root, base_layer, index, length, proof_layers }).await {
+                                debug!("failed to send hash reject to {}: {e}", self.addr);
+                                break;
+                            }
+                        }
                         Some(ManagerCommand::Shutdown) | None => {
                             debug!("shutting down peer {}", self.addr);
                             break;
@@ -824,6 +892,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 let _ = self.event_tx.send(PeerEvent::DhtPort {
                     peer_id: self.peer_id,
                     port,
+                }).await;
+            }
+            // BEP 52 v2 hash messages — not feature-gated (any peer may send)
+            PeerMessage::HashRequest { pieces_root, base_layer, index, length, proof_layers } => {
+                let _ = self.event_tx.send(PeerEvent::HashRequestReceived {
+                    peer_id: self.peer_id,
+                    pieces_root,
+                    base_layer,
+                    index,
+                    length,
+                    proof_layers,
+                }).await;
+            }
+            PeerMessage::Hashes { pieces_root, base_layer, index, length, proof_layers, hashes } => {
+                let _ = self.event_tx.send(PeerEvent::HashesReceived {
+                    peer_id: self.peer_id,
+                    pieces_root,
+                    base_layer,
+                    index,
+                    length,
+                    proof_layers,
+                    hashes,
+                }).await;
+            }
+            PeerMessage::HashReject { pieces_root, base_layer, index, length, proof_layers } => {
+                let _ = self.event_tx.send(PeerEvent::HashRejectReceived {
+                    peer_id: self.peer_id,
+                    pieces_root,
+                    base_layer,
+                    index,
+                    length,
+                    proof_layers,
                 }).await;
             }
         }

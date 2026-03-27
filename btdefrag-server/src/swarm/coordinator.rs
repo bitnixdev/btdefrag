@@ -761,6 +761,8 @@ impl SeedingCoordinator {
                 &self.peer_id,
                 self.listen_port as i32,
                 Some(&info_dict_bytes),
+                None,
+                1,
             )
             .await?;
 
@@ -1449,6 +1451,8 @@ mod tests {
             &[0u8; 20],
             6881,
             None,
+            None,
+            1,
         ).await.unwrap();
 
         db.insert_torrent_files(
@@ -1542,7 +1546,7 @@ mod tests {
             .collect();
 
         let info_hash: [u8; 20] = [0xEE; 20];
-        db.upsert_torrent(&info_hash, "test-reject", piece_length, file_size, &[], &[0u8; 20], 6881, None)
+        db.upsert_torrent(&info_hash, "test-reject", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, 1)
             .await.unwrap();
         db.insert_torrent_files(&info_hash, &[TorrentFileInsert {
             file_index: 0,

@@ -85,6 +85,7 @@ The 8-byte `reserved` field in `Handshake::new()` has allocated bits for feature
 | Byte | Bit mask | BEP | Feature |
 |------|----------|-----|---------|
 | `reserved[5]` | `0x10` | BEP 10 | Extension protocol |
+| `reserved[7]` | `0x10` | BEP 52 | V2 upgrade (hybrid torrents only, set via `set_v2_upgrade()`) |
 | `reserved[7]` | `0x04` | BEP 6 | Fast extension |
 | `reserved[7]` | `0x01` | BEP 5 | DHT |
 
@@ -316,6 +317,29 @@ Three components:
 
 **Deferred to BEP 48 (scrape)**:
 - BEP 21 also defines a `downloaders` field in tracker scrape responses (number of active downloaders, excluding partial seeds). This should be parsed when implementing BEP 48's scrape response format — `incomplete - downloaders` gives the partial seed count.
+
+## BEP 52 BitTorrent Protocol v2 (partially implemented)
+
+Three layers implemented: merkle computation, v2 metainfo parsing, and wire protocol messages. Coordinator integration (actually loading/serving v2 torrents) is deferred.
+
+**Why v2 is a great fit for btdefrag**: Per-file piece addressing eliminates cross-file piece boundary calculations. `pieces_root` (SHA-256 merkle root) is a deterministic content identifier per file — two v2 torrents with the same file always share the same `pieces_root`. No more padding files for alignment.
+
+1. **Merkle tree module** (`torrent/merkle.rs`): SHA-256 merkle trees with 16 KiB leaf blocks. `build_merkle_tree()`, `merkle_root()`, `extract_piece_layer()`, `generate_proof()`/`verify_proof()`. `MerkleVerifier` CQRS state machine for incremental piece verification against a known `pieces_root`.
+
+2. **V2 metainfo parsing** (`torrent/v2.rs`): `detect_version()` → `TorrentVersion::{V1Only, V2Only, Hybrid}`. `parse_v2_torrent()` returns `V2TorrentInfo` with file tree, piece layers, v2 info hash (SHA-256), and optional v1 data for hybrid torrents. Uses `serde_bencode` directly (not `lava_torrent`, which doesn't support v2). `walk_file_tree()` recursively parses the nested dict structure. `validate_piece_layers()` verifies piece layer merkle roots match `pieces_root` values.
+
+3. **Wire messages**: `PeerMessage::HashRequest` (ID 21), `Hashes` (ID 22), `HashReject` (ID 23). 48-byte header: `[32 pieces_root][4 base_layer][4 index][4 length][4 proof_layers]` + variable hash data for `Hashes`. Not feature-gated (any peer may send). `PeerEvent::HashRequestReceived`/`HashesReceived`/`HashRejectReceived` and corresponding `ManagerCommand::SendHash*` variants. Both swarm managers log-and-ignore.
+
+4. **Handshake**: `Handshake::set_v2_upgrade()` sets `reserved[7] |= 0x10`. NOT set by default — only set when connecting for a hybrid torrent.
+
+5. **Database**: `torrents.info_hash_v2 BLOB` (nullable), `torrents.meta_version INTEGER` (1=v1, 2=v2, 3=hybrid). `torrent_files.pieces_root BLOB`. `torrent_piece_layers` table (per-file piece layer hashes). `upsert_torrent()` accepts `info_hash_v2` and `meta_version`. New methods: `insert_piece_layers()`, `get_piece_layers()`, `update_torrent_file_pieces_root()`.
+
+**Integration seams (not yet wired)**:
+- Coordinators don't detect or parse v2 torrents yet — `add_torrent()` and `start_download()` still use `lava_torrent` for v1 only. Future: detect version, branch to v2 parsing path.
+- `MerkleVerifier` is not hosted by any async task. Future: leeching manager feeds hash events to it.
+- V2 piece verification (per-file, no cross-file spans) not wired to `PieceReader`. Future: add `read_v2_piece()`.
+- `managed_files.pieces_root` column not yet added for cross-torrent file matching by merkle root.
+- Magnet link v2 URI parsing, v2 DHT announces, and full v2 upgrade handshake are deferred.
 
 ## Protocol Testing Patterns
 

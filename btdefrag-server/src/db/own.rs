@@ -52,7 +52,7 @@ fn parse_tracker_urls(json: &str) -> Vec<Vec<String>> {
 }
 
 fn torrent_row_from_db(
-    row: (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>),
+    row: (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32),
 ) -> TorrentRow {
     TorrentRow {
         info_hash: row.0,
@@ -64,6 +64,8 @@ fn torrent_row_from_db(
         uploaded: row.6,
         peer_count: row.7,
         info_dict: row.8,
+        info_hash_v2: row.9,
+        meta_version: row.10,
     }
 }
 
@@ -660,18 +662,22 @@ impl OwnDb {
         our_peer_id: &[u8],
         listen_port: i32,
         info_dict: Option<&[u8]>,
+        info_hash_v2: Option<&[u8]>,
+        meta_version: i32,
     ) -> Result<()> {
         let tracker_json = serde_json::to_string(tracker_url_tiers)
             .unwrap_or_else(|_| "[]".to_string());
         sqlx::query(
-            "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, our_peer_id, listen_port, info_dict)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, our_peer_id, listen_port, info_dict, info_hash_v2, meta_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT (info_hash) DO UPDATE SET
                 name = EXCLUDED.name,
                 tracker_urls = EXCLUDED.tracker_urls,
                 our_peer_id = EXCLUDED.our_peer_id,
                 listen_port = EXCLUDED.listen_port,
-                info_dict = COALESCE(EXCLUDED.info_dict, torrents.info_dict)",
+                info_dict = COALESCE(EXCLUDED.info_dict, torrents.info_dict),
+                info_hash_v2 = COALESCE(EXCLUDED.info_hash_v2, torrents.info_hash_v2),
+                meta_version = EXCLUDED.meta_version",
         )
         .bind(info_hash)
         .bind(name)
@@ -681,6 +687,8 @@ impl OwnDb {
         .bind(our_peer_id)
         .bind(listen_port)
         .bind(info_dict)
+        .bind(info_hash_v2)
+        .bind(meta_version)
         .execute(&self.pool)
         .await
         .context("upsert_torrent failed")?;
@@ -1154,8 +1162,8 @@ impl OwnDb {
 
     /// Get torrents in 'seeding' state for resumption on startup.
     pub async fn get_seeding_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents WHERE state = 'seeding'
              ORDER BY name",
         )
@@ -1168,8 +1176,8 @@ impl OwnDb {
 
     /// Get torrents not currently seeding (registered, stopped, etc.) — candidates for resolution.
     pub async fn get_inactive_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents WHERE state NOT IN ('seeding', 'verifying')
              ORDER BY name",
         )
@@ -1182,8 +1190,8 @@ impl OwnDb {
 
     /// Get all torrents.
     pub async fn get_all_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents ORDER BY added_at DESC",
         )
         .fetch_all(&self.pool)
@@ -1386,8 +1394,8 @@ impl OwnDb {
 
     /// Get torrent info by info_hash.
     pub async fn get_torrent_info(&self, info_hash: &[u8]) -> Result<Option<TorrentRow>> {
-        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict
+        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents WHERE info_hash = ?1",
         )
         .bind(info_hash)
@@ -1396,6 +1404,71 @@ impl OwnDb {
         .context("get_torrent_info failed")?;
 
         Ok(row.map(torrent_row_from_db))
+    }
+
+    // ---- BEP 52 piece layer methods ----
+
+    /// Insert piece layer hashes for a v2 torrent file.
+    pub async fn insert_piece_layers(
+        &self,
+        info_hash: &[u8],
+        file_index: i32,
+        pieces_root: &[u8],
+        layer_hashes: &[u8],
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO torrent_piece_layers (info_hash, file_index, pieces_root, layer_hashes)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (info_hash, file_index) DO UPDATE SET
+                pieces_root = EXCLUDED.pieces_root,
+                layer_hashes = EXCLUDED.layer_hashes",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .bind(pieces_root)
+        .bind(layer_hashes)
+        .execute(&self.pool)
+        .await
+        .context("insert_piece_layers failed")?;
+        Ok(())
+    }
+
+    /// Get piece layer hashes for a specific file in a v2 torrent.
+    pub async fn get_piece_layers(
+        &self,
+        info_hash: &[u8],
+        file_index: i32,
+    ) -> Result<Option<Vec<u8>>> {
+        let row = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT layer_hashes FROM torrent_piece_layers
+             WHERE info_hash = ?1 AND file_index = ?2",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .fetch_optional(&self.pool)
+        .await
+        .context("get_piece_layers failed")?;
+        Ok(row)
+    }
+
+    /// Update the pieces_root field on a torrent_files entry.
+    pub async fn update_torrent_file_pieces_root(
+        &self,
+        info_hash: &[u8],
+        file_index: i32,
+        pieces_root: &[u8],
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE torrent_files SET pieces_root = ?3
+             WHERE info_hash = ?1 AND file_index = ?2",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .bind(pieces_root)
+        .execute(&self.pool)
+        .await
+        .context("update_torrent_file_pieces_root failed")?;
+        Ok(())
     }
 
     /// Get file sizes for all files in a torrent.
@@ -1697,6 +1770,10 @@ pub struct TorrentRow {
     pub peer_count: i32,
     /// BEP 9: raw bencoded info dictionary for serving metadata to peers.
     pub info_dict: Option<Vec<u8>>,
+    /// BEP 52: v2 info hash (SHA-256, 32 bytes). None for v1-only torrents.
+    pub info_hash_v2: Option<Vec<u8>>,
+    /// BEP 52: meta version (1 = v1, 2 = v2, 3 = hybrid).
+    pub meta_version: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -1800,6 +1877,8 @@ mod tests {
                 &[0u8; 20],
                 6881,
                 None,
+                None,
+                1,
             )
             .await
             .unwrap();
@@ -2111,7 +2190,7 @@ mod tests {
             .unwrap();
 
         // Torrent setup
-        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None)
+        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, 1)
             .await
             .unwrap();
         db.update_torrent_state(&info_hash, "seeding").await.unwrap();
@@ -2209,7 +2288,7 @@ mod tests {
             .unwrap();
 
         // Torrent setup: disk_path points to copy-a
-        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None)
+        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, 1)
             .await
             .unwrap();
         db.update_torrent_state(&info_hash, "seeding").await.unwrap();
@@ -2328,6 +2407,8 @@ mod tests {
             &[0u8; 20],
             6881,
             None,
+            None,
+            1,
         )
         .await
         .unwrap();
@@ -2344,7 +2425,7 @@ mod tests {
         let info_hash = [0xCCu8; 20];
         let tiers: Vec<Vec<String>> = vec![];
 
-        db.upsert_torrent(&info_hash, "test", 262144, 1048576, &tiers, &[0u8; 20], 6881, None)
+        db.upsert_torrent(&info_hash, "test", 262144, 1048576, &tiers, &[0u8; 20], 6881, None, None, 1)
             .await
             .unwrap();
 

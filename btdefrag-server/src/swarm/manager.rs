@@ -286,6 +286,16 @@ impl SwarmManager {
             PeerEvent::MetadataRejected { peer_id, piece } => {
                 debug!("peer {} rejected metadata piece {} (ignored in seeding manager)", hex::encode(peer_id), piece);
             }
+            // BEP 52 v2 hash events — logged and ignored for now
+            PeerEvent::HashRequestReceived { peer_id, .. } => {
+                debug!("peer {} sent hash request (ignored in seeding manager)", hex::encode(peer_id));
+            }
+            PeerEvent::HashesReceived { peer_id, .. } => {
+                debug!("peer {} sent hashes (ignored in seeding manager)", hex::encode(peer_id));
+            }
+            PeerEvent::HashRejectReceived { peer_id, .. } => {
+                debug!("peer {} sent hash reject (ignored in seeding manager)", hex::encode(peer_id));
+            }
         }
     }
 
