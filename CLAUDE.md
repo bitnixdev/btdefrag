@@ -78,7 +78,19 @@ Protocol primitives should be proper value types in `protocol/`, not raw byte ar
 - `protocol::extensions::PeerExtensionMap` — remote peer's name→ID mapping (additive updates, ID 0 disables)
 - `protocol::extensions::LocalExtensionMap` — our ID→name mapping (populated when adding ut_metadata, ut_pex, etc.)
 
-When adding a new BEP, create a dedicated type in `protocol/` if the BEP introduces a wire-format primitive. Implement `From<[u8; N]>` / `Into<[u8; N]>` for interop with code that still uses raw arrays. Migration of existing call sites to the new type can be incremental.
+When adding a new BEP, create a dedicated type in the appropriate module based on what the BEP describes:
+
+- **Wire-format primitives** (peer messages, handshakes, IDs) → `protocol/` with `From<[u8; N]>` / `Into<[u8; N]>` for interop with raw arrays.
+- **Tracker-layer logic** (announce strategies, scrape, UDP protocol) → `tracker/`
+- **Torrent metadata logic** (piece mapping, file layout) → `torrent/`
+
+Migration of existing call sites to the new type can be incremental.
+
+### BEP 12 Multitracker (implemented)
+
+`tracker::announce_list::AnnounceList` — tiered announce list with BEP 12 semantics (tier-sequential processing, within-tier shuffling, success-to-front reordering). Uses CQRS pattern: queries (`iter_urls`, `tier_urls`) for reading state, `apply(AnnounceOutcome)` for mutations.
+
+**Integration seam**: `SwarmManager` and `LeechingSwarmManager` still accept flat `Vec<String>` tracker_urls. Wiring `AnnounceList` through requires changing their constructors and `announce_all()` methods to use tier-aware iteration and feed back `AnnounceOutcome` events.
 
 ## BEP 10 Extension Framework (implemented)
 
@@ -117,3 +129,19 @@ Protocol code that touches the network is generified over `AsyncRead + AsyncWrit
 - **Pure logic / value types** (like `PeerId`): test with `#[test]` (not `#[tokio::test]`) since they don't need async. Split tests into command-side (generation/encoding) and query-side (parsing/decoding) sections.
 - **Multi-format specs**: when a BEP defines overlapping formats (e.g., BEP 20 Azureus vs Shadow vs Opera), test each format explicitly and verify that more-specific formats are tried before more-general ones.
 - **Bencode construction in tests**: use `serde_bencode::value::Value::Dict(HashMap<Vec<u8>, Value>)` to build test payloads, then `serde_bencode::to_bytes()` to serialize. Keys are `b"key".to_vec()`, strings are `Value::Bytes(b"str".to_vec())`, ints are `Value::Int(n)`.
+- **Deterministic test constructors**: when a type randomizes on construction (e.g., shuffling), provide a `#[cfg(test)]` constructor that skips randomization (e.g., `from_tiers_unshuffled`). This keeps tests deterministic while production code shuffles per spec.
+
+## CQRS Pattern for Stateful BEP Types
+
+When a BEP type accumulates state from protocol events (tracker responses, peer messages, DHT replies), prefer a command/query split:
+
+- **Queries** return current state without mutation (`iter_urls()`, `tier_urls()`, `is_empty()`).
+- **Commands** accept domain events and update internal state (`apply(AnnounceOutcome)`).
+
+This keeps mutation explicit and testable — tests construct the type, apply a sequence of events, then assert on query results. See `AnnounceList` (BEP 12) as the reference implementation.
+
+## Dependency Notes
+
+- **rand 0.9**: use `rand::rng()` (not the deprecated `thread_rng()`). `SliceRandom::shuffle(&mut rng)` for in-place shuffle.
+- **lava_torrent 0.11**: used directly, no wrapper types. Piece hashes require manual unwrap: `h.copy_from_slice(&p[..20])`. Fields: `announce`, `announce_list`, `pieces`, `piece_length`, `files`, `length`, `name`.
+- **serde_bencode 0.2**: `Value::Dict` takes `HashMap<Vec<u8>, Value>` (not `BTreeMap`).
