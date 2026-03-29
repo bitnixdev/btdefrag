@@ -78,32 +78,55 @@ Protocol primitives should be proper value types in `protocol/`, not raw byte ar
 
 ### Handshake Reserved Bits Registry
 
-| Byte | Bit mask | BEP | Feature |
-|------|----------|-----|---------|
-| `reserved[5]` | `0x10` | BEP 10 | Extension protocol |
-| `reserved[7]` | `0x10` | BEP 52 | V2 upgrade (hybrid only, `set_v2_upgrade()`) |
-| `reserved[7]` | `0x04` | BEP 6 | Fast extension |
-| `reserved[7]` | `0x01` | BEP 5 | DHT |
+| Byte          | Bit mask | BEP    | Feature                                      |
+| ------------- | -------- | ------ | -------------------------------------------- |
+| `reserved[5]` | `0x10`   | BEP 10 | Extension protocol                           |
+| `reserved[7]` | `0x10`   | BEP 52 | V2 upgrade (hybrid only, `set_v2_upgrade()`) |
+| `reserved[7]` | `0x04`   | BEP 6  | Fast extension                               |
+| `reserved[7]` | `0x01`   | BEP 5  | DHT                                          |
 
 Unallocated: `reserved[7] & 0x02`. BEP 29 (uTP) uses `reserved[7] & 0x08`. Always check the BEP spec for the canonical bit.
 
 ## Implemented BEP Reference
 
-| BEP | Module | Key types | Integration seams (NOT yet wired) |
-|-----|--------|-----------|-----------------------------------|
-| 3 | `protocol/` | `Handshake`, `PeerCodec`, `PeerConnection<S>` | — (fully wired) |
-| 5 | `dht/` | `NodeId`, `RoutingTable`, `IterativeLookup`, `DhtNode`/`DhtHandle` | DhtHandle not passed to swarm managers; no DB persistence of routing table |
-| 6 | `protocol/fast_extension` | `AllowedFastSet` | `peer_supports_fast_extension` defaults `false` in prod; AllowedFast not auto-sent on connect |
-| 7 | `tracker/` | `AnnounceRequest.key`, `parse_compact_peers_v6`, dual-stack HTTP/UDP clients, `AnnounceResponse::merge()`, `resolve_tracker_families()` | — (fully wired) |
-| 9 | `protocol/metadata` | `UtMetadataMessage`, `MetadataDownload` | MetadataDownload not hosted by any async task; no magnet URI parsing |
-| 10 | `protocol/extensions` | `ExtensionHandshake`, `PeerExtensionMap`, `LocalExtensionMap` | — (fully wired) |
-| 12 | `tracker/announce_list` | `AnnounceList` (CQRS: `apply(AnnounceOutcome)`) | — (fully wired) |
-| 15 | `tracker/udp` | `UdpAnnounce` (state machine), `UdpTrackerClient` | — (transparent dispatch via `TrackerClient`) |
-| 20 | `protocol/peer_id` | `PeerId` | — |
-| 21 | `protocol/extensions`, `swarm/manager` | `upload_only` field, `AnnounceEvent::Paused` | Deferred: `downloaders` field in scrape (BEP 48) |
-| 24 | `protocol/external_ip` | `parse_packed_ip()`, `ExternalIpObserver` | Observer not hosted; BEP 10 `yourip` not fed to it |
-| 47 | `torrent/file_attributes` | `FileAttributes` | — (fully wired) |
-| 52 | `torrent/merkle`, `torrent/v2`, `swarm/coordinator` | `MerkleVerifier`, `V2TorrentInfo`, `TorrentVersion`, `PieceVerification`, `HashRequest`/`Hashes`/`HashReject` | Deferred: magnet URIs, full v2 upgrade handshake protocol, v2 DHT announces (32-byte info hash), download-side merkle verification |
+- **BEP 3** — `protocol/`
+  - Types: `Handshake`, `PeerCodec`, `PeerConnection<S>`
+  - Fully wired
+- **BEP 5** — `dht/`
+  - Types: `NodeId`, `RoutingTable`, `IterativeLookup`, `DhtNode`/`DhtHandle`
+  - Seams: DhtHandle not passed to swarm managers; no DB persistence of routing table
+- **BEP 6** — `protocol/fast_extension`
+  - Types: `AllowedFastSet`
+  - Seams: `peer_supports_fast_extension` defaults `false` in prod; AllowedFast not auto-sent on connect
+- **BEP 7** — `tracker/`
+  - Types: `AnnounceRequest.key`, `parse_compact_peers_v6`, dual-stack HTTP/UDP clients, `AnnounceResponse::merge()`, `resolve_tracker_families()`
+  - Fully wired
+- **BEP 9** — `protocol/metadata`
+  - Types: `UtMetadataMessage`, `MetadataDownload`
+  - Seams: MetadataDownload not hosted by any async task; no magnet URI parsing
+- **BEP 10** — `protocol/extensions`
+  - Types: `ExtensionHandshake`, `PeerExtensionMap`, `LocalExtensionMap`
+  - Fully wired
+- **BEP 12** — `tracker/announce_list`
+  - Types: `AnnounceList` (CQRS: `apply(AnnounceOutcome)`)
+  - Fully wired
+- **BEP 15** — `tracker/udp`
+  - Types: `UdpAnnounce` (state machine), `UdpTrackerClient`
+  - Transparent dispatch via `TrackerClient`
+- **BEP 20** — `protocol/peer_id`
+  - Types: `PeerId`
+- **BEP 21** — `protocol/extensions`, `swarm/manager`
+  - Types: `upload_only` field, `AnnounceEvent::Paused`
+  - Deferred: `downloaders` field in scrape (BEP 48)
+- **BEP 24** — `protocol/external_ip`
+  - Types: `parse_packed_ip()`, `ExternalIpObserver`
+  - Seams: observer not hosted; BEP 10 `yourip` not fed to it
+- **BEP 47** — `torrent/file_attributes`
+  - Types: `FileAttributes`
+  - Fully wired
+- **BEP 52** — `torrent/merkle`, `torrent/v2`, `swarm/coordinator`
+  - Types: `MerkleVerifier`, `V2TorrentInfo`, `TorrentVersion`, `PieceVerification`, `HashRequest`/`Hashes`/`HashReject`
+  - Deferred: magnet URIs, full v2 upgrade handshake protocol, v2 DHT announces (32-byte info hash), download-side merkle verification
 
 **BEP 47 parsing pattern**: two-layer (`from_attr_elem` for raw bencode + `from_lava_file` convenience wrapper). Reuse for any BEP adding fields to torrent file entries via `extra_fields`.
 
@@ -208,6 +231,7 @@ FooCommand { ... }        // commands with oneshot reply channels
 ## Torrent Metadata Extraction
 
 Extracted in **two independent locations** that must stay in sync:
+
 1. `swarm/coordinator.rs` — `add_torrent_load()` (seeding)
 2. `swarm/download_coordinator.rs` — `start_download()` (downloading)
 
