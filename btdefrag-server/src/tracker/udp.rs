@@ -4,13 +4,13 @@
 // and async client (UdpTrackerClient) for connect-announce over UDP.
 
 use anyhow::{Context, Result, bail};
-use log::debug;
+use log::{debug, warn};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
-use super::{AnnounceRequest, AnnounceResponse};
+use super::{AnnounceRequest, AnnounceResponse, parse_compact_peers_v4, parse_compact_peers_v6};
 
 // --- Constants ---
 
@@ -172,32 +172,6 @@ pub(crate) fn decode_response(data: &[u8], is_ipv6: bool) -> Result<UdpResponse>
         }
         _ => bail!("unknown UDP tracker action: {}", action),
     }
-}
-
-fn parse_compact_peers_v4(data: &[u8]) -> Vec<SocketAddr> {
-    let mut peers = Vec::new();
-    for chunk in data.chunks_exact(6) {
-        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-        let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-        if port > 0 {
-            peers.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
-        }
-    }
-    peers
-}
-
-fn parse_compact_peers_v6(data: &[u8]) -> Vec<SocketAddr> {
-    let mut peers = Vec::new();
-    for chunk in data.chunks_exact(18) {
-        let mut ip_bytes = [0u8; 16];
-        ip_bytes.copy_from_slice(&chunk[0..16]);
-        let ip = Ipv6Addr::from(ip_bytes);
-        let port = u16::from_be_bytes([chunk[16], chunk[17]]);
-        if port > 0 {
-            peers.push(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)));
-        }
-    }
-    peers
 }
 
 pub(crate) fn parse_udp_tracker_url(url: &str) -> Result<(String, u16)> {
@@ -369,35 +343,95 @@ struct CachedConnection {
 }
 
 pub(crate) struct UdpTrackerClient {
-    socket: UdpSocket,
+    socket_v4: UdpSocket,
+    socket_v6: UdpSocket,
     connections: tokio::sync::Mutex<HashMap<SocketAddr, CachedConnection>>,
-    key: u32,
 }
 
 impl UdpTrackerClient {
     pub fn new() -> Result<Self> {
         // Bind synchronously then convert — UdpSocket::bind is async but we need
         // this callable from a sync context (OnceCell init).
-        let std_socket = std::net::UdpSocket::bind("0.0.0.0:0")
-            .context("failed to bind UDP socket for tracker")?;
-        std_socket.set_nonblocking(true)?;
-        let socket = UdpSocket::from_std(std_socket)?;
+        let std_v4 = std::net::UdpSocket::bind("0.0.0.0:0")
+            .context("failed to bind IPv4 UDP socket for tracker")?;
+        std_v4.set_nonblocking(true)?;
+        let socket_v4 = UdpSocket::from_std(std_v4)?;
+
+        // BEP 7: bind an IPv6 socket for IPv6 trackers.
+        let std_v6 = std::net::UdpSocket::bind("[::]:0")
+            .context("failed to bind IPv6 UDP socket for tracker")?;
+        std_v6.set_nonblocking(true)?;
+        let socket_v6 = UdpSocket::from_std(std_v6)?;
+
         Ok(Self {
-            socket,
+            socket_v4,
+            socket_v6,
             connections: tokio::sync::Mutex::new(HashMap::new()),
-            key: rand::random(),
         })
     }
 
+    fn socket_for(&self, addr: &SocketAddr) -> &UdpSocket {
+        if addr.is_ipv6() { &self.socket_v6 } else { &self.socket_v4 }
+    }
+
+    /// BEP 7: announce over UDP to each address family the tracker resolves to,
+    /// then merge results. Tolerates per-family failures.
     pub async fn announce(&self, req: &AnnounceRequest) -> Result<AnnounceResponse> {
         let (host, port) = parse_udp_tracker_url(&req.tracker_url)?;
         let addr_str = format!("{}:{}", host, port);
-        let addr: SocketAddr = tokio::net::lookup_host(&addr_str)
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&addr_str)
             .await
             .context("DNS resolution failed for UDP tracker")?
-            .next()
-            .context("no addresses resolved for UDP tracker")?;
+            .collect();
 
+        if addrs.is_empty() {
+            bail!("no addresses resolved for UDP tracker");
+        }
+
+        // Pick one address per family
+        let addr_v4 = addrs.iter().find(|a| a.is_ipv4()).copied();
+        let addr_v6 = addrs.iter().find(|a| a.is_ipv6()).copied();
+
+        let mut results: Vec<AnnounceResponse> = Vec::new();
+        let mut last_err: Option<anyhow::Error> = None;
+        let both_families = addr_v4.is_some() && addr_v6.is_some();
+
+        if let Some(addr) = addr_v4 {
+            match self.announce_to_addr(req, addr).await {
+                Ok(resp) => results.push(resp),
+                Err(e) => {
+                    if both_families {
+                        warn!("BEP 7: UDP IPv4 announce failed (non-fatal): {e:#}");
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if let Some(addr) = addr_v6 {
+            match self.announce_to_addr(req, addr).await {
+                Ok(resp) => results.push(resp),
+                Err(e) => {
+                    if both_families {
+                        warn!("BEP 7: UDP IPv6 announce failed (non-fatal): {e:#}");
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if results.is_empty() {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("UDP tracker has no resolvable addresses")));
+        }
+
+        let mut merged = results.remove(0);
+        for resp in results {
+            merged = merged.merge(resp);
+        }
+        Ok(merged)
+    }
+
+    async fn announce_to_addr(&self, req: &AnnounceRequest, addr: SocketAddr) -> Result<AnnounceResponse> {
         let is_ipv6 = addr.is_ipv6();
 
         // Check connection cache
@@ -419,7 +453,8 @@ impl UdpTrackerClient {
                 match action {
                     UdpAnnounceAction::SendConnect { transaction_id } => {
                         let pkt = encode_connect_request(transaction_id);
-                        self.socket.send_to(&pkt, addr).await
+                        let socket = self.socket_for(&addr);
+                        socket.send_to(&pkt, addr).await
                             .context("failed to send connect request")?;
                         debug!("UDP tracker: sent connect request tid={:#x} to {}", transaction_id, addr);
                     }
@@ -433,11 +468,12 @@ impl UdpTrackerClient {
                             req.left,
                             req.uploaded,
                             req.event.to_udp_event_id(),
-                            self.key,
+                            req.key,
                             -1, // num_want default
                             req.port,
                         );
-                        self.socket.send_to(&pkt, addr).await
+                        let socket = self.socket_for(&addr);
+                        socket.send_to(&pkt, addr).await
                             .context("failed to send announce request")?;
                         debug!("UDP tracker: sent announce request tid={:#x} to {}", transaction_id, addr);
                     }
@@ -499,6 +535,7 @@ impl UdpTrackerClient {
     ) -> Result<UdpResponse> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut buf = [0u8; 2048];
+        let socket = self.socket_for(expected_addr);
 
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -506,7 +543,7 @@ impl UdpTrackerClient {
                 bail!("timeout waiting for UDP tracker response");
             }
 
-            let (len, from) = match tokio::time::timeout(remaining, self.socket.recv_from(&mut buf)).await {
+            let (len, from) = match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(e)) => return Err(e.into()),
                 Err(_) => bail!("timeout waiting for UDP tracker response"),
@@ -542,6 +579,7 @@ impl UdpTrackerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
     use crate::tracker::AnnounceEvent;
 
     // --- Wire codec tests ---
@@ -955,6 +993,7 @@ mod tests {
             left: 1000,
             event: AnnounceEvent::Started,
             compact: true,
+            key: 0,
         };
 
         let resp = client.announce(&req).await.unwrap();
@@ -1013,6 +1052,7 @@ mod tests {
             left: 500,
             event: AnnounceEvent::None,
             compact: true,
+            key: 0,
         };
 
         let resp = client.announce(&req).await.unwrap();
@@ -1090,6 +1130,7 @@ mod tests {
             left: 0,
             event: AnnounceEvent::None,
             compact: true,
+            key: 0,
         };
 
         // First announce — triggers connect
@@ -1161,6 +1202,7 @@ mod tests {
             left: 0,
             event: AnnounceEvent::None,
             compact: true,
+            key: 0,
         };
 
         client.announce(&req).await.unwrap();
@@ -1215,6 +1257,7 @@ mod tests {
             left: 0,
             event: AnnounceEvent::Started,
             compact: true,
+            key: 0,
         };
 
         let result = client.announce(&req).await;
@@ -1277,6 +1320,7 @@ mod tests {
             left: 100,
             event: AnnounceEvent::Started,
             compact: true,
+            key: 0,
         };
 
         let resp = client.announce(&req).await.unwrap();

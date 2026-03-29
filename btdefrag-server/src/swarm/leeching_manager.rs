@@ -108,6 +108,10 @@ pub struct LeechingSwarmManager {
     outbound_ready_rx: mpsc::Receiver<OutboundPeerReady>,
     /// BEP 52: torrent version — determines v2 upgrade bit in outgoing handshakes.
     meta_version: crate::torrent::v2::TorrentVersion,
+    /// BEP 7: session-stable key for tracker correlation across address families.
+    key: u32,
+    /// Block requests that couldn't be dispatched (no eligible peer yet).
+    pending_requests: Vec<(u32, u32, u32)>,
 }
 
 impl LeechingSwarmManager {
@@ -154,6 +158,8 @@ impl LeechingSwarmManager {
             outbound_ready_tx,
             outbound_ready_rx,
             meta_version,
+            key: rand::random(),
+            pending_requests: Vec::new(),
         }
     }
 
@@ -367,6 +373,7 @@ impl LeechingSwarmManager {
                 }
                 self.add_availability(&bitfield);
                 self.peer_bitfields.insert(peer_id, bitfield);
+                self.retry_pending_requests().await;
             }
             PeerEvent::PeerHave {
                 peer_id,
@@ -399,6 +406,7 @@ impl LeechingSwarmManager {
                         available: true,
                     })
                     .await;
+                self.retry_pending_requests().await;
             }
             PeerEvent::PeerChoked { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
@@ -412,6 +420,7 @@ impl LeechingSwarmManager {
                     info!("peer {} unchoked us", handle.addr);
                     handle.choking_us = false;
                 }
+                self.retry_pending_requests().await;
             }
             PeerEvent::ExtensionHandshake {
                 peer_id,
@@ -436,6 +445,7 @@ impl LeechingSwarmManager {
                 if let Some(handle) = self.peers.get(&peer_id) {
                     debug!("peer {} sent HaveAll ({} pieces)", handle.addr, self.piece_count);
                 }
+                self.retry_pending_requests().await;
             }
             PeerEvent::PeerHaveNone { peer_id } => {
                 if let Some(handle) = self.peers.get(&peer_id) {
@@ -483,6 +493,17 @@ impl LeechingSwarmManager {
             PeerEvent::HashRejectReceived { peer_id, .. } => {
                 debug!("peer {} sent hash reject (logged for future v2 download)", hex::encode(peer_id));
             }
+        }
+    }
+
+    /// Retry buffered requests that couldn't be dispatched earlier.
+    async fn retry_pending_requests(&mut self) {
+        let requests = std::mem::take(&mut self.pending_requests);
+        if !requests.is_empty() {
+            debug!("retrying {} buffered block requests", requests.len());
+        }
+        for (piece_index, offset, length) in requests {
+            self.dispatch_request(piece_index, offset, length).await;
         }
     }
 
@@ -535,16 +556,17 @@ impl LeechingSwarmManager {
                     .await;
             }
         } else {
-            // Log why we couldn't dispatch
+            // Buffer for retry when peer state changes
             let total = self.peers.len();
             let unchoked = self.peers.values().filter(|h| !h.choking_us).count();
             let has_piece = self.peers.iter()
                 .filter(|(pid, _)| self.peer_has_piece(pid, piece_index))
                 .count();
             debug!(
-                "no peer available for piece {}: {} peers ({} unchoked, {} have piece)",
+                "no peer available for piece {}, buffering: {} peers ({} unchoked, {} have piece)",
                 piece_index, total, unchoked, has_piece
             );
+            self.pending_requests.push((piece_index, offset, length));
         }
     }
 
@@ -680,6 +702,7 @@ impl LeechingSwarmManager {
                 left: self.left,
                 event,
                 compact: true,
+                key: self.key,
             };
 
             match self.tracker_client.announce(&req).await {

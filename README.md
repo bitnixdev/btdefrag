@@ -137,12 +137,7 @@ btdefrag is under active development.
 | 24  | External IP             | Packed IP parsing, majority-vote observer                                    |
 | 47  | Padding/File Attributes | Padding detection, attr field parsing                                        |
 | 52  | Protocol v2             | V2/hybrid torrent parsing, merkle verification, hash serving, v2 upgrade bit |
-
-### Partially Implemented
-
-| BEP | Description  | Done              | Remaining                      |
-| --- | ------------ | ----------------- | ------------------------------ |
-| 7   | IPv6 Tracker | Dual-stack socket | IPv6-specific protocol support |
+| 7   | IPv6 Tracker            | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP    |
 
 ### Phase 4: Swarm Intelligence — all dependencies satisfied
 
@@ -168,7 +163,6 @@ btdefrag is under active development.
 | 29  | uTP/LEDBAT              | Independent     |
 | 14  | Local Service Discovery | Independent     |
 | 55  | Holepunch               | BEP 10 + BEP 29 |
-| 7   | IPv6 (finish)           | —               |
 
 ### Phase 7: Content Discovery
 

@@ -2,7 +2,8 @@ pub mod announce_list;
 pub mod http;
 pub mod udp;
 
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AnnounceEvent {
@@ -49,6 +50,8 @@ pub struct AnnounceRequest {
     pub left: u64,
     pub event: AnnounceEvent,
     pub compact: bool,
+    /// BEP 7: 32-bit key for tracker correlation across address families.
+    pub key: u32,
 }
 
 #[derive(Debug)]
@@ -58,6 +61,56 @@ pub struct AnnounceResponse {
     pub warning_message: Option<String>,
     pub tracker_id: Option<String>,
     pub external_ip: Option<IpAddr>,
+}
+
+impl AnnounceResponse {
+    /// BEP 7: merge two responses (one per address family).
+    /// Peers are deduplicated, interval takes the minimum,
+    /// and optional fields take the first non-None value.
+    pub fn merge(self, other: Self) -> Self {
+        let mut seen = HashSet::new();
+        let mut peers = Vec::with_capacity(self.peers.len() + other.peers.len());
+        for peer in self.peers.into_iter().chain(other.peers) {
+            if seen.insert(peer) {
+                peers.push(peer);
+            }
+        }
+        AnnounceResponse {
+            interval: self.interval.min(other.interval),
+            peers,
+            warning_message: self.warning_message.or(other.warning_message),
+            tracker_id: self.tracker_id.or(other.tracker_id),
+            external_ip: self.external_ip.or(other.external_ip),
+        }
+    }
+}
+
+/// BEP 23 compact peer format: 6 bytes per peer (4 IP + 2 port).
+pub(crate) fn parse_compact_peers_v4(data: &[u8]) -> Vec<SocketAddr> {
+    let mut peers = Vec::new();
+    for chunk in data.chunks_exact(6) {
+        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+        let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+        if port > 0 {
+            peers.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+        }
+    }
+    peers
+}
+
+/// BEP 7 compact IPv6 peer format: 18 bytes per peer (16 IP + 2 port).
+pub(crate) fn parse_compact_peers_v6(data: &[u8]) -> Vec<SocketAddr> {
+    let mut peers = Vec::new();
+    for chunk in data.chunks_exact(18) {
+        let mut ip_bytes = [0u8; 16];
+        ip_bytes.copy_from_slice(&chunk[0..16]);
+        let ip = Ipv6Addr::from(ip_bytes);
+        let port = u16::from_be_bytes([chunk[16], chunk[17]]);
+        if port > 0 {
+            peers.push(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)));
+        }
+    }
+    peers
 }
 
 #[cfg(test)]
@@ -72,5 +125,135 @@ mod tests {
     #[test]
     fn paused_event_udp_id() {
         assert_eq!(AnnounceEvent::Paused.to_udp_event_id(), 0);
+    }
+
+    #[test]
+    fn parse_compact_peers_v4_basic() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[192, 168, 1, 1]);
+        data.extend_from_slice(&6881u16.to_be_bytes());
+        data.extend_from_slice(&[10, 0, 0, 1]);
+        data.extend_from_slice(&8080u16.to_be_bytes());
+
+        let peers = parse_compact_peers_v4(&data);
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0], SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 6881)));
+        assert_eq!(peers[1], SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8080)));
+    }
+
+    #[test]
+    fn parse_compact_peers_v4_zero_port_skipped() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[192, 168, 1, 1]);
+        data.extend_from_slice(&0u16.to_be_bytes());
+        let peers = parse_compact_peers_v4(&data);
+        assert!(peers.is_empty());
+    }
+
+    #[test]
+    fn parse_compact_peers_v4_odd_length() {
+        let mut data = vec![192, 168, 1, 1];
+        data.extend_from_slice(&6881u16.to_be_bytes());
+        data.push(0xFF);
+        let peers = parse_compact_peers_v4(&data);
+        assert_eq!(peers.len(), 1);
+    }
+
+    #[test]
+    fn parse_compact_peers_v6_basic() {
+        let mut data = Vec::new();
+        // [::1]:6881
+        let mut ip_bytes = [0u8; 16];
+        ip_bytes[15] = 1;
+        data.extend_from_slice(&ip_bytes);
+        data.extend_from_slice(&6881u16.to_be_bytes());
+
+        let peers = parse_compact_peers_v6(&data);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0], SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0)));
+    }
+
+    #[test]
+    fn parse_compact_peers_v6_zero_port_skipped() {
+        let mut data = Vec::new();
+        let ip_bytes = [0u8; 16];
+        data.extend_from_slice(&ip_bytes);
+        data.extend_from_slice(&0u16.to_be_bytes());
+        let peers = parse_compact_peers_v6(&data);
+        assert!(peers.is_empty());
+    }
+
+    #[test]
+    fn parse_compact_peers_v6_odd_length() {
+        let mut data = Vec::new();
+        let mut ip_bytes = [0u8; 16];
+        ip_bytes[15] = 1;
+        data.extend_from_slice(&ip_bytes);
+        data.extend_from_slice(&6881u16.to_be_bytes());
+        data.push(0xFF); // trailing byte
+        let peers = parse_compact_peers_v6(&data);
+        assert_eq!(peers.len(), 1);
+    }
+
+    fn make_response(interval: u32, peers: Vec<SocketAddr>) -> AnnounceResponse {
+        AnnounceResponse {
+            interval,
+            peers,
+            warning_message: None,
+            tracker_id: None,
+            external_ip: None,
+        }
+    }
+
+    #[test]
+    fn merge_deduplicates_peers() {
+        let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 6881));
+        let a = make_response(900, vec![peer]);
+        let b = make_response(900, vec![peer]);
+        let merged = a.merge(b);
+        assert_eq!(merged.peers.len(), 1);
+        assert_eq!(merged.peers[0], peer);
+    }
+
+    #[test]
+    fn merge_takes_min_interval() {
+        let a = make_response(1800, vec![]);
+        let b = make_response(900, vec![]);
+        let merged = a.merge(b);
+        assert_eq!(merged.interval, 900);
+    }
+
+    #[test]
+    fn merge_preserves_first_non_none_fields() {
+        let a = AnnounceResponse {
+            interval: 900,
+            peers: vec![],
+            warning_message: Some("warn".to_string()),
+            tracker_id: None,
+            external_ip: None,
+        };
+        let b = AnnounceResponse {
+            interval: 900,
+            peers: vec![],
+            warning_message: None,
+            tracker_id: Some("tid".to_string()),
+            external_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        };
+        let merged = a.merge(b);
+        assert_eq!(merged.warning_message.as_deref(), Some("warn"));
+        assert_eq!(merged.tracker_id.as_deref(), Some("tid"));
+        assert_eq!(merged.external_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn merge_combines_disjoint_peers() {
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 6881));
+        let v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8080, 0, 0));
+        let a = make_response(900, vec![v4]);
+        let b = make_response(900, vec![v6]);
+        let merged = a.merge(b);
+        assert_eq!(merged.peers.len(), 2);
+        assert!(merged.peers.contains(&v4));
+        assert!(merged.peers.contains(&v6));
     }
 }

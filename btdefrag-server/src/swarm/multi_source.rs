@@ -447,7 +447,7 @@ impl MultiSourceDownload {
         let pending: Vec<SourcePieceKey> = self
             .source_pieces
             .iter()
-            .filter(|(_, state)| **state == SourcePieceState::Pending)
+            .filter(|(_, state)| **state == SourcePieceState::Pending || **state == SourcePieceState::Failed)
             .map(|(key, _)| key.clone())
             .collect();
 

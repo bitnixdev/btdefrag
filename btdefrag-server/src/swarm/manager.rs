@@ -65,6 +65,8 @@ pub struct SwarmManager {
     meta_version: TorrentVersion,
     /// BEP 52: piece layer hashes keyed by pieces_root, for serving hash requests.
     piece_layers: HashMap<Hash256, Vec<Hash256>>,
+    /// BEP 7: session-stable key for tracker correlation across address families.
+    key: u32,
 }
 
 impl SwarmManager {
@@ -107,6 +109,7 @@ impl SwarmManager {
             info_metadata,
             meta_version,
             piece_layers,
+            key: rand::random(),
         }
     }
 
@@ -410,6 +413,7 @@ impl SwarmManager {
                 left: self.left,
                 event,
                 compact: true,
+                key: self.key,
             };
 
             match self.tracker_client.announce(&req).await {

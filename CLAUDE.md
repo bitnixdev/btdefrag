@@ -94,6 +94,7 @@ Unallocated: `reserved[7] & 0x02`. BEP 29 (uTP) uses `reserved[7] & 0x08`. Alway
 | 3 | `protocol/` | `Handshake`, `PeerCodec`, `PeerConnection<S>` | — (fully wired) |
 | 5 | `dht/` | `NodeId`, `RoutingTable`, `IterativeLookup`, `DhtNode`/`DhtHandle` | DhtHandle not passed to swarm managers; no DB persistence of routing table |
 | 6 | `protocol/fast_extension` | `AllowedFastSet` | `peer_supports_fast_extension` defaults `false` in prod; AllowedFast not auto-sent on connect |
+| 7 | `tracker/` | `AnnounceRequest.key`, `parse_compact_peers_v6`, dual-stack HTTP/UDP clients, `AnnounceResponse::merge()`, `resolve_tracker_families()` | — (fully wired) |
 | 9 | `protocol/metadata` | `UtMetadataMessage`, `MetadataDownload` | MetadataDownload not hosted by any async task; no magnet URI parsing |
 | 10 | `protocol/extensions` | `ExtensionHandshake`, `PeerExtensionMap`, `LocalExtensionMap` | — (fully wired) |
 | 12 | `tracker/announce_list` | `AnnounceList` (CQRS: `apply(AnnounceOutcome)`) | — (fully wired) |
