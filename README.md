@@ -1,6 +1,8 @@
 # btdefrag
 
-A content-addressed BitTorrent server that treats **files** as the primary unit of work, not torrents.
+A **content-addressed storage system** that uses BitTorrent as a transport protocol. Files are the primary entity — torrents are an implementation detail.
+
+> **btdefrag is not a torrent client.** Traditional clients are torrent-centric: one torrent, one data directory, one swarm. btdefrag is file-centric: files are identified by content hash, can live at multiple paths, and can be shared across any number of torrents simultaneously.
 
 ## The Problem
 
@@ -28,13 +30,13 @@ btdefrag-cli          gRPC client (scan, seed, download, list, attach/detach)
     | gRPC
     v
 btdefrag-server       daemon process
-    |
     +-- api/           gRPC handlers
     +-- db/            PostgreSQL (own DB for state, optional bitmagnet for discovery)
     +-- storage/       content-addressed file store, piece reader/writer, scanner
     +-- swarm/         per-torrent swarm managers (seeding + leeching), coordinators
-    +-- protocol/      BEP 3 handshake, peer wire messages, peer connection state machine
-    +-- tracker/       HTTP tracker announces (BEP 3 + BEP 23 compact peers)
+    +-- protocol/      peer wire protocol, peer connection state machine
+    +-- tracker/       HTTP + UDP tracker announces
+    +-- dht/           Kademlia DHT (routing, lookups, peer/announce store)
     +-- torrent/       metadata parsing, cross-torrent piece index translation
 ```
 
@@ -73,7 +75,7 @@ download --source hash1:0 --torrent a.torrent --source hash2:3 --torrent b.torre
 Different torrents containing the same file will have different piece boundaries:
 
 ```
-File bytes:    [0 ............... 100MB]
+File bytes:   [0 ............... 100MB]
 Torrent A:    |--256KB--|--256KB--|--256KB--|  ...
 Torrent B:    |----1MB----|----1MB----|  ...
 ```
@@ -112,88 +114,98 @@ btdefrag is under active development.
 
 - **Seeding**: functional. Content-based file resolution, partial piece verification, tracker announces, choking algorithm, multi-torrent concurrent seeding.
 - **Downloading**: implemented. Multi-source downloads across swarms with different piece sizes, in-memory block assembly, SHA-1 verification, SHA-256 finalization.
-- **Discovery**: planned. Bitmagnet integration for automatic torrent discovery and membership population.
-- **DHT/UDP/PEX**: planned. Currently HTTP trackers only.
+- **DHT**: implemented. Kademlia routing, iterative lookups, peer/announce store. Not yet wired to swarm managers.
+- **Discovery**: planned. Bitmagnet integration for automatic torrent discovery.
 
-## BEP Implementation Status
+## BEP Roadmap
 
-Legend: [x] implemented — [~] partial — [ ] not implemented
+### Implemented
 
-### Core Protocol (every client implements these)
+| BEP | Description             | Notes                                             |
+| --- | ----------------------- | ------------------------------------------------- |
+| 3   | Core Protocol           | Peer wire, HTTP tracker, SHA-1 verification       |
+| 5   | DHT Protocol            | KRPC, routing table, iterative lookup, peer store |
+| 6   | Fast Extension          | HaveAll/None, Reject, AllowedFast, Suggest        |
+| 9   | Metadata Transfer       | ut_metadata, CQRS download state machine          |
+| 10  | Extension Protocol      | Handshake, per-peer extension maps, fully wired   |
+| 12  | Multitracker            | Tiered announce, shuffle, success-to-front        |
+| 15  | UDP Tracker             | Binary connect-announce, transparent dispatch     |
+| 20  | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification   |
+| 21  | Partial Seeds           | upload_only handshake, paused announce event      |
+| 23  | Compact Peer Lists      | 6-byte format with dictionary fallback            |
+| 24  | External IP             | Packed IP parsing, majority-vote observer         |
+| 47  | Padding/File Attributes | Padding detection, attr field parsing             |
 
-| BEP | Impl | Tests | Description                                                                                         |
-| --- | ---- | ----- | --------------------------------------------------------------------------------------------------- |
-| 3   | [x]  | [x]   | The BitTorrent Protocol Specification -- peer wire protocol, HTTP tracker, SHA-1 piece verification |
-| 20  | [x]  | [x]   | Peer ID Conventions -- Azureus-style `-BD0010-`, client identification parsing                      |
-| 23  | [x]  | [x]   | Tracker Returns Compact Peer Lists -- 6-byte compact format with dictionary fallback                |
-| 10  | [x]  | [x]   | Extension Protocol -- handshake, Extended message (ID 20), per-peer extension maps, event plumbing  |
-| 12  | [x]  | [x]   | Multitracker Metadata Extension -- tiered announce list, shuffle, success-to-front reordering       |
-| 5   | [x]  | [x]   | DHT Protocol -- KRPC, routing table, iterative lookup, token management, peer store                 |
-| 6   | [x]  | [x]   | Fast Extension (Have All/None, Reject, Allowed Fast, Suggest)                                       |
-| 9   | [x]  | [x]   | Extension for Peers to Send Metadata Files -- ut_metadata messages, CQRS download state machine     |
-| 15  | [x]  | [x]   | UDP Tracker Protocol                                                                                |
-| 52  | [ ]  | [ ]   | BitTorrent Protocol Specification v2 (merkle trees, SHA-256 piece hashes)                           |
+### Partially Implemented
 
-### Widely Adopted Extensions (most mainstream clients implement these)
+| BEP | Description  | Done                                               | Remaining                                             |
+| --- | ------------ | -------------------------------------------------- | ----------------------------------------------------- |
+| 52  | Protocol v2  | Merkle trees, v2 parsing, wire messages, DB schema | Coordinator integration, v2 piece reader, magnet URIs |
+| 7   | IPv6 Tracker | Dual-stack socket                                  | IPv6-specific protocol support                        |
 
-| BEP | Impl | Tests | Description                                                                        |
-| --- | ---- | ----- | ---------------------------------------------------------------------------------- |
-| 47  | [x]  | [x]   | Padding files and extended file attributes -- padding file detection/handling      |
-| 7   | [~]  | [ ]   | IPv6 Tracker Extension -- dual-stack socket, but no IPv6-specific protocol support |
-| 11  | [ ]  | [ ]   | Peer Exchange (PEX)                                                                |
-| 14  | [ ]  | [ ]   | Local Service Discovery (LSD) -- planned Phase 6                                   |
-| 27  | [ ]  | [ ]   | Private Torrents                                                                   |
-| 29  | [ ]  | [ ]   | uTorrent Transport Protocol (uTP/LEDBAT) -- planned Phase 6                        |
-| 40  | [ ]  | [ ]   | Canonical Peer Priority (connection slot fairness, DDoS resistance)                |
-| 48  | [ ]  | [ ]   | Tracker Protocol Extension: Scrape                                                 |
-| 55  | [ ]  | [ ]   | Holepunch Extension                                                                |
+### Phase 4: Swarm Intelligence — all dependencies satisfied
 
-### Useful Extensions (common in mature clients)
+| BEP | Description             | Why it matters for btdefrag                                          |
+| --- | ----------------------- | -------------------------------------------------------------------- |
+| 11  | Peer Exchange (PEX)     | Reduces tracker dependency                                           |
+| 54  | lt_donthave             | **Critical for detach model** — notify peers when files are detached |
+| 40  | Canonical Peer Priority | Connection fairness, DDoS resistance                                 |
+| 48  | Tracker Scrape          | Monitoring, BEP 21 `downloaders` field                               |
 
-| BEP | Impl | Tests | Description                                        |
-| --- | ---- | ----- | -------------------------------------------------- |
-| 16  | [ ]  | [ ]   | Superseeding                                       |
-| 17  | [ ]  | [ ]   | HTTP Seeding (Hoffman-style)                       |
-| 19  | [ ]  | [ ]   | HTTP/FTP Seeding (GetRight-style)                  |
-| 21  | [x]  | [x]   | Extension for Partial Seeds                        |
-| 24  | [x]  | [x]   | Tracker Returns External IP                        |
-| 53  | [ ]  | [ ]   | Magnet URI extension: Select specific file indices |
-| 54  | [ ]  | [ ]   | The lt_donthave extension                          |
+### Phase 5: Private & Secure — BEP 27 needs BEP 11
 
-### DHT Ecosystem (needed if BEP 5 is implemented)
+| BEP | Description                                              |
+| --- | -------------------------------------------------------- |
+| 27  | Private Torrents — disables DHT/PEX/LSD for private flag |
+| 42  | DHT Security Extension — node ID restrictions            |
+| 43  | Read-only DHT Nodes                                      |
 
-| BEP | Impl | Tests | Description                                       |
-| --- | ---- | ----- | ------------------------------------------------- |
-| 32  | [ ]  | [ ]   | IPv6 extension for DHT                            |
-| 33  | [ ]  | [ ]   | DHT scrape                                        |
-| 42  | [ ]  | [ ]   | DHT Security Extension                            |
-| 43  | [ ]  | [ ]   | Read-only DHT Nodes                               |
-| 44  | [ ]  | [ ]   | Storing arbitrary data in the DHT                 |
-| 45  | [ ]  | [ ]   | Multiple-address operation for the BitTorrent DHT |
-| 46  | [ ]  | [ ]   | Updating Torrents Via DHT Mutable Items           |
-| 51  | [ ]  | [ ]   | DHT Infohash Indexing                             |
+### Phase 6: Transport & Connectivity
 
-### Niche / Specialized
+| BEP | Description             | Depends on      |
+| --- | ----------------------- | --------------- |
+| 29  | uTP/LEDBAT              | Independent     |
+| 14  | Local Service Discovery | Independent     |
+| 55  | Holepunch               | BEP 10 + BEP 29 |
+| 7   | IPv6 (finish)           | —               |
 
-| BEP | Impl | Tests | Description                                          |
-| --- | ---- | ----- | ---------------------------------------------------- |
-| 30  | [ ]  | [ ]   | Merkle tree torrent extension (superseded by BEP 52) |
-| 31  | [ ]  | [ ]   | Tracker Failure Retry Extension                      |
-| 34  | [ ]  | [ ]   | DNS Tracker Preferences                              |
-| 35  | [ ]  | [ ]   | Torrent Signing                                      |
-| 36  | [ ]  | [ ]   | Torrent RSS feeds                                    |
-| 38  | [ ]  | [ ]   | Finding Local Data Via Torrent File Hints            |
-| 39  | [ ]  | [ ]   | Updating Torrents Via Feed URL                       |
-| 41  | [ ]  | [ ]   | UDP Tracker Protocol Extensions                      |
-| 49  | [ ]  | [ ]   | Distributed Torrent Feeds                            |
-| 50  | [ ]  | [ ]   | Publish/Subscribe Protocol                           |
+### Phase 7: Content Discovery
 
-### Deferred / Obsolete
+| BEP | Description                 | Why it matters for btdefrag                                |
+| --- | --------------------------- | ---------------------------------------------------------- |
+| 38  | Local Data Hints            | **Natural fit for CAS model** — find local data by content |
+| 32  | DHT IPv6                    | Broader peer discovery                                     |
+| 51  | DHT Indexing                | Crawl the DHT for content                                  |
+| 33  | DHT Scrapes                 | Swarm health without joining                               |
+| 17  | HTTP Seeding (Hoffman)      | Web seed support                                           |
+| 19  | HTTP/FTP Seeding (GetRight) | Web seed support                                           |
+| 53  | Magnet File Select          | Per-file magnet links                                      |
 
-| BEP | Impl | Tests | Description                                 |
-| --- | ---- | ----- | ------------------------------------------- |
-| 8   | [ ]  | [ ]   | Tracker Peer Obfuscation                    |
-| 18  | [ ]  | [ ]   | Search Engine Specification                 |
-| 22  | [ ]  | [ ]   | BitTorrent Local Tracker Discovery Protocol |
-| 26  | [ ]  | [ ]   | Zeroconf Peer Advertising and Discovery     |
-| 28  | [ ]  | [ ]   | Tracker exchange                            |
+### Phase 8: Advanced DHT
+
+| BEP | Description             | Depends on                    |
+| --- | ----------------------- | ----------------------------- |
+| 44  | DHT Data Store          | BEP 5 (ED25519 mutable items) |
+| 46  | Torrent Updates via DHT | BEP 44                        |
+| 50  | Pub/Sub                 | BEP 5 + BEP 44                |
+
+### Deferred / Niche
+
+| BEP | Description                    | Reason                                |
+| --- | ------------------------------ | ------------------------------------- |
+| 8   | Tracker Peer Obfuscation       | Deferred in spec                      |
+| 16  | Superseeding                   | Draft, optimizes initial seeding only |
+| 18  | Search Engine Specification    | Deferred in spec                      |
+| 22  | Local Tracker Discovery        | Deferred in spec                      |
+| 25  | Alt Cache Discovery            | Depends on BEP 22 (deferred)          |
+| 26  | Zeroconf Peer Advertising      | Deferred in spec                      |
+| 28  | Tracker Exchange               | Deferred in spec                      |
+| 30  | Merkle Hash Torrents           | Superseded by BEP 52                  |
+| 31  | Tracker Failure Retry          | Low priority, simple inline           |
+| 34  | DNS Tracker Preferences        | Rarely used in practice               |
+| 35  | Torrent Signing                | No ecosystem adoption                 |
+| 36  | Torrent RSS Feeds              | Application-layer concern             |
+| 37  | Anonymous BitTorrent           | Informational only                    |
+| 39  | Updating Torrents via Feed URL | Depends on BEP 35 + 38                |
+| 41  | UDP Tracker Extensions         | Optional fields for BEP 15            |
+| 49  | Distributed Torrent Feeds      | Niche, minimal client support         |
