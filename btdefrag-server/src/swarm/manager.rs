@@ -452,6 +452,7 @@ impl SwarmManager {
                 event,
                 compact: true,
                 key: self.key,
+                numwant: Some(200),
             };
 
             match self.tracker_client.announce(&req).await {

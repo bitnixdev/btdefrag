@@ -41,6 +41,7 @@ in {
     programs.supervisord.enable = true;
     programs.supervisord.programs = {
       btdefrag = {
+        autostart = false;
         command = "./target/release/btdefrag-server";
         restart_when_binary_changed = true;
       };

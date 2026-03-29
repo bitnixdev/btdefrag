@@ -157,6 +157,9 @@ fn build_announce_url(base: &str, req: &AnnounceRequest) -> Result<String> {
     }
     // BEP 7: tracker correlation key
     url.push_str(&format!("&key={:08x}", req.key));
+    if let Some(n) = req.numwant {
+        url.push_str(&format!("&numwant={n}"));
+    }
 
     Ok(url)
 }
@@ -308,6 +311,7 @@ mod tests {
             event: AnnounceEvent::Started,
             compact: true,
             key: 0,
+            numwant: Some(200),
         };
         let url = build_announce_url(&req.tracker_url, &req).unwrap();
         assert!(url.contains("info_hash="));
@@ -319,6 +323,7 @@ mod tests {
         assert!(url.contains("compact=1"));
         assert!(url.contains("event=started"));
         assert!(url.contains("&key=00000000"));
+        assert!(url.contains("&numwant=200"));
     }
 
     #[test]
@@ -334,9 +339,11 @@ mod tests {
             event: AnnounceEvent::None,
             compact: false,
             key: 0,
+            numwant: None,
         };
         let url = build_announce_url(&req.tracker_url, &req).unwrap();
         assert!(!url.contains("event="));
+        assert!(!url.contains("numwant="));
     }
 
     #[test]
@@ -352,6 +359,7 @@ mod tests {
             event: AnnounceEvent::None,
             compact: false,
             key: 0,
+            numwant: None,
         };
         let url = build_announce_url(&req.tracker_url, &req).unwrap();
         // Should use & not ? since base URL already has ?
@@ -371,9 +379,48 @@ mod tests {
             event: AnnounceEvent::None,
             compact: true,
             key: 0xDEADBEEF,
+            numwant: None,
         };
         let url = build_announce_url(&req.tracker_url, &req).unwrap();
         assert!(url.contains("&key=deadbeef"));
+    }
+
+    #[test]
+    fn build_announce_url_includes_numwant() {
+        let req = AnnounceRequest {
+            tracker_url: "http://tracker.example.com/announce".to_string(),
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+            event: AnnounceEvent::Started,
+            compact: true,
+            key: 0,
+            numwant: Some(200),
+        };
+        let url = build_announce_url(&req.tracker_url, &req).unwrap();
+        assert!(url.contains("&numwant=200"), "numwant must appear in HTTP announce URL: {url}");
+    }
+
+    #[test]
+    fn build_announce_url_omits_numwant_when_none() {
+        let req = AnnounceRequest {
+            tracker_url: "http://tracker.example.com/announce".to_string(),
+            info_hash: [0; 20],
+            peer_id: [0; 20],
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+            event: AnnounceEvent::Started,
+            compact: true,
+            key: 0,
+            numwant: None,
+        };
+        let url = build_announce_url(&req.tracker_url, &req).unwrap();
+        assert!(!url.contains("numwant"), "numwant must be absent when None: {url}");
     }
 
     #[test]

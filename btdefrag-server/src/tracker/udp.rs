@@ -469,7 +469,7 @@ impl UdpTrackerClient {
                             req.uploaded,
                             req.event.to_udp_event_id(),
                             req.key,
-                            -1, // num_want default
+                            req.numwant.map(|n| n as i32).unwrap_or(-1),
                             req.port,
                         );
                         let socket = self.socket_for(&addr);
@@ -994,6 +994,7 @@ mod tests {
             event: AnnounceEvent::Started,
             compact: true,
             key: 0,
+            numwant: None,
         };
 
         let resp = client.announce(&req).await.unwrap();
@@ -1053,6 +1054,7 @@ mod tests {
             event: AnnounceEvent::None,
             compact: true,
             key: 0,
+            numwant: None,
         };
 
         let resp = client.announce(&req).await.unwrap();
@@ -1131,6 +1133,7 @@ mod tests {
             event: AnnounceEvent::None,
             compact: true,
             key: 0,
+            numwant: None,
         };
 
         // First announce — triggers connect
@@ -1203,6 +1206,7 @@ mod tests {
             event: AnnounceEvent::None,
             compact: true,
             key: 0,
+            numwant: None,
         };
 
         client.announce(&req).await.unwrap();
@@ -1258,6 +1262,7 @@ mod tests {
             event: AnnounceEvent::Started,
             compact: true,
             key: 0,
+            numwant: None,
         };
 
         let result = client.announce(&req).await;
@@ -1321,6 +1326,7 @@ mod tests {
             event: AnnounceEvent::Started,
             compact: true,
             key: 0,
+            numwant: None,
         };
 
         let resp = client.announce(&req).await.unwrap();

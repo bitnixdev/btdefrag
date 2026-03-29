@@ -444,11 +444,11 @@ impl OwnDb {
     pub async fn find_unresolved_torrent_files(
         &self,
     ) -> Result<Vec<UnresolvedTorrentFile>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, i64, i64, i64, String)>(
+        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, i64, i64, i64, String, i32)>(
             "SELECT tf.info_hash, tf.file_index, tf.path AS path_in_torrent, t.piece_length,
                     COALESCE((SELECT SUM(tf2.size) FROM torrent_files tf2
                               WHERE tf2.info_hash = tf.info_hash AND tf2.file_index < tf.file_index), 0) AS file_offset,
-                    mf.id AS file_id, fl.path AS disk_path
+                    mf.id AS file_id, fl.path AS disk_path, t.meta_version
              FROM torrent_files tf
              JOIN torrents t ON t.info_hash = tf.info_hash
              JOIN managed_files mf ON mf.size = tf.size
@@ -465,7 +465,7 @@ impl OwnDb {
         Ok(rows
             .into_iter()
             .map(
-                |(info_hash, file_index, path_in_torrent, piece_length, file_offset, file_id, disk_path)| {
+                |(info_hash, file_index, path_in_torrent, piece_length, file_offset, file_id, disk_path, meta_version)| {
                     UnresolvedTorrentFile {
                         info_hash,
                         file_index,
@@ -474,6 +474,7 @@ impl OwnDb {
                         file_offset,
                         file_id,
                         disk_path,
+                        meta_version: TorrentVersion::from_db_int(meta_version),
                     }
                 },
             )
@@ -1500,6 +1501,18 @@ impl OwnDb {
         Ok(rows)
     }
 
+    /// Get file entries with pieces_root for v2 verification reconstruction.
+    pub async fn get_torrent_files_with_pieces_root(&self, info_hash: &[u8]) -> Result<Vec<(i32, i64, Option<Vec<u8>>)>> {
+        let rows = sqlx::query_as::<_, (i32, i64, Option<Vec<u8>>)>(
+            "SELECT file_index, size, pieces_root FROM torrent_files WHERE info_hash = ?1 ORDER BY file_index",
+        )
+        .bind(info_hash)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_torrent_files_with_pieces_root failed")?;
+        Ok(rows)
+    }
+
     /// Get piece hashes for a torrent.
     pub async fn get_piece_hashes(&self, info_hash: &[u8]) -> Result<Vec<(i32, [u8; 20])>> {
         let rows = sqlx::query_as::<_, (i32, Vec<u8>)>(
@@ -1540,7 +1553,7 @@ impl OwnDb {
     /// 1. `torrent_files.disk_path` (authoritative, maintained by insert/reroute/clear)
     /// 2. Membership join: `torrent_memberships` → `file_locations`
     /// 3. Empty PathBuf (file has no known disk location)
-    pub async fn get_torrent_layout(&self, info_hash: &[u8]) -> Result<Vec<TorrentFileLayout>> {
+    pub async fn get_torrent_layout(&self, info_hash: &[u8], meta_version: TorrentVersion, piece_length: i64) -> Result<Vec<TorrentFileLayout>> {
         let rows = sqlx::query_as::<_, (i32, String, i64, Option<String>, bool)>(
             "SELECT tf.file_index, tf.path, tf.size, tf.disk_path, tf.is_padding
              FROM torrent_files tf
@@ -1587,6 +1600,10 @@ impl OwnDb {
                 is_padding,
             });
             offset += size;
+            // V2: pad each non-empty file to piece-aligned boundary
+            if meta_version.has_v2() && size > 0 && piece_length > 0 {
+                offset = ((offset + piece_length - 1) / piece_length) * piece_length;
+            }
         }
 
         Ok(layout)
@@ -1831,6 +1848,7 @@ pub struct UnresolvedTorrentFile {
     pub file_offset: i64, // byte offset of this file within the torrent
     pub file_id: i64,
     pub disk_path: String,
+    pub meta_version: TorrentVersion,
 }
 
 #[derive(Debug, Clone)]
@@ -1971,20 +1989,13 @@ mod tests {
 
         // Piece invalidation: mirrors coordinator logic (without exists() check,
         // since test files aren't on disk)
-        let layout = db.get_torrent_layout(info_hash).await.unwrap();
+        let torrent_row = db.get_torrent_info(info_hash).await.unwrap().unwrap();
+        let layout = db.get_torrent_layout(info_hash, torrent_row.meta_version, torrent_row.piece_length).await.unwrap();
         let total_pieces =
-            ((db.get_torrent_info(info_hash).await.unwrap().unwrap().total_size
-                + db.get_torrent_info(info_hash).await.unwrap().unwrap().piece_length
-                - 1)
-                / db.get_torrent_info(info_hash).await.unwrap().unwrap().piece_length)
+            ((torrent_row.total_size + torrent_row.piece_length - 1) / torrent_row.piece_length)
                 as u32;
         let mut invalidated: Vec<i32> = Vec::new();
-        let piece_length = db
-            .get_torrent_info(info_hash)
-            .await
-            .unwrap()
-            .unwrap()
-            .piece_length;
+        let piece_length = torrent_row.piece_length;
         for f in &layout {
             if !f.disk_path.as_os_str().is_empty() {
                 // In coordinator, this also checks exists() — in tests, non-existent
@@ -2084,7 +2095,7 @@ mod tests {
 
         // Remove orphaned file_locations and managed_files
         t.db.remove_file_locations_by_paths(&matching).await.unwrap();
-        let layout = t.db.get_torrent_layout(&t.info_hash).await.unwrap();
+        let layout = t.db.get_torrent_layout(&t.info_hash, TorrentVersion::V1Only, t.piece_length).await.unwrap();
         assert_eq!(layout.len(), 1);
         assert!(
             layout[0].disk_path.as_os_str().is_empty(),
@@ -2266,7 +2277,7 @@ mod tests {
         );
 
         // Torrent should have rerouted to copy-b and still be seeding
-        let layout = db.get_torrent_layout(&info_hash).await.unwrap();
+        let layout = db.get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length).await.unwrap();
         assert_eq!(layout.len(), 1);
         assert_eq!(
             layout[0].disk_path,
@@ -2349,7 +2360,7 @@ mod tests {
         db.remove_file_locations_by_paths(&matching_paths).await.unwrap();
 
         // After detach: layout should resolve to copy-b with a non-empty disk_path
-        let layout = db.get_torrent_layout(&info_hash).await.unwrap();
+        let layout = db.get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length).await.unwrap();
         assert_eq!(layout.len(), 1);
         assert!(
             !layout[0].disk_path.as_os_str().is_empty(),

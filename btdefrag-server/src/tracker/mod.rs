@@ -52,6 +52,8 @@ pub struct AnnounceRequest {
     pub compact: bool,
     /// BEP 7: 32-bit key for tracker correlation across address families.
     pub key: u32,
+    /// Number of peers desired. `None` omits the parameter (tracker decides).
+    pub numwant: Option<u32>,
 }
 
 #[derive(Debug)]

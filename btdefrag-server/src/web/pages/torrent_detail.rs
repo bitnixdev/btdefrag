@@ -422,14 +422,18 @@ pub async fn torrent_detail(
 
     // Get file sizes to compute offsets for piece range calculation
     let file_sizes = db.get_torrent_file_sizes(&info_hash_bytes).await.unwrap_or_default();
+    let piece_length = torrent.piece_length;
+    let has_v2 = torrent.meta_version.has_v2();
     let mut file_offsets: Vec<(i32, i64)> = Vec::new();
     let mut offset = 0i64;
     for (idx, size) in &file_sizes {
         file_offsets.push((*idx, offset));
         offset += size;
+        // V2: pad each non-empty file to piece-aligned boundary
+        if has_v2 && *size > 0 && piece_length > 0 {
+            offset = ((offset + piece_length - 1) / piece_length) * piece_length;
+        }
     }
-
-    let piece_length = torrent.piece_length;
 
     let flat_tracker_urls: Vec<String> = torrent.tracker_url_tiers.iter().flatten().cloned().collect();
     let tracker_urls: Vec<TrackerUrlDiv> = if flat_tracker_urls.is_empty() {

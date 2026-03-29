@@ -182,6 +182,12 @@ impl SeedingCoordinator {
         info!("verifying {} unresolved torrent file candidate(s) by piece hash", unresolved.len());
 
         for u in &unresolved {
+            // V2/Hybrid: skip SHA-1 slow-path verification — stored hashes are placeholders.
+            // These files will be verified during the full piece verification pass instead.
+            if u.meta_version.has_v2() {
+                continue;
+            }
+
             // Find the first piece index that falls entirely within this file
             let first_full_piece = if u.file_offset % u.piece_length == 0 {
                 // File starts on a piece boundary
@@ -300,7 +306,7 @@ impl SeedingCoordinator {
         meta_version: TorrentVersion,
     ) -> Result<bool> {
         // Get torrent file list from DB
-        let db_file_layout = self.db.get_torrent_layout(&info_hash).await?;
+        let db_file_layout = self.db.get_torrent_layout(&info_hash, meta_version, piece_length).await?;
 
         // Try to resolve unresolved files via managed_files
         let mut any_resolved = false;
@@ -337,17 +343,12 @@ impl SeedingCoordinator {
         }
 
         // Re-read layout with updated paths, verify pieces
-        let db_files = self.db.get_torrent_layout(&info_hash).await?;
+        let db_files = self.db.get_torrent_layout(&info_hash, meta_version, piece_length).await?;
         let layout_files: Vec<LayoutFile> = db_files.into_iter().map(Into::into).collect();
-        let layout = TorrentLayout::new(info_hash, piece_length, total_size, layout_files);
-
-        // Get piece hashes from DB
-        let piece_hashes = self.db.get_piece_hashes(&info_hash).await?;
-        let expected: Vec<[u8; 20]> = piece_hashes.into_iter().map(|(_, h)| h).collect();
-
-        if expected.is_empty() {
-            return Ok(false);
-        }
+        let layout_total_size = layout_files.last()
+            .map(|f| f.offset_in_torrent + f.size)
+            .unwrap_or(0);
+        let layout = TorrentLayout::new(info_hash, piece_length, layout_total_size, layout_files);
 
         // Use a dummy progress channel (no client listening) — drop receiver immediately
         // so sends fail fast instead of blocking on a full buffer.
@@ -355,10 +356,22 @@ impl SeedingCoordinator {
 
         self.db.update_torrent_state(&info_hash, "verifying").await?;
 
-        let pieces_have = self
-            .verify_pieces(&layout, &expected, &progress_tx)
-            .await
-            .context("piece verification failed")?;
+        let pieces_have = if meta_version.has_v2() {
+            let v2_info = self.load_v2_verify_info(&info_hash, piece_length).await?;
+            self.verify_pieces_v2(&layout, &v2_info, &progress_tx)
+                .await
+                .context("v2 piece verification failed")?
+        } else {
+            let piece_hashes = self.db.get_piece_hashes(&info_hash).await?;
+            let expected: Vec<[u8; 20]> = piece_hashes.into_iter().map(|(_, h)| h).collect();
+            if expected.is_empty() {
+                self.db.update_torrent_state(&info_hash, "registered").await?;
+                return Ok(false);
+            }
+            self.verify_pieces(&layout, &expected, &progress_tx)
+                .await
+                .context("piece verification failed")?
+        };
 
         if pieces_have > 0 {
             self.db.update_torrent_state(&info_hash, "seeding").await?;
@@ -402,7 +415,7 @@ impl SeedingCoordinator {
         self.db.reset_pieces_have(info_hash).await?;
 
         // Re-resolve all torrent files via managed_files
-        let db_file_layout = self.db.get_torrent_layout(info_hash).await?;
+        let db_file_layout = self.db.get_torrent_layout(info_hash, torrent_info.meta_version, torrent_info.piece_length).await?;
         let mut files_resolved = 0u32;
 
         for f in &db_file_layout {
@@ -416,22 +429,36 @@ impl SeedingCoordinator {
         }
 
         // Re-verify pieces
-        let db_files = self.db.get_torrent_layout(info_hash).await?;
+        let db_files = self.db.get_torrent_layout(info_hash, torrent_info.meta_version, torrent_info.piece_length).await?;
         let layout_files: Vec<LayoutFile> = db_files.into_iter().map(Into::into).collect();
-        let layout = TorrentLayout::new(*info_hash, torrent_info.piece_length, torrent_info.total_size, layout_files);
-
-        let piece_hashes = self.db.get_piece_hashes(info_hash).await?;
-        let expected: Vec<[u8; 20]> = piece_hashes.into_iter().map(|(_, h)| h).collect();
-        let total_pieces = expected.len() as u32;
+        let layout_total_size = layout_files.last()
+            .map(|f| f.offset_in_torrent + f.size)
+            .unwrap_or(0);
+        let layout = TorrentLayout::new(*info_hash, torrent_info.piece_length, layout_total_size, layout_files);
 
         let (progress_tx, _) = mpsc::channel(1);
         self.db.update_torrent_state(info_hash, "verifying").await?;
 
-        let pieces_have = if !expected.is_empty() && files_resolved > 0 {
-            self.verify_pieces(&layout, &expected, &progress_tx).await
-                .context("piece verification failed")?
+        let (pieces_have, total_pieces) = if files_resolved == 0 {
+            (0u32, 0u32)
+        } else if torrent_info.meta_version.has_v2() {
+            let v2_info = self.load_v2_verify_info(info_hash, torrent_info.piece_length).await?;
+            let tp = v2_info.files.iter()
+                .filter(|f| f.length > 0)
+                .map(|f| ((f.length as u64 + v2_info.piece_length - 1) / v2_info.piece_length) as u32)
+                .sum();
+            let ph = self.verify_pieces_v2(&layout, &v2_info, &progress_tx).await
+                .context("v2 piece verification failed")?;
+            (ph, tp)
         } else {
-            0
+            let piece_hashes = self.db.get_piece_hashes(info_hash).await?;
+            let expected: Vec<[u8; 20]> = piece_hashes.into_iter().map(|(_, h)| h).collect();
+            let tp = expected.len() as u32;
+            let ph = if !expected.is_empty() {
+                self.verify_pieces(&layout, &expected, &progress_tx).await
+                    .context("piece verification failed")?
+            } else { 0 };
+            (ph, tp)
         };
 
         let state = if pieces_have > 0 {
@@ -496,8 +523,11 @@ impl SeedingCoordinator {
         self.db.remove_file_locations_by_paths(&matching_paths).await?;
 
         // Re-read layout AFTER rerouting to see which files actually lost their disk_path
-        let layout_after = self.db.get_torrent_layout(info_hash).await?;
-        let total_pieces = ((torrent_info.total_size + piece_length - 1) / piece_length) as u32;
+        let layout_after = self.db.get_torrent_layout(info_hash, torrent_info.meta_version, piece_length).await?;
+        let layout_total_size = layout_after.last()
+            .map(|f| f.offset_in_torrent + f.size)
+            .unwrap_or(0);
+        let total_pieces = ((layout_total_size + piece_length - 1) / piece_length) as u32;
         let mut invalidated_pieces: Vec<i32> = Vec::new();
 
         for f in &layout_after {
@@ -674,14 +704,14 @@ impl SeedingCoordinator {
             bail!("torrent already seeding");
         }
 
-        let total_pieces = if let Some(ref v1p) = meta.v1_pieces {
-            v1p.len() as u32
-        } else if let Some(ref v2) = meta.v2_info {
-            // V2: total pieces = sum of ceil(file_size / piece_length) for non-empty files
+        let total_pieces = if let Some(ref v2) = meta.v2_info {
+            // V2/Hybrid: total pieces = sum of ceil(file_size / piece_length) for non-empty files
             v2.files.iter()
                 .filter(|f| f.length > 0)
                 .map(|f| ((f.length as u64 + v2.piece_length - 1) / v2.piece_length) as u32)
                 .sum()
+        } else if let Some(ref v1p) = meta.v1_pieces {
+            v1p.len() as u32
         } else {
             0
         };
@@ -804,15 +834,10 @@ impl SeedingCoordinator {
             .insert_torrent_files(&meta.info_hash, &torrent_files)
             .await?;
 
-        // Insert v1 piece hashes (if present)
-        if let Some(ref v1_pieces) = meta.v1_pieces {
-            self.db
-                .insert_torrent_pieces(&meta.info_hash, v1_pieces)
-                .await?;
-        }
-
-        // Insert v2 piece layers and pieces_root (if present)
-        if let Some(ref v2) = meta.v2_info {
+        // Insert piece hashes / placeholders
+        if meta.version.has_v2() {
+            // V2/Hybrid: insert v2 piece layers and pieces_root
+            let v2 = meta.v2_info.as_ref().unwrap();
             for (file_idx, file_entry) in v2.files.iter().enumerate() {
                 if let Some(pieces_root) = file_entry.pieces_root {
                     self.db
@@ -827,14 +852,17 @@ impl SeedingCoordinator {
                 }
             }
 
-            // For V2Only, insert placeholder piece records so the have-bitfield works.
-            if meta.version == TorrentVersion::V2Only {
-                // V2 doesn't have SHA-1 hashes, but we still need piece records for have tracking.
-                let placeholder_hashes: Vec<[u8; 20]> = (0..total_pieces).map(|_| [0u8; 20]).collect();
-                self.db
-                    .insert_torrent_pieces(&meta.info_hash, &placeholder_hashes)
-                    .await?;
-            }
+            // Insert placeholder piece records so the have-bitfield works.
+            // V2 pieces don't use SHA-1, but we need piece records for have tracking.
+            let placeholder_hashes: Vec<[u8; 20]> = (0..total_pieces).map(|_| [0u8; 20]).collect();
+            self.db
+                .insert_torrent_pieces(&meta.info_hash, &placeholder_hashes)
+                .await?;
+        } else if let Some(ref v1_pieces) = meta.v1_pieces {
+            // V1-only: insert SHA-1 piece hashes
+            self.db
+                .insert_torrent_pieces(&meta.info_hash, v1_pieces)
+                .await?;
         }
 
         // Create torrent memberships for content-resolved files
@@ -850,11 +878,11 @@ impl SeedingCoordinator {
             .await?;
 
         // Build layout from resolved disk paths
-        let layout = if meta.version.has_v2() && !meta.version.has_v1() {
-            // V2-only: piece-aligned layout with padding gaps between files
+        let layout = if meta.version.has_v2() {
+            // V2 or Hybrid: piece-aligned layout with padding gaps between files
             Self::build_v2_layout(meta.info_hash, meta.piece_length, &meta.file_metas, &torrent_files)
         } else {
-            // V1 or Hybrid: contiguous layout (v1 pieces span files)
+            // V1-only: contiguous layout (v1 pieces span files)
             let mut layout_files = Vec::new();
             let mut offset = 0i64;
             for f in &torrent_files {
@@ -884,14 +912,14 @@ impl SeedingCoordinator {
         let has_any_files = torrent_files.iter().any(|f| !f.disk_path.is_empty());
 
         let pieces_have = if has_any_files {
-            if let Some(ref v1_pieces) = meta.v1_pieces {
-                self.verify_pieces(&layout, v1_pieces, &progress_tx)
-                    .await
-                    .context("piece verification failed")?
-            } else if let Some(ref v2) = meta.v2_info {
+            if let Some(ref v2) = meta.v2_info {
                 self.verify_pieces_v2(&layout, v2, &progress_tx)
                     .await
                     .context("v2 piece verification failed")?
+            } else if let Some(ref v1_pieces) = meta.v1_pieces {
+                self.verify_pieces(&layout, v1_pieces, &progress_tx)
+                    .await
+                    .context("piece verification failed")?
             } else {
                 0
             }
@@ -1316,6 +1344,75 @@ impl SeedingCoordinator {
         Ok(have)
     }
 
+    /// Reconstruct a V2TorrentInfo from DB data sufficient for verify_pieces_v2.
+    async fn load_v2_verify_info(
+        &self,
+        info_hash: &[u8],
+        piece_length: i64,
+    ) -> Result<crate::torrent::v2::V2TorrentInfo> {
+        use crate::torrent::v2::{V2FileEntry, V2TorrentInfo};
+        use crate::torrent::file_attributes::FileAttributes;
+        use crate::torrent::merkle::Hash256;
+
+        let file_rows = self.db.get_torrent_files_with_pieces_root(info_hash).await?;
+        let piece_layer_rows = self.db.get_all_piece_layers(info_hash).await?;
+
+        let mut piece_layers: HashMap<Hash256, Vec<Hash256>> = HashMap::new();
+        for (root_bytes, layer_bytes) in piece_layer_rows {
+            if root_bytes.len() == 32 {
+                let mut root = [0u8; 32];
+                root.copy_from_slice(&root_bytes);
+                let hashes: Vec<Hash256> = layer_bytes
+                    .chunks(32)
+                    .filter_map(|chunk| {
+                        if chunk.len() == 32 {
+                            let mut h = [0u8; 32];
+                            h.copy_from_slice(chunk);
+                            Some(h)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                piece_layers.insert(root, hashes);
+            }
+        }
+
+        let files: Vec<V2FileEntry> = file_rows
+            .into_iter()
+            .map(|(_file_index, size, pieces_root_opt)| {
+                let pieces_root = pieces_root_opt.and_then(|b| {
+                    if b.len() == 32 {
+                        let mut h = [0u8; 32];
+                        h.copy_from_slice(&b);
+                        Some(h)
+                    } else {
+                        None
+                    }
+                });
+                V2FileEntry {
+                    path: vec![],
+                    length: size as u64,
+                    pieces_root,
+                    attributes: FileAttributes::empty(),
+                }
+            })
+            .collect();
+
+        Ok(V2TorrentInfo {
+            version: TorrentVersion::V2Only, // doesn't matter for verification
+            name: String::new(),
+            piece_length: piece_length as u64,
+            files,
+            piece_layers,
+            info_dict_bytes: vec![],
+            info_hash_v2: [0u8; 32],
+            info_hash_v2_truncated: [0u8; 20],
+            info_hash_v1: None,
+            v1_pieces: None,
+        })
+    }
+
     /// Load piece layers from the DB for a v2/hybrid torrent.
     /// Returns an empty map for v1-only torrents or on error.
     async fn load_piece_layers_for_torrent(
@@ -1362,13 +1459,16 @@ impl SeedingCoordinator {
     ) -> Result<()> {
         info!("seeding enabled: {} ({})", name, hex::encode(info_hash));
         // Build layout from DB
-        let db_files = self.db.get_torrent_layout(&info_hash).await?;
+        let db_files = self.db.get_torrent_layout(&info_hash, meta_version, piece_length).await?;
         let layout_files: Vec<LayoutFile> = db_files.into_iter().map(Into::into).collect();
-        let layout = TorrentLayout::new(info_hash, piece_length, total_size, layout_files);
+        let layout_total_size = layout_files.last()
+            .map(|f| f.offset_in_torrent + f.size)
+            .unwrap_or(0);
+        let layout = TorrentLayout::new(info_hash, piece_length, layout_total_size, layout_files);
 
         // Build have-bitfield from DB
         let have_indices = self.db.get_have_piece_indices(&info_hash).await?;
-        let total_pieces = ((total_size + piece_length - 1) / piece_length) as u32;
+        let total_pieces = ((layout_total_size + piece_length - 1) / piece_length) as u32;
         let have_bitfield = make_bitfield(total_pieces, &have_indices);
 
         // Compute `left` bytes for tracker announces
@@ -1520,7 +1620,7 @@ impl SeedingCoordinator {
         }
 
         // 2. Get source layout and find the target file entry
-        let db_files = self.db.get_torrent_layout(source_info_hash).await?;
+        let db_files = self.db.get_torrent_layout(source_info_hash, torrent_info.meta_version, torrent_info.piece_length).await?;
         let source_file = db_files.iter()
             .find(|f| f.file_index == source_file_index)
             .ok_or_else(|| anyhow::anyhow!("file_index {} not found in torrent", source_file_index))?;

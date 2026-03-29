@@ -367,12 +367,15 @@ impl LeechingSwarmManager {
             }
             PeerEvent::BlockUploaded { .. } => {}
             PeerEvent::BlockDownloaded {
-                peer_id: _,
+                peer_id,
                 piece_index,
                 offset,
                 data,
             } => {
                 self.downloaded += data.len() as u64;
+                if let Some(handle) = self.peers.get_mut(&peer_id) {
+                    handle.inflight = handle.inflight.saturating_sub(1);
+                }
                 let _ = self
                     .swarm_event_tx
                     .send(SwarmEvent::BlockReceived {
@@ -382,6 +385,7 @@ impl LeechingSwarmManager {
                         data,
                     })
                     .await;
+                self.retry_pending_requests().await;
             }
             PeerEvent::PeerBitfield { peer_id, bitfield } => {
                 let have_count = count_bits(&bitfield);
@@ -541,12 +545,39 @@ impl LeechingSwarmManager {
     }
 
     /// Retry buffered requests that couldn't be dispatched earlier.
+    ///
+    /// Capacity-aware: computes available slots across all unchoked peers and
+    /// only retries that many requests. The rest stay buffered, avoiding O(n)
+    /// iteration over potentially hundreds of thousands of pending requests.
     async fn retry_pending_requests(&mut self) {
-        let requests = std::mem::take(&mut self.pending_requests);
-        if !requests.is_empty() {
-            debug!("retrying {} buffered block requests", requests.len());
+        if self.pending_requests.is_empty() {
+            return;
         }
-        for (piece_index, offset, length) in requests {
+
+        // Compute total available slots across all unchoked peers.
+        let available_capacity: usize = self
+            .peers
+            .values()
+            .filter(|h| !h.choking_us)
+            .map(|h| MAX_INFLIGHT_PER_PEER.saturating_sub(h.inflight))
+            .sum();
+
+        if available_capacity == 0 {
+            return;
+        }
+
+        // Only retry up to available_capacity requests — the rest stay buffered.
+        let retry_count = self.pending_requests.len().min(available_capacity);
+        let to_retry: Vec<_> = self.pending_requests.drain(..retry_count).collect();
+
+        debug!(
+            "retrying {} of {} buffered block requests ({} slots available)",
+            retry_count,
+            retry_count + self.pending_requests.len(),
+            available_capacity
+        );
+
+        for (piece_index, offset, length) in to_retry {
             self.dispatch_request(piece_index, offset, length).await;
         }
     }
@@ -601,15 +632,6 @@ impl LeechingSwarmManager {
             }
         } else {
             // Buffer for retry when peer state changes
-            let total = self.peers.len();
-            let unchoked = self.peers.values().filter(|h| !h.choking_us).count();
-            let has_piece = self.peers.iter()
-                .filter(|(pid, _)| self.peer_has_piece(pid, piece_index))
-                .count();
-            debug!(
-                "no peer available for piece {}, buffering: {} peers ({} unchoked, {} have piece)",
-                piece_index, total, unchoked, has_piece
-            );
             self.pending_requests.push((piece_index, offset, length));
         }
     }
@@ -747,6 +769,7 @@ impl LeechingSwarmManager {
                 event,
                 compact: true,
                 key: self.key,
+                numwant: Some(200),
             };
 
             match self.tracker_client.announce(&req).await {
@@ -799,5 +822,130 @@ impl LeechingSwarmManager {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracker::announce_list::AnnounceList;
+    use crate::torrent::v2::TorrentVersion;
+
+    /// Build a minimal LeechingSwarmManager for unit testing.
+    async fn test_manager() -> (
+        LeechingSwarmManager,
+        mpsc::Receiver<SwarmEvent>,
+        mpsc::Sender<SwarmCommand>,
+    ) {
+        let (swarm_event_tx, swarm_event_rx) = mpsc::channel(256);
+        let (swarm_command_tx, swarm_command_rx) = mpsc::channel(256);
+        let (_incoming_tx, incoming_rx) = mpsc::channel(1);
+        let tracker_client = Arc::new(TrackerClient::new());
+        let announce_list = AnnounceList::from_tiers_unshuffled(vec![]);
+        let db = OwnDb::connect_in_memory().await.unwrap();
+        let cancel = CancellationToken::new();
+
+        let mgr = LeechingSwarmManager::new(
+            [0xAA; 20],
+            [0xBB; 20],
+            tracker_client,
+            announce_list,
+            db,
+            6881,
+            cancel,
+            incoming_rx,
+            16, // piece_count
+            1_000_000,
+            swarm_event_tx,
+            swarm_command_rx,
+            TorrentVersion::V1Only,
+        );
+
+        (mgr, swarm_event_rx, swarm_command_tx)
+    }
+
+    /// Register a fake peer that has all pieces and is unchoked.
+    fn add_unchoked_peer(
+        mgr: &mut LeechingSwarmManager,
+        peer_id: [u8; 20],
+    ) -> mpsc::Receiver<ManagerCommand> {
+        let (cmd_tx, cmd_rx) = mpsc::channel(256);
+        mgr.peers.insert(
+            peer_id,
+            LeechingPeerHandle {
+                cmd_tx,
+                addr: "127.0.0.1:6881".parse().unwrap(),
+                choking_us: false,
+                inflight: 0,
+            },
+        );
+        // Bitfield with all 16 pieces set: 2 bytes, all bits on.
+        mgr.peer_bitfields.insert(peer_id, vec![0xFF, 0xFF]);
+        cmd_rx
+    }
+
+    /// Regression test: BlockDownloaded must decrement inflight so the request
+    /// pipeline doesn't stall after MAX_INFLIGHT_PER_PEER blocks.
+    #[tokio::test]
+    async fn block_downloaded_decrements_inflight() {
+        let (mut mgr, _evt_rx, _cmd_tx) = test_manager().await;
+        let peer_id = [0x01; 20];
+        let _cmd_rx = add_unchoked_peer(&mut mgr, peer_id);
+
+        // Dispatch MAX_INFLIGHT_PER_PEER requests to saturate the peer.
+        for i in 0..MAX_INFLIGHT_PER_PEER as u32 {
+            mgr.dispatch_request(0, i * 16384, 16384).await;
+        }
+        assert_eq!(mgr.peers[&peer_id].inflight, MAX_INFLIGHT_PER_PEER);
+
+        // Next request should be buffered because the peer is full.
+        mgr.dispatch_request(0, MAX_INFLIGHT_PER_PEER as u32 * 16384, 16384).await;
+        assert_eq!(mgr.pending_requests.len(), 1, "request should be buffered when peer is full");
+
+        // Simulate receiving one block — must free a slot.
+        mgr.handle_peer_event(PeerEvent::BlockDownloaded {
+            peer_id,
+            piece_index: 0,
+            offset: 0,
+            data: vec![0u8; 16384],
+        })
+        .await;
+
+        // The buffered request should have been retried and dispatched
+        // (decrement freed a slot, retry filled it back up).
+        assert_eq!(
+            mgr.pending_requests.len(),
+            0,
+            "pending request should be dispatched after inflight slot freed"
+        );
+        assert_eq!(
+            mgr.peers[&peer_id].inflight,
+            MAX_INFLIGHT_PER_PEER,
+            "retried request should re-saturate the peer"
+        );
+
+        // Drain all inflight by receiving blocks — inflight must reach 0.
+        for i in 0..MAX_INFLIGHT_PER_PEER as u32 {
+            mgr.handle_peer_event(PeerEvent::BlockDownloaded {
+                peer_id,
+                piece_index: 0,
+                offset: i * 16384,
+                data: vec![0u8; 16384],
+            })
+            .await;
+        }
+        // With the extra dispatched request from retry, we received
+        // MAX_INFLIGHT_PER_PEER blocks against MAX_INFLIGHT_PER_PEER inflight,
+        // so inflight should now be 0.
+        assert_eq!(
+            mgr.peers[&peer_id].inflight,
+            0,
+            "inflight must reach 0 after all blocks received"
+        );
+
+        // New requests should dispatch successfully (not get buffered).
+        mgr.dispatch_request(1, 0, 16384).await;
+        assert_eq!(mgr.peers[&peer_id].inflight, 1, "new request should dispatch after drain");
+        assert_eq!(mgr.pending_requests.len(), 0, "request should not be buffered");
     }
 }
