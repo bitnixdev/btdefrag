@@ -47,7 +47,7 @@ btdefrag-server       daemon process
 ```
 scan /data → register files (SHA-256) → add .torrent →
   resolve torrent files to managed files by content →
-    verify pieces (SHA-1) → announce to trackers → serve blocks
+    verify pieces (SHA-1 for v1, merkle SHA-256 for v2) → announce to trackers → serve blocks
 ```
 
 **Downloading:**
@@ -65,7 +65,8 @@ download --source hash1:0 --torrent a.torrent --source hash2:3 --torrent b.torre
 - **file_locations** — disk paths pointing to managed files (inode-tracked for dedup detection).
 - **torrents** — registered torrent metadata (info_hash, piece_length, tracker URLs, state).
 - **torrent_files** — file entries within a torrent, with resolved disk paths.
-- **torrent_pieces** — SHA-1 hashes per piece, with a `have` flag for verified pieces.
+- **torrent_pieces** — SHA-1 hashes per piece (v1), with a `have` flag for verified pieces.
+- **torrent_piece_layers** — SHA-256 merkle layer hashes per file (v2), keyed by `pieces_root`.
 - **torrent_memberships** — links managed files to torrent file entries (the N:M join).
 - **downloads** — file-level download progress tracking.
 - **download_sources** — links a download to N torrent swarms.
@@ -121,27 +122,27 @@ btdefrag is under active development.
 
 ### Implemented
 
-| BEP | Description             | Notes                                             |
-| --- | ----------------------- | ------------------------------------------------- |
-| 3   | Core Protocol           | Peer wire, HTTP tracker, SHA-1 verification       |
-| 5   | DHT Protocol            | KRPC, routing table, iterative lookup, peer store |
-| 6   | Fast Extension          | HaveAll/None, Reject, AllowedFast, Suggest        |
-| 9   | Metadata Transfer       | ut_metadata, CQRS download state machine          |
-| 10  | Extension Protocol      | Handshake, per-peer extension maps, fully wired   |
-| 12  | Multitracker            | Tiered announce, shuffle, success-to-front        |
-| 15  | UDP Tracker             | Binary connect-announce, transparent dispatch     |
-| 20  | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification   |
-| 21  | Partial Seeds           | upload_only handshake, paused announce event      |
-| 23  | Compact Peer Lists      | 6-byte format with dictionary fallback            |
-| 24  | External IP             | Packed IP parsing, majority-vote observer         |
-| 47  | Padding/File Attributes | Padding detection, attr field parsing             |
+| BEP | Description             | Notes                                                                        |
+| --- | ----------------------- | ---------------------------------------------------------------------------- |
+| 3   | Core Protocol           | Peer wire, HTTP tracker, SHA-1 verification                                  |
+| 5   | DHT Protocol            | KRPC, routing table, iterative lookup, peer store                            |
+| 6   | Fast Extension          | HaveAll/None, Reject, AllowedFast, Suggest                                   |
+| 9   | Metadata Transfer       | ut_metadata, CQRS download state machine                                     |
+| 10  | Extension Protocol      | Handshake, per-peer extension maps, fully wired                              |
+| 12  | Multitracker            | Tiered announce, shuffle, success-to-front                                   |
+| 15  | UDP Tracker             | Binary connect-announce, transparent dispatch                                |
+| 20  | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification                              |
+| 21  | Partial Seeds           | upload_only handshake, paused announce event                                 |
+| 23  | Compact Peer Lists      | 6-byte format with dictionary fallback                                       |
+| 24  | External IP             | Packed IP parsing, majority-vote observer                                    |
+| 47  | Padding/File Attributes | Padding detection, attr field parsing                                        |
+| 52  | Protocol v2             | V2/hybrid torrent parsing, merkle verification, hash serving, v2 upgrade bit |
 
 ### Partially Implemented
 
-| BEP | Description  | Done                                               | Remaining                                             |
-| --- | ------------ | -------------------------------------------------- | ----------------------------------------------------- |
-| 52  | Protocol v2  | Merkle trees, v2 parsing, wire messages, DB schema | Coordinator integration, v2 piece reader, magnet URIs |
-| 7   | IPv6 Tracker | Dual-stack socket                                  | IPv6-specific protocol support                        |
+| BEP | Description  | Done              | Remaining                      |
+| --- | ------------ | ----------------- | ------------------------------ |
+| 7   | IPv6 Tracker | Dual-stack socket | IPv6-specific protocol support |
 
 ### Phase 4: Swarm Intelligence — all dependencies satisfied
 

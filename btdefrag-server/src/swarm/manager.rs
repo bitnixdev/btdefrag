@@ -17,6 +17,8 @@ use crate::db::own::OwnDb;
 use crate::protocol::peer::{ManagerCommand, PeerConnection, PeerEvent};
 use crate::storage::piece_reader::{PieceReader, TorrentLayout};
 use crate::swarm::choking::{ChokingAlgorithm, PeerStats};
+use crate::torrent::merkle::Hash256;
+use crate::torrent::v2::TorrentVersion;
 use crate::tracker::announce_list::{AnnounceList, AnnounceOutcome};
 use crate::tracker::http::TrackerClient;
 use crate::tracker::{AnnounceEvent, AnnounceRequest};
@@ -59,6 +61,10 @@ pub struct SwarmManager {
     left: u64,
     /// BEP 9: raw info dict bytes for serving metadata to peers.
     info_metadata: Option<Arc<Vec<u8>>>,
+    /// BEP 52: torrent version.
+    meta_version: TorrentVersion,
+    /// BEP 52: piece layer hashes keyed by pieces_root, for serving hash requests.
+    piece_layers: HashMap<Hash256, Vec<Hash256>>,
 }
 
 impl SwarmManager {
@@ -76,6 +82,8 @@ impl SwarmManager {
         have_bitfield: Vec<u8>,
         left: u64,
         info_metadata: Option<Arc<Vec<u8>>>,
+        meta_version: TorrentVersion,
+        piece_layers: HashMap<Hash256, Vec<Hash256>>,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
         Self {
@@ -97,6 +105,8 @@ impl SwarmManager {
             have_bitfield,
             left,
             info_metadata,
+            meta_version,
+            piece_layers,
         }
     }
 
@@ -286,9 +296,38 @@ impl SwarmManager {
             PeerEvent::MetadataRejected { peer_id, piece } => {
                 debug!("peer {} rejected metadata piece {} (ignored in seeding manager)", hex::encode(peer_id), piece);
             }
-            // BEP 52 v2 hash events — logged and ignored for now
-            PeerEvent::HashRequestReceived { peer_id, .. } => {
-                debug!("peer {} sent hash request (ignored in seeding manager)", hex::encode(peer_id));
+            // BEP 52 v2 hash events
+            PeerEvent::HashRequestReceived { peer_id, pieces_root, base_layer, index, length, proof_layers } => {
+                if let Some(layer_hashes) = self.piece_layers.get(&pieces_root) {
+                    // Serve the requested hashes from our stored piece layer.
+                    // For base_layer == 0 (piece layer) requests, we return the
+                    // requested range of piece-layer hashes directly.
+                    let start = index as usize;
+                    let end = (start + length as usize).min(layer_hashes.len());
+                    if start < layer_hashes.len() {
+                        let hashes_bytes: Vec<u8> = layer_hashes[start..end]
+                            .iter()
+                            .flat_map(|h| h.to_vec())
+                            .collect();
+                        if let Some(handle) = self.peers.get(&peer_id) {
+                            let _ = handle.cmd_tx.send(ManagerCommand::SendHashes {
+                                pieces_root, base_layer, index, length, proof_layers, hashes: hashes_bytes,
+                            }).await;
+                        }
+                    } else {
+                        if let Some(handle) = self.peers.get(&peer_id) {
+                            let _ = handle.cmd_tx.send(ManagerCommand::SendHashReject {
+                                pieces_root, base_layer, index, length, proof_layers,
+                            }).await;
+                        }
+                    }
+                } else {
+                    if let Some(handle) = self.peers.get(&peer_id) {
+                        let _ = handle.cmd_tx.send(ManagerCommand::SendHashReject {
+                            pieces_root, base_layer, index, length, proof_layers,
+                        }).await;
+                    }
+                }
             }
             PeerEvent::HashesReceived { peer_id, .. } => {
                 debug!("peer {} sent hashes (ignored in seeding manager)", hex::encode(peer_id));

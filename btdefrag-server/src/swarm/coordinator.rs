@@ -15,6 +15,7 @@ use crate::db::own::{OwnDb, TorrentFileInsert};
 use crate::storage::file_store::FileStore;
 use crate::storage::piece_reader::{LayoutFile, PieceReader, TorrentLayout};
 use crate::torrent::file_attributes::FileAttributes;
+use crate::torrent::v2::TorrentVersion;
 use crate::storage::scanner::Scanner;
 
 impl From<crate::db::own::TorrentFileLayout> for LayoutFile {
@@ -37,6 +38,27 @@ use crate::tracker::http::TrackerClient;
 struct ActiveSwarm {
     cancel: CancellationToken,
     incoming_tx: mpsc::Sender<IncomingPeer>,
+}
+
+struct TorrentFileMetaInternal {
+    file_index: i32,
+    path: String,
+    size: i64,
+    is_padding: bool,
+}
+
+struct TorrentMetaInternal {
+    info_hash: [u8; 20],
+    info_hash_hex: String,
+    name: String,
+    piece_length: i64,
+    total_size: i64,
+    file_metas: Vec<TorrentFileMetaInternal>,
+    tracker_url_tiers: Vec<Vec<String>>,
+    info_dict_bytes: Vec<u8>,
+    v1_pieces: Option<Vec<[u8; 20]>>,
+    v2_info: Option<crate::torrent::v2::V2TorrentInfo>,
+    version: TorrentVersion,
 }
 
 pub struct SeedingCoordinator {
@@ -102,7 +124,8 @@ impl SeedingCoordinator {
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
 
-            match self.start_swarm(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers, t.info_dict).await {
+            let piece_layers = self.load_piece_layers_for_torrent(&info_hash).await;
+            match self.start_swarm(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers, t.info_dict, t.meta_version, piece_layers).await {
                 Ok(()) => info!("resumed seeding: {} ({})", t.name, hex::encode(info_hash)),
                 Err(e) => warn!("failed to resume {}: {e}", t.name),
             }
@@ -133,7 +156,7 @@ impl SeedingCoordinator {
                 continue;
             }
 
-            match self.try_resolve_and_seed(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers, t.info_dict).await {
+            match self.try_resolve_and_seed(info_hash, &t.name, t.piece_length, t.total_size, t.tracker_url_tiers, t.info_dict, t.meta_version).await {
                 Ok(true) => info!("promoted registered → seeding: {} ({})", t.name, hex::encode(info_hash)),
                 Ok(false) => debug!("still no files for: {} ({})", t.name, hex::encode(info_hash)),
                 Err(e) => warn!("failed to check {}: {e}", t.name),
@@ -274,6 +297,7 @@ impl SeedingCoordinator {
         total_size: i64,
         tracker_url_tiers: Vec<Vec<String>>,
         info_dict: Option<Vec<u8>>,
+        meta_version: TorrentVersion,
     ) -> Result<bool> {
         // Get torrent file list from DB
         let db_file_layout = self.db.get_torrent_layout(&info_hash).await?;
@@ -338,7 +362,8 @@ impl SeedingCoordinator {
 
         if pieces_have > 0 {
             self.db.update_torrent_state(&info_hash, "seeding").await?;
-            self.start_swarm(info_hash, name, piece_length, total_size, tracker_url_tiers, info_dict).await?;
+            let piece_layers = self.load_piece_layers_for_torrent(&info_hash).await;
+            self.start_swarm(info_hash, name, piece_length, total_size, tracker_url_tiers, info_dict, meta_version, piece_layers).await?;
             Ok(true)
         } else {
             // Back to registered
@@ -411,6 +436,7 @@ impl SeedingCoordinator {
 
         let state = if pieces_have > 0 {
             self.db.update_torrent_state(info_hash, "seeding").await?;
+            let piece_layers = self.load_piece_layers_for_torrent(info_hash).await;
             self.start_swarm(
                 *info_hash,
                 &torrent_info.name,
@@ -418,6 +444,8 @@ impl SeedingCoordinator {
                 torrent_info.total_size,
                 torrent_info.tracker_url_tiers,
                 torrent_info.info_dict,
+                torrent_info.meta_version,
+                piece_layers,
             ).await?;
             "seeding"
         } else {
@@ -522,6 +550,7 @@ impl SeedingCoordinator {
             }
             self.db.update_torrent_state(info_hash, "seeding").await?;
             info!("starting seeding {} ({})", torrent_info.name, hex::encode(info_hash));
+            let piece_layers = self.load_piece_layers_for_torrent(info_hash).await;
             self.start_swarm(
                 *info_hash,
                 &torrent_info.name,
@@ -529,6 +558,8 @@ impl SeedingCoordinator {
                 torrent_info.total_size,
                 torrent_info.tracker_url_tiers,
                 torrent_info.info_dict,
+                torrent_info.meta_version,
+                piece_layers,
             ).await?;
             "seeding"
         } else {
@@ -565,93 +596,105 @@ impl SeedingCoordinator {
             ..Default::default()
         }).await;
 
-        let torrent = lava_torrent::torrent::v1::Torrent::read_from_file(torrent_path)
-            .with_context(|| format!("failed to read torrent: {torrent_path}"))?;
+        // Read raw bytes first — needed for version detection and info dict extraction.
+        let raw_torrent_bytes = std::fs::read(torrent_path)
+            .with_context(|| format!("failed to read torrent file: {torrent_path}"))?;
 
-        let info_hash_hex = torrent.info_hash();
-        let info_hash_bytes = hex::decode(&info_hash_hex).context("invalid info_hash")?;
-        let info_hash: [u8; 20] = info_hash_bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("info_hash not 20 bytes"))?;
+        let version = crate::torrent::v2::detect_version(&raw_torrent_bytes)
+            .context("failed to detect torrent version")?;
 
-        if self.active_swarms.contains_key(&info_hash) {
+        // Extract metadata based on version
+        let meta = match version {
+            TorrentVersion::V1Only => {
+                Self::extract_v1_metadata(&raw_torrent_bytes, torrent_path)?
+            }
+            TorrentVersion::V2Only => {
+                let v2 = crate::torrent::v2::parse_v2_torrent(&raw_torrent_bytes)
+                    .context("failed to parse v2 torrent")?;
+                crate::torrent::v2::validate_piece_layers(&v2)
+                    .context("v2 piece layer validation failed")?;
+
+                let info_hash = v2.info_hash_v2_truncated;
+                let info_hash_hex = hex::encode(info_hash);
+                let total_size: i64 = v2.files.iter().map(|f| f.length as i64).sum();
+
+                let file_metas: Vec<TorrentFileMetaInternal> = v2.files.iter().enumerate().map(|(i, f)| {
+                    TorrentFileMetaInternal {
+                        file_index: i as i32,
+                        path: f.path.join(std::path::MAIN_SEPARATOR_STR),
+                        size: f.length as i64,
+                        is_padding: f.attributes.is_padding(),
+                    }
+                }).collect();
+
+                // V2 torrents don't have announce_list in the same place;
+                // check the outer dict for announce/announce-list.
+                let tracker_url_tiers = Self::extract_tracker_tiers_from_raw(&raw_torrent_bytes);
+
+                TorrentMetaInternal {
+                    info_hash,
+                    info_hash_hex,
+                    name: v2.name.clone(),
+                    piece_length: v2.piece_length as i64,
+                    total_size,
+                    file_metas,
+                    tracker_url_tiers,
+                    info_dict_bytes: v2.info_dict_bytes.clone(),
+                    v1_pieces: None,
+                    v2_info: Some(v2),
+                    version: TorrentVersion::V2Only,
+                }
+            }
+            TorrentVersion::Hybrid => {
+                let v2 = crate::torrent::v2::parse_v2_torrent(&raw_torrent_bytes)
+                    .context("failed to parse hybrid torrent v2 data")?;
+                crate::torrent::v2::validate_piece_layers(&v2)
+                    .context("hybrid torrent v2 piece layer validation failed")?;
+
+                // Use v1 info hash as primary (wire identity stays v1 for compat)
+                let v1_meta = Self::extract_v1_metadata(&raw_torrent_bytes, torrent_path)?;
+
+                TorrentMetaInternal {
+                    info_hash: v1_meta.info_hash,
+                    info_hash_hex: v1_meta.info_hash_hex,
+                    name: v1_meta.name,
+                    piece_length: v1_meta.piece_length,
+                    total_size: v1_meta.total_size,
+                    file_metas: v1_meta.file_metas,
+                    tracker_url_tiers: v1_meta.tracker_url_tiers,
+                    info_dict_bytes: v1_meta.info_dict_bytes,
+                    v1_pieces: v1_meta.v1_pieces,
+                    v2_info: Some(v2),
+                    version: TorrentVersion::Hybrid,
+                }
+            }
+        };
+
+        if self.active_swarms.contains_key(&meta.info_hash) {
             bail!("torrent already seeding");
         }
 
-        let name = torrent.name.clone();
-        let piece_length = torrent.piece_length;
-        let all_pieces: Vec<[u8; 20]> = torrent
-            .pieces
-            .iter()
-            .map(|p| {
-                let mut h = [0u8; 20];
-                h.copy_from_slice(&p[..20]);
-                h
-            })
-            .collect();
-        let total_pieces = all_pieces.len() as u32;
-
-        // Build torrent file list (metadata only — no disk paths yet)
-        struct TorrentFileMeta {
-            file_index: i32,
-            path: String,
-            size: i64,
-            is_padding: bool,
-        }
-        let file_metas: Vec<TorrentFileMeta> = if let Some(ref files) = torrent.files {
-            files
-                .iter()
-                .enumerate()
-                .map(|(i, f)| TorrentFileMeta {
-                    file_index: i as i32,
-                    path: f.path.to_string_lossy().into_owned(),
-                    size: f.length,
-                    is_padding: FileAttributes::from_lava_file(f).is_padding(),
-                })
-                .collect()
+        let total_pieces = if let Some(ref v1p) = meta.v1_pieces {
+            v1p.len() as u32
+        } else if let Some(ref v2) = meta.v2_info {
+            // V2: total pieces = sum of ceil(file_size / piece_length) for non-empty files
+            v2.files.iter()
+                .filter(|f| f.length > 0)
+                .map(|f| ((f.length as u64 + v2.piece_length - 1) / v2.piece_length) as u32)
+                .sum()
         } else {
-            vec![TorrentFileMeta {
-                file_index: 0,
-                path: torrent.name.clone(),
-                size: torrent.length,
-                is_padding: false,
-            }]
-        };
-
-        let total_size: i64 = file_metas.iter().map(|f| f.size).sum();
-
-        // BEP 12: if announce_list is present, announce is ignored.
-        // Store the tier structure for proper BEP 12 announce ordering.
-        let tracker_url_tiers: Vec<Vec<String>> = if let Some(ref announce_list) = torrent.announce_list {
-            let tiers: Vec<Vec<String>> = announce_list
-                .iter()
-                .filter(|tier| !tier.is_empty())
-                .cloned()
-                .collect();
-            if !tiers.is_empty() {
-                tiers
-            } else if let Some(ref announce) = torrent.announce {
-                vec![vec![announce.clone()]]
-            } else {
-                vec![]
-            }
-        } else if let Some(ref announce) = torrent.announce {
-            vec![vec![announce.clone()]]
-        } else {
-            vec![]
+            0
         };
 
         let _ = progress_tx.send(AddTorrentProgress {
             phase: "resolving".into(),
             pieces_total: total_pieces,
-            info_hash: info_hash_hex.clone(),
-            name: name.clone(),
+            info_hash: meta.info_hash_hex.clone(),
+            name: meta.name.clone(),
             ..Default::default()
         }).await;
 
         // Resolve each torrent file to a disk path via content-addressed lookup.
-        // Primary: match by file size in managed_files → file_locations.
-        // Fallback: data_directory hint (filename-based, if provided).
         let data_dir = if data_directory.is_empty() {
             None
         } else {
@@ -659,10 +702,9 @@ impl SeedingCoordinator {
         };
 
         let mut torrent_files = Vec::new();
-        let mut memberships: Vec<(i32, i64, String)> = Vec::new(); // (file_index, file_id, path_in_torrent)
+        let mut memberships: Vec<(i32, i64, String)> = Vec::new();
 
-        for fm in &file_metas {
-            // Padding files are synthetic zero-content files (BEP 47) — skip resolution
+        for fm in &meta.file_metas {
             if fm.is_padding {
                 debug!("padding file {:?} (size={}) — skipping resolution", fm.path, fm.size);
                 torrent_files.push(TorrentFileInsert {
@@ -675,7 +717,6 @@ impl SeedingCoordinator {
                 continue;
             }
 
-            // Try content-based resolution first
             let candidates = self.db.find_managed_files_by_size(fm.size).await?;
 
             let resolved_path = if let Some((file_id, disk_path)) = candidates.first() {
@@ -686,9 +727,7 @@ impl SeedingCoordinator {
                 memberships.push((fm.file_index, *file_id, fm.path.clone()));
                 disk_path.clone()
             } else if let Some(ref dd) = data_dir {
-                // Fallback: try data_directory + torrent_name + path (multi-file),
-                // then data_directory + path (single-file where name == path).
-                let fallback_nested = dd.join(&name).join(&fm.path);
+                let fallback_nested = dd.join(&meta.name).join(&fm.path);
                 let fallback_flat = dd.join(&fm.path);
                 let fallback = if fallback_nested.exists() {
                     fallback_nested
@@ -701,7 +740,6 @@ impl SeedingCoordinator {
                         "resolved torrent file {:?} via data_directory fallback → {:?}",
                         fm.path, fallback
                     );
-                    // Register the file so we create a membership
                     match self.file_store.register_file(&fallback).await {
                         Ok(_) => {
                             let candidates = self.db.find_managed_files_by_size(fm.size).await?;
@@ -739,72 +777,100 @@ impl SeedingCoordinator {
         let _ = progress_tx.send(AddTorrentProgress {
             phase: "inserting".into(),
             pieces_total: total_pieces,
-            info_hash: info_hash_hex.clone(),
-            name: name.clone(),
+            info_hash: meta.info_hash_hex.clone(),
+            name: meta.name.clone(),
             ..Default::default()
         }).await;
 
-        // BEP 9: extract raw info dict for metadata serving
-        let raw_torrent_bytes = std::fs::read(torrent_path)
-            .with_context(|| format!("failed to re-read torrent file: {torrent_path}"))?;
-        let info_dict_bytes = crate::torrent::info_dict::extract_raw_info_dict(&raw_torrent_bytes)
-            .context("failed to extract info dict from torrent")?;
-
         // Insert torrent into DB
+        let info_hash_v2_ref = meta.v2_info.as_ref().map(|v2| v2.info_hash_v2.as_slice());
         self.db
             .upsert_torrent(
-                &info_hash,
-                &name,
-                piece_length,
-                total_size,
-                &tracker_url_tiers,
+                &meta.info_hash,
+                &meta.name,
+                meta.piece_length,
+                meta.total_size,
+                &meta.tracker_url_tiers,
                 &self.peer_id,
                 self.listen_port as i32,
-                Some(&info_dict_bytes),
-                None,
-                1,
+                Some(&meta.info_dict_bytes),
+                info_hash_v2_ref,
+                meta.version,
             )
             .await?;
 
-        // Insert torrent files (with resolved disk paths as cache)
+        // Insert torrent files
         self.db
-            .insert_torrent_files(&info_hash, &torrent_files)
+            .insert_torrent_files(&meta.info_hash, &torrent_files)
             .await?;
 
-        // Insert torrent pieces
-        self.db
-            .insert_torrent_pieces(&info_hash, &all_pieces)
-            .await?;
+        // Insert v1 piece hashes (if present)
+        if let Some(ref v1_pieces) = meta.v1_pieces {
+            self.db
+                .insert_torrent_pieces(&meta.info_hash, v1_pieces)
+                .await?;
+        }
+
+        // Insert v2 piece layers and pieces_root (if present)
+        if let Some(ref v2) = meta.v2_info {
+            for (file_idx, file_entry) in v2.files.iter().enumerate() {
+                if let Some(pieces_root) = file_entry.pieces_root {
+                    self.db
+                        .update_torrent_file_pieces_root(&meta.info_hash, file_idx as i32, &pieces_root)
+                        .await?;
+                    if let Some(layer_hashes) = v2.piece_layers.get(&pieces_root) {
+                        let layer_bytes: Vec<u8> = layer_hashes.iter().flat_map(|h| h.to_vec()).collect();
+                        self.db
+                            .insert_piece_layers(&meta.info_hash, file_idx as i32, &pieces_root, &layer_bytes)
+                            .await?;
+                    }
+                }
+            }
+
+            // For V2Only, insert placeholder piece records so the have-bitfield works.
+            if meta.version == TorrentVersion::V2Only {
+                // V2 doesn't have SHA-1 hashes, but we still need piece records for have tracking.
+                let placeholder_hashes: Vec<[u8; 20]> = (0..total_pieces).map(|_| [0u8; 20]).collect();
+                self.db
+                    .insert_torrent_pieces(&meta.info_hash, &placeholder_hashes)
+                    .await?;
+            }
+        }
 
         // Create torrent memberships for content-resolved files
         for (file_index, file_id, path_in_torrent) in &memberships {
             self.db
-                .insert_torrent_membership(*file_id, &info_hash, *file_index, path_in_torrent)
+                .insert_torrent_membership(*file_id, &meta.info_hash, *file_index, path_in_torrent)
                 .await?;
         }
 
         // Update state to verifying
         self.db
-            .update_torrent_state(&info_hash, "verifying")
+            .update_torrent_state(&meta.info_hash, "verifying")
             .await?;
 
         // Build layout from resolved disk paths
-        let mut layout_files = Vec::new();
-        let mut offset = 0i64;
+        let layout = if meta.version.has_v2() && !meta.version.has_v1() {
+            // V2-only: piece-aligned layout with padding gaps between files
+            Self::build_v2_layout(meta.info_hash, meta.piece_length, &meta.file_metas, &torrent_files)
+        } else {
+            // V1 or Hybrid: contiguous layout (v1 pieces span files)
+            let mut layout_files = Vec::new();
+            let mut offset = 0i64;
+            for f in &torrent_files {
+                layout_files.push(LayoutFile {
+                    file_index: f.file_index,
+                    disk_path: PathBuf::from(&f.disk_path),
+                    size: f.size,
+                    offset_in_torrent: offset,
+                    is_padding: f.is_padding,
+                });
+                offset += f.size;
+            }
+            TorrentLayout::new(meta.info_hash, meta.piece_length, meta.total_size, layout_files)
+        };
 
-        for f in &torrent_files {
-            layout_files.push(LayoutFile {
-                file_index: f.file_index,
-                disk_path: PathBuf::from(&f.disk_path),
-                size: f.size,
-                offset_in_torrent: offset,
-                is_padding: f.is_padding,
-            });
-            offset += f.size;
-        }
-
-        // Warn about files that have a disk_path set but the file is missing on disk —
-        // that's unexpected. Unresolved files (empty disk_path) are the normal default state.
+        // Warn about files that have a disk_path set but the file is missing on disk
         for tf in &torrent_files {
             if tf.is_padding || tf.disk_path.is_empty() {
                 continue;
@@ -814,50 +880,232 @@ impl SeedingCoordinator {
             }
         }
 
-        let layout = TorrentLayout::new(info_hash, piece_length, total_size, layout_files.clone());
-
         // Check if any files were resolved — skip verification if nothing to verify
         let has_any_files = torrent_files.iter().any(|f| !f.disk_path.is_empty());
 
         let pieces_have = if has_any_files {
-            // Verify pieces via SHA-1 (missing files → pieces marked not-have)
-            self.verify_pieces(&layout, &all_pieces, &progress_tx)
-                .await
-                .context("piece verification failed")?
+            if let Some(ref v1_pieces) = meta.v1_pieces {
+                self.verify_pieces(&layout, v1_pieces, &progress_tx)
+                    .await
+                    .context("piece verification failed")?
+            } else if let Some(ref v2) = meta.v2_info {
+                self.verify_pieces_v2(&layout, v2, &progress_tx)
+                    .await
+                    .context("v2 piece verification failed")?
+            } else {
+                0
+            }
         } else {
             info!(
                 "no files resolved for {} — registered metadata only",
-                hex::encode(info_hash)
+                hex::encode(meta.info_hash)
             );
             0
         };
 
         let state = if pieces_have > 0 {
-            // Start seeding whatever pieces we have
             self.db
-                .update_torrent_state(&info_hash, "seeding")
+                .update_torrent_state(&meta.info_hash, "seeding")
                 .await?;
 
-            self.start_swarm(info_hash, &name, piece_length, total_size, tracker_url_tiers.clone(), Some(info_dict_bytes.clone()))
+            let piece_layers = meta.v2_info.as_ref().map(|v2| v2.piece_layers.clone()).unwrap_or_default();
+            self.start_swarm(meta.info_hash, &meta.name, meta.piece_length, meta.total_size, meta.tracker_url_tiers.clone(), Some(meta.info_dict_bytes.clone()), meta.version, piece_layers)
                 .await?;
 
             "seeding"
         } else {
-            // No data yet — park as registered, ready for files to be attached later
             self.db
-                .update_torrent_state(&info_hash, "registered")
+                .update_torrent_state(&meta.info_hash, "registered")
                 .await?;
 
             "registered"
         };
 
         Ok(AddTorrentResult {
-            info_hash: info_hash_hex,
-            name,
+            info_hash: meta.info_hash_hex,
+            name: meta.name,
             pieces_total: total_pieces,
             pieces_have,
             state: state.to_string(),
         })
+    }
+
+    /// Extract v1 metadata from raw torrent bytes using lava_torrent.
+    fn extract_v1_metadata(raw_torrent_bytes: &[u8], torrent_path: &str) -> Result<TorrentMetaInternal> {
+        let torrent = lava_torrent::torrent::v1::Torrent::read_from_file(torrent_path)
+            .with_context(|| format!("failed to read torrent: {torrent_path}"))?;
+
+        let info_hash_hex = torrent.info_hash();
+        let info_hash_bytes = hex::decode(&info_hash_hex).context("invalid info_hash")?;
+        let info_hash: [u8; 20] = info_hash_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("info_hash not 20 bytes"))?;
+
+        let name = torrent.name.clone();
+        let piece_length = torrent.piece_length;
+        let all_pieces: Vec<[u8; 20]> = torrent
+            .pieces
+            .iter()
+            .map(|p| {
+                let mut h = [0u8; 20];
+                h.copy_from_slice(&p[..20]);
+                h
+            })
+            .collect();
+
+        let file_metas: Vec<TorrentFileMetaInternal> = if let Some(ref files) = torrent.files {
+            files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| TorrentFileMetaInternal {
+                    file_index: i as i32,
+                    path: f.path.to_string_lossy().into_owned(),
+                    size: f.length,
+                    is_padding: FileAttributes::from_lava_file(f).is_padding(),
+                })
+                .collect()
+        } else {
+            vec![TorrentFileMetaInternal {
+                file_index: 0,
+                path: torrent.name.clone(),
+                size: torrent.length,
+                is_padding: false,
+            }]
+        };
+
+        let total_size: i64 = file_metas.iter().map(|f| f.size).sum();
+
+        let tracker_url_tiers = if let Some(ref announce_list) = torrent.announce_list {
+            let tiers: Vec<Vec<String>> = announce_list
+                .iter()
+                .filter(|tier| !tier.is_empty())
+                .cloned()
+                .collect();
+            if !tiers.is_empty() {
+                tiers
+            } else if let Some(ref announce) = torrent.announce {
+                vec![vec![announce.clone()]]
+            } else {
+                vec![]
+            }
+        } else if let Some(ref announce) = torrent.announce {
+            vec![vec![announce.clone()]]
+        } else {
+            vec![]
+        };
+
+        let info_dict_bytes = crate::torrent::info_dict::extract_raw_info_dict(raw_torrent_bytes)
+            .context("failed to extract info dict from torrent")?;
+
+        Ok(TorrentMetaInternal {
+            info_hash,
+            info_hash_hex,
+            name,
+            piece_length,
+            total_size,
+            file_metas,
+            tracker_url_tiers,
+            info_dict_bytes,
+            v1_pieces: Some(all_pieces),
+            v2_info: None,
+            version: TorrentVersion::V1Only,
+        })
+    }
+
+    /// Extract tracker URL tiers from raw bencode (for v2 torrents without lava_torrent).
+    fn extract_tracker_tiers_from_raw(raw_bytes: &[u8]) -> Vec<Vec<String>> {
+        let value: serde_bencode::value::Value = match serde_bencode::from_bytes(raw_bytes) {
+            Ok(v) => v,
+            Err(_) => return vec![],
+        };
+        let dict = match value {
+            serde_bencode::value::Value::Dict(d) => d,
+            _ => return vec![],
+        };
+
+        // Check announce-list first (BEP 12)
+        if let Some(serde_bencode::value::Value::List(tiers)) = dict.get(&b"announce-list"[..].to_vec()) {
+            let parsed_tiers: Vec<Vec<String>> = tiers
+                .iter()
+                .filter_map(|tier| {
+                    if let serde_bencode::value::Value::List(urls) = tier {
+                        let tier_urls: Vec<String> = urls
+                            .iter()
+                            .filter_map(|u| {
+                                if let serde_bencode::value::Value::Bytes(b) = u {
+                                    Some(String::from_utf8_lossy(b).into_owned())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if tier_urls.is_empty() { None } else { Some(tier_urls) }
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !parsed_tiers.is_empty() {
+                return parsed_tiers;
+            }
+        }
+
+        // Fallback to single announce
+        if let Some(serde_bencode::value::Value::Bytes(announce)) = dict.get(&b"announce"[..].to_vec()) {
+            let url = String::from_utf8_lossy(announce).into_owned();
+            if !url.is_empty() {
+                return vec![vec![url]];
+            }
+        }
+
+        vec![]
+    }
+
+    /// Build a v2 piece-aligned layout with synthetic padding between files.
+    fn build_v2_layout(
+        info_hash: [u8; 20],
+        piece_length: i64,
+        file_metas: &[TorrentFileMetaInternal],
+        torrent_files: &[TorrentFileInsert],
+    ) -> TorrentLayout {
+        let mut layout_files = Vec::new();
+        let mut offset: i64 = 0;
+
+        for fm in file_metas {
+            if fm.size == 0 {
+                continue;
+            }
+
+            let disk_path = torrent_files
+                .iter()
+                .find(|tf| tf.file_index == fm.file_index)
+                .map(|tf| tf.disk_path.clone())
+                .unwrap_or_default();
+
+            layout_files.push(LayoutFile {
+                file_index: fm.file_index,
+                disk_path: PathBuf::from(&disk_path),
+                size: fm.size,
+                offset_in_torrent: offset,
+                is_padding: fm.is_padding,
+            });
+
+            let file_end = offset + fm.size;
+            let aligned_end = ((file_end + piece_length - 1) / piece_length) * piece_length;
+            let gap = aligned_end - file_end;
+            if gap > 0 {
+                layout_files.push(LayoutFile {
+                    file_index: -1,
+                    disk_path: PathBuf::new(),
+                    size: gap,
+                    offset_in_torrent: file_end,
+                    is_padding: true,
+                });
+            }
+            offset = aligned_end;
+        }
+
+        TorrentLayout::new(info_hash, piece_length, offset, layout_files)
     }
 
     async fn verify_pieces(
@@ -934,6 +1182,173 @@ impl SeedingCoordinator {
         Ok(have)
     }
 
+    /// Verify pieces for a v2 torrent using merkle tree verification.
+    async fn verify_pieces_v2(
+        &self,
+        layout: &TorrentLayout,
+        v2_info: &crate::torrent::v2::V2TorrentInfo,
+        progress_tx: &mpsc::Sender<AddTorrentProgress>,
+    ) -> Result<u32> {
+        use crate::torrent::merkle::{self, MerkleVerifier, MerkleVerifyAction, MerkleVerifyEvent};
+
+        let mut have = 0u32;
+        let mut verified_indices: Vec<i32> = Vec::new();
+        let mut global_piece_offset: u32 = 0;
+        let mut total_pieces: u32 = 0;
+
+        // Compute total pieces across all files
+        for file_entry in &v2_info.files {
+            if file_entry.length == 0 { continue; }
+            total_pieces += ((file_entry.length as u64 + v2_info.piece_length - 1) / v2_info.piece_length) as u32;
+        }
+
+        for file_entry in &v2_info.files {
+            if file_entry.length == 0 {
+                continue;
+            }
+
+            let Some(pieces_root) = file_entry.pieces_root else {
+                continue;
+            };
+
+            let file_pieces = ((file_entry.length as u64 + v2_info.piece_length - 1) / v2_info.piece_length) as u32;
+
+            let mut verifier = MerkleVerifier::new(pieces_root, v2_info.piece_length, file_entry.length as u64);
+
+            // Feed piece layer hashes if available
+            if let Some(layer_hashes) = v2_info.piece_layers.get(&pieces_root) {
+                verifier.apply(MerkleVerifyEvent::PieceLayerReceived {
+                    hashes: layer_hashes.clone(),
+                });
+            } else if file_pieces == 1 {
+                // Single-piece file: the pieces_root IS the piece hash (no separate layer)
+                verifier.apply(MerkleVerifyEvent::PieceLayerReceived {
+                    hashes: vec![pieces_root],
+                });
+            }
+
+            if !verifier.has_piece_hashes() {
+                debug!(
+                    "no piece hashes for file {:?} — skipping verification",
+                    file_entry.path
+                );
+                global_piece_offset += file_pieces;
+                continue;
+            }
+
+            // Verify each piece for this file
+            for file_local_idx in 0..file_pieces {
+                let global_idx = global_piece_offset + file_local_idx;
+                let data = match self.piece_reader.read_piece(layout, global_idx).await {
+                    Ok(data) => data,
+                    Err(e) => {
+                        debug!(
+                            "piece {global_idx} (file {:?}, local {file_local_idx}) unreadable: {e}",
+                            file_entry.path
+                        );
+                        if (global_idx + 1) % 500 == 0 || global_idx + 1 == total_pieces {
+                            let _ = progress_tx.send(AddTorrentProgress {
+                                phase: "verifying".into(),
+                                pieces_done: global_idx + 1,
+                                pieces_have: have,
+                                pieces_total: total_pieces,
+                                info_hash: hex::encode(layout.info_hash),
+                                name: String::new(),
+                                ..Default::default()
+                            }).await;
+                        }
+                        continue;
+                    }
+                };
+
+                // Hash each 16 KiB block within this piece
+                let leaf_hashes: Vec<merkle::Hash256> = data
+                    .chunks(merkle::BLOCK_SIZE)
+                    .map(|block| merkle::hash_leaf(block))
+                    .collect();
+
+                let actions = verifier.apply(MerkleVerifyEvent::PieceDataHashed {
+                    piece_index: file_local_idx,
+                    leaf_hashes,
+                });
+
+                for action in actions {
+                    match action {
+                        MerkleVerifyAction::PieceVerified { .. } => {
+                            have += 1;
+                            verified_indices.push(global_idx as i32);
+                        }
+                        MerkleVerifyAction::PieceRejected { .. } => {
+                            warn!(
+                                "piece {global_idx} (file {:?}, local {file_local_idx}) merkle verification failed",
+                                file_entry.path
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+
+                if (global_idx + 1) % 500 == 0 || global_idx + 1 == total_pieces {
+                    let _ = progress_tx.send(AddTorrentProgress {
+                        phase: "verifying".into(),
+                        pieces_done: global_idx + 1,
+                        pieces_have: have,
+                        pieces_total: total_pieces,
+                        info_hash: hex::encode(layout.info_hash),
+                        name: String::new(),
+                        ..Default::default()
+                    }).await;
+                }
+            }
+
+            global_piece_offset += file_pieces;
+        }
+
+        // Batch update all verified pieces
+        self.db
+            .mark_pieces_have(&layout.info_hash, &verified_indices)
+            .await?;
+
+        info!(
+            "verified {have}/{total_pieces} v2 pieces for {}",
+            hex::encode(layout.info_hash)
+        );
+        Ok(have)
+    }
+
+    /// Load piece layers from the DB for a v2/hybrid torrent.
+    /// Returns an empty map for v1-only torrents or on error.
+    async fn load_piece_layers_for_torrent(
+        &self,
+        info_hash: &[u8],
+    ) -> HashMap<crate::torrent::merkle::Hash256, Vec<crate::torrent::merkle::Hash256>> {
+        let mut result = HashMap::new();
+        let rows = match self.db.get_all_piece_layers(info_hash).await {
+            Ok(rows) => rows,
+            Err(_) => return result,
+        };
+        for (pieces_root_bytes, layer_bytes) in rows {
+            if pieces_root_bytes.len() == 32 {
+                let mut root = [0u8; 32];
+                root.copy_from_slice(&pieces_root_bytes);
+                let hashes: Vec<[u8; 32]> = layer_bytes
+                    .chunks(32)
+                    .filter_map(|chunk| {
+                        if chunk.len() == 32 {
+                            let mut h = [0u8; 32];
+                            h.copy_from_slice(chunk);
+                            Some(h)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                result.insert(root, hashes);
+            }
+        }
+        result
+    }
+
     async fn start_swarm(
         &mut self,
         info_hash: [u8; 20],
@@ -942,6 +1357,8 @@ impl SeedingCoordinator {
         total_size: i64,
         tracker_url_tiers: Vec<Vec<String>>,
         info_dict: Option<Vec<u8>>,
+        meta_version: TorrentVersion,
+        piece_layers: HashMap<crate::torrent::merkle::Hash256, Vec<crate::torrent::merkle::Hash256>>,
     ) -> Result<()> {
         info!("seeding enabled: {} ({})", name, hex::encode(info_hash));
         // Build layout from DB
@@ -992,6 +1409,8 @@ impl SeedingCoordinator {
             have_bitfield,
             left,
             info_metadata,
+            meta_version,
+            piece_layers,
         );
 
         // Register route for incoming connections
@@ -1452,7 +1871,7 @@ mod tests {
             6881,
             None,
             None,
-            1,
+            TorrentVersion::V1Only,
         ).await.unwrap();
 
         db.insert_torrent_files(
@@ -1546,7 +1965,7 @@ mod tests {
             .collect();
 
         let info_hash: [u8; 20] = [0xEE; 20];
-        db.upsert_torrent(&info_hash, "test-reject", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, 1)
+        db.upsert_torrent(&info_hash, "test-reject", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, TorrentVersion::V1Only)
             .await.unwrap();
         db.insert_torrent_files(&info_hash, &[TorrentFileInsert {
             file_index: 0,

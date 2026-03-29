@@ -18,6 +18,32 @@ pub enum TorrentVersion {
     Hybrid,
 }
 
+impl TorrentVersion {
+    pub fn to_db_int(self) -> i32 {
+        match self {
+            TorrentVersion::V1Only => 1,
+            TorrentVersion::V2Only => 2,
+            TorrentVersion::Hybrid => 3,
+        }
+    }
+
+    pub fn from_db_int(val: i32) -> Self {
+        match val {
+            2 => TorrentVersion::V2Only,
+            3 => TorrentVersion::Hybrid,
+            _ => TorrentVersion::V1Only,
+        }
+    }
+
+    pub fn has_v2(self) -> bool {
+        matches!(self, TorrentVersion::V2Only | TorrentVersion::Hybrid)
+    }
+
+    pub fn has_v1(self) -> bool {
+        matches!(self, TorrentVersion::V1Only | TorrentVersion::Hybrid)
+    }
+}
+
 /// A file entry parsed from a v2 `file tree` dict.
 #[derive(Debug, Clone)]
 pub struct V2FileEntry {

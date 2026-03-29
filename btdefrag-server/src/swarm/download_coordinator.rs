@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::own::OwnDb;
+use crate::torrent::v2::TorrentVersion;
 use crate::storage::piece_reader::{LayoutFile, TorrentLayout};
 use crate::storage::piece_writer::PieceWriter;
 use crate::swarm::listener::SwarmRoutes;
@@ -200,7 +201,7 @@ impl DownloadCoordinator {
                     self.listen_port as i32,
                     info_dict_bytes.as_deref(),
                     None,
-                    1,
+                    TorrentVersion::V1Only,
                 )
                 .await?;
 
@@ -219,6 +220,7 @@ impl DownloadCoordinator {
                 tracker_url_tiers,
                 piece_hashes,
                 layout,
+                meta_version: TorrentVersion::V1Only,
             });
         }
 
@@ -337,6 +339,7 @@ impl DownloadCoordinator {
             tracker_url_tiers: torrent.tracker_url_tiers,
             piece_hashes,
             layout,
+            meta_version: torrent.meta_version,
         };
 
         let sources = vec![source];
@@ -462,6 +465,7 @@ impl DownloadCoordinator {
                     tracker_url_tiers: torrent.tracker_url_tiers,
                     piece_hashes,
                     layout,
+                    meta_version: torrent.meta_version,
                 });
             }
 

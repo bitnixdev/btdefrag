@@ -14,6 +14,8 @@ use crate::protocol::handshake::Handshake;
 pub struct OutboundConnector {
     our_peer_id: [u8; 20],
     info_hash: [u8; 20],
+    /// BEP 52: set the v2 upgrade bit in outgoing handshakes (hybrid torrents).
+    v2_upgrade: bool,
 }
 
 impl OutboundConnector {
@@ -21,7 +23,13 @@ impl OutboundConnector {
         Self {
             our_peer_id,
             info_hash,
+            v2_upgrade: false,
         }
+    }
+
+    pub fn with_v2_upgrade(mut self, v2_upgrade: bool) -> Self {
+        self.v2_upgrade = v2_upgrade;
+        self
     }
 
     /// Connect to a peer, perform handshake, verify info_hash.
@@ -37,7 +45,10 @@ impl OutboundConnector {
             .with_context(|| format!("connect to {addr}"))?;
 
         // Send our handshake
-        let our_handshake = Handshake::new(self.info_hash, self.our_peer_id);
+        let mut our_handshake = Handshake::new(self.info_hash, self.our_peer_id);
+        if self.v2_upgrade {
+            our_handshake.set_v2_upgrade();
+        }
         tokio::time::timeout(Duration::from_secs(10), our_handshake.write(&mut stream))
             .await
             .context("handshake write timeout")?

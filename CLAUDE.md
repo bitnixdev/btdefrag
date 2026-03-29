@@ -102,7 +102,7 @@ Unallocated: `reserved[7] & 0x02`. BEP 29 (uTP) uses `reserved[7] & 0x08`. Alway
 | 21 | `protocol/extensions`, `swarm/manager` | `upload_only` field, `AnnounceEvent::Paused` | Deferred: `downloaders` field in scrape (BEP 48) |
 | 24 | `protocol/external_ip` | `parse_packed_ip()`, `ExternalIpObserver` | Observer not hosted; BEP 10 `yourip` not fed to it |
 | 47 | `torrent/file_attributes` | `FileAttributes` | — (fully wired) |
-| 52 | `torrent/merkle`, `torrent/v2` | `MerkleVerifier`, `V2TorrentInfo`, `HashRequest`/`Hashes`/`HashReject` | Coordinators don't parse v2; MerkleVerifier not hosted; no v2 piece reader |
+| 52 | `torrent/merkle`, `torrent/v2`, `swarm/coordinator` | `MerkleVerifier`, `V2TorrentInfo`, `TorrentVersion`, `PieceVerification`, `HashRequest`/`Hashes`/`HashReject` | Deferred: magnet URIs, full v2 upgrade handshake protocol, v2 DHT announces (32-byte info hash), download-side merkle verification |
 
 **BEP 47 parsing pattern**: two-layer (`from_attr_elem` for raw bencode + `from_lava_file` convenience wrapper). Reuse for any BEP adding fields to torrent file entries via `extra_fields`.
 

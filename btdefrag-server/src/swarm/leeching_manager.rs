@@ -106,6 +106,8 @@ pub struct LeechingSwarmManager {
     downloaded: u64,
     outbound_ready_tx: mpsc::Sender<OutboundPeerReady>,
     outbound_ready_rx: mpsc::Receiver<OutboundPeerReady>,
+    /// BEP 52: torrent version — determines v2 upgrade bit in outgoing handshakes.
+    meta_version: crate::torrent::v2::TorrentVersion,
 }
 
 impl LeechingSwarmManager {
@@ -123,6 +125,7 @@ impl LeechingSwarmManager {
         left: u64,
         swarm_event_tx: mpsc::Sender<SwarmEvent>,
         swarm_command_rx: mpsc::Receiver<SwarmCommand>,
+        meta_version: crate::torrent::v2::TorrentVersion,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
         let (outbound_ready_tx, outbound_ready_rx) = mpsc::channel(64);
@@ -150,6 +153,7 @@ impl LeechingSwarmManager {
             downloaded: 0,
             outbound_ready_tx,
             outbound_ready_rx,
+            meta_version,
         }
     }
 
@@ -589,6 +593,7 @@ impl LeechingSwarmManager {
         for addr in to_connect {
             let connector_peer_id = self.peer_id;
             let connector_info_hash = self.info_hash;
+            let connector_meta_version = self.meta_version;
             let event_tx = self.event_tx.clone();
             let outbound_ready_tx = self.outbound_ready_tx.clone();
 
@@ -597,7 +602,8 @@ impl LeechingSwarmManager {
 
             let listen_port = self.listen_port;
             tokio::spawn(async move {
-                let connector = OutboundConnector::new(connector_peer_id, connector_info_hash);
+                let connector = OutboundConnector::new(connector_peer_id, connector_info_hash)
+                    .with_v2_upgrade(connector_meta_version == crate::torrent::v2::TorrentVersion::Hybrid);
                 match connector.connect(addr, Duration::from_secs(10)).await {
                     Ok((stream, remote_peer_id, supports_extensions)) => {
                         let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);

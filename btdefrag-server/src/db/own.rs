@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use sqlx::sqlite::SqlitePool;
 use sqlx::QueryBuilder;
 
+use crate::torrent::v2::TorrentVersion;
+
 /// btdefrag's own SQLite database for tracking managed files,
 /// locations, and torrent memberships.
 #[derive(Clone)]
@@ -65,7 +67,7 @@ fn torrent_row_from_db(
         peer_count: row.7,
         info_dict: row.8,
         info_hash_v2: row.9,
-        meta_version: row.10,
+        meta_version: TorrentVersion::from_db_int(row.10),
     }
 }
 
@@ -663,7 +665,7 @@ impl OwnDb {
         listen_port: i32,
         info_dict: Option<&[u8]>,
         info_hash_v2: Option<&[u8]>,
-        meta_version: i32,
+        meta_version: TorrentVersion,
     ) -> Result<()> {
         let tracker_json = serde_json::to_string(tracker_url_tiers)
             .unwrap_or_else(|_| "[]".to_string());
@@ -688,7 +690,7 @@ impl OwnDb {
         .bind(listen_port)
         .bind(info_dict)
         .bind(info_hash_v2)
-        .bind(meta_version)
+        .bind(meta_version.to_db_int())
         .execute(&self.pool)
         .await
         .context("upsert_torrent failed")?;
@@ -1451,6 +1453,21 @@ impl OwnDb {
         Ok(row)
     }
 
+    /// Get all piece layers for a torrent, keyed by pieces_root.
+    pub async fn get_all_piece_layers(
+        &self,
+        info_hash: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let rows = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
+            "SELECT pieces_root, layer_hashes FROM torrent_piece_layers WHERE info_hash = ?1",
+        )
+        .bind(info_hash)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_all_piece_layers failed")?;
+        Ok(rows)
+    }
+
     /// Update the pieces_root field on a torrent_files entry.
     pub async fn update_torrent_file_pieces_root(
         &self,
@@ -1772,8 +1789,8 @@ pub struct TorrentRow {
     pub info_dict: Option<Vec<u8>>,
     /// BEP 52: v2 info hash (SHA-256, 32 bytes). None for v1-only torrents.
     pub info_hash_v2: Option<Vec<u8>>,
-    /// BEP 52: meta version (1 = v1, 2 = v2, 3 = hybrid).
-    pub meta_version: i32,
+    /// BEP 52: meta version.
+    pub meta_version: TorrentVersion,
 }
 
 #[derive(Debug, Clone)]
@@ -1878,7 +1895,7 @@ mod tests {
                 6881,
                 None,
                 None,
-                1,
+                TorrentVersion::V1Only,
             )
             .await
             .unwrap();
@@ -2190,7 +2207,7 @@ mod tests {
             .unwrap();
 
         // Torrent setup
-        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, 1)
+        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, TorrentVersion::V1Only)
             .await
             .unwrap();
         db.update_torrent_state(&info_hash, "seeding").await.unwrap();
@@ -2288,7 +2305,7 @@ mod tests {
             .unwrap();
 
         // Torrent setup: disk_path points to copy-a
-        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, 1)
+        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, TorrentVersion::V1Only)
             .await
             .unwrap();
         db.update_torrent_state(&info_hash, "seeding").await.unwrap();
@@ -2408,7 +2425,7 @@ mod tests {
             6881,
             None,
             None,
-            1,
+            TorrentVersion::V1Only,
         )
         .await
         .unwrap();
@@ -2425,7 +2442,7 @@ mod tests {
         let info_hash = [0xCCu8; 20];
         let tiers: Vec<Vec<String>> = vec![];
 
-        db.upsert_torrent(&info_hash, "test", 262144, 1048576, &tiers, &[0u8; 20], 6881, None, None, 1)
+        db.upsert_torrent(&info_hash, "test", 262144, 1048576, &tiers, &[0u8; 20], 6881, None, None, TorrentVersion::V1Only)
             .await
             .unwrap();
 

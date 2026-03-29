@@ -40,6 +40,7 @@ pub struct DownloadSource {
     pub tracker_url_tiers: Vec<Vec<String>>,
     pub piece_hashes: Vec<(i32, [u8; 20])>, // (piece_index, sha1_hash)
     pub layout: TorrentLayout,
+    pub meta_version: crate::torrent::v2::TorrentVersion,
 }
 
 /// State of a source piece being downloaded.
@@ -142,6 +143,7 @@ impl MultiSourceDownload {
                 left,
                 swarm_event_tx.clone(),
                 cmd_rx,
+                source.meta_version,
             );
 
             tokio::spawn(async move {
