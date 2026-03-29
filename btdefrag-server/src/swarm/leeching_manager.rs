@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::own::OwnDb;
 use crate::protocol::peer::{ManagerCommand, PeerConnection, PeerEvent};
+use crate::protocol::pex::{PexAction, PexEvent, PexState};
 use crate::swarm::connector::OutboundConnector;
 use crate::swarm::manager::IncomingPeer;
 use crate::tracker::announce_list::{AnnounceList, AnnounceOutcome};
@@ -112,6 +113,8 @@ pub struct LeechingSwarmManager {
     key: u32,
     /// Block requests that couldn't be dispatched (no eligible peer yet).
     pending_requests: Vec<(u32, u32, u32)>,
+    /// BEP 11: PEX state machine for generating peer exchange messages.
+    pex_state: PexState,
 }
 
 impl LeechingSwarmManager {
@@ -160,6 +163,7 @@ impl LeechingSwarmManager {
             meta_version,
             key: rand::random(),
             pending_requests: Vec::new(),
+            pex_state: PexState::new(),
         }
     }
 
@@ -190,6 +194,9 @@ impl LeechingSwarmManager {
         let announce_interval = Duration::from_secs(1800);
         let mut announce_timer = interval(announce_interval);
         announce_timer.tick().await;
+
+        let mut pex_timer = interval(Duration::from_secs(60));
+        pex_timer.tick().await;
 
         loop {
             tokio::select! {
@@ -225,6 +232,10 @@ impl LeechingSwarmManager {
                 }
                 _ = announce_timer.tick() => {
                     self.announce_all(AnnounceEvent::None).await;
+                }
+                _ = pex_timer.tick() => {
+                    let actions = self.pex_state.apply(PexEvent::Tick);
+                    self.execute_pex_actions(actions).await;
                 }
             }
         }
@@ -327,13 +338,20 @@ impl LeechingSwarmManager {
 
     async fn handle_peer_event(&mut self, event: PeerEvent) {
         match event {
-            PeerEvent::Connected { .. } => {}
+            PeerEvent::Connected { addr, .. } => {
+                self.pex_state.apply(PexEvent::PeerConnected {
+                    addr,
+                    flags: crate::protocol::pex::PeerFlags::default(),
+                });
+            }
             PeerEvent::Interested { .. } | PeerEvent::NotInterested { .. } => {}
             PeerEvent::Disconnected { peer_id } => {
                 if let Some(handle) = self.peers.remove(&peer_id) {
                     info!("peer {} disconnected, {} peers remain",
                         handle.addr, self.peers.len());
                     self.connected_addrs.remove(&handle.addr);
+                    self.pex_state.apply(PexEvent::PeerDisconnected { addr: handle.addr });
+                    self.pex_state.unregister_pex_peer(&peer_id);
                     self.update_peer_count_in_db();
                     // Remove from bitfields and update availability
                     if let Some(bitfield) = self.peer_bitfields.remove(&peer_id) {
@@ -426,6 +444,7 @@ impl LeechingSwarmManager {
                 peer_id,
                 client_version,
                 extensions,
+                upload_only,
                 ..
             } => {
                 if let Some(handle) = self.peers.get(&peer_id) {
@@ -433,6 +452,18 @@ impl LeechingSwarmManager {
                         "peer {} extension handshake: v={:?}, ext={:?}",
                         handle.addr, client_version, extensions
                     );
+                    if extensions.contains_key("ut_pex") {
+                        self.pex_state.register_pex_peer(peer_id);
+                    }
+                    if upload_only == Some(true) {
+                        self.pex_state.apply(PexEvent::PeerFlagsUpdated {
+                            addr: handle.addr,
+                            flags: crate::protocol::pex::PeerFlags {
+                                is_seed: true,
+                                ..Default::default()
+                            },
+                        });
+                    }
                 }
             }
             // BEP 6 Fast Extension events — logged and ignored for now
@@ -466,6 +497,19 @@ impl LeechingSwarmManager {
             PeerEvent::PeerAllowedFast { peer_id, piece_index } => {
                 if let Some(handle) = self.peers.get(&peer_id) {
                     debug!("peer {} allowed fast piece {} (ignored)", handle.addr, piece_index);
+                }
+            }
+            // BEP 11 PEX — leeching manager uses PEX for peer discovery
+            PeerEvent::PexReceived { peer_id, added, dropped, .. } => {
+                debug!("peer {} sent PEX: {} added, {} dropped",
+                    hex::encode(peer_id), added.len(), dropped.len());
+                for (addr, _flags) in added {
+                    if !self.connected_addrs.contains(&addr) && !self.known_peers.contains(&addr) {
+                        self.known_peers.push(addr);
+                    }
+                }
+                for addr in dropped {
+                    self.known_peers.retain(|a| a != &addr);
                 }
             }
             // BEP 5 DHT port — logged and ignored for now
@@ -743,5 +787,17 @@ impl LeechingSwarmManager {
             warn!("no external peers available — this torrent may have no seeders");
         }
         self.log_swarm_summary();
+    }
+
+    async fn execute_pex_actions(&self, actions: Vec<PexAction>) {
+        for action in actions {
+            match action {
+                PexAction::SendPex { peer_id, message } => {
+                    if let Some(handle) = self.peers.get(&peer_id) {
+                        let _ = handle.cmd_tx.send(ManagerCommand::SendPex { message }).await;
+                    }
+                }
+            }
+        }
     }
 }

@@ -222,11 +222,14 @@ pub struct LocalExtensionMap {
 
 /// The local ID we assign to ut_metadata (BEP 9).
 pub const UT_METADATA_ID: u8 = 1;
+/// The local ID we assign to ut_pex (BEP 11).
+pub const UT_PEX_ID: u8 = 2;
 
 impl Default for LocalExtensionMap {
     fn default() -> Self {
         let mut id_to_name = HashMap::new();
         id_to_name.insert(UT_METADATA_ID, "ut_metadata".to_string());
+        id_to_name.insert(UT_PEX_ID, "ut_pex".to_string());
         Self { id_to_name }
     }
 }
@@ -523,6 +526,7 @@ mod tests {
     fn local_extension_map_has_ut_metadata() {
         let local = LocalExtensionMap::default();
         assert_eq!(local.name_for(UT_METADATA_ID), Some("ut_metadata"));
+        assert_eq!(local.name_for(UT_PEX_ID), Some("ut_pex"));
         assert_eq!(local.name_for(0), None);
         assert_eq!(local.name_for(255), None);
     }

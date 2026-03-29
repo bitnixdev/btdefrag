@@ -107,6 +107,9 @@ Unallocated: `reserved[7] & 0x02`. BEP 29 (uTP) uses `reserved[7] & 0x08`. Alway
 - **BEP 10** — `protocol/extensions`
   - Types: `ExtensionHandshake`, `PeerExtensionMap`, `LocalExtensionMap`
   - Fully wired
+- **BEP 11** — `protocol/pex`
+  - Types: `PeerFlags`, `PexMessage`, `PexState` (CQRS: `apply(PexEvent)`)
+  - Fully wired: registered in LocalExtensionMap, handled in PeerConnection, integrated in both swarm managers
 - **BEP 12** — `tracker/announce_list`
   - Types: `AnnounceList` (CQRS: `apply(AnnounceOutcome)`)
   - Fully wired

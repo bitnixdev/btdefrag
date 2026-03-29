@@ -22,6 +22,7 @@ use crate::protocol::extensions::{
 use crate::protocol::fast_extension::AllowedFastSet;
 use crate::protocol::messages::{PeerCodec, PeerMessage};
 use crate::protocol::metadata::UtMetadataMessage;
+use crate::protocol::pex::PexMessage;
 use crate::storage::piece_reader::{PieceReader, TorrentLayout};
 
 const MAX_BLOCK_SIZE: u32 = 16 * 1024; // 16 KiB
@@ -119,6 +120,12 @@ pub enum PeerEvent {
         peer_id: [u8; 20],
         port: u16,
     },
+    // BEP 11 PEX
+    PexReceived {
+        peer_id: [u8; 20],
+        added: Vec<(SocketAddr, crate::protocol::pex::PeerFlags)>,
+        dropped: Vec<SocketAddr>,
+    },
     // BEP 52 v2 hash messages
     HashRequestReceived {
         peer_id: [u8; 20],
@@ -189,6 +196,10 @@ pub enum ManagerCommand {
     },
     SendMetadataReject {
         piece: u32,
+    },
+    // BEP 11 PEX commands
+    SendPex {
+        message: PexMessage,
     },
     // BEP 52 v2 hash commands
     SendHashRequest {
@@ -660,6 +671,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                                 }
                             }
                         }
+                        // BEP 11 PEX
+                        Some(ManagerCommand::SendPex { message }) => {
+                            if let Some(remote_id) = self.peer_extensions.id_for("ut_pex") {
+                                if let Err(e) = self.framed.send(PeerMessage::Extended { ext_id: remote_id, payload: message.encode() }).await {
+                                    debug!("failed to send PEX to {}: {e}", self.addr);
+                                    break;
+                                }
+                            }
+                        }
                         // BEP 52 v2 hash commands
                         Some(ManagerCommand::SendHashRequest { pieces_root, base_layer, index, length, proof_layers }) => {
                             if let Err(e) = self.framed.send(PeerMessage::HashRequest { pieces_root, base_layer, index, length, proof_layers }).await {
@@ -964,6 +984,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 Some("ut_metadata") => {
                     self.handle_ut_metadata(payload).await?;
                 }
+                Some("ut_pex") => {
+                    self.handle_ut_pex(payload).await?;
+                }
                 Some(name) => {
                     debug!(
                         "extension message '{}' (id={}) from {} ({} bytes) — not yet handled",
@@ -1067,6 +1090,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                     "invalid ut_metadata message from {}: {e}",
                     self.addr
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle an incoming BEP 11 ut_pex message.
+    async fn handle_ut_pex(&mut self, payload: &[u8]) -> Result<()> {
+        match PexMessage::decode(payload) {
+            Ok(msg) => {
+                let mut added: Vec<(SocketAddr, crate::protocol::pex::PeerFlags)> =
+                    msg.added_v4;
+                added.extend(msg.added_v6);
+                let mut dropped: Vec<SocketAddr> = msg.dropped_v4;
+                dropped.extend(msg.dropped_v6);
+                let _ = self
+                    .event_tx
+                    .send(PeerEvent::PexReceived {
+                        peer_id: self.peer_id,
+                        added,
+                        dropped,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                debug!("invalid ut_pex message from {}: {e}", self.addr);
             }
         }
         Ok(())

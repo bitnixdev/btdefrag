@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::own::OwnDb;
 use crate::protocol::peer::{ManagerCommand, PeerConnection, PeerEvent};
+use crate::protocol::pex::{PexAction, PexEvent, PexState};
 use crate::storage::piece_reader::{PieceReader, TorrentLayout};
 use crate::swarm::choking::{ChokingAlgorithm, PeerStats};
 use crate::torrent::merkle::Hash256;
@@ -67,6 +68,8 @@ pub struct SwarmManager {
     piece_layers: HashMap<Hash256, Vec<Hash256>>,
     /// BEP 7: session-stable key for tracker correlation across address families.
     key: u32,
+    /// BEP 11: PEX state machine for generating peer exchange messages.
+    pex_state: PexState,
 }
 
 impl SwarmManager {
@@ -110,6 +113,7 @@ impl SwarmManager {
             meta_version,
             piece_layers,
             key: rand::random(),
+            pex_state: PexState::new(),
         }
     }
 
@@ -129,6 +133,9 @@ impl SwarmManager {
         let mut announce_timer = tokio::time::interval(tracker_interval);
         announce_timer.tick().await;
 
+        let mut pex_timer = interval(Duration::from_secs(60));
+        pex_timer.tick().await;
+
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => {
@@ -146,6 +153,10 @@ impl SwarmManager {
                 }
                 _ = announce_timer.tick() => {
                     self.announce_all(AnnounceEvent::None).await;
+                }
+                _ = pex_timer.tick() => {
+                    let actions = self.pex_state.apply(PexEvent::Tick);
+                    self.execute_pex_actions(actions).await;
                 }
             }
         }
@@ -223,7 +234,13 @@ impl SwarmManager {
 
     async fn handle_peer_event(&mut self, event: PeerEvent) {
         match event {
-            PeerEvent::Connected { .. } => {}
+            PeerEvent::Connected { peer_id, addr } => {
+                self.pex_state.apply(PexEvent::PeerConnected {
+                    addr,
+                    flags: crate::protocol::pex::PeerFlags::default(),
+                });
+                let _ = peer_id; // suppress unused warning
+            }
             PeerEvent::Interested { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
                     handle.stats.interested = true;
@@ -237,6 +254,8 @@ impl SwarmManager {
             PeerEvent::Disconnected { peer_id } => {
                 if let Some(handle) = self.peers.remove(&peer_id) {
                     debug!("peer {} disconnected", handle.addr);
+                    self.pex_state.apply(PexEvent::PeerDisconnected { addr: handle.addr });
+                    self.pex_state.unregister_pex_peer(&peer_id);
                 }
             }
             PeerEvent::BlockUploaded { peer_id, bytes } => {
@@ -254,6 +273,7 @@ impl SwarmManager {
                 peer_id,
                 client_version,
                 extensions,
+                upload_only,
                 ..
             } => {
                 if let Some(handle) = self.peers.get(&peer_id) {
@@ -261,6 +281,20 @@ impl SwarmManager {
                         "peer {} extension handshake: v={:?}, ext={:?}",
                         handle.addr, client_version, extensions
                     );
+                    // BEP 11: register PEX peer if they support ut_pex
+                    if extensions.contains_key("ut_pex") {
+                        self.pex_state.register_pex_peer(peer_id);
+                    }
+                    // Feed upload_only flag update to PEX state
+                    if upload_only == Some(true) {
+                        self.pex_state.apply(PexEvent::PeerFlagsUpdated {
+                            addr: handle.addr,
+                            flags: crate::protocol::pex::PeerFlags {
+                                is_seed: true,
+                                ..Default::default()
+                            },
+                        });
+                    }
                 }
             }
             // Leeching events — not applicable for seeding swarm manager
@@ -284,6 +318,10 @@ impl SwarmManager {
             }
             PeerEvent::PeerAllowedFast { peer_id, piece_index } => {
                 debug!("peer {} allowed fast piece {} (ignored in seeding manager)", hex::encode(peer_id), piece_index);
+            }
+            // BEP 11 PEX — seeding manager doesn't need peer discovery
+            PeerEvent::PexReceived { peer_id, .. } => {
+                debug!("peer {} sent PEX (ignored in seeding manager)", hex::encode(peer_id));
             }
             // BEP 5 DHT port — logged and ignored for now
             PeerEvent::DhtPort { peer_id, port } => {
@@ -442,6 +480,18 @@ impl SwarmManager {
                     self.announce_list.apply(AnnounceOutcome::Failure {
                         url: tracker_url,
                     });
+                }
+            }
+        }
+    }
+
+    async fn execute_pex_actions(&self, actions: Vec<PexAction>) {
+        for action in actions {
+            match action {
+                PexAction::SendPex { peer_id, message } => {
+                    if let Some(handle) = self.peers.get(&peer_id) {
+                        let _ = handle.cmd_tx.send(ManagerCommand::SendPex { message }).await;
+                    }
                 }
             }
         }

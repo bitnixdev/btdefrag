@@ -138,12 +138,12 @@ btdefrag is under active development.
 | 47  | Padding/File Attributes | Padding detection, attr field parsing                                        |
 | 52  | Protocol v2             | V2/hybrid torrent parsing, merkle verification, hash serving, v2 upgrade bit |
 | 7   | IPv6 Tracker            | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP    |
+| 11  | Peer Exchange (PEX)     | ut_pex via BEP 10, CQRS state machine, 60s batching                         |
 
 ### Phase 4: Swarm Intelligence — all dependencies satisfied
 
 | BEP | Description             | Why it matters for btdefrag                                          |
 | --- | ----------------------- | -------------------------------------------------------------------- |
-| 11  | Peer Exchange (PEX)     | Reduces tracker dependency                                           |
 | 54  | lt_donthave             | **Critical for detach model** — notify peers when files are detached |
 | 40  | Canonical Peer Priority | Connection fairness, DDoS resistance                                 |
 | 48  | Tracker Scrape          | Monitoring, BEP 21 `downloaders` field                               |

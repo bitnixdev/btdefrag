@@ -98,6 +98,32 @@ pub(crate) fn parse_compact_peers_v4(data: &[u8]) -> Vec<SocketAddr> {
     peers
 }
 
+/// Encode socket addresses into BEP 23 compact IPv4 format: 6 bytes per peer.
+/// Non-V4 addresses are silently filtered out.
+pub(crate) fn encode_compact_peers_v4(addrs: &[SocketAddr]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(addrs.len() * 6);
+    for addr in addrs {
+        if let SocketAddr::V4(v4) = addr {
+            out.extend_from_slice(&v4.ip().octets());
+            out.extend_from_slice(&v4.port().to_be_bytes());
+        }
+    }
+    out
+}
+
+/// Encode socket addresses into BEP 7 compact IPv6 format: 18 bytes per peer.
+/// Non-V6 addresses are silently filtered out.
+pub(crate) fn encode_compact_peers_v6(addrs: &[SocketAddr]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(addrs.len() * 18);
+    for addr in addrs {
+        if let SocketAddr::V6(v6) = addr {
+            out.extend_from_slice(&v6.ip().octets());
+            out.extend_from_slice(&v6.port().to_be_bytes());
+        }
+    }
+    out
+}
+
 /// BEP 7 compact IPv6 peer format: 18 bytes per peer (16 IP + 2 port).
 pub(crate) fn parse_compact_peers_v6(data: &[u8]) -> Vec<SocketAddr> {
     let mut peers = Vec::new();
@@ -193,6 +219,52 @@ mod tests {
         data.push(0xFF); // trailing byte
         let peers = parse_compact_peers_v6(&data);
         assert_eq!(peers.len(), 1);
+    }
+
+    #[test]
+    fn encode_compact_peers_v4_roundtrip() {
+        let addrs = vec![
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 6881)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8080)),
+        ];
+        let encoded = encode_compact_peers_v4(&addrs);
+        assert_eq!(encoded.len(), 12);
+        let decoded = parse_compact_peers_v4(&encoded);
+        assert_eq!(decoded, addrs);
+    }
+
+    #[test]
+    fn encode_compact_peers_v6_roundtrip() {
+        let addrs = vec![
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 0, 0)),
+        ];
+        let encoded = encode_compact_peers_v6(&addrs);
+        assert_eq!(encoded.len(), 18);
+        let decoded = parse_compact_peers_v6(&encoded);
+        assert_eq!(decoded, addrs);
+    }
+
+    #[test]
+    fn encode_compact_peers_empty() {
+        assert!(encode_compact_peers_v4(&[]).is_empty());
+        assert!(encode_compact_peers_v6(&[]).is_empty());
+    }
+
+    #[test]
+    fn encode_compact_peers_filters_address_family() {
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 6881));
+        let v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8080, 0, 0));
+        let mixed = vec![v4, v6];
+
+        let v4_encoded = encode_compact_peers_v4(&mixed);
+        assert_eq!(v4_encoded.len(), 6); // only the v4 addr
+        let v4_decoded = parse_compact_peers_v4(&v4_encoded);
+        assert_eq!(v4_decoded, vec![v4]);
+
+        let v6_encoded = encode_compact_peers_v6(&mixed);
+        assert_eq!(v6_encoded.len(), 18); // only the v6 addr
+        let v6_decoded = parse_compact_peers_v6(&v6_encoded);
+        assert_eq!(v6_decoded, vec![v6]);
     }
 
     fn make_response(interval: u32, peers: Vec<SocketAddr>) -> AnnounceResponse {
