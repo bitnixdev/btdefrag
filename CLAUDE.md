@@ -119,11 +119,12 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 - **BEP 15** — `bep/bep_0015`
   - Types: `UdpAnnounce` (state machine), `UdpTrackerClient`
   - Transparent dispatch via `TrackerClient`
+- **BEP 16** — `bep/bep_0016`
+  - `SuperSeed` tracks redistribution. `Offers` limits each recipient's visible inventory, requests and FAST grants. Skip this policy for incomplete or empty seeds.
 - **BEP 20** — `bep/bep_0020`
-  - Types: `PeerId`
+  - Generate an opaque 20-byte `PeerId` using rand. Its Display output is only a client hint. Never infer capabilities or trust from the prefix.
 - **BEP 21** — `bep/bep_0021`
-  - Types: `upload_only` field, `AnnounceEvent::Paused`
-  - Deferred: `downloaders` field in scrape (BEP 48)
+  - `SeedStatus` distinguishes partial seeds from downloaders. It owns the `upload_only` handshake and `paused` tracker event. `IncompletePeers` validates optional scrape counts.
 - **BEP 23** — `bep/bep_0023`
   - CompactPeersV4 handles IPv4 peer lists shared by trackers and PEX.
 - **BEP 24** — `bep/bep_0024`
@@ -139,6 +140,9 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 
 - **BEP 53** — `bep/bep_0053`
   - `FileSelection` coalesces ranges before expansion. `MagnetDownload` registers pending regular files in one transaction. Preserve original indices when filtering synthetic entries. `Resumption` authenticates and shares one layout per torrent on restart. `SwarmPool` shares a peer session per route. Each output reserves every participating session in a stable order. `Pieces` processes the final block and any later withdrawal in order.
+
+- **BEP 54** — `bep/bep_0054`
+  - Each connection watches the current `SeedView`. On detach, revoke availability or retire the connection. Reject reads crossing revisions before returning data from an old path.
 
 Use `FileProperties` with the original bencoded fields for both v1 and v2 files. Preserve raw info bytes for identity. Treat attributes as metadata and use piece verification for integrity.
 

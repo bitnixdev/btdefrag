@@ -1,0 +1,106 @@
+// BEP 16. Three pieces, two clients, no blocks sent at connect.
+// A already owns 1 and B already owns 0. Only 2 is absent from the swarm.
+// Either client can distribute 2. Its choice stays fixed after upload.
+type Piece = 0..3;
+
+struct Inventory {
+    known: Bool,
+    source_a: Bool,
+    sent: Bool,
+    complete: Bool,
+    copied: Bool,
+    a: Set<Piece>,
+    b: Set<Piece>,
+}
+
+impl Inventory {
+    action init() -> Inventory {
+        Self {
+            known: false,
+            source_a: false,
+            sent: false,
+            complete: false,
+            copied: false,
+            a: {0},
+            b: {1},
+        }
+    }
+
+    action inventories(self) -> Inventory {
+        require !self.known;
+        any left: Bool {
+            Self {
+                ..self,
+                known: true,
+                source_a: left,
+                a: if left { {2} } else { {0} },
+                b: if left { {1} } else { {2} },
+            }
+        }
+    }
+
+    action upload(self) -> Inventory {
+        require self.known && !self.sent;
+        Self {
+            ..self,
+            sent: true,
+        }
+    }
+
+    action finish(self) -> Inventory {
+        require self.sent && !self.complete;
+        Self {
+            ..self,
+            complete: true,
+            a: {},
+            b: {},
+        }
+    }
+
+    action repeat(self) -> Inventory {
+        require self.complete && !self.copied;
+        self
+    }
+
+    action share(self) -> Inventory {
+        require self.complete && !self.copied;
+        Self {
+            ..self,
+            copied: true,
+            a: if self.source_a { {0} } else { {} },
+            b: if self.source_a { {} } else { {1} },
+        }
+    }
+
+    action next(self) -> Inventory {
+        any { self.inventories(), self.upload(), self.finish(), self.repeat(), self.share() }
+    }
+
+    fn distributes_missing_piece(self) -> Bool {
+        (self.known && !self.complete) ==> ((2 in self.a) != (2 in self.b))
+    }
+
+    fn exclusive(self) -> Bool {
+        self.a.len() <= 1 && self.b.len() <= 1 && !(1 in self.a) && !(0 in self.b)
+    }
+
+    fn requires_fresh_copy(self) -> Bool {
+        let grants = self.a.len() + self.b.len();
+        self.complete ==> grants == (if self.copied { 1 } else { 0 })
+    }
+
+    fn done(self) -> Bool {
+        self.copied
+    }
+}
+
+model bep_0016_inventory {
+    init = Inventory::init;
+    next = Inventory::next;
+    terminal = Inventory::done;
+    invariants = [
+        Inventory::distributes_missing_piece,
+        Inventory::exclusive,
+        Inventory::requires_fresh_copy,
+    ];
+}

@@ -1,0 +1,59 @@
+// Two active v2 torrents share their first file. Their second files stay
+// available. A missing preferred copy can hide a third, working path.
+// Rescanning can also change which content is now registered at a path.
+// An injected SQL failure must preserve both references, with no UI event.
+struct Copies {
+    live: Nat,
+    persisted: Nat,
+    unaffected: Nat,
+    registered: Bool,
+    notified: Bool,
+    aborted: Bool,
+}
+
+impl Copies {
+    action init() -> Copies {
+        Self {
+            live: 2,
+            persisted: 2,
+            unaffected: 2,
+            registered: true,
+            notified: false,
+            aborted: false,
+        }
+    }
+
+    action detach(self, global: Bool, spare: Bool, rescan: Bool, fail: Bool) -> Copies {
+        require (!rescan || global) && (!fail || (!spare && !rescan));
+        let count = if spare || fail { 2 } else if global { 0 } else { 1 };
+        Self {
+            live: count,
+            persisted: count,
+            unaffected: 2,
+            registered: !global || fail,
+            notified: !fail,
+            aborted: fail,
+        }
+    }
+
+    action next(self) -> Copies {
+        any global: Bool,
+        spare: Bool,
+        rescan: Bool,
+        fail: Bool {
+            self.detach(global, spare, rescan, fail)
+        }
+    }
+
+    fn in_sync(self) -> Bool {
+        self.live == self.persisted
+        && self.unaffected == 2
+        && (self.aborted ==> (self.registered && !self.notified && self.live == 2))
+    }
+}
+
+model bep_0054_detach {
+    init = Copies::init;
+    next = Copies::next;
+    invariants = [Copies::in_sync];
+}

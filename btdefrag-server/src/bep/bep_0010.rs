@@ -15,6 +15,7 @@ pub trait ExtensionMessage {
 
 pub const UT_METADATA_ID: u8 = 1;
 pub const UT_PEX_ID: u8 = 2;
+pub const LT_DONTHAVE_ID: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalExtensionMap(Vec<(u8, &'static str)>);
@@ -24,6 +25,7 @@ impl Default for LocalExtensionMap {
         Self(Vec::new())
             .with::<UtMetadataMessage>(UT_METADATA_ID)
             .and_then(|map| map.with::<PexMessage>(UT_PEX_ID))
+            .and_then(|map| map.with::<crate::bep::bep_0054::DontHave>(LT_DONTHAVE_ID))
             .expect("built-in extension IDs must be nonzero and distinct")
     }
 }
@@ -130,6 +132,21 @@ pub struct ExtensionHandshake {
     metadata_size: Option<u64>,
     upload_only: Option<bool>,
     encryption: Option<bool>,
+}
+
+impl From<crate::bep::bep_0021::SeedStatus> for PeerMessage {
+    fn from(status: crate::bep::bep_0021::SeedStatus) -> Self {
+        // A missing key in an incremental BEP 10 handshake retains the old
+        // value. Explicitly send zero when a partial seed becomes complete.
+        let update = ExtensionHandshake {
+            upload_only: Some(status.upload_only()),
+            ..ExtensionHandshake::default()
+        };
+        Self::Extended {
+            ext_id: 0,
+            payload: update.encode(),
+        }
+    }
 }
 
 impl ExtensionHandshake {
@@ -429,7 +446,7 @@ mod tests {
         assert!(remote.upload_only() && remote.prefers_encryption());
         assert_eq!(remote.negotiated(b"de").unwrap(), remote);
         let changed = remote
-            .negotiated(b"d1:md11:ut_metadatai0e12:ut_holepunchi3ee11:upload_onlyi0ee")
+            .negotiated(b"d1:md11:ut_metadatai0e12:ut_holepunchi9ee11:upload_onlyi0ee")
             .unwrap();
         assert!(changed.advertises_holepunch() && changed.prefers_encryption());
         assert!(!changed.upload_only());

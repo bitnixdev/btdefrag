@@ -21,6 +21,8 @@ pub mod bep_0011;
 pub mod bep_0012;
 /// UDP tracker protocol.
 pub mod bep_0015;
+/// Initial distribution for full seeds.
+pub mod bep_0016;
 /// Peer ID conventions.
 pub mod bep_0020;
 /// Partial seeds.
@@ -38,6 +40,8 @@ pub mod bep_0052;
 
 /// Select-only file ranges in magnet URIs.
 pub mod bep_0053;
+/// Withdrawing unavailable pieces.
+pub mod bep_0054;
 
 #[cfg(test)]
 pub(crate) mod conformance;

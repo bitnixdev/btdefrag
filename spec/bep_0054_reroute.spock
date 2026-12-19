@@ -1,0 +1,133 @@
+// BEPs 6, 16, 21 and 54. Two pieces, request 0:0+4, then 0:4+4.
+// Revisions 0..5 change an unrelated path, replace the file, remove
+// piece zero, break its path, close the publisher, or remove and close.
+// One ordered wire transcript. 0 original bytes, 1 replacement, 2 reject,
+// 3 upload_only on, 4 off, 5+i withdrawal of piece i.
+type Revision = 0..=5;
+
+struct Upload {
+    fast: Bool,
+    selective: Bool,
+    pending: Bool,
+    revision: Int,
+    available: Bool,
+    closed: Bool,
+    wire: Seq<Int>,
+}
+
+impl Upload {
+    action init() -> Upload {
+        Self {
+            fast: false,
+            selective: false,
+            pending: false,
+            revision: -1,
+            available: true,
+            closed: false,
+            wire: [],
+        }
+    }
+
+    action read(self, fast: Bool, selective: Bool) -> Upload {
+        require self.revision == -1 && !self.pending;
+        Self {
+            ..self,
+            fast,
+            selective,
+            pending: true,
+        }
+    }
+
+    action publish(self, revision: Revision) -> Upload {
+        require self.revision == -1 && self.pending;
+        Self {
+            ..self,
+            revision,
+            available: revision != 2 && revision < 4,
+        }
+    }
+
+    fn answer(self) -> Seq<Int> {
+        if self.revision < 2 { [self.revision] } else { if self.fast { [2] } else { [] } }
+    }
+
+    action finish(self) -> Upload {
+        require self.revision >= 0 && self.pending;
+        let loss = self.revision in {2, 5};
+        let notice = if self.selective {
+            if self.fast { [5, 2] } else { [5] }
+        } else {
+            if self.fast { [5, 3, 2] } else { [5, 3] }
+        };
+        Self {
+            ..self,
+            pending: false,
+            wire: if loss { notice } else { self.answer() },
+            closed:
+                self.revision >= 4
+                || (self.selective && loss)
+                || (self.revision == 3 && !self.fast),
+        }
+    }
+
+    action duplicate(self) -> Upload {
+        require self.revision >= 0 && !self.pending;
+        Self {
+            ..self,
+            wire: [],
+        }
+    }
+
+    action request(self) -> Upload {
+        require self.revision >= 0 && !self.pending && !self.closed;
+        Self {
+            ..self,
+            wire: self.answer(),
+        }
+    }
+
+    action next(self) -> Upload {
+        any {
+            any fast: Bool,
+            selective: Bool {
+                self.read(fast, selective)
+            },
+            any r: Revision {
+                self.publish(r)
+            },
+            self.finish(),
+            self.duplicate(),
+            self.request(),
+        }
+    }
+
+    fn authorized(self) -> Bool {
+        self.wire.len() == 0
+        || (
+            self.wire[0] == self.revision || (self.revision >= 2 && self.wire[0] == 2 && self.fast)
+            || (!self.available && self.wire[0] == 5)
+        )
+    }
+
+    fn settle_before_retiring(self, next: Upload) -> Bool {
+        let withdrawal = self.revision in {2, 5};
+        let notices = if withdrawal { if self.selective { 1 } else { 2 } } else { 0 };
+        (self.pending && !next.pending)
+        ==> (
+            next.wire.len() == notices + (if self.fast || self.revision < 2 { 1 } else { 0 })
+            && (
+                self.fast
+                ==> next.wire[notices] == (if self.revision < 2 { self.revision } else { 2 })
+            )
+            && (withdrawal ==> next.wire[0] == 5)
+            && (self.revision >= 4 ==> next.closed)
+        )
+    }
+}
+
+model bep_0054_reroute {
+    init = Upload::init;
+    next = Upload::next;
+    invariants = [Upload::authorized];
+    step_properties = [Upload::settle_before_retiring];
+}

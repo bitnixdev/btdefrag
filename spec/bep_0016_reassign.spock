@@ -1,0 +1,70 @@
+// A has piece zero queued or already announced. B reports owning zero
+// before the first upload. Piece 2 is now rarer.
+// A may report 2 before the socket is polled, advancing the offer to 3. Request either the old
+// piece or the new one. Codes 0/2 original/new HAVE, 3 withdrawal of zero, 4 REJECT,
+// 5 PIECE for the new offer. A legacy withdrawal cancels the old request implicitly.
+struct Exchange {
+    last: Int,
+    wire: Seq<Int>,
+    closed: Bool,
+}
+
+impl Exchange {
+    action init() -> Exchange {
+        Self { last: -1, wire: [], closed: false }
+    }
+
+    action rebalance(
+        self,
+        fast: Bool,
+        extension: Bool,
+        published: Bool,
+        stale: Bool,
+        coalesced: Bool
+    ) -> Exchange {
+        let retire = published && !extension;
+        let wire = if retire {
+            [0]
+        } else if published {
+            if !stale { [0, 3, 2, 5] } else if fast { [0, 3, 2, 4] } else { [0, 3, 2] }
+        } else {
+            if !stale { [2, 5] } else if fast { [2, 4] } else { [2] }
+        };
+        Self { last: if retire { 0 } else if coalesced { 3 } else { 2 }, wire, closed: retire }
+    }
+
+    action next(self) -> Exchange {
+        any fast: Bool,
+        extension: Bool,
+        published: Bool,
+        stale: Bool,
+        coalesced: Bool {
+            self.rebalance(fast, extension, published, stale, coalesced)
+        }
+    }
+
+    fn announced_piece_resolved(self) -> Bool {
+        (self.wire.len() > 0 && self.wire[0] == 0)
+        ==> (self.closed || (self.wire.len() >= 3 && self.wire[1] == 3 && self.wire[2] == 2))
+    }
+}
+
+model bep_0016_reassign {
+    init = Exchange::init;
+    next = Exchange::next;
+    invariants = [Exchange::announced_piece_resolved];
+}
+
+test reassign {
+    model = bep_0016_reassign;
+    mode = drive;
+    runtime = exec;
+    entry = "btdefrag-spock";
+    args = ["--drive", "reassign"];
+    strategy = coverage;
+    seeds = 4;
+    steps = 32;
+    coverage = strict;
+    shrink = true;
+    expect = ok;
+}

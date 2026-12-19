@@ -1,3 +1,4 @@
+mod detach;
 use anyhow::{Context, Result};
 use sqlx::QueryBuilder;
 use sqlx::sqlite::SqlitePool;
@@ -444,6 +445,8 @@ impl OwnDb {
              FROM torrent_files tf
              JOIN file_locations fl ON fl.path = tf.disk_path
              WHERE tf.disk_path != ''
+               AND NOT EXISTS (SELECT 1 FROM torrent_memberships prior
+                  WHERE prior.info_hash=tf.info_hash AND prior.file_index=tf.file_index)
                AND tf.info_hash NOT IN (
                    SELECT ds.info_hash FROM download_sources ds
                    JOIN downloads d ON d.id = ds.download_id
@@ -855,177 +858,6 @@ impl OwnDb {
         Ok(())
     }
 
-    /// Remove torrent memberships for files at the given disk paths, but only if
-    /// the file has no other locations outside the detached paths.
-    /// Returns the number of memberships removed.
-    pub async fn remove_memberships_by_paths(
-        &self,
-        info_hash: &[u8],
-        disk_paths: &[String],
-    ) -> Result<u64> {
-        if disk_paths.is_empty() {
-            return Ok(0);
-        }
-        let mut builder =
-            QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM torrent_memberships WHERE info_hash = ");
-        builder.push_bind(info_hash);
-        builder.push(
-            " AND file_id IN (
-                SELECT DISTINCT fl.file_id FROM file_locations fl
-                WHERE fl.path IN (",
-        );
-        {
-            let mut sep = builder.separated(",");
-            for p in disk_paths {
-                sep.push_bind(p.as_str());
-            }
-        }
-        builder.push(
-            ") AND NOT EXISTS (
-                SELECT 1 FROM file_locations fl2
-                WHERE fl2.file_id = fl.file_id
-                  AND fl2.path NOT IN (",
-        );
-        {
-            let mut sep = builder.separated(",");
-            for p in disk_paths {
-                sep.push_bind(p.as_str());
-            }
-        }
-        builder.push(")))");
-
-        let result = builder
-            .build()
-            .execute(&self.pool)
-            .await
-            .context("remove_memberships_by_paths failed")?;
-        Ok(result.rows_affected())
-    }
-
-    /// Switch torrent_files.disk_path to an alternative file_location if the current
-    /// disk_path is being detached but the file has other locations.
-    pub async fn reroute_torrent_file_paths(
-        &self,
-        info_hash: &[u8],
-        detached_paths: &[String],
-    ) -> Result<u64> {
-        if detached_paths.is_empty() {
-            return Ok(0);
-        }
-        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-            "UPDATE torrent_files SET disk_path = (
-                SELECT fl2.path
-                FROM torrent_memberships tm
-                JOIN managed_files mf ON mf.id = tm.file_id
-                JOIN managed_files mf2 ON mf2.content_sha256 = mf.content_sha256
-                JOIN file_locations fl2 ON fl2.file_id = mf2.id
-                WHERE tm.info_hash = torrent_files.info_hash
-                  AND tm.file_index = torrent_files.file_index
-                  AND fl2.path NOT IN (",
-        );
-        {
-            let mut sep = builder.separated(",");
-            for p in detached_paths {
-                sep.push_bind(p.as_str());
-            }
-        }
-        builder.push(
-            ") ORDER BY fl2.verified_at DESC LIMIT 1)
-             WHERE info_hash = ",
-        );
-        builder.push_bind(info_hash);
-        builder.push(" AND disk_path IN (");
-        {
-            let mut sep = builder.separated(",");
-            for p in detached_paths {
-                sep.push_bind(p.as_str());
-            }
-        }
-        builder.push(
-            ") AND EXISTS (
-                SELECT 1
-                FROM torrent_memberships tm
-                JOIN managed_files mf ON mf.id = tm.file_id
-                JOIN managed_files mf2 ON mf2.content_sha256 = mf.content_sha256
-                JOIN file_locations fl2 ON fl2.file_id = mf2.id
-                WHERE tm.info_hash = torrent_files.info_hash
-                  AND tm.file_index = torrent_files.file_index
-                  AND fl2.path NOT IN (",
-        );
-        {
-            let mut sep = builder.separated(",");
-            for p in detached_paths {
-                sep.push_bind(p.as_str());
-            }
-        }
-        builder.push("))");
-
-        let result = builder
-            .build()
-            .execute(&self.pool)
-            .await
-            .context("reroute_torrent_file_paths failed")?;
-        Ok(result.rows_affected())
-    }
-
-    /// Clear disk_path for torrent files whose current disk_path is in the given list.
-    pub async fn clear_torrent_file_disk_paths(
-        &self,
-        info_hash: &[u8],
-        disk_paths: &[String],
-    ) -> Result<()> {
-        if disk_paths.is_empty() {
-            return Ok(());
-        }
-        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-            "UPDATE torrent_files SET disk_path = '' WHERE info_hash = ",
-        );
-        builder.push_bind(info_hash);
-        builder.push(" AND disk_path IN (");
-        {
-            let mut sep = builder.separated(",");
-            for p in disk_paths {
-                sep.push_bind(p.as_str());
-            }
-        }
-        builder.push(")");
-        builder
-            .build()
-            .execute(&self.pool)
-            .await
-            .context("clear_torrent_file_disk_paths failed")?;
-        Ok(())
-    }
-
-    /// Mark specific pieces as not-have.
-    pub async fn mark_pieces_not_have(
-        &self,
-        info_hash: &[u8],
-        piece_indices: &[i32],
-    ) -> Result<()> {
-        if piece_indices.is_empty() {
-            return Ok(());
-        }
-        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-            "UPDATE torrent_pieces SET have = 0 WHERE info_hash = ",
-        );
-        builder.push_bind(info_hash);
-        builder.push(" AND piece_index IN (");
-        {
-            let mut sep = builder.separated(",");
-            for idx in piece_indices {
-                sep.push_bind(*idx);
-            }
-        }
-        builder.push(")");
-        builder
-            .build()
-            .execute(&self.pool)
-            .await
-            .context("mark_pieces_not_have failed")?;
-        Ok(())
-    }
-
     /// Reset all pieces to have=false for a torrent.
     pub async fn reset_pieces_have(&self, info_hash: &[u8]) -> Result<()> {
         sqlx::query("UPDATE torrent_pieces SET have = 0 WHERE info_hash = ?1")
@@ -1053,9 +885,9 @@ impl OwnDb {
         }
         builder.push(")");
         for p in paths {
-            builder.push(" OR fl.path LIKE ");
+            builder.push(" OR instr(fl.path, ");
             builder.push_bind(p.as_str());
-            builder.push(" || '/%'");
+            builder.push(" || '/')=1");
         }
 
         let rows: Vec<(String,)> = builder
@@ -1090,34 +922,6 @@ impl OwnDb {
         .context("find_torrents_by_disk_path failed")?;
 
         Ok(rows)
-    }
-
-    /// Find all torrents linked to files at the given file_locations paths (via memberships).
-    pub async fn find_torrents_by_file_paths(&self, paths: &[String]) -> Result<Vec<Vec<u8>>> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT DISTINCT tm.info_hash
-             FROM torrent_memberships tm
-             JOIN file_locations fl ON fl.file_id = tm.file_id
-             WHERE fl.path IN (",
-        );
-        {
-            let mut sep = builder.separated(",");
-            for p in paths {
-                sep.push_bind(p.as_str());
-            }
-        }
-        builder.push(")");
-
-        let rows: Vec<(Vec<u8>,)> = builder
-            .build_query_as()
-            .fetch_all(&self.pool)
-            .await
-            .context("find_torrents_by_file_paths failed")?;
-
-        Ok(rows.into_iter().map(|(h,)| h).collect())
     }
 
     /// Insert torrent pieces (SHA-1 hashes) in bulk.
@@ -1260,7 +1064,6 @@ impl OwnDb {
 
     /// Repeated magnet links add only missing or previously cancelled files.
     pub async fn selected_files(&self, hash: &[u8; 20]) -> Result<std::collections::HashSet<i32>> {
-        use std::os::unix::fs::MetadataExt;
         // History persists after unregister. Only live jobs and a registered
         // output still backed by its original regular file suppress re-adding.
         let rows = sqlx::query_as::<_, (i32, bool, Option<String>, i64, i64, i64)>(
@@ -1278,11 +1081,14 @@ impl OwnDb {
             if !complete {
                 files.insert(index);
             } else if let Some(path) = path
-                && let Ok(stat) = tokio::fs::symlink_metadata(path).await
-                && stat.is_file()
-                && stat.len() == size as u64
-                && stat.ino() == inode as u64
-                && stat.dev() == device as u64
+                && (detach::RegisteredFile {
+                    path: &path,
+                    size,
+                    inode,
+                    device,
+                })
+                .present()
+                .await
             {
                 files.insert(index);
             }
@@ -1870,6 +1676,16 @@ impl OwnDb {
         meta_version: TorrentVersion,
         piece_length: i64,
     ) -> Result<TorrentLayout> {
+        let mut conn = self.pool.acquire().await?;
+        Self::resolved_layout(&mut conn, info_hash, meta_version, piece_length).await
+    }
+
+    async fn resolved_layout(
+        db: &mut sqlx::SqliteConnection,
+        info_hash: &[u8; 20],
+        meta_version: TorrentVersion,
+        piece_length: i64,
+    ) -> Result<TorrentLayout> {
         let rows = sqlx::query_as::<_, (i32, String, i64, Option<String>, bool)>(
             "SELECT tf.file_index, tf.path, tf.size, tf.disk_path, tf.is_padding
              FROM torrent_files tf
@@ -1877,7 +1693,7 @@ impl OwnDb {
              ORDER BY tf.file_index",
         )
         .bind(info_hash.as_slice())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *db)
         .await
         .context("get_torrent_layout failed")?;
 
@@ -1895,7 +1711,7 @@ impl OwnDb {
                     )
                     .bind(info_hash.as_slice())
                     .bind(file_index)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *db)
                     .await
                     .context("get disk path via membership failed")?;
 
@@ -1917,47 +1733,6 @@ impl OwnDb {
             meta_version,
             files,
         ))
-    }
-
-    /// Remove file_locations for the given paths where the file has no remaining
-    /// torrent_memberships across any torrent, then clean up orphaned managed_files.
-    pub async fn remove_file_locations_by_paths(&self, disk_paths: &[String]) -> Result<u64> {
-        if disk_paths.is_empty() {
-            return Ok(0);
-        }
-
-        // Delete file_locations for the specified paths unconditionally.
-        // Memberships and rerouting are handled by callers before this point.
-        let mut builder =
-            QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM file_locations WHERE path IN (");
-        {
-            let mut sep = builder.separated(",");
-            for p in disk_paths {
-                sep.push_bind(p.as_str());
-            }
-        }
-        builder.push(")");
-
-        let result = builder
-            .build()
-            .execute(&self.pool)
-            .await
-            .context("remove_file_locations_by_paths failed")?;
-        let removed = result.rows_affected();
-
-        // Clean up orphaned managed_files with 0 remaining locations
-        sqlx::query(
-            "DELETE FROM managed_files WHERE id IN (
-                SELECT mf.id FROM managed_files mf
-                LEFT JOIN file_locations fl ON fl.file_id = mf.id
-                WHERE fl.id IS NULL
-            )",
-        )
-        .execute(&self.pool)
-        .await
-        .context("cleanup orphaned managed_files failed")?;
-
-        Ok(removed)
     }
 
     /// Get available files for a torrent: files described in torrent metadata that
@@ -2360,68 +2135,16 @@ mod tests {
         Ok(())
     }
 
-    /// Simulate the DB operations that coordinator.detach_paths performs,
-    /// without needing swarm management.
+    /// Run the same transaction as a live detach without publishing a view.
     async fn simulate_detach(db: &OwnDb, info_hash: &[u8; 20], paths: &[String]) -> (u64, u64) {
         let matching_paths = db.find_file_paths_matching(paths).await.unwrap();
         assert!(!matching_paths.is_empty(), "should find matching paths");
 
-        let _rerouted = db
-            .reroute_torrent_file_paths(info_hash, &matching_paths)
+        let result = db
+            .detach_locations(Some(info_hash), &matching_paths)
             .await
             .unwrap();
-        let files_detached = db
-            .remove_memberships_by_paths(info_hash, &matching_paths)
-            .await
-            .unwrap();
-        db.clear_torrent_file_disk_paths(info_hash, &matching_paths)
-            .await
-            .unwrap();
-
-        // Remove orphaned file_locations and managed_files
-        db.remove_file_locations_by_paths(&matching_paths)
-            .await
-            .unwrap();
-
-        // Piece invalidation: mirrors coordinator logic (without exists() check,
-        // since test files aren't on disk)
-        let torrent_row = db.get_torrent_info(info_hash).await.unwrap().unwrap();
-        let layout = db
-            .get_torrent_layout(
-                info_hash,
-                torrent_row.meta_version,
-                torrent_row.piece_length,
-            )
-            .await
-            .unwrap();
-        let total_pieces = layout.total_pieces;
-        let mut invalidated: Vec<i32> = Vec::new();
-        let piece_length = torrent_row.piece_length;
-        for f in layout.files.iter() {
-            if !f.disk_path.as_os_str().is_empty() {
-                // In coordinator, this also checks exists() — in tests, non-existent
-                // paths won't exist, so we skip this continue to match production
-                // behavior where files DO exist on disk.
-                // The bug: layout still resolves a disk_path via fallback even after
-                // detach, so in production exists() returns true → pieces not invalidated.
-                continue;
-            }
-            let file_start = f.offset_in_torrent;
-            let file_end = file_start + f.size;
-            let first_piece = (file_start / piece_length) as i32;
-            let last_piece = (((file_end - 1).max(0)) / piece_length) as i32;
-            for p in first_piece..=last_piece.min(total_pieces as i32 - 1) {
-                if !invalidated.contains(&p) {
-                    invalidated.push(p);
-                }
-            }
-        }
-        if !invalidated.is_empty() {
-            db.mark_pieces_not_have(info_hash, &invalidated)
-                .await
-                .unwrap();
-        }
-
+        let files_detached = u64::from(result.torrents[info_hash]);
         let (pieces_have, _) = db.count_have_pieces(info_hash).await.unwrap();
         (files_detached, pieces_have as u64)
     }
@@ -2444,23 +2167,14 @@ mod tests {
         let matching = t.db.find_file_paths_matching(&paths).await.unwrap();
         assert_eq!(matching, vec![t.disk_path.clone()]);
 
-        let _rerouted =
-            t.db.reroute_torrent_file_paths(&t.info_hash, &matching)
+        let detached =
+            t.db.detach_locations(Some(&t.info_hash), &matching)
                 .await
                 .unwrap();
-        let removed =
-            t.db.remove_memberships_by_paths(&t.info_hash, &matching)
-                .await
-                .unwrap();
-        assert_eq!(removed, 1, "membership should be removed");
-        t.db.clear_torrent_file_disk_paths(&t.info_hash, &matching)
-            .await
-            .unwrap();
-
-        // Remove orphaned file_locations and managed_files
-        t.db.remove_file_locations_by_paths(&matching)
-            .await
-            .unwrap();
+        assert_eq!(
+            detached.torrents[&t.info_hash], 1,
+            "membership should be removed"
+        );
         let files_after = t.db.list_managed_files().await.unwrap();
         let all_paths: Vec<&str> = files_after
             .iter()
@@ -2482,18 +2196,7 @@ mod tests {
         // Detach
         let paths = vec![t.disk_path.clone()];
         let matching = t.db.find_file_paths_matching(&paths).await.unwrap();
-        t.db.reroute_torrent_file_paths(&t.info_hash, &matching)
-            .await
-            .unwrap();
-        t.db.remove_memberships_by_paths(&t.info_hash, &matching)
-            .await
-            .unwrap();
-        t.db.clear_torrent_file_disk_paths(&t.info_hash, &matching)
-            .await
-            .unwrap();
-
-        // Remove orphaned file_locations and managed_files
-        t.db.remove_file_locations_by_paths(&matching)
+        t.db.detach_locations(Some(&t.info_hash), &matching)
             .await
             .unwrap();
         let layout =
@@ -2533,32 +2236,10 @@ mod tests {
         );
     }
 
-    /// Simulate the DB operations that SeedingLoop::detach_from_all_torrents performs.
-    async fn simulate_detach_from_all(db: &OwnDb, paths: &[String]) -> (u32, usize) {
-        let matching_paths = db.find_file_paths_matching(paths).await.unwrap();
-
-        let all_info_hashes_vec = db
-            .find_torrents_by_file_paths(&matching_paths)
-            .await
-            .unwrap();
-        let all_info_hashes: std::collections::HashSet<Vec<u8>> =
-            all_info_hashes_vec.into_iter().collect();
-
-        let mut total_detached = 0u32;
-        for ih_vec in &all_info_hashes {
-            let info_hash: [u8; 20] = ih_vec.clone().try_into().unwrap();
-            let (files_detached, _pieces_have) = simulate_detach(db, &info_hash, paths).await;
-            total_detached += files_detached as u32;
-        }
-
-        // Clean up file_locations/managed_files for paths with no remaining memberships
-        db.remove_file_locations_by_paths(&matching_paths)
-            .await
-            .unwrap();
-
-        // Check how many file_locations remain for the requested paths
+    async fn detach_all(db: &OwnDb, paths: &[String]) -> (u32, usize) {
+        let detached = db.detach_locations(None, paths).await.unwrap();
         let remaining = db.find_file_paths_matching(paths).await.unwrap();
-        (total_detached, remaining.len())
+        (detached.torrents.values().sum(), remaining.len())
     }
 
     /// Detaching a file that has no torrent memberships (e.g. a .torrent file tracked
@@ -2581,8 +2262,7 @@ mod tests {
         assert_eq!(files[0].1.len(), 1);
 
         // Simulate detach_from_all_torrents
-        let (total_detached, remaining_paths) =
-            simulate_detach_from_all(&db, &[disk_path.to_string()]).await;
+        let (total_detached, remaining_paths) = detach_all(&db, &[disk_path.to_string()]).await;
 
         assert_eq!(total_detached, 0, "no torrents to detach from");
         assert_eq!(
@@ -2603,17 +2283,15 @@ mod tests {
 
     /// A file with two locations is in a torrent. Detaching one path should remove
     /// that path's file_location, reroute the torrent to the other path, and keep seeding.
-    /// Currently fails: the detached path's file_location is NOT removed because the
-    /// membership survives (kept alive by the other location), and remove_file_locations_by_paths
-    /// skips locations whose file still has memberships.
     #[tokio::test]
     async fn detach_one_of_two_paths_removes_detached_location() {
         let db = OwnDb::connect_in_memory().await.unwrap();
 
         let info_hash: [u8; 20] = [0xAA; 20];
-        let sha256: [u8; 32] = [0xBB; 32];
         let piece_length: i64 = 262144;
         let file_size: i64 = 1_048_576;
+        use sha2::Digest;
+        let sha256: [u8; 32] = sha2::Sha256::digest(vec![0; file_size as usize]).into();
         let num_pieces = ((file_size + piece_length - 1) / piece_length) as usize;
 
         // One managed file with TWO locations
@@ -2621,7 +2299,12 @@ mod tests {
         db.upsert_file_location(file_id, "/data/copy-a/test.iso", 1000, 1)
             .await
             .unwrap();
-        db.upsert_file_location(file_id, "/data/copy-b/test.iso", 2000, 1)
+        use std::os::unix::fs::MetadataExt;
+        let copy = tempfile::NamedTempFile::new().unwrap();
+        copy.as_file().set_len(file_size as u64).unwrap();
+        let stat = copy.as_file().metadata().unwrap();
+        let second = copy.path().to_str().unwrap();
+        db.upsert_file_location(file_id, second, stat.ino() as i64, stat.dev() as i64)
             .await
             .unwrap();
 
@@ -2677,7 +2360,7 @@ mod tests {
 
         // Detach only copy-a (simulate detach_from_all_torrents flow)
         let detach_path = "/data/copy-a/test.iso".to_string();
-        let (_, _remaining_locations) = simulate_detach_from_all(&db, &[detach_path.clone()]).await;
+        let (_, _remaining_locations) = detach_all(&db, &[detach_path.clone()]).await;
 
         // The detached path should be gone from file_locations
         let files_after = db.list_managed_files().await.unwrap();
@@ -2693,7 +2376,7 @@ mod tests {
 
         // The other path should remain
         assert!(
-            all_paths.contains(&"/data/copy-b/test.iso"),
+            all_paths.contains(&second),
             "non-detached path should remain, but paths are: {:?}",
             all_paths
         );
@@ -2706,7 +2389,7 @@ mod tests {
         assert_eq!(layout.files.len(), 1);
         assert_eq!(
             layout.files[0].disk_path,
-            std::path::PathBuf::from("/data/copy-b/test.iso"),
+            std::path::PathBuf::from(second),
             "torrent should reroute to remaining path"
         );
 
@@ -2732,9 +2415,10 @@ mod tests {
         let db = OwnDb::connect_in_memory().await.unwrap();
 
         let info_hash: [u8; 20] = [0xAA; 20];
-        let sha256: [u8; 32] = [0xBB; 32];
         let piece_length: i64 = 262144;
         let file_size: i64 = 1_048_576;
+        use sha2::Digest;
+        let sha256: [u8; 32] = sha2::Sha256::digest(vec![0; file_size as usize]).into();
         let num_pieces = ((file_size + piece_length - 1) / piece_length) as usize;
 
         // One managed file with TWO locations
@@ -2742,7 +2426,12 @@ mod tests {
         db.upsert_file_location(file_id, "/data/copy-a/test.iso", 1000, 1)
             .await
             .unwrap();
-        db.upsert_file_location(file_id, "/data/copy-b/test.iso", 2000, 1)
+        use std::os::unix::fs::MetadataExt;
+        let copy = tempfile::NamedTempFile::new().unwrap();
+        copy.as_file().set_len(file_size as u64).unwrap();
+        let stat = copy.as_file().metadata().unwrap();
+        let second = copy.path().to_str().unwrap();
+        db.upsert_file_location(file_id, second, stat.ino() as i64, stat.dev() as i64)
             .await
             .unwrap();
 
@@ -2796,24 +2485,14 @@ mod tests {
         let detach_paths = vec!["/data/copy-a/test.iso".to_string()];
         let matching_paths = db.find_file_paths_matching(&detach_paths).await.unwrap();
 
-        let rerouted = db
-            .reroute_torrent_file_paths(&info_hash, &matching_paths)
+        let change = db
+            .detach_locations(Some(&info_hash), &matching_paths)
             .await
             .unwrap();
-        assert_eq!(rerouted, 1, "should reroute to copy-b");
-
-        let files_detached = db
-            .remove_memberships_by_paths(&info_hash, &matching_paths)
-            .await
-            .unwrap();
-        assert_eq!(files_detached, 0, "membership should survive via copy-b");
-
-        db.clear_torrent_file_disk_paths(&info_hash, &matching_paths)
-            .await
-            .unwrap();
-        db.remove_file_locations_by_paths(&matching_paths)
-            .await
-            .unwrap();
+        assert_eq!(
+            change.torrents[&info_hash], 0,
+            "membership should survive via copy-b"
+        );
 
         // After detach: layout should resolve to copy-b with a non-empty disk_path
         let layout = db
@@ -2822,7 +2501,7 @@ mod tests {
             .unwrap();
         assert_eq!(layout.files.len(), 1);
         assert!(
-            !layout.files[0].disk_path.as_os_str().is_empty(),
+            layout.files[0].disk_path == std::path::Path::new(second),
             "rerouted torrent file should have a disk_path, got empty"
         );
 

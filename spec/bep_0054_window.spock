@@ -1,0 +1,36 @@
+// Two peers in one BEP 53 swarm. One piece can be re-advertised
+// after a BEP 54 withdrawal. Duplicate notices are idempotent.
+type Peer = 0..2;
+
+struct Inventory {
+    sources: Set<Peer>,
+    available: Bool,
+}
+
+impl Inventory {
+    action init() -> Inventory {
+        Self { sources: 0..2, available: true }
+    }
+
+    action advertise(self, peer: Peer) -> Inventory {
+        Self { sources: self.sources | {peer}, available: true }
+    }
+
+    action withdraw(self, peer: Peer) -> Inventory {
+        Self { sources: self.sources - {peer}, available: (self.sources - {peer}).len() > 0 }
+    }
+
+    action next(self) -> Inventory {
+        any peer: Peer { self.advertise(peer), self.withdraw(peer) }
+    }
+
+    fn usable_while_offered(self) -> Bool {
+        self.available == (self.sources.len() > 0)
+    }
+}
+
+model bep_0054_window {
+    init = Inventory::init;
+    next = Inventory::next;
+    invariants = [Inventory::usable_while_offered];
+}

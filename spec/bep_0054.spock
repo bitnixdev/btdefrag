@@ -1,0 +1,92 @@
+// BEP 54 negotiation, piece deltas and receiver cancellation policy.
+// Two pieces, two independent offers, no reacquisition. The companion
+// reroute model observes ordered wire replies from the upload actor.
+type Piece = 0..2;
+
+struct Session {
+    started: Bool,
+    fast: Bool,
+    outgoing: Int,
+    owned: Set<Piece>,
+    known: Set<Piece>,
+    cancels: Set<Piece>,
+    sent: Set<Piece>,
+}
+
+impl Session {
+    action init() -> Session {
+        Session {
+            started: false,
+            fast: false,
+            outgoing: 0,
+            owned: 0..2,
+            known: 0..2,
+            cancels: {},
+            sent: {},
+        }
+    }
+
+    action negotiate(self, fast: Bool, enabled: Bool) -> Session {
+        require !self.started;
+        Self {
+            ..self,
+            started: true,
+            fast: fast,
+            outgoing: if enabled { 73 } else { 0 },
+        }
+    }
+
+    action discard(self, piece: Piece) -> Session {
+        require self.started;
+        Self {
+            ..self,
+            owned: self.owned - {piece},
+            sent: if piece in self.owned && self.outgoing != 0 { {piece} } else { {} },
+            cancels: {},
+        }
+    }
+
+    action receive(self, piece: Piece) -> Session {
+        require self.started;
+        Self {
+            ..self,
+            known: self.known - {piece},
+            cancels: if !self.fast && piece in self.known { {piece} } else { {} },
+            sent: {},
+        }
+    }
+
+    action next(self) -> Session {
+        any {
+            any fast: Bool,
+            enabled: Bool {
+                self.negotiate(fast, enabled)
+            },
+            any piece: Piece { self.discard(piece), self.receive(piece) },
+        }
+    }
+
+    fn cancel_only_legacy(self, next: Session) -> Bool {
+        next.cancels == (if self.fast { {} } else { self.known - next.known })
+    }
+
+    fn notify_only_losses(self, next: Session) -> Bool {
+        next.sent == (if self.outgoing == 0 { {} } else { self.owned - next.owned })
+    }
+
+    fn independent_directions(self, next: Session) -> Bool {
+        next.owned <= self.owned
+        && next.known <= self.known
+        && (next.known == self.known || next.owned == self.owned)
+    }
+}
+
+model bep_0054 {
+    init = Session::init;
+    next = Session::next;
+    step_properties = [
+        Session::cancel_only_legacy,
+        Session::notify_only_losses,
+        Session::independent_directions,
+    ];
+}

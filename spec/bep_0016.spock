@@ -1,0 +1,137 @@
+// BEP 16. One complete seed, two pieces and two clients. The second
+// client already owns piece 1, so it can only report a copy of piece 0.
+// Observations stop when the recipient gets access to a second piece.
+// The two reports can race, repeat or arrive before an upload.
+type Piece = 0..2;
+
+struct Distribution {
+    started: Bool,
+    sent: Bool,
+    complete: Bool,
+    other: Bool,
+    copied: Bool,
+    visible: Set<Piece>,
+    permitted: Set<Piece>,
+}
+
+impl Distribution {
+    action init() -> Distribution {
+        Self {
+            started: false,
+            sent: false,
+            complete: false,
+            other: false,
+            copied: false,
+            visible: {},
+            permitted: {},
+        }
+    }
+
+    action connect(self) -> Distribution {
+        require !self.started;
+        Self {
+            ..self,
+            started: true,
+            visible: {0},
+            permitted: {0},
+        }
+    }
+
+    action upload(self) -> Distribution {
+        require 0 in self.permitted;
+        Self {
+            ..self,
+            sent: true,
+        }
+    }
+
+    action finish(self) -> Distribution {
+        require self.sent;
+        Self {
+            ..self,
+            complete: true,
+            visible: if self.copied { {0, 1} } else { self.visible },
+            permitted: if self.copied { {1} } else { {} },
+        }
+    }
+
+    action withdraw(self) -> Distribution {
+        require self.complete;
+        Self {
+            ..self,
+            complete: false,
+            permitted: {0},
+        }
+    }
+
+    action report(self, present: Bool) -> Distribution {
+        require self.started;
+        let fresh = self.sent && present && !self.other;
+        let advance = self.complete && fresh;
+        Self {
+            ..self,
+            other: present,
+            copied: self.copied || fresh,
+            visible: if advance { {0, 1} } else { self.visible },
+            permitted: if advance { {1} } else { self.permitted },
+        }
+    }
+
+    action next(self) -> Distribution {
+        require !self.done();
+        any {
+            self.connect(),
+            self.upload(),
+            self.finish(),
+            self.withdraw(),
+            self.report(true),
+            self.report(false),
+        }
+    }
+
+    fn done(self) -> Bool {
+        1 in self.visible
+    }
+
+    fn one_offer_at_a_time(self) -> Bool {
+        self.permitted <= self.visible
+        && self.permitted.len() <= 1
+        && (self.complete ==> !(0 in self.permitted))
+    }
+
+    fn only_after_redistribution(self) -> Bool {
+        self.done() == (self.complete && self.sent && self.copied)
+        && (self.done() ==> 1 in self.permitted)
+    }
+
+    fn fresh_copy(self, next: Distribution) -> Bool {
+        (!self.copied && next.copied) ==> self.sent && !self.other && next.other
+    }
+}
+
+model bep_0016 {
+    init = Distribution::init;
+    next = Distribution::next;
+    terminal = Distribution::done;
+    invariants = [
+        Distribution::one_offer_at_a_time,
+        Distribution::only_after_redistribution,
+    ];
+    step_properties = [Distribution::fresh_copy];
+}
+
+// The public interface exposes the wire announcements and current
+// request permissions. Internal witness history stays in the model.
+test super_seed {
+    model = bep_0016;
+    mode = drive;
+    runtime = exec;
+    entry = "btdefrag-spock";
+    args = ["--drive", "super_seed"];
+    strategy = coverage;
+    seeds = 24;
+    steps = 20;
+    coverage = partial;
+    shrink = true;
+    expect = ok;
+}

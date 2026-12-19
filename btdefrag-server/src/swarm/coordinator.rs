@@ -21,16 +21,18 @@ use crate::storage::layout::{TorrentFile, TorrentLayout};
 use crate::storage::scan::DirectoryScan;
 use crate::swarm::inbound::{IncomingPeer, SwarmRoutes};
 use crate::swarm::network::SwarmIdentity;
-use crate::swarm::seeding::SeedingSwarm;
+use crate::swarm::seeding::{SeedView, SeedingSwarm};
 use crate::torrent::{Metainfo, Verification};
 use crate::tracker::TrackerClient;
 
 struct ActiveSwarm {
+    contents: tokio::sync::watch::Sender<Arc<SeedView>>,
     cancel: CancellationToken,
     incoming_tx: mpsc::Sender<IncomingPeer>,
 }
 
 pub struct SeedingCoordinator {
+    super_seed: bool,
     db: OwnDb,
     file_store: FileStore,
     tracker_client: Arc<TrackerClient>,
@@ -51,7 +53,13 @@ impl SeedingCoordinator {
             peer_id,
             listen_port,
             active_swarms: HashMap::new(),
+            super_seed: false,
         }
+    }
+
+    /// Apply initial distribution only to complete seeds started here.
+    pub fn superseeding(self, super_seed: bool) -> Self {
+        Self { super_seed, ..self }
     }
 
     /// Access the database handle (for seeding loop delegation).
@@ -390,7 +398,7 @@ impl SeedingCoordinator {
         let mut any_resolved = false;
         for f in db_file_layout.files.iter() {
             // Skip files that already have a valid disk path
-            if !f.disk_path.as_os_str().is_empty() && f.disk_path.exists() {
+            if !f.disk_path.as_os_str().is_empty() && tokio::fs::try_exists(&f.disk_path).await? {
                 any_resolved = true;
                 continue;
             }
@@ -627,164 +635,66 @@ impl SeedingCoordinator {
         })
     }
 
-    /// Detach file/directory paths from a torrent.
-    /// Removes memberships, clears disk paths, invalidates only the pieces
-    /// that overlap the detached files (no full re-verify needed).
     pub async fn detach_paths(
         &mut self,
         info_hash: &[u8; 20],
         paths: &[String],
     ) -> Result<DetachResult> {
-        let torrent_info = self
+        self.detach(Some(info_hash), paths).await
+    }
+
+    pub(super) async fn detach_all(&mut self, paths: &[String]) -> Result<DetachResult> {
+        self.detach(None, paths).await
+    }
+
+    async fn detach(&mut self, topic: Option<&[u8; 20]>, paths: &[String]) -> Result<DetachResult> {
+        let changes = self
             .db
-            .get_torrent_info(info_hash)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("torrent not found"))?;
-
-        // Find all file_locations paths matching the input (exact files or directory trees)
-        let matching_paths = self.db.find_file_paths_matching(paths).await?;
-
-        if matching_paths.is_empty() {
-            bail!("no managed files found matching the given paths");
-        }
-
-        let piece_length = torrent_info.piece_length;
-
-        // Try to reroute torrent_files to alternative locations before removing anything
-        let rerouted = self
-            .db
-            .reroute_torrent_file_paths(info_hash, &matching_paths)
+            .detach_and_prepare(topic, paths, |files_detached, layout, indices, state| {
+                let pieces_total = layout.total_pieces;
+                let available = Bitfield::from_indices(pieces_total, &indices);
+                let pieces_have = available.count_ones();
+                let view = Arc::new(SeedView::new(layout, available)?);
+                Ok((
+                    view,
+                    DetachResult {
+                        files_detached,
+                        pieces_have,
+                        pieces_total,
+                        state,
+                    },
+                ))
+            })
             .await?;
-        if rerouted > 0 {
-            info!(
-                "rerouted {} torrent file(s) to alternative locations",
-                rerouted
-            );
-        }
-
-        // Remove memberships only for files with no remaining locations outside detached set
-        let files_detached = self
-            .db
-            .remove_memberships_by_paths(info_hash, &matching_paths)
-            .await?;
-        // Clear disk_paths that weren't rerouted
-        self.db
-            .clear_torrent_file_disk_paths(info_hash, &matching_paths)
-            .await?;
-
-        // Remove orphaned file_locations and managed_files before layout lookup
-        self.db
-            .remove_file_locations_by_paths(&matching_paths)
-            .await?;
-
-        // Re-read layout AFTER rerouting to see which files actually lost their disk_path
-        let layout_after = self
-            .db
-            .get_torrent_layout(info_hash, torrent_info.meta_version, piece_length)
-            .await?;
-        let total_pieces = layout_after.total_pieces;
-        let mut invalidated_pieces: Vec<i32> = Vec::new();
-
-        for f in layout_after.files.iter() {
-            info!(
-                "detach: file_index={} disk_path={:?} exists={}",
-                f.file_index,
-                f.disk_path,
-                f.disk_path.exists()
-            );
-            // Only invalidate pieces for files that have no disk_path (not rerouted)
-            if !f.disk_path.as_os_str().is_empty() && f.disk_path.exists() {
-                continue;
-            }
-            let file_start = f.offset_in_torrent;
-            let file_end = file_start + f.size;
-            let first_piece = (file_start / piece_length) as i32;
-            let last_piece = (((file_end - 1).max(0)) / piece_length) as i32;
-            for p in first_piece..=last_piece.min(total_pieces as i32 - 1) {
-                if !invalidated_pieces.contains(&p) {
-                    invalidated_pieces.push(p);
-                }
-            }
-        }
-
-        // Only invalidate pieces for files that actually lost their data
-        if !invalidated_pieces.is_empty() {
-            self.db
-                .mark_pieces_not_have(info_hash, &invalidated_pieces)
-                .await?;
-        }
-
-        info!(
-            "detach: rerouted={}, files_detached={}, invalidated={} matching_paths={:?}",
-            rerouted,
-            files_detached,
-            invalidated_pieces.len(),
-            matching_paths
-        );
-
-        // Query updated have count
-        let (pieces_have, pieces_total_db) = self.db.count_have_pieces(info_hash).await?;
-        info!(
-            "detach: pieces_have={}, pieces_total={}",
-            pieces_have, pieces_total_db
-        );
-
-        let state = if pieces_have == 0 {
-            // All pieces lost — stop seeding entirely
-            if self.active_swarms.contains_key(info_hash) {
-                let _ = self.stop_torrent(info_hash).await;
-            }
-            self.db
-                .update_torrent_state(info_hash, "registered")
-                .await?;
-            "registered"
-        } else if !invalidated_pieces.is_empty() {
-            // Bitfield changed — restart swarm with updated bitfield
-            if self.active_swarms.contains_key(info_hash) {
-                let _ = self.stop_torrent(info_hash).await;
-            }
-            self.db.update_torrent_state(info_hash, "seeding").await?;
-            info!(
-                "starting seeding {} ({})",
-                torrent_info.name,
-                hex::encode(info_hash)
-            );
-            let piece_layers = self
-                .load_piece_layers_for_torrent(info_hash, torrent_info.piece_length)
-                .await;
-            self.start_swarm(
-                *info_hash,
-                &torrent_info.name,
-                torrent_info.piece_length,
-                torrent_info.tracker_url_tiers,
-                torrent_info.info_dict,
-                torrent_info.meta_version,
-                piece_layers,
-            )
-            .await?;
-            "seeding"
-        } else {
-            // No pieces invalidated — swarm can keep running as-is
-            info!(
-                "detach: no pieces invalidated, seeding continues for {}",
-                hex::encode(info_hash)
-            );
-            "seeding"
+        let mut summary = DetachResult {
+            files_detached: changes.unassigned,
+            pieces_have: 0,
+            pieces_total: 0,
+            state: format!("detached from {} torrent(s)", changes.torrents.len()),
         };
-
-        info!(
-            "detached {} files, invalidated {} pieces for {}",
-            files_detached,
-            invalidated_pieces.len(),
-            hex::encode(info_hash)
-        );
-
-        Ok(DetachResult {
-            files_detached: files_detached as u32,
-            pieces_have,
-            pieces_total: pieces_total_db,
-            state: state.to_string(),
-        })
+        // Publish every committed change before yielding to route cleanup.
+        // A stopped torrent stays stopped if it retains pieces.
+        let mut closed = Vec::new();
+        for (hash, (view, result)) in changes.torrents {
+            if let Some(swarm) = self.active_swarms.get(&hash) {
+                swarm.contents.send_replace(view);
+            }
+            if result.pieces_have == 0
+                && let Some(swarm) = self.active_swarms.remove(&hash)
+            {
+                swarm.cancel.cancel();
+                closed.push(swarm.incoming_tx);
+            }
+            if topic.is_some() {
+                summary = result;
+            } else {
+                summary.files_detached += result.files_detached;
+            }
+        }
+        for route in closed {
+            self.routes.unregister(&route).await;
+        }
+        Ok(summary)
     }
 
     /// Add a torrent for seeding. Parses the .torrent, resolves files by content
@@ -873,7 +783,9 @@ impl SeedingCoordinator {
                 } else {
                     fallback_flat
                 };
-                if fallback.exists() {
+                // Registration stores canonical locations. Detach needs that
+                // same path to reroute or revoke this piece even through an alias.
+                if let Ok(fallback) = tokio::fs::canonicalize(&fallback).await {
                     let fallback_path = fallback.to_string_lossy().into_owned();
                     info!(
                         "resolved torrent file {:?} via data_directory fallback → {:?}",
@@ -1341,8 +1253,6 @@ impl SeedingCoordinator {
         let total_pieces = layout.total_pieces;
         let have_bitfield = Bitfield::from_indices(total_pieces, &have_indices);
 
-        let left = layout.bytes_left(&have_bitfield)?;
-
         let cancel = CancellationToken::new();
         let (incoming_tx, incoming_rx) = mpsc::channel(64);
 
@@ -1366,28 +1276,30 @@ impl SeedingCoordinator {
         )?);
         let info_metadata = info_dict.map(Arc::new);
 
+        let (contents, updates) =
+            tokio::sync::watch::channel(Arc::new(SeedView::new(layout, have_bitfield)?));
         let swarm = SeedingSwarm::new(
             info_hash,
             self.peer_id,
-            layout,
+            updates,
             self.tracker_client.clone(),
             AnnounceList::from_tiers(tracker_url_tiers),
             self.db.clone(),
             self.listen_port,
             cancel.clone(),
             incoming_rx,
-            have_bitfield,
-            left,
             info_metadata,
             hashes,
             network.clone(),
-        );
+        )
+        .superseeding(self.super_seed);
 
         self.routes.register(&network, &incoming_tx, true).await;
 
         self.active_swarms.insert(
             info_hash,
             ActiveSwarm {
+                contents,
                 cancel: cancel.clone(),
                 incoming_tx,
             },
@@ -1776,6 +1688,308 @@ mod tests {
         let mut h = Sha1::new();
         h.update(data);
         h.finalize().into()
+    }
+
+    #[tokio::test]
+    async fn detach_reroutes_or_revokes_on_the_same_live_connection() -> Result<()> {
+        use crate::bep::{
+            bep_0003::{
+                handshake::Handshake,
+                messages::{PeerCodec, PeerMessage},
+            },
+            bep_0004::Capabilities,
+            bep_0010::PeerExtensionMap,
+            bep_0054::DontHave,
+        };
+        use futures::{SinkExt, StreamExt};
+        use serde_bencode::value::Value::{Bytes, Dict, Int};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_util::codec::Framed;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let tmp = TempDir::new()?;
+            let a = b"withdrawn";
+            let b = b"still available";
+            let info = Dict(
+                [
+                    (b"name".to_vec(), Bytes(b"asset".to_vec())),
+                    (b"meta version".to_vec(), Int(2)),
+                    (b"piece length".to_vec(), Int(16384)),
+                    (
+                        b"file tree".to_vec(),
+                        Dict([(vec![b'a'], v2_leaf(a)), (vec![b'b'], v2_leaf(b))].into()),
+                    ),
+                ]
+                .into(),
+            );
+            let bytes = serde_bencode::to_bytes(&Dict(
+                [
+                    (b"info".to_vec(), info),
+                    (b"piece layers".to_vec(), Dict(HashMap::new())),
+                ]
+                .into(),
+            ))?;
+            let hash = Metainfo::parse(&bytes)?.info_hash;
+            let directory = tmp.path().canonicalize()?;
+            let path = |name: &str| directory.join(name).to_string_lossy().into_owned();
+            std::fs::write(path("bundle.torrent"), bytes)?;
+            std::fs::write(path("a"), a)?;
+            std::fs::write(path("b"), b)?;
+            let mut coord = test_coordinator().await;
+            let (tx, _progress) = mpsc::channel(32);
+            let alias = directory.join("nested");
+            std::fs::create_dir(&alias)?;
+            let source = alias.join("..");
+            let added = coord
+                .add_torrent(&path("bundle.torrent"), source.to_str().unwrap(), tx)
+                .await?;
+            assert_eq!(added.pieces_have, 2);
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let remote = TcpStream::connect(listener.local_addr()?).await?;
+            let (socket, addr) = listener.accept().await?;
+            let incoming = IncomingPeer::new(
+                socket,
+                addr,
+                [7; 20],
+                crate::bep::bep_0004::PeerProtocol::negotiated(Capabilities::BASE, false),
+                Handshake::new(hash, [8; 20]),
+            );
+            coord.active_swarms[&hash]
+                .incoming_tx
+                .send(incoming)
+                .await?;
+            let mut peer = Framed::new(remote, PeerCodec::default());
+            assert_eq!(peer.next().await.unwrap()?, PeerMessage::HaveAll);
+            let PeerMessage::Extended { ext_id: 0, payload } = peer.next().await.unwrap()? else {
+                anyhow::bail!("missing extension handshake")
+            };
+            let offered = PeerExtensionMap::default().negotiated(&payload)?;
+            assert!(offered.supports::<DontHave>());
+            peer.send(PeerMessage::HaveNone).await?;
+            peer.send(PeerMessage::Extended {
+                ext_id: 0,
+                payload: b"d1:md11:lt_donthavei73eee".to_vec(),
+            })
+            .await?;
+            for _ in 0..2 {
+                assert!(matches!(
+                    peer.next().await.unwrap()?,
+                    PeerMessage::AllowedFast { .. }
+                ));
+            }
+            let request = |index, length| PeerMessage::Request {
+                index,
+                begin: 0,
+                length,
+            };
+            // Receipt of this piece proves the remote handshake was processed.
+            peer.send(request(0, a.len() as u32)).await?;
+            assert_eq!(
+                peer.next().await.unwrap()?,
+                PeerMessage::Piece {
+                    index: 0,
+                    begin: 0,
+                    data: a.to_vec()
+                }
+            );
+            std::fs::write(path("alternate"), b)?;
+            coord
+                .file_store
+                .register_file(&tmp.path().join("alternate"))
+                .await?;
+            let rerouted = coord.detach_paths(&hash, &[path("b")]).await?;
+            assert_eq!(rerouted.pieces_have, 2);
+            std::fs::write(path("b"), vec![0; b.len()])?;
+            peer.send(request(1, b.len() as u32)).await?;
+            assert_eq!(
+                peer.next().await.unwrap()?,
+                PeerMessage::Piece {
+                    index: 1,
+                    begin: 0,
+                    data: b.to_vec()
+                }
+            );
+
+            let partial = coord.detach_paths(&hash, &[path("a")]).await?;
+            assert_eq!(
+                (partial.pieces_have, partial.state.as_str()),
+                (1, "seeding")
+            );
+            let withdrawn = |index: u32| PeerMessage::Extended {
+                ext_id: 73,
+                payload: index.to_be_bytes().to_vec(),
+            };
+            assert_eq!(peer.next().await.unwrap()?, withdrawn(0));
+            let PeerMessage::Extended { ext_id: 0, payload } = peer.next().await.unwrap()? else {
+                anyhow::bail!("missing partial-seed transition")
+            };
+            assert!(offered.negotiated(&payload)?.upload_only());
+            peer.send(request(0, a.len() as u32)).await?;
+            assert_eq!(
+                peer.next().await.unwrap()?,
+                PeerMessage::RejectRequest {
+                    index: 0,
+                    begin: 0,
+                    length: a.len() as u32
+                }
+            );
+            peer.send(request(1, b.len() as u32)).await?;
+            assert_eq!(
+                peer.next().await.unwrap()?,
+                PeerMessage::Piece {
+                    index: 1,
+                    begin: 0,
+                    data: b.to_vec()
+                }
+            );
+            let lost = coord.detach_paths(&hash, &[path("alternate")]).await?;
+            assert_eq!((lost.pieces_have, lost.state.as_str()), (0, "registered"));
+            assert_eq!(peer.next().await.unwrap()?, withdrawn(1));
+            assert!(peer.next().await.is_none());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0054_detach() -> Result<()> {
+        use crate::swarm::{command_loop::SeedingLoop, commands::Command};
+        use serde_bencode::value::Value::{Bytes, Dict, Int};
+        use serde_json::json;
+
+        for (global, spare, rescan, fail) in [
+            (true, true, true, false),
+            (true, false, true, false),
+            (false, false, false, true),
+            (true, false, false, true),
+            (false, true, false, false),
+            (true, true, false, false),
+            (true, false, false, false),
+            (false, false, false, false),
+        ] {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+            let original = b"shared file";
+            let other = b"keep seeding";
+            std::fs::write(path("a"), original)?;
+            std::fs::write(path("b"), other)?;
+            let mut coord = test_coordinator().await;
+            let db = coord.db().clone();
+            let mut topics = Vec::new();
+            let mut views = Vec::new();
+            for name in ["left", "right"] {
+                let info = Dict(
+                    [
+                        (b"name".to_vec(), Bytes(name.as_bytes().to_vec())),
+                        (b"meta version".to_vec(), Int(2)),
+                        (b"piece length".to_vec(), Int(16384)),
+                        (
+                            b"file tree".to_vec(),
+                            Dict(
+                                [
+                                    (vec![b'a'], v2_leaf(original)),
+                                    (vec![b'b'], v2_leaf(other)),
+                                ]
+                                .into(),
+                            ),
+                        ),
+                    ]
+                    .into(),
+                );
+                let torrent = serde_bencode::to_bytes(&Dict(
+                    [
+                        (b"info".to_vec(), info),
+                        (b"piece layers".to_vec(), Dict(HashMap::new())),
+                    ]
+                    .into(),
+                ))?;
+                let hash = Metainfo::parse(&torrent)?.info_hash;
+                std::fs::write(path("seed.torrent"), torrent)?;
+                let (progress, _updates) = mpsc::channel(16);
+                coord
+                    .add_torrent(&path("seed.torrent"), root.to_str().unwrap(), progress)
+                    .await?;
+                views.push(coord.active_swarms[&hash].contents.subscribe());
+                topics.push(hash);
+            }
+            if !spare && !rescan {
+                std::fs::write(path("modified"), original)?;
+                coord
+                    .file_store
+                    .register_file(&root.join("modified"))
+                    .await?;
+                std::fs::write(path("modified"), vec![b'!'; original.len()])?;
+            }
+            if spare {
+                for name in ["preferred", "surviving"] {
+                    std::fs::write(path(name), original)?;
+                    coord.file_store.register_file(&root.join(name)).await?;
+                }
+                // Remove the preferred copy without refreshing the catalog.
+                let stale = db
+                    .find_managed_files_by_size(original.len() as i64)
+                    .await?
+                    .into_iter()
+                    .find(|(_, p)| *p != path("a"))
+                    .unwrap()
+                    .1;
+                std::fs::remove_file(stale)?;
+            }
+            let (_tx, rx) = mpsc::channel(1);
+            let (events, mut subscriber) = tokio::sync::broadcast::channel(1);
+            let store = coord.file_store.clone();
+            let survey = async |notified: bool, aborted: bool| {
+                let mut persisted = 0;
+                for hash in &topics {
+                    persisted += usize::from(db.get_have_piece_indices(hash).await?.contains(&0));
+                }
+                let mut readable = 0;
+                for view in &views {
+                    let view = view.borrow().clone();
+                    readable += usize::from(view.reads(0, original).await);
+                }
+                let live = |index| views.iter().filter(|rx| rx.borrow().serves(index)).count();
+                Ok::<_, anyhow::Error>(
+                    json!({"live":readable,"persisted":persisted,"notified":notified,"aborted":aborted,"unaffected":live(1),"registered":!db.find_file_paths_matching(&[path("a")]).await?.is_empty()}),
+                )
+            };
+            let before = survey(false, false).await?;
+            if rescan {
+                std::fs::rename(path("a"), path("previous"))?;
+                for name in ["a", "wrong-copy"] {
+                    std::fs::write(path(name), vec![b'!'; original.len()])?;
+                    store.register_file(&root.join(name)).await?;
+                }
+            }
+            if rescan {
+                coord.reconcile_memberships().await?;
+            }
+            let mut actor = SeedingLoop::new(coord, rx, events);
+            if fail {
+                db.abort_piece_invalidation().await?;
+            }
+            let (reply, result) = tokio::sync::oneshot::channel();
+            actor
+                .handle_command(Command::DetachPaths {
+                    info_hash: (!global).then_some(topics[0]),
+                    paths: vec![path("a")],
+                    reply,
+                })
+                .await;
+            let aborted = result.await?.is_err();
+            let notified = subscriber.try_recv().is_ok();
+            crate::bep::conformance::trace_model(
+                "bep_0054_detach",
+                54,
+                [
+                    json!({"state":before}),
+                    json!({"action":"detach","args":[global,spare,rescan,fail],"state":survey(notified,aborted).await?}),
+                ],
+            );
+        }
+        Ok(())
     }
 
     fn v2_leaf(data: &[u8]) -> serde_bencode::value::Value {

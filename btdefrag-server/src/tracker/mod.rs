@@ -112,6 +112,17 @@ impl TrackerSession {
         uploaded: u64,
         downloaded: u64,
     ) -> impl futures::Stream<Item = Announcement> + '_ {
+        self.announce_with_left(event, uploaded, downloaded, self.left)
+    }
+
+    /// A seeding layout may change between rounds without replacing the session.
+    pub fn announce_with_left(
+        &mut self,
+        event: AnnounceEvent,
+        uploaded: u64,
+        downloaded: u64,
+        left: u64,
+    ) -> impl futures::Stream<Item = Announcement> + '_ {
         async_stream::stream! {
             let mut round = self.access.begin().await;
             let changed_elsewhere = round.participate(&mut self.peers);
@@ -133,7 +144,7 @@ impl TrackerSession {
                     port: self.port,
                     uploaded,
                     downloaded,
-                    left: self.left,
+                    left,
                     event,
                     compact: true,
                     key: self.key,

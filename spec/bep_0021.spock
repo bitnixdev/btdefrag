@@ -1,0 +1,170 @@
+// BEP 21. A two-piece torrent can have no pieces, a subset or all pieces.
+// A client leaving the swarm ceases to be a partial seed and sends stopped.
+// A new session may follow a change in the local file selection.
+// Events: 0 regular, 1 started, 2 paused, 3 stopped.
+type Verified = 0..=2;
+
+struct Session {
+    joined: Bool,
+    have: Verified,
+    downloading: Bool,
+    upload_only: Bool,
+    event: 0..=3,
+    remote_only: Bool,
+    closed: Bool,
+}
+
+impl Session {
+    action init() -> Session {
+        Self {
+            joined: false,
+            have: 0,
+            downloading: true,
+            upload_only: false,
+            event: 0,
+            remote_only: false,
+            closed: false,
+        }
+    }
+
+    action join(self, have: Verified, downloading: Bool) -> Session {
+        require !self.joined && (have < 2 || !downloading);
+        let upload_only = have < 2 && !downloading;
+        Self {
+            joined: true,
+            have,
+            downloading,
+            upload_only,
+            event: if upload_only { 2 } else { 1 },
+            remote_only: false,
+            closed: false,
+        }
+    }
+
+    // Includes switching to a backup tracker which has no previous state.
+    action refresh(self) -> Session {
+        require self.joined;
+        Self {
+            ..self,
+            event: if self.upload_only { 2 } else { 0 },
+        }
+    }
+
+    // The local policy avoids keeping a connection between two uploaders.
+    // Downloaders may still request pieces from partial seeds.
+    action peer(self, upload: Bool) -> Session {
+        require self.joined && !self.closed;
+        Self {
+            ..self,
+            remote_only: upload,
+            closed: upload && !self.downloading,
+        }
+    }
+
+    action leave(self) -> Session {
+        require self.joined;
+        Self {
+            ..self,
+            joined: false,
+            event: 3,
+        }
+    }
+
+    action next(self) -> Session {
+        any {
+            any have: Verified,
+            downloading: Bool {
+                self.join(have, downloading)
+            },
+            self.refresh(),
+            any upload: Bool {
+                self.peer(upload)
+            },
+            self.leave(),
+        }
+    }
+
+    fn only_partial_seeds_pause(self) -> Bool {
+        self.joined
+        ==> (
+            self.upload_only == (!self.downloading && self.have < 2)
+            && (self.event == 2) == self.upload_only
+        )
+    }
+
+    fn no_downloader_loses_a_source(self) -> Bool {
+        self.closed == (!self.downloading && self.remote_only)
+    }
+
+    fn stop_withdraws_registration(self, next: Session) -> Bool {
+        self.joined && !next.joined ==> next.event == 3
+    }
+}
+
+model bep_0021 {
+    init = Session::init;
+    next = Session::next;
+    invariants = [
+        Session::only_partial_seeds_pause,
+        Session::no_downloader_loses_a_source,
+    ];
+    step_properties = [Session::stop_withdraws_registration];
+}
+
+// One scrape row, 0-3 incomplete peers. A missing downloaders count does
+// not imply zero. Overreporting violates subset membership.
+type Count = 0..=3;
+
+struct Scrape {
+    incomplete: Count,
+    reported: Bool,
+    downloaders: Count,
+    accepted: Bool,
+    partial: Option<Int>,
+}
+
+impl Scrape {
+    action init() -> Scrape {
+        Self { incomplete: 0, reported: false, downloaders: 0, accepted: true, partial: None }
+    }
+
+    action read(self, incomplete: Count, reported: Bool, downloaders: Count) -> Scrape {
+        require reported || downloaders == 0;
+        let accepted = !reported || downloaders <= incomplete;
+        Self {
+            incomplete,
+            reported,
+            downloaders,
+            accepted,
+            partial: if accepted && reported { Some(incomplete - downloaders) } else { None },
+        }
+    }
+
+    action next(self) -> Scrape {
+        any n: Count,
+        r: Bool,
+        d: Count {
+            self.read(n, r, d)
+        }
+    }
+
+    fn membership(self) -> Bool {
+        match self.partial {
+            Some(n) => self.accepted
+            && self.reported
+            && n >= 0
+            && n + self.downloaders == self.incomplete,
+            None => if self.reported {
+                !self.accepted && self.downloaders > self.incomplete
+            } else {
+                self.accepted
+            },
+        }
+    }
+}
+
+model bep_0021_scrape {
+    init = Scrape::init;
+    next = Scrape::next;
+    invariants = [Scrape::membership];
+}

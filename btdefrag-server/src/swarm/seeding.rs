@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::bep::bep_0003::choking::{PeerStats, UploadSlots};
 use crate::bep::bep_0011::{Direction, PexState};
 use crate::bep::bep_0012::AnnounceList;
+use crate::bep::bep_0016::SuperSeed;
 use crate::bep::{
     bep_0003::bitfield::Bitfield, bep_0021::SeedStatus, bep_0052::hashes::HashSource,
 };
@@ -34,10 +35,65 @@ struct PeerHandle {
     addr: SocketAddr,
 }
 
+/// One consistent view for disk reads, hash requests and tracker announces.
+pub(crate) struct SeedView {
+    layout: Arc<TorrentLayout>,
+    available: Bitfield,
+    left: u64,
+    status: SeedStatus,
+}
+
+impl SeedView {
+    pub(crate) fn new(layout: TorrentLayout, available: Bitfield) -> anyhow::Result<Self> {
+        Ok(Self {
+            left: layout.bytes_left(&available)?,
+            status: SeedStatus::from_bitfield(&available),
+            layout: Arc::new(layout),
+            available,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) async fn reads(&self, index: u32, expected: &[u8]) -> bool {
+        self.serves(index)
+            && self
+                .layout
+                .read_piece(index)
+                .await
+                .is_ok_and(|bytes| bytes == expected)
+    }
+
+    pub(crate) fn serves(&self, index: u32) -> bool {
+        self.available.contains(index)
+    }
+
+    pub(crate) fn authorizes(
+        &self,
+        layout: &Arc<TorrentLayout>,
+        index: u32,
+        begin: u32,
+        length: u32,
+    ) -> bool {
+        self.serves(index)
+            && (Arc::ptr_eq(&self.layout, layout)
+                || self.layout.same_block(layout, index, begin, length))
+    }
+
+    pub(crate) async fn apply<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        connection: &mut PeerConnection<S>,
+    ) -> anyhow::Result<()> {
+        connection
+            .refresh_seed(self.layout.clone(), &self.available, self.status)
+            .await
+    }
+}
+
 pub struct SeedingSwarm {
+    distribution: Option<SuperSeed>,
     network: SwarmNetwork,
     info_hash: [u8; 20],
-    layout: Arc<TorrentLayout>,
+    updates: tokio::sync::watch::Receiver<Arc<SeedView>>,
     trackers: TrackerSession,
     db: OwnDb,
     listen_port: u16,
@@ -48,8 +104,6 @@ pub struct SeedingSwarm {
     event_tx: mpsc::Sender<PeerEvent>,
     event_rx: mpsc::Receiver<PeerEvent>,
     uploaded_total: u64,
-    have_bitfield: Bitfield,
-    status: SeedStatus,
     /// BEP 9: raw info dict bytes for serving metadata to peers.
     info_metadata: crate::bep::bep_0009::MetadataSource,
     hashes: HashSource,
@@ -58,27 +112,25 @@ pub struct SeedingSwarm {
 }
 
 impl SeedingSwarm {
-    pub fn new(
+    pub(super) fn new(
         info_hash: [u8; 20],
         peer_id: [u8; 20],
-        layout: TorrentLayout,
+        updates: tokio::sync::watch::Receiver<Arc<SeedView>>,
         tracker_client: Arc<TrackerClient>,
         announce_list: AnnounceList,
         db: OwnDb,
         listen_port: u16,
         cancel: CancellationToken,
         incoming_rx: mpsc::Receiver<IncomingPeer>,
-        have_bitfield: Bitfield,
-        left: u64,
         info_metadata: Option<Arc<Vec<u8>>>,
         hashes: HashSource,
         network: SwarmNetwork,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
+        let left = updates.borrow().left;
         Self {
             info_hash,
-            status: SeedStatus::from_bitfield(&have_bitfield),
-            layout: Arc::new(layout),
+            updates,
             trackers: TrackerSession::new(
                 tracker_client,
                 announce_list,
@@ -97,11 +149,19 @@ impl SeedingSwarm {
             event_tx,
             event_rx,
             uploaded_total: 0,
-            have_bitfield,
+            distribution: None,
             info_metadata: crate::bep::bep_0009::MetadataSource::verified(info_hash, info_metadata),
             hashes,
             network,
             pex_state: PexState::default(),
+        }
+    }
+
+    pub(super) fn superseeding(self, requested: bool) -> Self {
+        let view = self.updates.borrow().clone();
+        Self {
+            distribution: SuperSeed::activate(requested, view.layout.total_pieces, &view.available),
+            ..self
         }
     }
 
@@ -173,7 +233,9 @@ impl SeedingSwarm {
     }
 
     async fn handle_incoming_peer(&mut self, incoming: IncomingPeer) {
-        let grants = incoming.fast_grants(self.layout.total_pieces);
+        let mut updates = self.updates.clone();
+        let view = updates.borrow_and_update().clone();
+        let grants = incoming.fast_grants(view.layout.total_pieces);
         let Some((stream, addr, remote_peer_id, negotiated)) = incoming.admit(&self.peers) else {
             return;
         };
@@ -181,21 +243,32 @@ impl SeedingSwarm {
         let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);
         let stats = PeerStats::connected(remote_peer_id, Instant::now());
 
+        if self.distribution.is_some() && view.status != SeedStatus::Complete {
+            // Existing selective connections close on the same watch update.
+            self.distribution = None;
+        }
+        let offers = self
+            .distribution
+            .as_mut()
+            .map(|seed| seed.join(remote_peer_id))
+            .unwrap_or_default();
+
         let peer_conn = PeerConnection::new(
             remote_peer_id,
             addr,
             stream,
-            self.layout.clone(),
-            self.have_bitfield.clone(),
+            view.layout.clone(),
+            view.available.clone(),
             self.event_tx.clone(),
             cmd_rx,
             negotiated,
             &self.network,
             Some(self.listen_port),
             self.info_metadata.clone(),
-            self.status.upload_only(),
+            view.status,
         )
-        .offering(grants);
+        .distributing(offers, grants)
+        .watching(updates);
 
         self.peers.insert(
             remote_peer_id,
@@ -242,9 +315,19 @@ impl SeedingSwarm {
                 if let Some(handle) = self.peers.remove(&peer_id) {
                     debug!("peer {} disconnected", handle.addr);
                     self.pex_state.disconnected(peer_id);
+                    if let Some(seed) = &mut self.distribution {
+                        seed.leave(peer_id);
+                    }
                 }
             }
-            PeerEvent::BlockUploaded { peer_id, bytes } => {
+            PeerEvent::BlockUploaded {
+                peer_id,
+                index,
+                bytes,
+            } => {
+                if let Some(seed) = &mut self.distribution {
+                    seed.uploaded(peer_id, index);
+                }
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
                     handle.stats = handle.stats.uploaded(bytes);
                 }
@@ -263,19 +346,59 @@ impl SeedingSwarm {
                     self.pex_state.negotiated(peer_id, &negotiated);
                 }
             }
+            PeerEvent::PeerHave {
+                peer_id,
+                piece_index,
+            } => {
+                if let Some(seed) = &mut self.distribution {
+                    seed.have(peer_id, piece_index);
+                }
+            }
             PeerEvent::BlockDownloaded { .. }
-            | PeerEvent::PeerHave { .. }
             | PeerEvent::PeerChoked { .. }
             | PeerEvent::PeerUnchoked { .. } => {}
             PeerEvent::PeerBitfield { peer_id, bitfield } => {
-                let count = self.layout.total_pieces;
-                let complete = count > 0
-                    && bitfield.len() == count.div_ceil(8) as usize
-                    && Bitfield::from_wire(count, bitfield).count_ones() == count;
-                self.pex_state.availability(peer_id, complete);
+                let count = self.updates.borrow().layout.total_pieces;
+                if count > 0 && bitfield.len() == count.div_ceil(8) as usize {
+                    let pieces = Bitfield::from_wire(count, bitfield);
+                    self.pex_state
+                        .availability(peer_id, pieces.count_ones() == count);
+                    if let Some(seed) = &mut self.distribution {
+                        seed.inventory(peer_id, pieces);
+                    }
+                } else {
+                    self.pex_state.availability(peer_id, false);
+                }
             }
-            PeerEvent::PeerHaveAll { peer_id } => self.pex_state.availability(peer_id, true),
-            PeerEvent::PeerHaveNone { peer_id } => self.pex_state.availability(peer_id, false),
+            PeerEvent::PeerDontHave {
+                peer_id,
+                withdrawal,
+            } => {
+                if u32::from(withdrawal) < self.updates.borrow().layout.total_pieces {
+                    if let Some(seed) = &mut self.distribution {
+                        seed.withdrawn(peer_id, withdrawal.into());
+                    }
+                    self.pex_state.availability(peer_id, false);
+                }
+            }
+            PeerEvent::PeerHaveAll { peer_id } => {
+                self.pex_state.availability(peer_id, true);
+                if let Some(seed) = &mut self.distribution {
+                    seed.inventory(
+                        peer_id,
+                        Bitfield::complete(self.updates.borrow().layout.total_pieces),
+                    );
+                }
+            }
+            PeerEvent::PeerHaveNone { peer_id } => {
+                self.pex_state.availability(peer_id, false);
+                if let Some(seed) = &mut self.distribution {
+                    seed.inventory(
+                        peer_id,
+                        Bitfield::empty(self.updates.borrow().layout.total_pieces),
+                    );
+                }
+            }
             PeerEvent::SuggestPiece {
                 peer_id,
                 piece_index,
@@ -340,9 +463,10 @@ impl SeedingSwarm {
             // BEP 52 v2 hash events
             PeerEvent::HashRequestReceived { peer_id, request } => {
                 if let Some(peer) = self.peers.get(&peer_id) {
+                    let view = self.updates.borrow().clone();
                     let response = self
                         .hashes
-                        .answer(request, &self.layout, &self.have_bitfield)
+                        .answer(request, &view.layout, &view.available)
                         .await;
                     let _ = peer
                         .cmd_tx
@@ -395,9 +519,13 @@ impl SeedingSwarm {
 
     async fn announce_all(&mut self, event: AnnounceEvent) {
         use futures::StreamExt;
-        let responses = self
-            .trackers
-            .announce(self.status.announce(event), self.uploaded_total, 0);
+        let view = self.updates.borrow().clone();
+        let responses = self.trackers.announce_with_left(
+            view.status.announce(event),
+            self.uploaded_total,
+            0,
+            view.left,
+        );
         tokio::pin!(responses);
         while let Some(announcement) = responses.next().await {
             let Announcement::Response {
@@ -406,6 +534,11 @@ impl SeedingSwarm {
             } = announcement
             else {
                 self.peers.clear();
+                self.distribution = SuperSeed::activate(
+                    self.distribution.is_some(),
+                    view.layout.total_pieces,
+                    &view.available,
+                );
                 self.choking = UploadSlots::new(4);
                 self.pex_state = PexState::default();
                 while self.event_rx.try_recv().is_ok() {}

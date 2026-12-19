@@ -91,7 +91,7 @@ impl FileStore {
 }
 
 /// Compute SHA-256 of a file using 64KB buffered reads.
-fn compute_sha256(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn compute_sha256(path: &Path) -> Result<Vec<u8>> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("open failed: {}", path.display()))?;
     let mut hasher = Sha256::new();

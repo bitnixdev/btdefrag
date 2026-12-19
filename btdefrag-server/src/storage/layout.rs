@@ -15,7 +15,7 @@ pub struct TorrentFile {
 }
 
 /// A file within a torrent layout, with its resolved disk path and position.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutFile {
     pub file_index: i32,
     pub disk_path: PathBuf,
@@ -144,13 +144,40 @@ impl TorrentLayout {
 
     /// A peer request must stay inside the one piece it names.
     pub async fn read_block(&self, piece_index: u32, offset: u32, length: u32) -> Result<Vec<u8>> {
+        self.read_range(self.block_range(piece_index, offset, length)?)
+            .await
+    }
+
+    /// A read crossing an update remains valid when every file supplying
+    /// this particular block still maps the same bytes to the same path.
+    pub(crate) fn same_block(&self, current: &Self, index: u32, begin: u32, length: u32) -> bool {
+        let Ok(range) = self.block_range(index, begin, length) else {
+            return false;
+        };
+        self.info_hash == current.info_hash
+            && current
+                .block_range(index, begin, length)
+                .is_ok_and(|r| r == range)
+            && self.covering(&range).eq(current.covering(&range))
+    }
+
+    fn covering(&self, range: &Range<i64>) -> impl Iterator<Item = &LayoutFile> {
+        let first = self
+            .files
+            .partition_point(|f| f.offset_in_torrent.saturating_add(f.size) <= range.start);
+        let end = range.end;
+        self.files[first..]
+            .iter()
+            .take_while(move |file| file.offset_in_torrent < end)
+    }
+
+    fn block_range(&self, piece_index: u32, offset: u32, length: u32) -> Result<Range<i64>> {
         let piece = self.piece_range(piece_index)?;
         let end = i64::from(offset) + i64::from(length);
         if length == 0 || end > piece.end - piece.start {
             bail!("invalid block: piece {piece_index} offset {offset} length {length}");
         }
-        self.read_range(piece.start + i64::from(offset)..piece.start + end)
-            .await
+        Ok(piece.start + i64::from(offset)..piece.start + end)
     }
 
     pub async fn read_piece(&self, piece_index: u32) -> Result<Vec<u8>> {
@@ -165,21 +192,15 @@ impl TorrentLayout {
     }
 
     fn read_range_sync(&self, range: Range<i64>) -> Result<Vec<u8>> {
-        let files = &self.files;
         let abs_start = range.start;
         let abs_end = range.end;
         use std::io::{Read, Seek, SeekFrom};
 
-        let first =
-            files.partition_point(|f| f.offset_in_torrent.saturating_add(f.size) <= abs_start);
         let mut result = Vec::new();
         result.try_reserve_exact(usize::try_from(abs_end - abs_start)?)?;
         let mut cursor = abs_start;
-        for file in &files[first..] {
+        for file in self.covering(&range) {
             let file_start = file.offset_in_torrent;
-            if file_start >= abs_end {
-                break;
-            }
             let file_end = file_start
                 .checked_add(file.size)
                 .context("file end overflow")?;
@@ -230,6 +251,36 @@ mod tests {
             size: content.len() as i64,
             offset_in_torrent: offset,
             is_padding: false,
+        }
+    }
+
+    #[test]
+    fn rerouting_affects_only_blocks_that_overlap_the_new_path() {
+        let original = TorrentLayout::from_resolved(
+            [0; 20],
+            8,
+            TorrentVersion::V1Only,
+            (0..4)
+                .map(|file_index| TorrentFile {
+                    file_index,
+                    path: file_index.to_string(),
+                    size: 4,
+                    disk_path: file_index.to_string(),
+                    is_padding: false,
+                })
+                .collect(),
+        );
+        for file in 0..4 {
+            let changed = original.with_disk_path(file, "replacement".into()).unwrap();
+            for piece in 0..2 {
+                for begin in 0..8 {
+                    for len in 1..=8 - begin {
+                        let start = piece * 8 + begin;
+                        let touches = (start..start + len).any(|byte| byte / 4 == file as u32);
+                        assert_eq!(original.same_block(&changed, piece, begin, len), !touches);
+                    }
+                }
+            }
         }
     }
 

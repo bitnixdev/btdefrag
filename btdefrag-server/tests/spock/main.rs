@@ -1,6 +1,8 @@
 //! Cargo builds this driver in the same profile as the tests. Spock chooses
 //! the actions and checks each observed result against the corresponding model.
+mod distribution;
 mod peer_wire;
+mod reassign;
 mod selection;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -38,6 +40,7 @@ fn main() -> Result<()> {
 
 async fn drive(name: &str) -> Result<()> {
     let mut catalog: Option<selection::Catalog> = None;
+    let mut distribution = None;
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let msg: Value = serde_json::from_str(&line?)?;
@@ -58,6 +61,16 @@ async fn drive(name: &str) -> Result<()> {
                     .observe(&msg)
                     .await?
             }
+            "super_seed" => {
+                if msg["op"] == "reset" {
+                    distribution = Some(distribution::Distribution::open()?);
+                }
+                distribution
+                    .as_mut()
+                    .context("expected distribution reset")?
+                    .observe(&msg)?
+            }
+            "reassign" => reassign::observe(&msg).await?,
             "peer_wire" => peer_wire::observe(&msg).await?,
             _ => anyhow::bail!("unknown test {name}"),
         };

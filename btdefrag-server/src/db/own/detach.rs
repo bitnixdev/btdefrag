@@ -1,0 +1,329 @@
+//! A location belongs to the catalog. Resolve all torrent references in
+//! one transaction before forgetting a location shared by several swarms.
+use super::{OwnDb, TorrentLayout, TorrentVersion};
+use anyhow::{Context, Result, ensure};
+use sqlx::types::Json;
+use std::{collections::BTreeMap, os::unix::fs::MetadataExt};
+
+type Topic = [u8; 20];
+
+/// A registration belongs to the exact file that was indexed. Do not
+/// substitute an unrelated file or a symlink left at the old path.
+pub(super) struct RegisteredFile<'a> {
+    pub path: &'a str,
+    pub size: i64,
+    pub inode: i64,
+    pub device: i64,
+}
+
+impl RegisteredFile<'_> {
+    // A same-size overwrite keeps the inode. Verify content once when
+    // selecting an alternate, before allowing peers to use the new path.
+    async fn matches(&self, expected: &[u8]) -> Result<bool> {
+        if !self.present().await {
+            return Ok(false);
+        }
+        let path = std::path::PathBuf::from(self.path);
+        Ok(
+            tokio::task::spawn_blocking(move || crate::storage::file_store::compute_sha256(&path))
+                .await?
+                .is_ok_and(|digest| digest == expected),
+        )
+    }
+
+    pub async fn present(&self) -> bool {
+        tokio::fs::symlink_metadata(self.path)
+            .await
+            .is_ok_and(|stat| {
+                stat.is_file()
+                    && stat.len() == self.size as u64
+                    && stat.ino() == self.inode as u64
+                    && stat.dev() == self.device as u64
+            })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Detached<T> {
+    pub(crate) torrents: BTreeMap<Topic, T>,
+    pub(crate) unassigned: u32,
+}
+
+impl Detached<u32> {
+    fn record(&mut self, raw: Vec<u8>, lost: bool) -> Result<()> {
+        let hash = raw
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("stored torrent identity has wrong length"))?;
+        *self.torrents.entry(hash).or_default() += u32::from(lost);
+        Ok(())
+    }
+}
+
+struct Copies {
+    file_id: i64,
+    removed: Vec<String>,
+}
+
+impl Copies {
+    async fn replacement(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+        hash: &[u8],
+        index: i32,
+        paths: &[String],
+    ) -> Result<Option<String>> {
+        // A rescan can assign the removed path to new content. Only an
+        // unambiguous membership identifies what this torrent verified.
+        let candidates = sqlx::query_as::<_, (String, i64, i64, i64, Vec<u8>)>(
+            "SELECT fl.path,mf.size,fl.inode,fl.device,mf.content_sha256 FROM file_locations fl
+             JOIN managed_files mf ON mf.id=fl.file_id
+             WHERE fl.file_id=(SELECT MIN(file_id) FROM torrent_memberships
+                      WHERE info_hash=?1 AND file_index=?2 HAVING COUNT(*)=1)
+             AND NOT EXISTS (SELECT 1 FROM json_each(?3) p
+                  WHERE fl.path=p.value OR instr(fl.path,p.value || '/')=1)
+             ORDER BY fl.verified_at DESC, fl.id ASC",
+        )
+        .bind(hash)
+        .bind(index)
+        .bind(Json(paths))
+        .fetch_all(db)
+        .await?;
+        for (path, size, inode, device, digest) in candidates {
+            let location = RegisteredFile {
+                path: &path,
+                size,
+                inode,
+                device,
+            };
+            if location.matches(&digest).await? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn forget(&self, db: &mut sqlx::SqliteConnection) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM file_locations WHERE file_id=?1
+             AND path IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(self.file_id)
+        .bind(Json(&self.removed))
+        .execute(&mut *db)
+        .await?;
+        sqlx::query(
+            "DELETE FROM managed_files WHERE id=?1
+             AND NOT EXISTS (SELECT 1 FROM file_locations WHERE file_id=?1)",
+        )
+        .bind(self.file_id)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    async fn detach(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+        scope: Option<&Topic>,
+        paths: &[String],
+        change: &mut Detached<u32>,
+    ) -> Result<()> {
+        // Split the direct path and fallback membership lookups so both
+        // use their indexes when detaching a directory of many files.
+        let references = sqlx::query_as::<_, (Vec<u8>, i32)>(
+            "SELECT info_hash,file_index FROM torrent_files
+             WHERE disk_path IN (SELECT value FROM json_each(?1))
+             UNION
+             SELECT tm.info_hash,tm.file_index FROM torrent_memberships tm
+             JOIN torrent_files tf USING(info_hash,file_index)
+             WHERE tm.file_id=?2 AND COALESCE(tf.disk_path,'')=''",
+        )
+        .bind(Json(&self.removed))
+        .bind(self.file_id)
+        .fetch_all(&mut *db)
+        .await?;
+        let (affected, other): (Vec<_>, Vec<_>) = references
+            .into_iter()
+            .partition(|(hash, _)| scope.is_none_or(|h| h.as_slice() == hash));
+        if affected.is_empty() {
+            if scope.is_some() {
+                return Ok(());
+            }
+            change.unassigned += u32::try_from(self.removed.len())?;
+        } else {
+            for (hash, index) in affected {
+                let next = self.replacement(db, &hash, index, paths).await?;
+                sqlx::query(
+                    "UPDATE torrent_files SET disk_path=?3
+                     WHERE info_hash=?1 AND file_index=?2",
+                )
+                .bind(&hash)
+                .bind(index)
+                .bind(next.as_deref().unwrap_or_default())
+                .execute(&mut *db)
+                .await?;
+                if next.is_none() {
+                    sqlx::query(
+                        "DELETE FROM torrent_memberships
+                         WHERE info_hash=?1 AND file_index=?2",
+                    )
+                    .bind(&hash)
+                    .bind(index)
+                    .execute(&mut *db)
+                    .await?;
+                }
+                change.record(hash, next.is_none())?;
+            }
+        }
+        if other.is_empty() {
+            self.forget(db).await?;
+        }
+        Ok(())
+    }
+}
+
+impl OwnDb {
+    #[cfg(test)]
+    pub(crate) async fn abort_piece_invalidation(&self) -> Result<()> {
+        sqlx::query(
+            "CREATE TRIGGER abort_piece_update BEFORE UPDATE OF have ON torrent_pieces
+            WHEN OLD.have=1 AND NEW.have=0 BEGIN SELECT RAISE(ABORT, 'test invalidation'); END",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn detach_locations(
+        &self,
+        scope: Option<&Topic>,
+        paths: &[String],
+    ) -> Result<Detached<u32>> {
+        self.detach_and_prepare(scope, paths, |lost, _, _, _| Ok(lost))
+            .await
+    }
+
+    /// Build every replacement from the same transaction as path removal.
+    /// Publish only after commit. A failed projection leaves all views intact.
+    pub(crate) async fn detach_and_prepare<T>(
+        &self,
+        scope: Option<&Topic>,
+        paths: &[String],
+        mut prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, String) -> Result<T>,
+    ) -> Result<Detached<T>> {
+        ensure!(
+            !paths.is_empty() && paths.iter().all(|p| !p.is_empty()),
+            "detach requires a nonempty path"
+        );
+        let mut tx = self.pool.begin().await?;
+        let matching = sqlx::query_as::<_, (i64, String)>(
+            "SELECT fl.file_id,fl.path FROM file_locations fl WHERE EXISTS (
+                  SELECT 1 FROM json_each(?1) p
+                  WHERE fl.path=p.value OR instr(fl.path,p.value || '/')=1
+             )",
+        )
+        .bind(Json(paths))
+        .fetch_all(&mut *tx)
+        .await?;
+        ensure!(
+            scope.is_none() || !matching.is_empty(),
+            "no managed files found matching the given paths"
+        );
+        let mut copies: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        for (file_id, path) in matching {
+            copies.entry(file_id).or_default().push(path);
+        }
+        let mut change = Detached::default();
+        for (file_id, removed) in copies {
+            Copies { file_id, removed }
+                .detach(&mut tx, scope, paths, &mut change)
+                .await?;
+        }
+        ensure!(
+            scope.is_none() || !change.torrents.is_empty(),
+            "no matching locations used by this torrent"
+        );
+        let mut torrents = BTreeMap::new();
+        for (hash, lost) in change.torrents {
+            let (length, version, mut state) = sqlx::query_as::<_, (i64, i32, String)>(
+                "SELECT piece_length,meta_version,state FROM torrents WHERE info_hash=?1",
+            )
+            .bind(hash.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+            ensure!(length > 0, "invalid piece length");
+            let layout =
+                Self::resolved_layout(&mut tx, &hash, TorrentVersion::from_db_int(version), length)
+                    .await?;
+            // A file's lost pieces are contiguous, even for large files. Two
+            // bounds avoid building a SQL parameter for every missing piece.
+            for file in layout.files.iter() {
+                if file.is_padding || file.size == 0 {
+                    continue;
+                }
+                if !file.disk_path.as_os_str().is_empty()
+                    && tokio::fs::symlink_metadata(&file.disk_path)
+                        .await
+                        .is_ok_and(|s| s.is_file())
+                {
+                    continue;
+                }
+                let first = file.offset_in_torrent / length;
+                let last = (file.offset_in_torrent + file.size - 1) / length;
+                sqlx::query("UPDATE torrent_pieces SET have=0 WHERE info_hash=?1 AND have=1 AND piece_index BETWEEN ?2 AND ?3")
+                    .bind(hash.as_slice()).bind(first).bind(last).execute(&mut *tx).await?;
+            }
+            let indices=sqlx::query_scalar::<_,i32>(
+                "SELECT piece_index FROM torrent_pieces WHERE info_hash=?1 AND have=1 ORDER BY piece_index")
+                .bind(hash.as_slice()).fetch_all(&mut *tx).await?;
+            if indices.is_empty() {
+                sqlx::query("UPDATE torrents SET state='registered' WHERE info_hash=?1")
+                    .bind(hash.as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                state = "registered".into();
+            }
+            torrents.insert(hash, prepare(lost, layout, indices, state)?);
+        }
+        tx.commit().await.context("detach file locations")?;
+        Ok(Detached {
+            torrents,
+            unassigned: change.unassigned,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn path_selection_is_literal_and_a_failed_batch_changes_nothing() -> Result<()> {
+        let db = OwnDb::connect_in_memory().await?;
+        let literal = "/library/movie_100%";
+        let paths = [
+            format!("{literal}/a"),
+            format!("{literal}/b"),
+            "/library/movie-100x/c".to_owned(),
+        ];
+        for (i, path) in paths.iter().enumerate() {
+            let id = db.upsert_managed_file(&[i as u8; 32], 1024).await?;
+            db.upsert_file_location(id, path, 100 + i as i64, 1).await?;
+        }
+        assert!(db.detach_locations(None, &[String::new()]).await.is_err());
+        sqlx::query("CREATE TRIGGER fail_second BEFORE DELETE ON file_locations WHEN OLD.inode=101 BEGIN SELECT RAISE(ABORT,'busy file'); END")
+            .execute(&db.pool).await?;
+        assert!(db.detach_locations(None, &[literal.into()]).await.is_err());
+        assert_eq!(db.list_managed_files().await?.len(), 3);
+        sqlx::query("DROP TRIGGER fail_second")
+            .execute(&db.pool)
+            .await?;
+        let batch = db.detach_locations(None, &[literal.into()]).await?;
+        assert_eq!(batch.unassigned, 2);
+        assert_eq!(
+            db.find_file_paths_matching(&paths).await?,
+            [paths[2].clone()]
+        );
+        Ok(())
+    }
+}

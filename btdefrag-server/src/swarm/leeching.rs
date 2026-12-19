@@ -596,6 +596,32 @@ impl LeechingSwarm {
                 self.publish_piece(piece_index).await;
                 self.retry_pending_requests().await;
             }
+            PeerEvent::PeerDontHave {
+                peer_id,
+                withdrawal,
+            } => {
+                let Some(handle) = self.peers.get_mut(&peer_id) else {
+                    return;
+                };
+                if !self
+                    .peer_bitfields
+                    .get_mut(&peer_id)
+                    .is_some_and(|bits| withdrawal.withdraw(bits))
+                {
+                    return;
+                }
+                self.pex_state.availability(peer_id, false);
+                let fast = handle.allowed_fast.is_some();
+                handle.inflight.retain(|request| {
+                    if withdrawal.silently_cancels(request.block.0, fast) {
+                        self.pending_requests.push_back(request.block);
+                        return false;
+                    }
+                    true
+                });
+                self.publish_piece(withdrawal.into()).await;
+                self.retry_pending_requests().await;
+            }
             PeerEvent::PeerChoked { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id)
                     && !handle.choking_us
@@ -673,6 +699,7 @@ impl LeechingSwarm {
                 begin,
                 length,
             } => {
+                let withdrawn = !self.peer_has_piece(&peer_id, index);
                 if let Some(handle) = self.peers.get_mut(&peer_id)
                     && let Some(block) = handle.reject((index, begin, length))
                 {
@@ -681,7 +708,7 @@ impl LeechingSwarm {
                     // Never retry synchronously against the peer that just refused.
                     let choked = handle.choking_us;
                     self.publish_piece(index).await;
-                    if choked {
+                    if choked || withdrawn {
                         self.retry_pending_requests().await;
                     }
                 }
@@ -1377,6 +1404,141 @@ mod tests {
             events.try_recv(),
             Ok(SwarmEvent::PeerDisconnected { .. })
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0054_window() {
+        use crate::bep::bep_0054::DontHave;
+        use serde_json::json;
+        let (mut swarm, mut events, _commands) = test_swarm().await;
+        let _first = add_unchoked_peer(&mut swarm, [0; 20]);
+        let _second = add_unchoked_peer(&mut swarm, [1; 20]);
+        swarm.publish_offers().await;
+        let SwarmEvent::Offers(mut available) = events.try_recv().unwrap() else {
+            panic!("missing initial inventory")
+        };
+        let mut observe = |swarm: &LeechingSwarm| {
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    SwarmEvent::PieceAvailabilityChanged {
+                        piece_index,
+                        available: true,
+                        ..
+                    } => {
+                        available.mark(piece_index);
+                    }
+                    SwarmEvent::PieceAvailabilityChanged {
+                        piece_index,
+                        available: false,
+                        ..
+                    } => {
+                        available.clear(piece_index);
+                    }
+                    SwarmEvent::Offers(bits) => available = bits,
+                    _ => panic!("unexpected peer event"),
+                }
+            }
+            let sources: Vec<_> = (0..2)
+                .filter(|&id| swarm.peer_bitfields[&[id; 20]].contains(4))
+                .collect();
+            json!({"sources":sources,"available":available.contains(4)})
+        };
+        let mut trace = vec![json!({"state":observe(&swarm)})];
+        for (id, advertise) in [
+            (0, false),
+            (0, false),
+            (1, false),
+            (0, true),
+            (1, true),
+            (1, false),
+            (0, false),
+        ] {
+            let peer_id = [id; 20];
+            let (action, event) = if advertise {
+                (
+                    "advertise",
+                    PeerEvent::PeerHave {
+                        peer_id,
+                        piece_index: 4,
+                    },
+                )
+            } else {
+                let withdrawal = DontHave::try_from(&4u32.to_be_bytes()[..]).unwrap();
+                (
+                    "withdraw",
+                    PeerEvent::PeerDontHave {
+                        peer_id,
+                        withdrawal,
+                    },
+                )
+            };
+            swarm.handle_peer_event(event).await;
+            trace.push(json!({"action":action,"args":[id],"state":observe(&swarm)}));
+        }
+        crate::bep::conformance::trace_model("bep_0054_window", 54, trace);
+    }
+
+    #[tokio::test]
+    async fn withdrawal_reassigns_only_legacy_work_before_explicit_rejection() {
+        use crate::bep::bep_0054::DontHave;
+        for fast in [false, true] {
+            let (mut swarm, mut events, _commands) = test_swarm().await;
+            let id = [75; 20];
+            let mut original = add_unchoked_peer(&mut swarm, id);
+            if fast {
+                swarm.peers.get_mut(&id).unwrap().allowed_fast =
+                    Some(Bitfield::empty(swarm.piece_count));
+            }
+            for index in [4, 5] {
+                swarm.dispatch_request(index, 0, 16384).await;
+                assert!(
+                    matches!(original.try_recv(),Ok(PeerCommand::RequestBlock{index:n,..}) if n==index)
+                );
+            }
+            let mut alternate = add_unchoked_peer(&mut swarm, [76; 20]);
+            for index in [4u32, 4, u32::MAX] {
+                let withdrawal = DontHave::try_from(&index.to_be_bytes()[..]).unwrap();
+                swarm
+                    .handle_peer_event(PeerEvent::PeerDontHave {
+                        peer_id: id,
+                        withdrawal,
+                    })
+                    .await;
+            }
+            assert_eq!(swarm.piece_availability(4), 1);
+            assert_eq!(swarm.piece_availability(5), 2);
+            assert!(matches!(
+                events.try_recv(),
+                Ok(SwarmEvent::PieceAvailabilityChanged {
+                    piece_index: 4,
+                    available: true,
+                    ..
+                })
+            ));
+            assert!(events.try_recv().is_err());
+            assert!(original.try_recv().is_err());
+            if fast {
+                assert!(alternate.try_recv().is_err());
+                assert_eq!(swarm.peers[&id].inflight.len(), 2);
+                swarm
+                    .handle_peer_event(PeerEvent::RequestRejected {
+                        peer_id: id,
+                        index: 4,
+                        begin: 0,
+                        length: 16384,
+                    })
+                    .await;
+            }
+            assert!(matches!(
+                alternate.try_recv(),
+                Ok(PeerCommand::RequestBlock { index: 4, .. })
+            ));
+            assert!(alternate.try_recv().is_err());
+            assert!(original.try_recv().is_err());
+            assert_eq!(swarm.peers[&id].inflight.len(), 1);
+            assert_eq!(swarm.peers[&id].inflight[0].block, (5, 0, 16384));
+        }
     }
 
     /// Register a fake peer that has all pieces and is unchoked.

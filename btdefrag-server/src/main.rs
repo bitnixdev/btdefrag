@@ -43,6 +43,11 @@ struct Args {
     #[arg(long, default_value = "[::]:6881", env = "BTDEFRAG_BT_LISTEN")]
     bt_listen: String,
 
+    /// Use BEP 16 for initial distribution of complete seeds.
+    /// Peers wait for redistribution, so this can stall a solitary downloader.
+    #[arg(long, env = "BTDEFRAG_SUPER_SEED")]
+    super_seed: bool,
+
     /// Opt into public DHT discovery on this UDP socket, e.g. 0.0.0.0:6881.
     #[arg(long, env = "BTDEFRAG_DHT_LISTEN")]
     dht_listen: Option<std::net::SocketAddrV4>,
@@ -97,7 +102,7 @@ async fn main() -> Result<()> {
     };
 
     // Swarms share a local peer identity and an inbound route table.
-    let peer_id: [u8; 20] = PeerId::generate().into();
+    let peer_id: [u8; 20] = rand::random::<PeerId>().into();
     let cancel = CancellationToken::new();
     let dht = match args.dht_listen {
         Some(addr) => Some(crate::bep::bep_0005::node::DhtNode::start(addr, cancel.clone()).await?),
@@ -127,7 +132,8 @@ async fn main() -> Result<()> {
             .context("invalid bt-listen address")?;
 
         let coordinator =
-            SeedingCoordinator::new(db.clone(), routes.clone(), peer_id, bt_addr.port());
+            SeedingCoordinator::new(db.clone(), routes.clone(), peer_id, bt_addr.port())
+                .superseeding(args.super_seed);
 
         // Start the BT peer listener
         let inbound = InboundPeers::new(bt_addr, peer_id, routes.clone(), cancel.clone());

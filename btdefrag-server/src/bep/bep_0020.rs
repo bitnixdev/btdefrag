@@ -1,171 +1,13 @@
-// BEP 20 — Peer ID Conventions
-//
-// The 20-byte peer_id encodes client identity and version.
-// btdefrag uses Azureus-style: `-BD0010-` + 12 random alphanumeric.
-//
-// This module provides:
-//   - PeerId: a value type wrapping [u8; 20]
-//   - PeerId::generate(): produce our own Azureus-style peer ID (command)
-//   - PeerId::identify_client(): parse a remote peer ID into client info (query)
-
+//! BEP 20 peer IDs. A prefix gives a diagnostic hint only. Swarm membership,
+//! uniqueness and self-connection checks always use all twenty opaque bytes.
+use rand::{
+    Rng,
+    distr::{Alphanumeric, Distribution, StandardUniform},
+};
 use std::fmt;
 
-/// BEP 20 client identifier prefix for btdefrag.
-const CLIENT_PREFIX: &[u8; 8] = b"-BD0010-";
-
-/// Characters used for the random suffix (alphanumeric per BEP 20).
-const RANDOM_CHARSET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-/// A 20-byte peer ID as defined by BEP 3, with encoding conventions from BEP 20.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PeerId(pub [u8; 20]);
-
-/// Identified client software and version parsed from a peer ID.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientIdentity {
-    pub client: String,
-    pub version: String,
-}
-
-impl PeerId {
-    /// Generate a new BEP 20 Azureus-style peer ID for btdefrag.
-    ///
-    /// Format: `-BD0010-` (8 bytes) + 12 random alphanumeric bytes.
-    pub fn generate() -> Self {
-        use rand::Rng;
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(CLIENT_PREFIX);
-        let mut rng = rand::rng();
-        for byte in &mut bytes[8..] {
-            *byte = RANDOM_CHARSET[rng.random_range(0..RANDOM_CHARSET.len())];
-        }
-        Self(bytes)
-    }
-
-    /// Return the raw 20-byte array.
-    pub fn as_bytes(&self) -> &[u8; 20] {
-        &self.0
-    }
-
-    /// Identify the client software from a peer ID using BEP 20 conventions.
-    ///
-    /// Attempts Azureus-style first (`-XX1234-`), then Shadow-style (`Xnnnnn-`),
-    /// then known special formats.
-    pub fn identify_client(&self) -> Option<ClientIdentity> {
-        let b = &self.0;
-
-        // Azureus-style: -XX1234- (dash, 2-char client, 4 version digits, dash)
-        if b[0] == b'-' && b[7] == b'-' {
-            let client_code = &b[1..3];
-            let version_bytes = &b[3..7];
-            if let (Ok(code), true) = (
-                std::str::from_utf8(client_code),
-                version_bytes.iter().all(|c| c.is_ascii()),
-            ) {
-                let client = azureus_client_name(code).to_string();
-                let version = version_bytes
-                    .iter()
-                    .map(|&c| format!("{}", c as char))
-                    .collect::<Vec<_>>()
-                    .join(".");
-                return Some(ClientIdentity { client, version });
-            }
-        }
-
-        // MLdonkey: "-ML" + dotted version (must check before Shadow since M is alphabetic)
-        if b.starts_with(b"-ML") {
-            let rest = &b[3..];
-            let end = rest.iter().position(|&c| c == b'-').unwrap_or(rest.len());
-            let version = std::str::from_utf8(&rest[..end]).unwrap_or("?");
-            return Some(ClientIdentity {
-                client: "MLdonkey".to_string(),
-                version: version.to_string(),
-            });
-        }
-
-        // BitComet: starts with "exbc" (or "FUTB" for patched)
-        if b.starts_with(b"exbc") || b.starts_with(b"FUTB") {
-            let major = b[4] as u32;
-            let minor = b[5] as u32;
-            let client = if b[6..10] == *b"LORD" {
-                "BitLord"
-            } else {
-                "BitComet"
-            };
-            return Some(ClientIdentity {
-                client: client.to_string(),
-                version: format!("{major}.{minor:02}"),
-            });
-        }
-
-        // XBT: "XBT" + 3 ascii digits + (d or -)
-        if b.starts_with(b"XBT") && b[3..6].iter().all(|c| c.is_ascii_digit()) {
-            let version = format!(
-                "{}.{}.{}{}",
-                b[3] as char,
-                b[4] as char,
-                b[5] as char,
-                if b[6] == b'd' { " (debug)" } else { "" }
-            );
-            return Some(ClientIdentity {
-                client: "XBT Client".to_string(),
-                version,
-            });
-        }
-
-        // Opera: "OP" + 4-digit build number (must check before Shadow since O matches Osprey)
-        if b.starts_with(b"OP") && b[2..6].iter().all(|c| c.is_ascii_digit()) {
-            let build = std::str::from_utf8(&b[2..6]).unwrap_or("?");
-            return Some(ClientIdentity {
-                client: "Opera".to_string(),
-                version: format!("build {build}"),
-            });
-        }
-
-        // Shadow-style: first byte is client letter, then up to 5 version chars, padded with dashes
-        if b[0].is_ascii_alphabetic() {
-            let client_byte = b[0];
-            let version_end = b[1..6].iter().position(|&c| c == b'-').unwrap_or(5);
-            let version_bytes = &b[1..1 + version_end];
-            if version_bytes.iter().all(|c| shadow_version_char(*c)) {
-                if let Some(name) = shadow_client_name(client_byte) {
-                    let version = std::str::from_utf8(version_bytes)
-                        .unwrap_or("?")
-                        .to_string();
-                    return Some(ClientIdentity {
-                        client: name.to_string(),
-                        version,
-                    });
-                }
-            }
-        }
-
-        None
-    }
-}
-
-impl fmt::Debug for PeerId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "PeerId({})", hex::encode(self.0))
-    }
-}
-
-impl fmt::Display for PeerId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Show the human-readable prefix if ASCII, otherwise hex
-        let ascii_end = self
-            .0
-            .iter()
-            .position(|b| !b.is_ascii_graphic() && *b != b'-')
-            .unwrap_or(20);
-        if ascii_end >= 8 {
-            let prefix = std::str::from_utf8(&self.0[..8]).unwrap_or("????????");
-            write!(f, "{prefix}...")
-        } else {
-            write!(f, "{}", hex::encode(self.0))
-        }
-    }
-}
+pub struct PeerId([u8; 20]);
 
 impl From<[u8; 20]> for PeerId {
     fn from(bytes: [u8; 20]) -> Self {
@@ -179,515 +21,404 @@ impl From<PeerId> for [u8; 20] {
     }
 }
 
-impl AsRef<[u8; 20]> for PeerId {
-    fn as_ref(&self) -> &[u8; 20] {
-        &self.0
+impl Distribution<PeerId> for StandardUniform {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> PeerId {
+        let mut bytes = [0; 20];
+        bytes[..8].copy_from_slice(b"-BD0010-");
+        for byte in &mut bytes[8..] {
+            *byte = rng.sample(Alphanumeric);
+        }
+        PeerId(bytes)
     }
 }
 
-impl std::ops::Deref for PeerId {
-    type Target = [u8; 20];
-    fn deref(&self) -> &Self::Target {
-        &self.0
+enum Hint {
+    Azureus(&'static str, [u8; 4]),
+    Shadow(&'static str, Vec<u8>),
+    Other(&'static str, String),
+}
+
+impl fmt::Display for PeerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Peer IDs can contain nicknames, control bytes or a stable hash.
+        // Restrict diagnostics to known labels and validated versions.
+        let hint = self.identify();
+        let (name, version) = match &hint {
+            Some(Hint::Azureus(name, digits)) => (*name, digits.as_slice()),
+            Some(Hint::Shadow(name, digits)) => (*name, digits.as_slice()),
+            Some(Hint::Other(name, version)) => {
+                return if version.is_empty() {
+                    f.write_str(name)
+                } else {
+                    write!(f, "{name} {version}")
+                };
+            }
+            None => return f.write_str("unidentified"),
+        };
+        f.write_str(name)?;
+        for (i, n) in version.iter().enumerate() {
+            let separator = if i == 0 { " " } else { "." };
+            write!(f, "{separator}{n}")?;
+        }
+        Ok(())
     }
 }
 
-/// Resolve Azureus-style 2-letter client codes to names.
-fn azureus_client_name(code: &str) -> &'static str {
-    match code {
-        "AG" | "A~" => "Ares",
-        "AR" => "Arctic",
-        "AV" => "Avicora",
-        "AX" => "BitPump",
-        "AZ" => "Azureus",
-        "BB" => "BitBuddy",
-        "BC" => "BitComet",
-        "BD" => "btdefrag",
-        "BF" => "Bitflu",
-        "BG" => "BTG",
-        "BR" => "BitRocket",
-        "BS" => "BTSlave",
-        "BX" => "Bittorrent X",
-        "CD" => "Enhanced CTorrent",
-        "CT" => "CTorrent",
-        "DE" => "Deluge",
-        "DP" => "Propagate Data Client",
-        "EB" => "EBit",
-        "ES" => "electric sheep",
-        "FT" => "FoxTorrent",
-        "FW" => "FrostWire",
-        "FX" => "Freebox BitTorrent",
-        "GS" => "GSTorrent",
-        "HL" => "Halite",
-        "HN" => "Hydranode",
-        "KG" => "KGet",
-        "KT" => "KTorrent",
-        "LH" => "LH-ABC",
-        "LP" => "Lphant",
-        "LT" => "libtorrent",
-        "lt" => "libTorrent",
-        "LW" => "LimeWire",
-        "MO" => "MonoTorrent",
-        "MP" => "MooPolice",
-        "MR" => "Miro",
-        "MT" => "MoonlightTorrent",
-        "NP" => "NP",
-        "NX" => "Net Transport",
-        "PD" => "Pando",
-        "qB" => "qBittorrent",
-        "QD" => "QQDownload",
-        "QT" => "Qt 4 Torrent example",
-        "RT" => "Retriever",
-        "S~" => "Shareaza alpha/beta",
-        "SB" => "Swiftbit",
-        "SS" => "SwarmScope",
-        "ST" => "SymTorrent",
-        "st" => "sharktorrent",
-        "SZ" => "Shareaza",
-        "TN" => "TorrentDotNET",
-        "TR" => "Transmission",
-        "TS" => "Torrentstorm",
-        "TT" => "TuoTu",
-        "UL" => "uLeecher!",
-        "UT" => "µTorrent",
-        "UW" => "µTorrent Web",
-        "VG" => "Vagaa",
-        "WD" => "WebTorrent Desktop",
-        "wF" => "wF",
-        "WT" => "BitLet",
-        "WW" => "WebTorrent",
-        "WY" => "FireTorrent",
-        "XL" => "Xunlei",
-        "XT" => "XanTorrent",
-        "XX" => "Xtorrent",
-        "ZT" => "ZipTorrent",
-        _ => "Unknown",
+impl PeerId {
+    fn identify(&self) -> Option<Hint> {
+        // O and Q are overloaded in the Shadow registry. Prefer a complete
+        // Opera or Queen Bee signature before attempting that convention.
+        self.mainline()
+            .or_else(|| self.special())
+            .or_else(|| self.azureus())
+            .or_else(|| self.shadow())
     }
-}
 
-/// Check if a byte is a valid Shadow-style version character.
-fn shadow_version_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'.' || b == b'-'
-}
+    fn mainline(&self) -> Option<Hint> {
+        let name = match self.0[0] {
+            b'M' => "Mainline",
+            b'Q' => "Queen Bee",
+            _ => return None,
+        };
+        let mut fields = self.0[1..].splitn(4, |&ch| ch == b'-');
+        let mut numbers = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let digits = fields.next()?;
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            numbers.push(std::str::from_utf8(digits).ok()?);
+        }
+        let tail = fields.next()?;
+        let padding = tail.len().saturating_sub(12);
+        tail[..padding]
+            .iter()
+            .all(|&ch| ch == b'-')
+            .then(|| Hint::Other(name, numbers.join(".")))
+    }
 
-/// Resolve Shadow-style single-letter client codes to names.
-fn shadow_client_name(b: u8) -> Option<&'static str> {
-    match b {
-        b'A' => Some("ABC"),
-        b'O' => Some("Osprey Permaseed"),
-        b'Q' => Some("BTQueue"),
-        b'R' => Some("Tribler"),
-        b'S' => Some("Shadow"),
-        b'T' => Some("BitTornado"),
-        b'U' => Some("UPnP NAT Bit Torrent"),
-        _ => None,
+    fn special(&self) -> Option<Hint> {
+        let b = &self.0;
+        Some(match b {
+            _ if b.starts_with(b"exbc") || b.starts_with(b"FUTB") => {
+                let name = if &b[6..10] == b"LORD" {
+                    "BitLord"
+                } else {
+                    "BitComet"
+                };
+                Hint::Other(name, format!("{}.{:02}", b[4], b[5]))
+            }
+            [
+                b'X',
+                b'B',
+                b'T',
+                a,
+                b,
+                c,
+                flag @ (b'd' | b'-'),
+                b'-',
+                tail @ ..,
+            ] if [a, b, c].into_iter().all(u8::is_ascii_digit)
+                && tail.iter().all(u8::is_ascii_alphanumeric) =>
+            {
+                let mode = if *flag == b'd' { " (debug)" } else { "" };
+                Hint::Other(
+                    "XBT Client",
+                    format!("{}.{}.{}{mode}", a - b'0', b - b'0', c - b'0'),
+                )
+            }
+            [b'O', b'P', ..]
+                if b[2..6].iter().all(u8::is_ascii_digit)
+                    && b[6..]
+                        .iter()
+                        .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()) =>
+            {
+                Hint::Other(
+                    "Opera",
+                    format!("build {}", std::str::from_utf8(&b[2..6]).ok()?),
+                )
+            }
+            [b'-', b'M', b'L', ..] | [b'A', b'P', ..] => {
+                let (name, start) = if b[0] == b'-' {
+                    ("MLdonkey", 3)
+                } else {
+                    ("AllPeers", 2)
+                };
+                let end = start + b[start..].iter().position(|&ch| ch == b'-')?;
+                let version = &b[start..end];
+                if start == 3 && !version.contains(&b'.') {
+                    return None;
+                }
+                if !version
+                    .split(|&ch| ch == b'.')
+                    .all(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+                {
+                    return None;
+                }
+                Hint::Other(name, std::str::from_utf8(version).ok()?.to_owned())
+            }
+            [b'-', b'B', b'O', b'W', ..]
+                if b[4..7].iter().all(u8::is_ascii_alphanumeric)
+                    && b[7] == b'-'
+                    && b[8..].iter().all(u8::is_ascii_uppercase) =>
+            {
+                let version = match &b[4..7] {
+                    b"A0C" => "1.0.6",
+                    code => std::str::from_utf8(code).ok()?,
+                };
+                Hint::Other("Bits on Wheels", version.to_owned())
+            }
+            _ if b.starts_with(b"AZ2500BT") => Hint::Other("BitTyrant", "1.1".into()),
+            _ if b.starts_with(b"346------") => Hint::Other("TorrenTopia", "1.90".into()),
+            [0, n @ (2 | 3), b'B', b'S', ..] => Hint::Other("BitSpirit", format!("{n}.x")),
+            [a, b, b'R', b'S', ..] if a.is_ascii_digit() && b.is_ascii_digit() => {
+                Hint::Other("Rufus", format!("{}.{}", a - b'0', b - b'0'))
+            }
+            [b'-', b'G', b'3', ..] => Hint::Other("G3 Torrent", String::new()),
+            [b'-', b'F', b'G', ..] if b[3..7].iter().all(u8::is_ascii_digit) => {
+                Hint::Other("FlashGet", std::str::from_utf8(&b[3..7]).ok()?.to_owned())
+            }
+            _ => return None,
+        })
+    }
+
+    fn azureus(&self) -> Option<Hint> {
+        let b = &self.0;
+        if b[0] != b'-'
+            || b[7] != b'-'
+            || !b[1..3].iter().all(u8::is_ascii_graphic)
+            || !b[3..7].iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let digits = std::array::from_fn(|i| b[i + 3] - b'0');
+        let name = match std::str::from_utf8(&b[1..3]).ok()? {
+            "AG" | "A~" => "Ares",
+            "AR" => "Arctic",
+            "AV" => "Avicora",
+            "AX" => "BitPump",
+            "AZ" => "Azureus",
+            "BB" => "BitBuddy",
+            "BC" => "BitComet",
+            // BEP 20 lists BD as unidentified. Only our exact prefix is a local hint.
+            "BD" if &b[3..7] == b"0010" => "btdefrag",
+            "BD" => "BD",
+            "BF" => "Bitflu",
+            "BG" => "BTG",
+            "BR" => "BitRocket",
+            "BS" => "BTSlave",
+            "BX" => "Bittorrent X",
+            "CD" => "Enhanced CTorrent",
+            "CT" => "CTorrent",
+            "DE" => "Deluge",
+            "DP" => "Propagate Data Client",
+            "EB" => "EBit",
+            "ES" => "electric sheep",
+            "FT" => "FoxTorrent",
+            "FW" => "FrostWire",
+            "FX" => "Freebox BitTorrent",
+            "GS" => "GSTorrent",
+            "HL" => "Halite",
+            "HN" => "Hydranode",
+            "KG" => "KGet",
+            "KT" => "KTorrent",
+            "LH" => "LH-ABC",
+            "LP" => "Lphant",
+            "LT" => "libtorrent",
+            "lt" => "libTorrent",
+            "LW" => "LimeWire",
+            "MO" => "MonoTorrent",
+            "MP" => "MooPolice",
+            "MR" => "Miro",
+            "MT" => "MoonlightTorrent",
+            "NP" => "NP",
+            "NX" => "Net Transport",
+            "PD" => "Pando",
+            "qB" => "qBittorrent",
+            "QD" => "QQDownload",
+            "QT" => "Qt 4 Torrent example",
+            "RT" => "Retriever",
+            "S~" => "Shareaza alpha/beta",
+            "SB" => "Swiftbit",
+            "SS" => "SwarmScope",
+            "ST" => "SymTorrent",
+            "st" => "sharktorrent",
+            "SZ" => "Shareaza",
+            "TN" => "TorrentDotNET",
+            "TR" => "Transmission",
+            "TS" => "Torrentstorm",
+            "TT" => "TuoTu",
+            "UL" => "uLeecher!",
+            "UT" => "µTorrent",
+            "UW" => "µTorrent Web",
+            "VG" => "Vagaa",
+            "WD" => "WebTorrent Desktop",
+            "wF" => "wF",
+            "WT" => "BitLet",
+            "WW" => "WebTorrent",
+            "WY" => "FireTorrent",
+            "XL" => "Xunlei",
+            "XT" => "XanTorrent",
+            "XX" => "Xtorrent",
+            "ZT" => "ZipTorrent",
+            _ => "Unknown",
+        };
+        Some(Hint::Azureus(name, digits))
+    }
+
+    fn shadow(&self) -> Option<Hint> {
+        const SYMBOLS: &[u8; 64] =
+            b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-";
+        let b = &self.0;
+        if &b[6..9] != b"---" {
+            return None;
+        }
+        let name = match b[0] {
+            b'A' => "ABC",
+            b'O' => "Osprey Permaseed",
+            b'Q' => "BTQueue",
+            b'R' => "Tribler",
+            b'S' => "Shadow",
+            b'T' => "BitTornado",
+            b'U' => "UPnP NAT Bit Torrent",
+            _ => return None,
+        };
+        // Only trailing dashes are padding. Interior '-' is the 64th symbol.
+        let last = b[1..6].iter().rposition(|&ch| ch != b'-')?;
+        let version = b[1..=last + 1]
+            .iter()
+            .map(|ch| SYMBOLS.iter().position(|v| v == ch).map(|n| n as u8))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Hint::Shadow(name, version))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{SeedableRng, rngs::StdRng};
+    use serde_json::json;
 
-    // ── Generation tests (command side) ──────────────────────────────
-
-    #[test]
-    fn generated_peer_id_is_20_bytes() {
-        let id = PeerId::generate();
-        assert_eq!(id.0.len(), 20);
+    fn prefix(bytes: &[u8]) -> PeerId {
+        let mut wire = [b'a'; 20];
+        wire[..bytes.len()].copy_from_slice(bytes);
+        PeerId::from(wire)
     }
 
     #[test]
-    fn generated_peer_id_has_azureus_prefix() {
-        let id = PeerId::generate();
-        assert_eq!(&id.0[..8], b"-BD0010-");
-    }
-
-    #[test]
-    fn generated_peer_id_suffix_is_alphanumeric() {
-        let id = PeerId::generate();
-        for &b in &id.0[8..] {
-            assert!(
-                b.is_ascii_alphanumeric(),
-                "byte {b:#04x} ({}) is not alphanumeric",
-                b as char
-            );
+    fn a_shared_version_prefix_does_not_make_two_peers_interchangeable() {
+        let mut rng = StdRng::seed_from_u64(0x20b1_7000);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..256 {
+            let peer: PeerId = rng.random();
+            let wire = <[u8; 20]>::from(peer);
+            assert_eq!(&wire[..8], b"-BD0010-");
+            assert!(wire[8..].iter().all(u8::is_ascii_alphanumeric));
+            assert_eq!(PeerId::from(wire).to_string(), "btdefrag 0.0.1.0");
+            assert!(seen.insert(peer));
         }
+        assert_eq!(prefix(b"-BD0300-").to_string(), "BD 0.3.0.0");
     }
 
     #[test]
-    fn generated_peer_ids_are_unique() {
-        let ids: Vec<PeerId> = (0..100).map(|_| PeerId::generate()).collect();
-        for i in 0..ids.len() {
-            for j in (i + 1)..ids.len() {
-                assert_ne!(ids[i], ids[j], "collision at index {i} and {j}");
-            }
-        }
-    }
-
-    #[test]
-    fn generated_peer_id_suffix_uses_full_charset() {
-        // Generate many IDs and check that we see digits, uppercase, and lowercase
-        let mut seen_digit = false;
-        let mut seen_upper = false;
-        let mut seen_lower = false;
-        for _ in 0..200 {
-            let id = PeerId::generate();
-            for &b in &id.0[8..] {
-                if b.is_ascii_digit() {
-                    seen_digit = true;
-                }
-                if b.is_ascii_uppercase() {
-                    seen_upper = true;
-                }
-                if b.is_ascii_lowercase() {
-                    seen_lower = true;
-                }
-            }
-            if seen_digit && seen_upper && seen_lower {
-                break;
-            }
-        }
-        assert!(seen_digit, "no digits seen in suffix");
-        assert!(seen_upper, "no uppercase seen in suffix");
-        assert!(seen_lower, "no lowercase seen in suffix");
-    }
-
-    // ── Azureus-style parsing tests (query side) ─────────────────────
-
-    #[test]
-    fn identify_btdefrag() {
-        let id = PeerId::generate();
-        let info = id.identify_client().expect("should identify btdefrag");
-        assert_eq!(info.client, "btdefrag");
-        assert_eq!(info.version, "0.0.1.0");
-    }
-
-    #[test]
-    fn identify_azureus() {
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(b"-AZ2060-");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "Azureus");
-        assert_eq!(info.version, "2.0.6.0");
-    }
-
-    #[test]
-    fn identify_transmission() {
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(b"-TR4040-");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "Transmission");
-        assert_eq!(info.version, "4.0.4.0");
-    }
-
-    #[test]
-    fn identify_qbittorrent() {
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(b"-qB4710-");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "qBittorrent");
-        assert_eq!(info.version, "4.7.1.0");
-    }
-
-    #[test]
-    fn identify_utorrent() {
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(b"-UT3550-");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "µTorrent");
-    }
-
-    #[test]
-    fn identify_deluge() {
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(b"-DE2080-");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "Deluge");
-        assert_eq!(info.version, "2.0.8.0");
-    }
-
-    #[test]
-    fn identify_libtorrent() {
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(b"-LT2020-");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "libtorrent");
-    }
-
-    #[test]
-    fn identify_unknown_azureus_style() {
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(b"-ZZ9999-");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "Unknown");
-        assert_eq!(info.version, "9.9.9.9");
-    }
-
-    // ── Shadow-style parsing tests ───────────────────────────────────
-
-    #[test]
-    fn identify_shadow() {
-        let mut bytes = [0u8; 20];
-        bytes[..9].copy_from_slice(b"S58B-----");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "Shadow");
-        assert_eq!(info.version, "58B");
-    }
-
-    #[test]
-    fn identify_bittornado() {
-        let mut bytes = [0u8; 20];
-        bytes[..9].copy_from_slice(b"T03C-----");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "BitTornado");
-        assert_eq!(info.version, "03C");
-    }
-
-    #[test]
-    fn identify_abc() {
-        let mut bytes = [0u8; 20];
-        bytes[..9].copy_from_slice(b"A310-----");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "ABC");
-    }
-
-    // ── Special format parsing tests ─────────────────────────────────
-
-    #[test]
-    fn identify_bitcomet() {
-        let mut bytes = [0u8; 20];
-        bytes[..4].copy_from_slice(b"exbc");
-        bytes[4] = 1; // major version 1
-        bytes[5] = 30; // minor version 30
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "BitComet");
-        assert_eq!(info.version, "1.30");
-    }
-
-    #[test]
-    fn identify_bitlord() {
-        let mut bytes = [0u8; 20];
-        bytes[..4].copy_from_slice(b"exbc");
-        bytes[4] = 2;
-        bytes[5] = 5;
-        bytes[6..10].copy_from_slice(b"LORD");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "BitLord");
-        assert_eq!(info.version, "2.05");
-    }
-
-    #[test]
-    fn identify_bitcomet_futb_patch() {
-        let mut bytes = [0u8; 20];
-        bytes[..4].copy_from_slice(b"FUTB");
-        bytes[4] = 0;
-        bytes[5] = 58;
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "BitComet");
-    }
-
-    #[test]
-    fn identify_xbt_release() {
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(b"XBT054--");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "XBT Client");
-        assert_eq!(info.version, "0.5.4");
-    }
-
-    #[test]
-    fn identify_xbt_debug() {
-        let mut bytes = [0u8; 20];
-        bytes[..8].copy_from_slice(b"XBT054d-");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "XBT Client");
-        assert_eq!(info.version, "0.5.4 (debug)");
-    }
-
-    #[test]
-    fn identify_opera() {
-        let mut bytes = [0u8; 20];
-        bytes[..6].copy_from_slice(b"OP9451");
-        // rest is random hex digits
-        for b in &mut bytes[6..] {
-            *b = b'a';
-        }
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "Opera");
-        assert_eq!(info.version, "build 9451");
-    }
-
-    #[test]
-    fn identify_mldonkey() {
-        let mut bytes = [0u8; 20];
-        bytes[..15].copy_from_slice(b"-ML2.7.2-kgjjfk");
-        let id = PeerId::from(bytes);
-        let info = id.identify_client().unwrap();
-        assert_eq!(info.client, "MLdonkey");
-        assert_eq!(info.version, "2.7.2");
-    }
-
-    // ── Edge cases ───────────────────────────────────────────────────
-
-    #[test]
-    fn all_zeros_returns_none() {
-        let id = PeerId::from([0u8; 20]);
-        assert!(id.identify_client().is_none());
-    }
-
-    #[test]
-    fn random_bytes_returns_none() {
-        // Non-ASCII garbage that doesn't match any format
-        let id = PeerId::from([0xFF; 20]);
-        assert!(id.identify_client().is_none());
-    }
-
-    // ── Conversion / trait tests ─────────────────────────────────────
-
-    #[test]
-    fn from_raw_bytes_roundtrip() {
-        let raw = [0x42u8; 20];
-        let id = PeerId::from(raw);
-        let back: [u8; 20] = id.into();
-        assert_eq!(raw, back);
-    }
-
-    #[test]
-    fn as_bytes_returns_inner() {
-        let id = PeerId::generate();
-        assert_eq!(id.as_bytes(), &id.0);
-    }
-
-    #[test]
-    fn deref_to_byte_array() {
-        let id = PeerId::generate();
-        let slice: &[u8; 20] = &*id;
-        assert_eq!(slice, &id.0);
-    }
-
-    #[test]
-    fn display_shows_prefix() {
-        let id = PeerId::generate();
-        let s = format!("{id}");
-        assert!(s.starts_with("-BD0010-"), "display was: {s}");
-    }
-
-    #[test]
-    fn debug_shows_hex() {
-        let id = PeerId::from([0xAB; 20]);
-        let s = format!("{id:?}");
-        assert!(s.contains("abababab"), "debug was: {s}");
-    }
-
-    #[test]
-    fn peer_id_equality() {
-        let a = PeerId::from([1u8; 20]);
-        let b = PeerId::from([1u8; 20]);
-        let c = PeerId::from([2u8; 20]);
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-    }
-
-    #[test]
-    fn peer_id_hash_consistent() {
-        use std::collections::HashSet;
-        let a = PeerId::from([1u8; 20]);
-        let b = PeerId::from([1u8; 20]);
-        let mut set = HashSet::new();
-        set.insert(a);
-        assert!(set.contains(&b));
-    }
-
-    // ── BEP 20 spec compliance ───────────────────────────────────────
-
-    #[test]
-    fn azureus_style_format_matches_spec() {
-        // BEP 20: dash, 2 char client, 4 ascii digits, dash, 12 random
-        let id = PeerId::generate();
-        assert_eq!(id.0[0], b'-', "must start with dash");
-        assert_eq!(&id.0[1..3], b"BD", "client code must be BD");
-        for &b in &id.0[3..7] {
-            assert!(
-                b.is_ascii_digit(),
-                "version digit {b:#04x} is not ascii digit"
-            );
-        }
-        assert_eq!(id.0[7], b'-', "must have trailing dash after version");
-    }
-
-    #[test]
-    fn all_known_azureus_clients_from_spec() {
-        // Verify every client code from the BEP 20 spec resolves to a name
-        let codes = [
-            "AG", "A~", "AR", "AV", "AX", "AZ", "BB", "BC", "BF", "BG", "BR", "BS", "BX", "CD",
-            "CT", "DE", "DP", "EB", "ES", "FT", "FW", "FX", "GS", "HL", "HN", "KG", "KT", "LH",
-            "LP", "LT", "lt", "LW", "MO", "MP", "MR", "MT", "NX", "PD", "qB", "QD", "QT", "RT",
-            "S~", "SB", "SS", "ST", "st", "SZ", "TN", "TR", "TS", "TT", "UL", "UT", "UW", "VG",
-            "WD", "WT", "WW", "WY", "XL", "XT", "XX", "ZT",
+    fn spec_vectors_include_ambiguous_prefixes_and_private_suffixes() {
+        let examples: &[(&[u8], &str)] = &[
+            (b"-AZ2060-", "Azureus 2.0.6.0"),
+            (b"-qB4710-", "qBittorrent 4.7.1.0"),
+            (b"-TR4040-", "Transmission 4.0.4.0"),
+            (b"-ST1050-", "SymTorrent 1.0.5.0"),
+            (b"-st1050-", "sharktorrent 1.0.5.0"),
+            (b"-UT3550-", "µTorrent 3.5.5.0"),
+            (b"-LT2020-", "libtorrent 2.0.2.0"),
+            (b"-lt2020-", "libTorrent 2.0.2.0"),
+            (b"-NP0201-", "NP 0.2.0.1"),
+            (b"-wF2200-", "wF 2.2.0.0"),
+            (b"-ZZ9999-", "Unknown 9.9.9.9"),
+            (b"M4-3-6--", "Mainline 4.3.6"),
+            (b"M4-20-8-", "Mainline 4.20.8"),
+            (b"Q1-0-0--", "Queen Bee 1.0.0"),
+            (b"Q1-10-0-", "Queen Bee 1.10.0"),
+            (b"Q101-----", "BTQueue 1.0.1"),
+            (b"S58B-----", "Shadow 5.8.11"),
+            (b"T03C-----", "BitTornado 0.3.12"),
+            (b"A310-----", "ABC 3.1.0"),
+            (b"O47Z-----", "Osprey Permaseed 4.7.35"),
+            (b"R1az.3---", "Tribler 1.36.61.62.3"),
+            (b"U4-5-----", "UPnP NAT Bit Torrent 4.63.5"),
+            (b"exbc\x01\x1e", "BitComet 1.30"),
+            (b"exbc\x02\x05LORD", "BitLord 2.05"),
+            (b"FUTB\x00\x3a", "BitComet 0.58"),
+            (b"XBT054d-", "XBT Client 0.5.4 (debug)"),
+            (b"XBT054--", "XBT Client 0.5.4"),
+            (b"OP9451", "Opera build 9451"),
+            (b"-ML2.7.2-kgjjfkd", "MLdonkey 2.7.2"),
+            (b"-BOWA0C-ABCDEFGHIJKL", "Bits on Wheels 1.0.6"),
+            (b"AZ2500BT", "BitTyrant 1.1"),
+            (b"346------", "TorrenTopia 1.90"),
+            (b"\x00\x03BS", "BitSpirit 3.x"),
+            (b"\x00\x02BS", "BitSpirit 2.x"),
+            (b"12RSnickname", "Rufus 1.2"),
+            (b"-G3nickname\r\n", "G3 Torrent"),
+            (b"-FG0180", "FlashGet 0180"),
+            (b"AP0.9.2-", "AllPeers 0.9.2"),
         ];
-        for code in codes {
-            let name = azureus_client_name(code);
-            assert_ne!(
-                name, "Unknown",
-                "BEP 20 client code {code:?} should have a known name"
-            );
+        for &(wire, expected) in examples {
+            assert_eq!(prefix(wire).to_string(), expected, "{wire:?}");
         }
     }
 
     #[test]
-    fn unidentified_clients_from_spec() {
-        // BEP 20 lists BD, NP, and wF as "seen in the wild" without identification
-        // BD is btdefrag, NP and wF are listed but unidentified
-        let codes = ["BD", "NP", "wF"];
-        for code in codes {
-            let name = azureus_client_name(code);
-            assert_ne!(name, "Unknown", "{code} is a known code from BEP 20");
+    fn malformed_ids_stay_opaque_and_never_leak_into_diagnostics() {
+        for bytes in [
+            b"-AZ2\n60-".as_slice(),
+            b"-qB3X00-",
+            b"M1--3---",
+            b"T03C---",
+            b"S58B--",
+            b"Rinvalid",
+            b"XBT054x-",
+            b"XBT054--\0",
+            b"OP9451F",
+            b"-ML2..7-",
+            b"AP3.\n2-",
+            b"-BOWA0C-Z",
+            &[0; 20],
+            &[0xff; 20],
+        ] {
+            let id = prefix(bytes);
+            assert_eq!(id.to_string(), "unidentified", "{bytes:?}");
+            assert_eq!(&<[u8; 20]>::from(id)[..bytes.len()], bytes);
         }
     }
 
     #[test]
-    fn shadow_version_charset_matches_spec() {
-        // BEP 20: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-"
-        for b in b'0'..=b'9' {
-            assert!(shadow_version_char(b), "{} should be valid", b as char);
+    #[ignore = "requires spock"]
+    fn spock_bep_0020() {
+        let observed = |peer: PeerId| {
+            let (client, component) = match peer.identify() {
+                Some(Hint::Azureus("Azureus", digits)) => ("Azureus", i32::from(digits[1])),
+                Some(Hint::Shadow("Shadow", digits)) => ("Shadow", i32::from(digits[1])),
+                None => ("Opaque", -1),
+                _ => panic!("unexpected client for {peer}"),
+            };
+            json!({"client":client,"component":component})
+        };
+        let mut run = vec![json!({"state":observed(PeerId::from([0;20]))})];
+        for (shadow, base, at, last) in [
+            (false, prefix(b"-AZ2060-"), 4, 7),
+            (true, prefix(b"S58B-----"), 2, 8),
+        ] {
+            for byte in 0..=u8::MAX {
+                for terminated in [false, true] {
+                    let mut wire = <[u8; 20]>::from(base);
+                    wire[at] = byte;
+                    if !terminated {
+                        wire[last] = b'!';
+                    }
+                    run.push(json!({"action":"observe","args":[shadow,byte,terminated],"state":observed(PeerId::from(wire))}));
+                }
+            }
         }
-        for b in b'A'..=b'Z' {
-            assert!(shadow_version_char(b), "{} should be valid", b as char);
-        }
-        for b in b'a'..=b'z' {
-            assert!(shadow_version_char(b), "{} should be valid", b as char);
-        }
-        assert!(shadow_version_char(b'.'));
-        assert!(shadow_version_char(b'-'));
-        assert!(!shadow_version_char(b'!'));
-        assert!(!shadow_version_char(b' '));
-    }
-
-    #[test]
-    fn all_known_shadow_clients_from_spec() {
-        let codes = [b'A', b'O', b'Q', b'R', b'S', b'T', b'U'];
-        for code in codes {
-            assert!(
-                shadow_client_name(code).is_some(),
-                "Shadow code {:?} should have a name",
-                code as char
-            );
-        }
+        crate::bep::conformance::trace(20, run);
     }
 }

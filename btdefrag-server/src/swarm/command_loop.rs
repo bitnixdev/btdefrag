@@ -13,7 +13,7 @@ use btdefrag_proto::btdefrag::ScanProgress;
 
 use crate::storage::scan::DirectoryScan;
 use crate::swarm::commands::{Command, ScanCommandResult};
-use crate::swarm::coordinator::{DetachResult, SeedingCoordinator};
+use crate::swarm::coordinator::SeedingCoordinator;
 use crate::web::events::{EventTx, StateEvent};
 
 pub struct SeedingLoop {
@@ -53,7 +53,7 @@ impl SeedingLoop {
         let _ = self.event_tx.send(StateEvent::DataChanged);
     }
 
-    async fn handle_command(&mut self, cmd: Command) {
+    pub(super) async fn handle_command(&mut self, cmd: Command) {
         match cmd {
             Command::AddTorrent {
                 torrent_path,
@@ -90,7 +90,7 @@ impl SeedingLoop {
             } => {
                 let result = match info_hash {
                     Some(ih) => self.coordinator.detach_paths(&ih, &paths).await,
-                    None => self.detach_from_all_torrents(&paths).await,
+                    None => self.coordinator.detach_all(&paths).await,
                 };
                 if result.is_ok() {
                     self.emit_event();
@@ -165,46 +165,6 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
         }
-    }
-
-    /// Detach paths from all torrents that reference them.
-    async fn detach_from_all_torrents(&mut self, paths: &[String]) -> Result<DetachResult> {
-        let matching_paths;
-        let all_info_hashes: std::collections::HashSet<Vec<u8>>;
-        {
-            let db = self.coordinator.db();
-            matching_paths = db.find_file_paths_matching(paths).await?;
-            let all_info_hashes_vec = db.find_torrents_by_file_paths(&matching_paths).await?;
-            all_info_hashes = all_info_hashes_vec.into_iter().collect();
-        }
-
-        let mut total_detached = 0u32;
-        for ih_vec in &all_info_hashes {
-            let info_hash: [u8; 20] = match ih_vec.clone().try_into() {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            match self.coordinator.detach_paths(&info_hash, paths).await {
-                Ok(r) => total_detached += r.files_detached,
-                Err(e) => warn!("detach from {} failed: {e}", hex::encode(&info_hash)),
-            }
-        }
-
-        // Clean up file_locations/managed_files for paths with no remaining memberships.
-        // This handles files that had no torrent associations (the per-torrent loop above
-        // won't touch those since find_torrents_by_file_paths returns nothing for them).
-        let locations_removed = self
-            .coordinator
-            .db()
-            .remove_file_locations_by_paths(&matching_paths)
-            .await?;
-
-        Ok(DetachResult {
-            files_detached: total_detached + locations_removed as u32,
-            pieces_have: 0,
-            pieces_total: 0,
-            state: format!("detached from {} torrent(s)", all_info_hashes.len()),
-        })
     }
 
     async fn handle_unregister_file(

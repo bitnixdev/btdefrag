@@ -118,6 +118,12 @@ btdefrag torrents
 btdefrag files
 ```
 
+### Initial distribution
+
+When seeding a new torrent to several peers, start the server with `--super-seed` or `BTDEFRAG_SUPER_SEED=true`. A complete seed reveals pieces individually. It waits for evidence that other peers received each piece before offering more to the recipient. A lone downloader can stall, so this mode defaults off. Partial seeds continue to advertise only the pieces they hold.
+
+If a file is detached during seeding, the server switches to another registered location when available. Peers that negotiated `lt_donthave` receive withdrawals for lost pieces. Other peers reconnect to refresh their inventory.
+
 ### Download selected files from a magnet
 
 Use an existing output directory. Quote the URI to keep query parameters together. This example selects files 0, 2 and 3. Replace the example hash and peer address with your own.
@@ -178,6 +184,7 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [11](btdefrag-server/src/bep/bep_0011.rs)     | Peer Exchange (PEX)     | Batched differences, per-source limits and peer withdrawal                          |
 | [12](btdefrag-server/src/bep/bep_0012.rs)     | Multitracker            | Tiered announce, shuffle, success-to-front                                   |
 | [15](btdefrag-server/src/bep/bep_0015.rs)     | UDP Tracker             | Binary connect-announce, transparent dispatch                                |
+| [16](btdefrag-server/src/bep/bep_0016.rs) | Super-seeding | Selective announcements for initial distribution |
 | [20](btdefrag-server/src/bep/bep_0020.rs)     | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification                              |
 | [21](btdefrag-server/src/bep/bep_0021.rs)     | Partial Seeds           | upload_only handshake, paused announce event                                 |
 | [23](btdefrag-server/src/bep/bep_0023.rs)     | Compact Peer Lists      | 6-byte format with dictionary fallback                                       |
@@ -186,12 +193,12 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
 | [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade |
 | [53](btdefrag-server/src/bep/bep_0053.rs) | Magnet file selection | Combined ranges, zero-length files and repeated links |
+| [54](btdefrag-server/src/bep/bep_0054.rs) | Piece withdrawal | Negotiated lt_donthave, FAST rejection and live detach |
 
 ### Phase 4: Swarm Intelligence — all dependencies satisfied
 
 | BEP | Description             | Why it matters for btdefrag                                          |
 | --- | ----------------------- | -------------------------------------------------------------------- |
-| 54  | lt_donthave             | **Critical for detach model** — notify peers when files are detached |
 | 40  | Canonical Peer Priority | Connection fairness, DDoS resistance                                 |
 | 48  | Tracker Scrape          | Monitoring, BEP 21 `downloaders` field                               |
 
@@ -234,7 +241,6 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | BEP | Description                    | Reason                                |
 | --- | ------------------------------ | ------------------------------------- |
 | 8   | Tracker Peer Obfuscation       | Deferred in spec                      |
-| 16  | Superseeding                   | Draft, optimizes initial seeding only |
 | 18  | Search Engine Specification    | Deferred in spec                      |
 | 22  | Local Tracker Discovery        | Deferred in spec                      |
 | 25  | Alt Cache Discovery            | Depends on BEP 22 (deferred)          |
