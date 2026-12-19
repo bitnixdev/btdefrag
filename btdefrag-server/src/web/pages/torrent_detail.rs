@@ -579,7 +579,7 @@ pub async fn torrent_detail(State(state): State<AppState>, Path(hash): Path<Stri
                 InfoCard {
                     label: InfoLabel { text: "State" },
                     value: InfoValue {
-                        content: state_badge(&torrent.state),
+                        content: state_badge(torrent.state.as_str()),
                     },
                 },
                 InfoCard {

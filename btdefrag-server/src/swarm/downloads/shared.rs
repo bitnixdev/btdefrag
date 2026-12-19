@@ -5,6 +5,7 @@ use crate::bep::bep_0003::{
     handshake::Handshake,
     messages::{PeerCodec, PeerMessage},
 };
+use crate::db::own::DownloadState;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -197,7 +198,7 @@ impl BoundaryPeer {
                 .get_active_downloads()
                 .await?
                 .iter()
-                .filter(|r| r.state == "complete")
+                .filter(|r| r.state == DownloadState::Complete)
                 .count();
             ensure!(published == 0, "corrupt output published");
             trace.push(json!({"action":"corrupt","args":[],"state":{"requests":requests,"active":db.selected_files(&self.hash).await?}}));
@@ -345,7 +346,9 @@ async fn queued_transfer() -> Result<()> {
     }
     let rows = db.get_active_downloads().await?;
     assert_eq!(
-        rows.iter().filter(|row| row.state == "complete").count(),
+        rows.iter()
+            .filter(|row| row.state == DownloadState::Complete)
+            .count(),
         17
     );
     assert_eq!(
@@ -435,7 +438,10 @@ async fn three_versions() -> Result<()> {
     }
     assert_eq!(std::fs::read(&alternate)?, b"abcdWXYZ");
     assert!(!primary.exists());
-    assert_eq!(db.get_active_downloads().await?[0].state, "downloading");
+    assert_eq!(
+        db.get_active_downloads().await?[0].state,
+        DownloadState::Downloading
+    );
     let first = &peers[&3];
     let mut wire = first.connect(first.listener.accept().await?.0).await?;
     first.send_pieces(&mut wire, &[1]).await?;
@@ -456,7 +462,7 @@ async fn three_versions() -> Result<()> {
     }
     let row = db.get_active_downloads().await?.remove(0);
     assert_eq!((row.bytes_downloaded, row.bytes_verified), (12, 24));
-    assert_eq!(row.state, "complete");
+    assert_eq!(row.state, DownloadState::Complete);
     let status = coordinator.list_downloads().await?.remove(0);
     assert_eq!(status.progress_pct(), 100.0);
     assert_eq!(status.output_paths.len(), 2);

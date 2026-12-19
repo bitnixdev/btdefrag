@@ -1,4 +1,5 @@
 use super::*;
+use crate::db::own::DownloadState;
 use crate::{
     bep::{
         bep_0003::{bitfield::Bitfield, messages::PeerCodec},
@@ -316,10 +317,10 @@ async fn fetch(corrupt: bool) -> Result<Vec<serde_json::Value>> {
             .await?
             .pop()
             .context("download lost")?;
-        if row.state == "complete" {
+        if row.state == DownloadState::Complete {
             break;
         }
-        ensure!(row.state != "failed", "download failed");
+        ensure!(row.state != DownloadState::Failed, "download failed");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let cached = MerkleTorrent::from_layout(&root, 1, 3)?;

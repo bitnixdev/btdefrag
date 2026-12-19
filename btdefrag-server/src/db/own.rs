@@ -1,5 +1,7 @@
 mod detach;
 pub(crate) mod hints;
+mod state;
+pub use state::{DownloadState, TorrentState};
 mod merkle;
 mod registration;
 use anyhow::{Context, Result, bail};
@@ -73,7 +75,7 @@ fn torrent_row_from_db(
         i64,
         i64,
         String,
-        String,
+        TorrentState,
         i64,
         i32,
         Option<Vec<u8>>,
@@ -559,7 +561,7 @@ impl OwnDb {
 
     /// Get torrent memberships with torrent state for a managed file.
     pub async fn get_file_torrent_info(&self, file_id: i64) -> Result<Vec<FileTorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, String, String)>(
+        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, String, TorrentState)>(
             "SELECT tm.info_hash, tm.file_index, tm.path_in_torrent, t.name, t.state
              FROM torrent_memberships tm
              JOIN torrents t ON t.info_hash = tm.info_hash
@@ -735,7 +737,7 @@ impl OwnDb {
     }
 
     /// Update torrent state.
-    pub async fn update_torrent_state(&self, info_hash: &[u8], state: &str) -> Result<()> {
+    pub async fn update_torrent_state(&self, info_hash: &[u8], state: TorrentState) -> Result<()> {
         sqlx::query("UPDATE torrents SET state = ?2 WHERE info_hash = ?1")
             .bind(info_hash)
             .bind(state)
@@ -986,7 +988,7 @@ impl OwnDb {
 
     /// Get torrents in 'seeding' state for resumption on startup.
     pub async fn get_seeding_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
             "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents WHERE state = 'seeding'
              ORDER BY name",
@@ -1000,7 +1002,7 @@ impl OwnDb {
 
     /// Get torrents not currently seeding (registered, stopped, etc.) — candidates for resolution.
     pub async fn get_inactive_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
             "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents WHERE state NOT IN ('seeding', 'verifying')
                AND info_hash NOT IN (
@@ -1019,7 +1021,7 @@ impl OwnDb {
 
     /// Get all torrents.
     pub async fn get_all_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
+        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
             "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents ORDER BY added_at DESC",
         )
@@ -1348,7 +1350,11 @@ impl OwnDb {
     }
 
     /// Update download state.
-    pub async fn update_download_state(&self, download_id: i64, state: &str) -> Result<()> {
+    pub async fn update_download_state(
+        &self,
+        download_id: i64,
+        state: DownloadState,
+    ) -> Result<()> {
         sqlx::query("UPDATE downloads SET state = ?2 WHERE id = ?1")
             .bind(download_id)
             .bind(state)
@@ -1360,7 +1366,7 @@ impl OwnDb {
 
     /// Get downloads in every state, newest first.
     pub async fn get_active_downloads(&self) -> Result<Vec<DownloadRow>> {
-        let rows = sqlx::query_as::<_, (i64, Option<i64>, String, i64, String, i64, i64)>(
+        let rows = sqlx::query_as::<_, (i64, Option<i64>, String, i64, DownloadState, i64, i64)>(
             "SELECT id, file_id, target_path, target_size, state, bytes_downloaded, bytes_verified
              FROM downloads
              ORDER BY created_at DESC",
@@ -1513,7 +1519,7 @@ impl OwnDb {
     }
 
     pub async fn get_torrent_info(&self, info_hash: &[u8]) -> Result<Option<TorrentRow>> {
-        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
+        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
             "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents WHERE info_hash = ?1",
         )
@@ -1883,7 +1889,7 @@ pub struct TorrentRow {
     pub total_size: i64,
     /// Tracker URLs stored as tiers (BEP 12). Each inner Vec is a tier.
     pub tracker_url_tiers: Vec<Vec<String>>,
-    pub state: String,
+    pub state: TorrentState,
     pub uploaded: i64,
     pub peer_count: i32,
     /// BEP 9: raw bencoded info dictionary for serving metadata to peers.
@@ -1900,7 +1906,7 @@ pub struct DownloadRow {
     pub file_id: Option<i64>,
     pub target_path: String,
     pub target_size: i64,
-    pub state: String,
+    pub state: DownloadState,
     pub bytes_downloaded: i64,
     pub bytes_verified: i64,
 }
@@ -1954,12 +1960,67 @@ pub struct FileTorrentRow {
     pub file_index: i32,
     pub path_in_torrent: String,
     pub torrent_name: String,
-    pub state: String,
+    pub state: TorrentState,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn states_round_trip_and_unknown_text_fails() -> Result<()> {
+        let db = OwnDb::connect_in_memory().await?;
+        let hash = [9u8; 20];
+        db.upsert_torrent(
+            &hash,
+            "n",
+            16,
+            16,
+            &[],
+            &[1; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await?;
+        for state in [
+            TorrentState::Discovered,
+            TorrentState::Registered,
+            TorrentState::Verifying,
+            TorrentState::Seeding,
+            TorrentState::Stopped,
+        ] {
+            db.update_torrent_state(&hash, state).await?;
+            assert_eq!(db.get_torrent_info(&hash).await?.unwrap().state, state);
+        }
+        sqlx::query("UPDATE torrents SET state = 'nope' WHERE info_hash = ?1")
+            .bind(hash.as_slice())
+            .execute(&db.pool)
+            .await?;
+        assert!(db.get_torrent_info(&hash).await.is_err());
+
+        sqlx::query("INSERT INTO downloads (target_path, target_size) VALUES ('/tmp/x', 1)")
+            .execute(&db.pool)
+            .await?;
+        let id = 1;
+        for state in [
+            DownloadState::Pending,
+            DownloadState::Downloading,
+            DownloadState::Complete,
+            DownloadState::Failed,
+            DownloadState::Cancelled,
+        ] {
+            db.update_download_state(id, state).await?;
+            assert_eq!(db.get_active_downloads().await?[0].state, state);
+        }
+        sqlx::query("UPDATE downloads SET state = 'nope' WHERE id = ?1")
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        assert!(db.get_active_downloads().await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn piece_batches_preserve_indices_and_existing_availability() -> Result<()> {
@@ -2040,7 +2101,7 @@ mod tests {
             )
             .await
             .unwrap();
-            db.update_torrent_state(&info_hash, "seeding")
+            db.update_torrent_state(&info_hash, TorrentState::Seeding)
                 .await
                 .unwrap();
 
@@ -2349,7 +2410,7 @@ mod tests {
         )
         .await
         .unwrap();
-        db.update_torrent_state(&info_hash, "seeding")
+        db.update_torrent_state(&info_hash, TorrentState::Seeding)
             .await
             .unwrap();
         db.insert_torrent_files(
@@ -2428,7 +2489,8 @@ mod tests {
         // Torrent state should remain "seeding" — no reason to stop
         let info = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
         assert_eq!(
-            info.state, "seeding",
+            info.state,
+            TorrentState::Seeding,
             "torrent should remain seeding after reroute"
         );
     }
@@ -2476,7 +2538,7 @@ mod tests {
         )
         .await
         .unwrap();
-        db.update_torrent_state(&info_hash, "seeding")
+        db.update_torrent_state(&info_hash, TorrentState::Seeding)
             .await
             .unwrap();
         db.insert_torrent_files(
@@ -2541,7 +2603,7 @@ mod tests {
 
         // State should still be seeding
         let info = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
-        assert_eq!(info.state, "seeding");
+        assert_eq!(info.state, TorrentState::Seeding);
     }
 
     // -----------------------------------------------------------------------

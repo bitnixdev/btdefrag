@@ -7,7 +7,7 @@
 #[cfg(test)]
 use crate::bep::bep_0027::Discovery;
 use crate::bep::bep_0052::{merkle::MerkleVerification, metainfo::TorrentVersion};
-use crate::db::own::{DownloadInput, TorrentRow};
+use crate::db::own::{DownloadInput, DownloadState, TorrentRow};
 use crate::swarm::network::SwarmIdentity;
 use crate::torrent::{Metainfo, Verification};
 use anyhow::{Context, Result, ensure};
@@ -463,7 +463,7 @@ impl MultiSourceDownload {
 
     async fn cancelled(&self) -> Result<DownloadOutcome> {
         self.db
-            .update_download_state(self.download_id, "cancelled")
+            .update_download_state(self.download_id, DownloadState::Cancelled)
             .await?;
         Ok(DownloadOutcome::Cancelled)
     }

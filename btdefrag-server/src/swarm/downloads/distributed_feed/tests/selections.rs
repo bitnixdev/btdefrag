@@ -3,6 +3,7 @@
 //! is identical, but each original index still has its own location.
 use super::*;
 use crate::bep::{bep_0036::Subscription, bep_0046::Updates};
+use crate::db::own::DownloadState;
 use axum::{Router, routing::get};
 use btdefrag_proto::btdefrag::{ReadRssRequest, RssEntry};
 use futures::TryStreamExt;
@@ -142,7 +143,7 @@ impl Catalog {
         timeout(Duration::from_secs(4), async {
             loop {
                 let rows = self.db.get_active_downloads().await?;
-                if rows.iter().all(|row| row.state == "complete") {
+                if rows.iter().all(|row| row.state == DownloadState::Complete) {
                     return Ok::<_, anyhow::Error>(());
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -238,7 +239,7 @@ async fn bep_0049_existing_output_is_never_replaced_by_an_empty_feed_item() -> R
     timeout(Duration::from_secs(4), async {
         loop {
             let rows = catalog.db.get_active_downloads().await?;
-            if rows.iter().any(|row| row.state == "failed") {
+            if rows.iter().any(|row| row.state == DownloadState::Failed) {
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;

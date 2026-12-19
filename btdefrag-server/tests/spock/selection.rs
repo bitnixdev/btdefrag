@@ -6,7 +6,7 @@ use btdefrag_server::{
         handshake::Handshake,
         messages::{PeerCodec, PeerMessage},
     },
-    db::own::OwnDb,
+    db::own::{DownloadState, OwnDb},
     swarm::downloads::Downloads,
     torrent::Metainfo,
     tracker::TrackerClient,
@@ -75,7 +75,7 @@ impl Catalog {
 
     pub async fn finish(mut self) -> Result<()> {
         for row in self.db.get_active_downloads().await? {
-            if row.state == "downloading" {
+            if row.state == DownloadState::Downloading {
                 self.downloads.cancel_download(row.id).await?;
             }
         }
@@ -115,10 +115,9 @@ impl Catalog {
         let ready = async {
             loop {
                 let rows = self.db.get_active_downloads().await?;
-                if rows
-                    .iter()
-                    .all(|r| r.state != "downloading" && r.state != "pending")
-                {
+                if rows.iter().all(|r| {
+                    r.state != DownloadState::Downloading && r.state != DownloadState::Pending
+                }) {
                     return Ok(());
                 }
                 sleep(Duration::from_millis(2)).await;
@@ -212,7 +211,9 @@ impl Catalog {
                 statuses
                     .iter()
                     .any(|r| {
-                        r.download_id == id && r.state == "complete" && r.progress_pct() == 100.0
+                        r.download_id == id
+                            && r.state == DownloadState::Complete
+                            && r.progress_pct() == 100.0
                     })
                     .then_some(index)
             })

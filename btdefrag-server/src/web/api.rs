@@ -301,7 +301,7 @@ async fn build_torrents_patch(db: &OwnDb) -> Frame<Bytes> {
                         content: name_link.to_string(),
                     },
                     TdCell {
-                        content: state_badge(&torrent.state).to_string(),
+                        content: state_badge(torrent.state.as_str()).to_string(),
                     },
                     TdCell {
                         content: format!("{}/{}", have, total),

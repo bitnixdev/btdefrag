@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     bep::bep_0052::merkle::{BLOCK_SIZE, merkle_root},
-    db::own::OwnDb,
+    db::own::{OwnDb, TorrentState},
     swarm::catalog::SeedCatalog,
     torrent::Metainfo,
     tracker::TrackerClient,
@@ -236,7 +236,8 @@ async fn spock_bep_0017_publication() -> Result<()> {
                 }
                 3 => {
                     host.stop_torrent(&target.topic).await?;
-                    db.update_torrent_state(&target.topic, "seeding").await?;
+                    db.update_torrent_state(&target.topic, TorrentState::Seeding)
+                        .await?;
                     fs::write(path("a"), EDIT)?;
                     host = begin();
                     host.resume_seeding().await?;
@@ -247,7 +248,7 @@ async fn spock_bep_0017_publication() -> Result<()> {
             }
             let state = service.observe(&target).await?;
             trace.push(json!({"action":"inspect","args":[kind,event],"state":state}));
-            if db.get_torrent_info(&target.topic).await?.unwrap().state == "seeding" {
+            if db.get_torrent_info(&target.topic).await?.unwrap().state == TorrentState::Seeding {
                 host.stop_torrent(&target.topic).await?;
             }
         }

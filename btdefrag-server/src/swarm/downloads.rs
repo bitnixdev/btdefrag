@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::bep::bep_0003::bencode::Bencoded;
 use crate::bep::bep_0027::Discovery;
 use crate::bep::bep_0052::metainfo::TorrentVersion;
-use crate::db::own::{Admission, DownloadInput, OwnDb};
+use crate::db::own::{Admission, DownloadInput, DownloadState, OwnDb};
 use crate::swarm::inbound::SwarmRoutes;
 use crate::swarm::multi_source::{DownloadOutcome, DownloadSource, MultiSourceDownload, SwarmPool};
 use crate::torrent::Metainfo;
@@ -50,7 +50,7 @@ pub struct DownloadStatus {
     pub download_id: i64,
     pub target_path: String,
     pub target_size: i64,
-    pub state: String,
+    pub state: crate::db::own::DownloadState,
     pub bytes_downloaded: i64,
     pub bytes_verified: i64,
     pub source_count: i32,
@@ -59,7 +59,7 @@ pub struct DownloadStatus {
 
 impl DownloadStatus {
     pub fn progress_pct(&self) -> f64 {
-        if self.target_size == 0 && self.state == "complete" {
+        if self.target_size == 0 && self.state == DownloadState::Complete {
             return 100.0;
         }
         if self.target_size <= 0 {
@@ -459,7 +459,9 @@ impl Downloads {
         let mut resumed = 0;
         let mut catalog = Resumption::default();
         for row in self.db.get_active_downloads().await? {
-            if row.state != "downloading" || self.active_downloads.contains_key(&row.id) {
+            if row.state != DownloadState::Downloading
+                || self.active_downloads.contains_key(&row.id)
+            {
                 continue;
             }
             let mut sources = Vec::new();
@@ -488,7 +490,9 @@ impl Downloads {
             }
             // Never silently promote a different version to the primary path.
             if sources.is_empty() || sources.len() != expected {
-                self.db.update_download_state(row.id, "failed").await?;
+                self.db
+                    .update_download_state(row.id, DownloadState::Failed)
+                    .await?;
                 continue;
             }
             self.launch(row.id, &row.target_path, row.target_size, sources);
@@ -523,7 +527,7 @@ impl Downloads {
             stop.cancel();
             if let Err(ref error) = result {
                 log::error!("download {id} failed: {error:#}");
-                if let Err(e) = db.update_download_state(id, "failed").await {
+                if let Err(e) = db.update_download_state(id, DownloadState::Failed).await {
                     log::error!("download {id}: {e:#}");
                 }
             }
@@ -743,7 +747,7 @@ mod tests {
             db.get_active_downloads()
                 .await?
                 .iter()
-                .all(|row| row.state == "cancelled")
+                .all(|row| row.state == DownloadState::Cancelled)
         );
         assert_eq!(db.get_inactive_torrents().await?.len(), 1);
         Ok(())

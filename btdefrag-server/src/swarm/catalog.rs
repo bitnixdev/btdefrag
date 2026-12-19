@@ -13,7 +13,7 @@ use crate::bep::{
     bep_0003::{bitfield::Bitfield, piece::PieceHash},
     bep_0052::{layers::PieceLayers, layout::VerificationPlan, metainfo::TorrentVersion},
 };
-use crate::db::own::OwnDb;
+use crate::db::own::{OwnDb, TorrentState};
 use crate::storage::file_store::FileStore;
 use crate::storage::layout::{TorrentFile, TorrentLayout};
 use crate::storage::scan::DirectoryScan;
@@ -114,7 +114,7 @@ impl SeedCatalog {
                 {
                     Ok(0) => {
                         self.db
-                            .update_torrent_state(&info_hash, "registered")
+                            .update_torrent_state(&info_hash, TorrentState::Registered)
                             .await?;
                         continue;
                     }
@@ -138,7 +138,7 @@ impl SeedCatalog {
                     Ok(Some(version)) => version,
                     Ok(None) => {
                         self.db
-                            .update_torrent_state(&info_hash, "registered")
+                            .update_torrent_state(&info_hash, TorrentState::Registered)
                             .await?;
                         continue;
                     }
@@ -448,7 +448,7 @@ impl SeedCatalog {
         let (progress_tx, _) = mpsc::channel(1);
 
         self.db
-            .update_torrent_state(&info_hash, "verifying")
+            .update_torrent_state(&info_hash, TorrentState::Verifying)
             .await?;
 
         let pieces_have = if meta_version == TorrentVersion::Merkle {
@@ -467,7 +467,7 @@ impl SeedCatalog {
                 .into_hashes();
             if expected.is_empty() {
                 self.db
-                    .update_torrent_state(&info_hash, "registered")
+                    .update_torrent_state(&info_hash, TorrentState::Registered)
                     .await?;
                 return Ok(false);
             }
@@ -477,13 +477,15 @@ impl SeedCatalog {
         };
 
         if pieces_have > 0 {
-            self.db.update_torrent_state(&info_hash, "seeding").await?;
+            self.db
+                .update_torrent_state(&info_hash, TorrentState::Seeding)
+                .await?;
             self.restore_swarm(row).await?;
             Ok(true)
         } else {
             // Back to registered
             self.db
-                .update_torrent_state(&info_hash, "registered")
+                .update_torrent_state(&info_hash, TorrentState::Registered)
                 .await?;
             Ok(false)
         }
@@ -560,7 +562,9 @@ impl SeedCatalog {
             .await?;
 
         let (progress_tx, _) = mpsc::channel(1);
-        self.db.update_torrent_state(info_hash, "verifying").await?;
+        self.db
+            .update_torrent_state(info_hash, TorrentState::Verifying)
+            .await?;
 
         let (pieces_have, total_pieces) = if files_resolved == 0 {
             (0u32, 0u32)
@@ -612,12 +616,14 @@ impl SeedCatalog {
         };
 
         let state = if pieces_have > 0 {
-            self.db.update_torrent_state(info_hash, "seeding").await?;
+            self.db
+                .update_torrent_state(info_hash, TorrentState::Seeding)
+                .await?;
             self.restore_swarm(torrent_info).await?;
             "seeding"
         } else {
             self.db
-                .update_torrent_state(info_hash, "registered")
+                .update_torrent_state(info_hash, TorrentState::Registered)
                 .await?;
             "registered"
         };
@@ -656,7 +662,7 @@ impl SeedCatalog {
                         files_detached,
                         pieces_have,
                         pieces_total,
-                        state,
+                        state: state.to_string(),
                     },
                 ))
             })
@@ -875,7 +881,7 @@ impl SeedCatalog {
 
         // Update state to verifying
         self.db
-            .update_torrent_state(&meta.info_hash, "verifying")
+            .update_torrent_state(&meta.info_hash, TorrentState::Verifying)
             .await?;
 
         // Warn about files that have a disk_path set but the file is missing on disk
@@ -940,14 +946,14 @@ impl SeedCatalog {
         let name = meta.name.clone();
         let state = if pieces_have > 0 {
             self.db
-                .update_torrent_state(&meta.info_hash, "seeding")
+                .update_torrent_state(&meta.info_hash, TorrentState::Seeding)
                 .await?;
 
             self.start_swarm(SeedSource::from(meta)).await?;
             "seeding"
         } else {
             self.db
-                .update_torrent_state(&meta.info_hash, "registered")
+                .update_torrent_state(&meta.info_hash, TorrentState::Registered)
                 .await?;
 
             "registered"
@@ -1233,7 +1239,9 @@ impl SeedCatalog {
     pub async fn stop_torrent(&mut self, info_hash: &[u8; 20]) -> Result<()> {
         if let Some(swarm) = self.active_swarms.remove(info_hash) {
             self.routes.unregister(&swarm.cancel()).await;
-            self.db.update_torrent_state(info_hash, "stopped").await?;
+            self.db
+                .update_torrent_state(info_hash, TorrentState::Stopped)
+                .await?;
             info!("stopped seeding {}", hex::encode(info_hash));
         } else {
             bail!("torrent not actively seeding");
@@ -1308,7 +1316,7 @@ impl SeedCatalog {
             .await?
             .ok_or_else(|| anyhow::anyhow!("source torrent not found"))?;
 
-        if torrent_info.state != "seeding" {
+        if torrent_info.state != TorrentState::Seeding {
             bail!(
                 "source torrent is not seeding (state: {})",
                 torrent_info.state
@@ -2039,7 +2047,8 @@ mod tests {
                 .await?;
             db.insert_torrent_pieces(&hash, &[sha1_hash(data)]).await?;
             db.mark_pieces_have(&hash, &[0]).await?;
-            db.update_torrent_state(&hash, "seeding").await?;
+            db.update_torrent_state(&hash, TorrentState::Seeding)
+                .await?;
             coord.resume_seeding().await?;
             assert_eq!(coord.active_swarms.contains_key(&hash), expected == data);
             assert_eq!(
@@ -2293,7 +2302,7 @@ mod tests {
             .unwrap();
         let all_indices: Vec<i32> = (0..num_pieces as i32).collect();
         db.mark_pieces_have(&info_hash, &all_indices).await.unwrap();
-        db.update_torrent_state(&info_hash, "seeding")
+        db.update_torrent_state(&info_hash, TorrentState::Seeding)
             .await
             .unwrap();
 
@@ -2406,7 +2415,7 @@ mod tests {
             .unwrap();
         let all_indices: Vec<i32> = (0..num_pieces as i32).collect();
         db.mark_pieces_have(&info_hash, &all_indices).await.unwrap();
-        db.update_torrent_state(&info_hash, "seeding")
+        db.update_torrent_state(&info_hash, TorrentState::Seeding)
             .await
             .unwrap();
 

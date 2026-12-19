@@ -9,6 +9,7 @@ use crate::bep::{
     bep_0009::UtMetadataMessage,
     bep_0010::{ExtensionMessage, UT_METADATA_ID},
 };
+use crate::db::own::DownloadState;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use sha2::Sha256;
@@ -289,7 +290,7 @@ impl HybridSeed {
                         .get_active_downloads()
                         .await?
                         .iter()
-                        .any(|r| r.state == "downloading")
+                        .any(|r| r.state == DownloadState::Downloading)
                     {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }

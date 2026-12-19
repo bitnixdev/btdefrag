@@ -1,6 +1,6 @@
 //! A location belongs to the catalog. Resolve all torrent references in
 //! one transaction before forgetting a location shared by several swarms.
-use super::{OwnDb, TorrentLayout, TorrentVersion};
+use super::{OwnDb, TorrentLayout, TorrentState, TorrentVersion};
 use anyhow::{Context, Result, ensure};
 use sqlx::types::Json;
 use std::{collections::BTreeMap, os::unix::fs::MetadataExt};
@@ -210,7 +210,7 @@ impl OwnDb {
         &self,
         scope: Option<&Topic>,
         paths: &[String],
-        mut prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, String) -> Result<T>,
+        mut prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
     ) -> Result<Detached<T>> {
         ensure!(
             !paths.is_empty() && paths.iter().all(|p| !p.is_empty()),
@@ -246,7 +246,7 @@ impl OwnDb {
         );
         let mut torrents = BTreeMap::new();
         for (hash, lost) in change.torrents {
-            let (length, version, mut state) = sqlx::query_as::<_, (i64, i32, String)>(
+            let (length, version, mut state) = sqlx::query_as::<_, (i64, i32, TorrentState)>(
                 "SELECT piece_length,meta_version,state FROM torrents WHERE info_hash=?1",
             )
             .bind(hash.as_slice())
@@ -282,7 +282,7 @@ impl OwnDb {
                     .bind(hash.as_slice())
                     .execute(&mut *tx)
                     .await?;
-                state = "registered".into();
+                state = TorrentState::Registered;
             }
             torrents.insert(hash, prepare(lost, layout, indices, state)?);
         }

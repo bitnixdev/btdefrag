@@ -602,7 +602,7 @@ impl BtDefrag for BtDefragRpc {
             infos.push(TorrentInfo {
                 info_hash: hex::encode(&row.info_hash),
                 name: row.name,
-                state: row.state,
+                state: row.state.to_string(),
                 pieces_total: total,
                 pieces_have: have,
                 uploaded: row.uploaded as u64,
@@ -911,7 +911,7 @@ impl BtDefrag for BtDefragRpc {
                     target_path: d.target_path,
                     output_paths: d.output_paths,
                     target_size: d.target_size,
-                    state: d.state,
+                    state: d.state.to_string(),
                     bytes_downloaded: d.bytes_downloaded,
                     bytes_verified: d.bytes_verified,
                     progress_pct,
@@ -983,7 +983,7 @@ impl BtDefrag for BtDefragRpc {
                     torrent_name: t.torrent_name,
                     file_index: t.file_index,
                     path_in_torrent: t.path_in_torrent,
-                    state: t.state,
+                    state: t.state.to_string(),
                 })
                 .collect();
 

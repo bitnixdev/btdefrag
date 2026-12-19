@@ -3,7 +3,7 @@
 use super::{Publication, Publisher, Runtime, Subscription};
 use crate::{
     bep::{bep_0005::node::DhtHandle, bep_0035::SigningIdentity, bep_0036, bep_0049, conformance},
-    db::own::OwnDb,
+    db::own::{DownloadState, OwnDb},
     storage::file_store::FileStore,
     swarm::catalog::SeedCatalog,
     torrent::Metainfo,
@@ -155,7 +155,7 @@ impl Runtime {
             .pop()
             .context("missing feed download")?;
         if related {
-            while status.state == "downloading" {
+            while status.state == DownloadState::Downloading {
                 sleep(Duration::from_millis(5)).await;
                 status = self
                     .db
@@ -165,7 +165,7 @@ impl Runtime {
                     .context("lost feed download")?;
             }
             ensure!(
-                status.state == "complete",
+                status.state == DownloadState::Complete,
                 "feed download stopped before publication"
             );
         } else {

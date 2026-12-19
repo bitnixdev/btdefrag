@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::db::own::TorrentState;
 use crate::{bep::conformance::trace_model, swarm::multi_source::SourceLayout};
 use serde_json::json;
 use sha1::{Digest, Sha1};
@@ -142,7 +143,8 @@ async fn bep_0030_seed_registers_repairs_and_revalidates_after_restart() -> Resu
     assert_eq!(fill.pieces_filled, 3);
     assert_eq!(std::fs::read(&target)?, b"abc");
     coord.stop_torrent(&hash).await?;
-    db.update_torrent_state(&hash, "seeding").await?;
+    db.update_torrent_state(&hash, TorrentState::Seeding)
+        .await?;
     std::fs::write(&path, b"axc")?;
     let mut resumed = host(db.clone());
     resumed.resume_seeding().await?;

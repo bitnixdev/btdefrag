@@ -459,7 +459,7 @@ async fn receive(related: bool) -> Result<serde_json::Value> {
         tokio::select! {
             _=tick.tick()=>{
                 let status=coordinator.list_downloads().await?.into_iter().find(|s|s.download_id==id).context("missing transfer")?;
-                if status.state=="complete"{
+                if status.state == crate::db::own::DownloadState::Complete {
                     assert_eq!(fs::read(&target)?,WANTED);
                     assert_eq!(status.bytes_verified,WANTED.len() as i64);
                     assert_eq!(fs::read(root.join("film.ts"))?,original);
