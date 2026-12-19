@@ -313,7 +313,9 @@ dependencies = [
 name = "btdefrag-proto"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "prost",
+ "ring",
  "tonic",
  "tonic-build",
 ]

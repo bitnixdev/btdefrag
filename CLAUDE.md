@@ -152,12 +152,16 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - Use `NodeId::valid_for` for lookup convergence and accepting storage tokens. Each UDP socket learns its own external address from correlated KRPC replies and errors.
 - **BEP 43** — `bep/bep_0043`
   - Use `DhtBindings::open_with_mode` on every socket. Mark outgoing queries at the top level and process their replies. Incoming read-only requesters receive service without a routing entry.
+- **BEP 44** — `bep/bep_0044`
+  - `DhtHandle` handles retrieval, storage and refresh. Sign standard data locally with `Signable` and verify before accepting updates. Respect the value limit as well as the datagram budget.
 - **BEP 45** — `bep/bep_0045`
   - `ListenerSet` excludes overlapping DHT sockets. Each address owns its ID, table, transactions and tokens. Stagger matching lookups across addresses. Keep the negotiated local interface for PORT.
 - **BEP 47** — `bep/bep_0047`
   - `FileProperties` parses file flags, relative symlink targets and SHA-1 hints. Padded ranges contribute known zeros to the v1 digest.
 - **BEP 48** — `bep/bep_0048`
   - `Scrape` queries explicit hash sets without announcing. Validate optional BEP 21 counts before reporting partial seeds.
+- **BEP 50** — `bep/bep_0050`
+  - Keep tagged packets in their own routing table and transaction space. Subscribe to the signed key and salt. Poll BEP 44 for missed updates.
 - **BEP 51** — `bep/bep_0051`
   - `NodeSample` draws live announcement keys. Preserve complete hashes under the packet limit. `Sampling` enforces endpoint retry deadlines even if callers disconnect.
 - **BEP 52** — `bep/bep_0052`

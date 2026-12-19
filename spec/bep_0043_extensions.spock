@@ -1,0 +1,127 @@
+// BEP 43 across the extended KRPC paths. One serving and one silent
+// recipient each see the same question. An existing verified contact
+// has expired. The silent recipient must not reply or refresh it.
+// A read-only requester can scrape (33), read or write a value (44)
+// and sample (51). Writing needs a prior grant on the same route.
+type Method =
+    | Scrape
+    | SeedLookup
+    | Announce
+    | Sample
+    | Fetch
+    | Store
+
+struct Extensions {
+    bound: Bool,
+    client: Bool,
+    tagged: Bool,
+    readonly: Bool,
+    queried: Bool,
+    nested: Bool,
+    marked_reply: Bool,
+    served: Bool,
+    silent: Bool,
+    refreshed: Bool,
+    probed: Bool,
+    grant: Int,
+    pending: Bool,
+}
+
+impl Extensions {
+    action init() -> Extensions {
+        Self {
+            bound: false,
+            client: false,
+            tagged: false,
+            readonly: false,
+            queried: false,
+            nested: false,
+            marked_reply: false,
+            served: false,
+            silent: true,
+            refreshed: false,
+            probed: false,
+            grant: 0,
+            pending: false,
+        }
+    }
+
+    action open(self, readonly: Bool) -> Extensions {
+        require !self.bound;
+        Self {
+            ..self,
+            bound: true,
+            client: readonly,
+        }
+    }
+
+    action query(self, method: Method) -> Extensions {
+        require self.bound
+        && (method != Store || self.grant == 2)
+        && (method != Announce || self.grant == 1);
+        Self {
+            ..self,
+            tagged: false,
+            readonly: self.client,
+            queried: true,
+            served: true,
+            refreshed: !self.client,
+            probed: false,
+            grant: if method == Fetch { 2 } else if method == SeedLookup { 1 } else { 0 },
+        }
+    }
+
+    // BEP 50 GET on a joined topic. Integer 1 is a declaration.
+    // A textual "1" is ignored. The ordinary table stays untouched.
+    action topic(self, integer: Bool) -> Extensions {
+        require self.bound;
+        Self {
+            ..self,
+            tagged: true,
+            readonly: integer,
+            queried: true,
+            served: true,
+            refreshed: false,
+            probed: !integer && !self.pending,
+            pending: self.pending || !integer,
+        }
+    }
+
+    action next(self) -> Extensions {
+        any {
+            any quiet: Bool {
+                self.open(quiet)
+            },
+            any method: Method {
+                self.query(method)
+            },
+            any flag: Bool {
+                self.topic(flag)
+            },
+        }
+    }
+
+    fn service(self) -> Bool {
+        self.silent && (self.queried ==> self.served && !self.marked_reply)
+    }
+
+    fn declarations(self) -> Bool {
+        !self.nested && (self.queried && !self.tagged ==> self.readonly == self.client)
+    }
+
+    fn isolation(self) -> Bool {
+        (self.readonly ==> !self.refreshed && !self.probed)
+        && (self.tagged ==> !self.refreshed)
+        && (!self.tagged ==> !self.probed)
+    }
+}
+
+model bep_0043_extensions {
+    init = Extensions::init;
+    next = Extensions::next;
+    invariants = [
+        Extensions::service,
+        Extensions::declarations,
+        Extensions::isolation,
+    ];
+}

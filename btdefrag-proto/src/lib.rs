@@ -1,3 +1,5 @@
+pub mod bep_0044;
+
 pub mod btdefrag {
     tonic::include_proto!("btdefrag");
 }

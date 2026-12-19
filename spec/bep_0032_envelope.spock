@@ -1,0 +1,146 @@
+// Cross-extension reply budget, BEPs 32, 33, 42, 44, 45, 50 and 51.
+// Two IPv4 listeners, one IPv6. Each has eight verified contacts in
+// each family and 64 live swarms. The ordinary and topic DHT use one
+// socket but have different signed values for the very same target.
+// All but the explicit excess case fit in 1024 bytes with intact data,
+// request ID and caller IP. Transaction IDs are 4 bytes, or 20 bytes in
+// wide mode (64 for the 850-byte item). A 128- or 160-byte ID with
+// that item needs a size error, never silence or a partial value.
+// For the widest replies some optional contact fields must be omitted.
+type Listener =
+    first
+    | other
+    | v6
+
+type Call =
+    peers
+    | scrape
+    | sample
+    | small
+    | large
+    | signed
+    | latest
+    | topic
+    | current
+    | excess
+
+struct Exchange {
+    source: Listener,
+    bounded: Bool,
+    caller: Bool,
+    identity: Bool,
+    matched: Bool,
+    length: Nat,
+    error: Nat,
+    member: Bool,
+    contacts: Bool,
+    peers: Bool,
+    filters: Bool,
+    population: Nat,
+    token: Bool,
+    value: Nat,
+    sequence: Nat,
+    intact: Bool,
+    tagged: Bool,
+}
+
+impl Exchange {
+    action init() -> Exchange {
+        Self {
+            source: first,
+            bounded: true,
+            caller: true,
+            identity: true,
+            matched: true,
+            length: 4,
+            error: 0,
+            member: false,
+            contacts: false,
+            peers: false,
+            filters: false,
+            population: 0,
+            token: false,
+            value: 0,
+            sequence: 0,
+            intact: true,
+            tagged: false,
+        }
+    }
+
+    action ask(self, via: Listener, op: Call, wide: Bool) -> Exchange {
+        let bytes = match op {
+            small => 500,
+            large => 850,
+            signed => 765,
+            topic => 695,
+            _ => 0,
+        };
+        let revision = if op in {topic, current} {
+            9
+        } else if op in {signed, latest} {
+            8
+        } else {
+            0
+        };
+        // At least one whole contact fits for ordinary peers, samples,
+        // scrape, the 500-byte item and the conditional get. Very large
+        // replies may trade contacts for content. The topic has no
+        // cross-family bootstrap contacts.
+        Self {
+            source: via,
+            bounded: true,
+            caller: true,
+            identity: op != excess,
+            matched: true,
+            length:
+                if op == excess {
+                    if wide { 160 } else { 128 }
+                } else if !wide {
+                    4
+                } else if op == large {
+                    64
+                } else {
+                    20
+                },
+            error: if op == excess { 205 } else { 0 },
+            member: op in {topic, current},
+            contacts: op in {peers, scrape, sample, small, latest},
+            peers: op in {peers, scrape},
+            filters: op == scrape,
+            population: if op == sample { 64 } else { 0 },
+            token: op != sample && op != excess,
+            value: bytes,
+            sequence: revision,
+            intact: true,
+            tagged: op in {topic, current},
+        }
+    }
+
+    action next(self) -> Exchange {
+        any via: Listener,
+        op: Call,
+        wide: Bool {
+            self.ask(via, op, wide)
+        }
+    }
+
+    fn scoped(self) -> Bool {
+        self.bounded
+        && self.caller
+        && (self.identity == (self.error == 0))
+        && self.matched
+        && self.intact
+        && (
+            self.tagged
+            ==> (self.sequence == 9 && !self.peers && !self.filters && self.population == 0)
+        )
+        && (self.filters ==> self.peers)
+        && (self.population > 0 ==> !self.token)
+    }
+}
+
+model bep_0032_envelope {
+    init = Exchange::init;
+    next = Exchange::next;
+    invariants = [Exchange::scoped];
+}

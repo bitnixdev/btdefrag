@@ -1,0 +1,66 @@
+// BEP 5 announce_peer through a port mapping. BEP 50 topic listeners
+// always use the sending DHT socket. Ordinary peer listeners advertise
+// their TCP port explicitly, even when it equals the local DHT port.
+// 0 absent, 1 local UDP number, 2 distinct TCP number, 3 translated UDP.
+type Service =
+    | Topic
+    | Peer
+    | Shared
+
+struct Announcement {
+    requested: Nat,
+    observed: Nat,
+    topic: Bool,
+    implied: Bool,
+    declared: Nat,
+    stored: Nat,
+    seed: Bool,
+}
+
+impl Announcement {
+    action init() -> Announcement {
+        Self {
+            requested: 0,
+            observed: 0,
+            topic: false,
+            implied: false,
+            declared: 0,
+            stored: 0,
+            seed: false,
+        }
+    }
+
+    action announce(self, service: Service, translated: Bool) -> Announcement {
+        let port = if service == Peer { 2 } else { 1 };
+        let source = if translated { 3 } else { 1 };
+        Self {
+            requested: port,
+            observed: source,
+            topic: service == Topic,
+            implied: service == Topic,
+            declared: port,
+            stored: if service == Topic { source } else { port },
+            seed: service == Shared,
+        }
+    }
+
+    action next(self) -> Announcement {
+        any service: Service,
+        translated: Bool {
+            self.announce(service, translated)
+        }
+    }
+
+    fn reachable(self) -> Bool {
+        self.declared == self.requested
+        && self.implied == self.topic
+        && self.stored == (if self.topic { self.observed } else { self.requested })
+        && (self.topic ==> !self.seed)
+    }
+}
+
+model bep_0050_port {
+    init = Announcement::init;
+    next = Announcement::next;
+    invariants = [Announcement::reachable];
+}

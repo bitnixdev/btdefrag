@@ -57,12 +57,16 @@ pub mod bep_0041;
 pub mod bep_0042;
 /// Read-only DHT nodes.
 pub mod bep_0043;
+/// DHT storage of immutable and signed mutable data.
+pub mod bep_0044;
 /// Multiple-address DHT operation.
 pub mod bep_0045;
 /// File attributes.
 pub mod bep_0047;
 /// HTTP and UDP tracker statistics.
 pub mod bep_0048;
+/// Publish/subscribe for BEP 44 mutable items.
+pub mod bep_0050;
 /// A bounded sample of public DHT peer-store keys.
 pub mod bep_0051;
 /// BitTorrent v2 and hybrid metainfo, Merkle trees and hash exchange.

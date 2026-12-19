@@ -3,9 +3,11 @@
 // Message types: query (y=q), response (y=r), error (y=e).
 // Each message has a transaction ID (t) for request/response matching.
 
+mod item;
 use crate::bep::bep_0003::bencode::Bencoded;
 use crate::bep::bep_0005::node_id::NodeId;
 use crate::bep::bep_0043::DhtMode;
+use crate::bep::bep_0044::Content;
 use crate::bep::bep_0051::{NodeSample, PackedSamples};
 use crate::bep::{
     bep_0007::CompactPeersV6,
@@ -153,6 +155,16 @@ pub enum QueryKind {
         token: Vec<u8>,
         implied_port: bool,
     },
+    ItemGet {
+        id: NodeId,
+        target: NodeId,
+        since: Option<i64>,
+    },
+    ItemPut {
+        id: NodeId,
+        token: Vec<u8>,
+        content: Content,
+    },
     /// Unknown query method — parsed enough to send ERR_METHOD_UNKNOWN back.
     Unknown {
         method: String,
@@ -162,6 +174,12 @@ pub enum QueryKind {
 /// Response message types per BEP 5.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseKind {
+    Item {
+        id: NodeId,
+        token: Vec<u8>,
+        nodes: Referrals,
+        content: Content,
+    },
     SampleInfoHashes(NodeSample),
     Ping {
         id: NodeId,
@@ -191,6 +209,7 @@ impl QueryKind {
             QueryKind::FindNode { id, .. } => Some(id),
             QueryKind::GetPeers { id, .. } => Some(id),
             QueryKind::AnnouncePeer { id, .. } => Some(id),
+            QueryKind::ItemGet { id, .. } | QueryKind::ItemPut { id, .. } => Some(id),
             QueryKind::Unknown { .. } => None,
         }
     }
@@ -204,6 +223,7 @@ impl ResponseKind {
             ResponseKind::Ping { id } => id,
             ResponseKind::FindNode { id, .. } => id,
             ResponseKind::GetPeers { id, .. } => id,
+            ResponseKind::Item { id, .. } => id,
             ResponseKind::AnnouncePeer { id } => id,
         }
     }
@@ -285,7 +305,17 @@ impl KrpcMessage {
                 Value::Bytes(CompactPeerInfo { addr }.encode()),
             );
         }
-        Self::pack(dict)
+        match self {
+            Self::Query {
+                query: QueryKind::ItemPut { content, .. },
+                ..
+            } => content.encode(dict, b"a"),
+            Self::Response {
+                response: ResponseKind::Item { content, .. },
+                ..
+            } => content.encode(dict, b"r"),
+            _ => Self::pack(dict),
+        }
     }
 
     /// Trim whole peers or infohashes first. A dual-stack BEP 33 response may also
@@ -346,6 +376,11 @@ impl KrpcMessage {
 
     pub(super) fn incoming(buf: &[u8]) -> Result<(Self, Option<SocketAddr>, DhtMode)> {
         Bencoded::new(buf).validate()?;
+        if let Some((message, report)) = item::ItemPacket::new(buf).message()? {
+            let read_only = matches!(&message, KrpcMessage::Query { .. })
+                && Bencoded::new(buf).dictionary_value(b"ro")? == Some(b"i1e");
+            return Ok((message, report, DhtMode::from(read_only)));
+        }
         let value: Value = serde_bencode::from_bytes(buf).context("failed to decode bencode")?;
         let dict = match value {
             Value::Dict(d) => d,
@@ -464,6 +499,20 @@ fn encode_query(query: &QueryKind) -> (&[u8], HashMap<Vec<u8>, Value>) {
             }
             b"announce_peer"
         }
+        QueryKind::ItemGet { id, target, since } => {
+            args.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
+            args.insert(b"target".to_vec(), bytes_val(target.as_bytes()));
+            if let Some(seq) = since {
+                args.insert(b"seq".to_vec(), int_val(*seq));
+            }
+            b"get"
+        }
+        QueryKind::ItemPut { id, token, content } => {
+            args = content.metadata();
+            args.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
+            args.insert(b"token".to_vec(), bytes_val(token));
+            b"put"
+        }
         QueryKind::Unknown { method } => method.as_bytes(),
     };
     (name, args)
@@ -523,6 +572,18 @@ fn decode_query(method: &[u8], args: &HashMap<Vec<u8>, Value>) -> Result<QueryKi
                 implied_port,
             })
         }
+        b"get" => {
+            let since = match args.get(b"seq".as_slice()) {
+                None => None,
+                Some(Value::Int(n)) if *n >= 0 => Some(*n),
+                _ => bail!("invalid get sequence"),
+            };
+            Ok(QueryKind::ItemGet {
+                id: get_node_id(args, b"id")?,
+                target: get_node_id(args, b"target")?,
+                since,
+            })
+        }
         _ => Ok(QueryKind::Unknown {
             method: String::from_utf8_lossy(method).to_string(),
         }),
@@ -537,6 +598,16 @@ fn encode_response(response: &ResponseKind) -> HashMap<Vec<u8>, Value> {
     match response {
         ResponseKind::SampleInfoHashes(page) => page.insert(&mut body),
         ResponseKind::Ping { .. } | ResponseKind::AnnouncePeer { .. } => {}
+        ResponseKind::Item {
+            nodes,
+            content,
+            token,
+            ..
+        } => {
+            body.extend(content.metadata());
+            body.insert(b"token".to_vec(), bytes_val(token));
+            nodes.insert(&mut body);
+        }
         ResponseKind::FindNode { nodes, .. } => nodes.insert(&mut body),
         ResponseKind::GetPeers {
             token,

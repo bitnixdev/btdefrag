@@ -3,6 +3,7 @@
 // Manages routing table, token generation, peer store, transaction tracking,
 // and iterative lookups. Runs as a tokio task with a command channel.
 
+mod items;
 use crate::bep::bep_0003::messages::PeerMessage;
 use crate::bep::bep_0005::BootstrapNodes;
 use crate::bep::bep_0005::lookup::{IterativeLookup, LookupAction, LookupEvent};
@@ -18,6 +19,7 @@ use crate::bep::bep_0024::{ExternalIpConsensus, PublicAddress};
 use crate::bep::bep_0032::{MAX_PAYLOAD, Referrals, Want};
 use crate::bep::bep_0033::{Census, Estimate, PeerQuery, RecentScrapes};
 use crate::bep::bep_0043::DhtMode;
+use crate::bep::bep_0044::ItemStore;
 use crate::bep::bep_0045::StartDelay;
 use crate::bep::bep_0051::{NodeSample, Reply as SampleReply, Sampling};
 use crate::protocol::datagram::Datagrams;
@@ -53,6 +55,13 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Commands sent to the DHT node task.
 enum DhtCommand {
+    Topic {
+        request: crate::bep::bep_0050::Subscription,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ReadItem(Box<items::Read>),
+    LocalItem(Box<items::Read>),
+    WriteItem(items::Write),
     SampleInfoHashes {
         addr: SocketAddr,
         target: NodeId,
@@ -455,14 +464,14 @@ impl PeerStore {
 }
 
 /// Announce token for announce_peer validation.
-struct AnnounceTokens {
+pub(crate) struct AnnounceTokens {
     current_secret: [u8; 16],
     previous_secret: [u8; 16],
     last_rotation: Instant,
 }
 
 impl AnnounceTokens {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut current = [0u8; 16];
         let mut previous = [0u8; 16];
         rand::Rng::fill(&mut rand::rng(), &mut current);
@@ -483,11 +492,11 @@ impl AnnounceTokens {
         }
     }
 
-    fn generate_token(&self, addr: &SocketAddr) -> Vec<u8> {
+    pub(crate) fn generate_token(&self, addr: &SocketAddr) -> Vec<u8> {
         self.make_token(&self.current_secret, addr)
     }
 
-    fn validate_token(&self, token: &[u8], addr: &SocketAddr) -> bool {
+    pub(crate) fn validate_token(&self, token: &[u8], addr: &SocketAddr) -> bool {
         let current_token = self.make_token(&self.current_secret, addr);
         let previous_token = self.make_token(&self.previous_secret, addr);
         token == current_token.as_slice() || token == previous_token.as_slice()
@@ -503,7 +512,7 @@ impl AnnounceTokens {
         hasher.finalize().to_vec()
     }
 
-    fn maybe_rotate(&mut self) {
+    pub(crate) fn maybe_rotate(&mut self) {
         // A suspended actor can miss both epochs. In that case neither key survives.
         if self.last_rotation.elapsed() >= 2 * TOKEN_ROTATE_INTERVAL {
             *self = Self::new();
@@ -544,20 +553,37 @@ impl PendingQuery {
     fn accepts(&self, addr: SocketAddr, response: &ResponseKind) -> bool {
         self.accepts_from(addr)
             && self.node_id.is_none_or(|id| id == *response.sender_id())
-            && matches!(
-                (&self.query, response),
+            && match (&self.query, response) {
+                // An empty get reply looks like get_peers with no values.
                 (
-                    QueryKind::SampleInfoHashes { .. },
-                    ResponseKind::SampleInfoHashes(_) | ResponseKind::FindNode { .. }
-                ) | (
-                    QueryKind::Ping { .. } | QueryKind::AnnouncePeer { .. },
-                    ResponseKind::Ping { .. } | ResponseKind::AnnouncePeer { .. }
-                ) | (QueryKind::FindNode { .. }, ResponseKind::FindNode { .. })
-                    | (
-                        QueryKind::GetPeers { .. },
-                        ResponseKind::GetPeers { .. } | ResponseKind::FindNode { .. }
-                    )
-            )
+                    QueryKind::ItemGet { .. },
+                    ResponseKind::GetPeers {
+                        values,
+                        token,
+                        filters: None,
+                        ..
+                    },
+                ) => values.is_empty() && !token.is_empty(),
+                (
+                    QueryKind::ItemGet { .. },
+                    ResponseKind::Item { .. } | ResponseKind::FindNode { .. },
+                ) => true,
+                (QueryKind::ItemPut { .. }, ResponseKind::Ping { .. }) => true,
+                _ => matches!(
+                    (&self.query, response),
+                    (
+                        QueryKind::SampleInfoHashes { .. },
+                        ResponseKind::SampleInfoHashes(_) | ResponseKind::FindNode { .. }
+                    ) | (
+                        QueryKind::Ping { .. } | QueryKind::AnnouncePeer { .. },
+                        ResponseKind::Ping { .. } | ResponseKind::AnnouncePeer { .. }
+                    ) | (QueryKind::FindNode { .. }, ResponseKind::FindNode { .. })
+                        | (
+                            QueryKind::GetPeers { .. },
+                            ResponseKind::GetPeers { .. } | ResponseKind::FindNode { .. }
+                        )
+                ),
+            }
     }
 }
 
@@ -570,7 +596,18 @@ struct ActiveLookup {
     kind: ActiveLookupKind,
 }
 
+/// Only the DHT listener is reachable via the UDP source port. A
+/// torrent may use a different TCP mapping even on the same local port.
+enum AnnouncedListener {
+    Peer { port: u16, seed: bool },
+    Topic,
+}
+
 enum ActiveLookupKind {
+    Topic {
+        info_hash: [u8; 20],
+    },
+    Item(Box<items::Read>),
     Scrape {
         info_hash: [u8; 20],
         reply: oneshot::Sender<Census>,
@@ -594,9 +631,11 @@ enum ActiveLookupKind {
 impl ActiveLookupKind {
     fn target(&self) -> NodeId {
         match self {
-            Self::GetPeers { info_hash, .. }
+            Self::Topic { info_hash }
+            | Self::GetPeers { info_hash, .. }
             | Self::Announce { info_hash, .. }
             | Self::Scrape { info_hash, .. } => NodeId::from(*info_hash),
+            Self::Item(read) => read.target(),
             Self::FindNode { target } => *target,
         }
     }
@@ -619,12 +658,19 @@ impl ActiveLookupKind {
                 info_hash: *info_hash,
                 options: PeerQuery::discovery(*seed),
             },
+            Self::Topic { info_hash } => QueryKind::GetPeers {
+                want: Want::default(),
+                id,
+                info_hash: *info_hash,
+                options: Default::default(),
+            },
             Self::Scrape { info_hash, .. } => QueryKind::GetPeers {
                 want: Want::default(),
                 id,
                 info_hash: *info_hash,
                 options: PeerQuery::SCRAPE,
             },
+            Self::Item(read) => read.query(id),
             Self::FindNode { target } => QueryKind::FindNode {
                 want: if dual && *target == id {
                     Want::both()
@@ -640,6 +686,7 @@ impl ActiveLookupKind {
 
 /// The DHT node task.
 pub struct DhtNode {
+    topics: crate::bep::bep_0050::Overlays,
     mode: DhtMode,
     own_id: NodeId,
     address_reports: ExternalIpConsensus,
@@ -648,6 +695,8 @@ pub struct DhtNode {
     announce_tokens: AnnounceTokens,
     sampling: Sampling,
     peer_store: PeerStore,
+    items: ItemStore,
+    item_writes: HashMap<LookupId, oneshot::Sender<Result<()>>>,
     pending_queries: HashMap<TransactionId, PendingQuery>,
     next_lookup_id: u64,
     active_lookups: HashMap<LookupId, ActiveLookup>,
@@ -743,6 +792,7 @@ impl DhtNode {
             own_id
         };
         let node = Self {
+            topics: Default::default(),
             mode: DhtMode::default(),
             own_id,
             address_reports: ExternalIpConsensus::default(),
@@ -751,6 +801,8 @@ impl DhtNode {
             announce_tokens: AnnounceTokens::new(),
             sampling: Sampling::default(),
             peer_store: PeerStore::default(),
+            items: ItemStore::default(),
+            item_writes: HashMap::new(),
             pending_queries: HashMap::new(),
             next_lookup_id: 0,
             active_lookups: HashMap::new(),
@@ -771,7 +823,10 @@ impl DhtNode {
     }
 
     async fn send_krpc(&self, msg: &KrpcMessage, addr: SocketAddr) {
-        match msg.encode_with_mode(Some(addr), self.mode) {
+        match msg
+            .encode_with_mode(Some(addr), self.mode)
+            .or_else(|error| msg.item_error(addr, error))
+        {
             Ok(data) if data.len() > MAX_PAYLOAD => debug!("oversized KRPC response"),
             Ok(data) => {
                 if let Err(e) = self.socket.send_to(&data, addr).await {
@@ -826,12 +881,15 @@ impl DhtNode {
     async fn send_announce_peer_to(
         &mut self,
         info_hash: [u8; 20],
-        port: u16,
-        seed: bool,
+        listener: AnnouncedListener,
         token: Vec<u8>,
         addr: SocketAddr,
         remote_id: NodeId,
     ) {
+        let (port, seed, implied_port) = match listener {
+            AnnouncedListener::Peer { port, seed } => (port, seed, false),
+            AnnouncedListener::Topic => (self.socket.local_addr().port(), false, true),
+        };
         self.send_query(
             QueryKind::AnnouncePeer {
                 id: self.own_id,
@@ -839,7 +897,7 @@ impl DhtNode {
                 port,
                 token,
                 seed,
-                implied_port: false, // The advertised TCP port can differ from the DHT port.
+                implied_port,
             },
             addr,
             Some(remote_id),
@@ -885,6 +943,7 @@ impl DhtNode {
                 _ = cleanup_timer.tick() => {
                     self.announce_tokens.maybe_rotate();
                     self.peer_store.expire();
+                    self.items.expire();
                 }
                 _ = transaction_timer.tick() => self.cleanup_transactions().await,
             }
@@ -892,6 +951,14 @@ impl DhtNode {
     }
 
     async fn handle_incoming(&mut self, data: &[u8], addr: SocketAddr) {
+        match self.topics.receive(data, addr) {
+            Ok(None) => {}
+            Ok(Some(packets)) => {
+                self.send_topic_packets(packets).await;
+                return;
+            }
+            Err(_) => return,
+        }
         let (msg, report, sender) = match KrpcMessage::incoming(data) {
             Ok(m) => m,
             Err(e) => {
@@ -947,6 +1014,7 @@ impl DhtNode {
                 {
                     self.observe_address(addr, report);
                     // A KRPC error completes the lookup step without supplying referrals.
+                    self.reject_put(&transaction_id, code);
                     self.fail_query(&transaction_id, false).await;
                 }
             }
@@ -1022,6 +1090,15 @@ impl DhtNode {
                 self.peer_store.record(info_hash, peer_addr, seed);
                 ResponseKind::AnnouncePeer { id: self.own_id }
             }
+            QueryKind::ItemGet { target, since, .. } => ResponseKind::Item {
+                id: self.own_id,
+                token: self.announce_tokens.generate_token(&addr),
+                nodes: self.referrals(addr, &Want::both(), &target),
+                content: self.items.resolve(target.as_bytes(), since),
+            },
+            QueryKind::ItemPut { token, content, .. } => {
+                return self.record_item(tid, addr, token, content);
+            }
             QueryKind::Unknown { method } => {
                 return KrpcMessage::Error {
                     transaction_id: tid,
@@ -1068,6 +1145,18 @@ impl DhtNode {
         let sampling = matches!(pending.query, QueryKind::SampleInfoHashes { .. });
         let lookup = pending.lookup;
         self.pending_queries.remove(&tid);
+        if let Some(lid) = lookup
+            && let ResponseKind::Item { content, .. } = &response
+            && let Some(ActiveLookup {
+                kind: ActiveLookupKind::Item(read),
+                ..
+            }) = self.active_lookups.get_mut(&lid)
+            && read.observe(from_id, addr, content).is_err()
+        {
+            self.advance_lookup(lid, LookupEvent::Timeout { node_id: from_id })
+                .await;
+            return;
+        }
         self.observe_address(addr, report);
         let first_contact = self.routing_table.is_empty();
         let actions = self
@@ -1089,6 +1178,12 @@ impl DhtNode {
                 _ => {}
             }
         }
+        if let Some(lid) = lookup
+            && let Some(reply) = self.item_writes.remove(&lid)
+        {
+            let _ = reply.send(Ok(()));
+            return;
+        }
         // Referrals are candidates for a lookup. Only their own replies establish reachability.
         let (contacts, peers, token) = match response {
             ResponseKind::SampleInfoHashes(page) => {
@@ -1103,6 +1198,7 @@ impl DhtNode {
                 );
                 return;
             }
+            ResponseKind::Item { nodes, token, .. } => (nodes, Vec::new(), Some(token)),
             ResponseKind::FindNode { nodes, .. } => (nodes, Vec::new(), None),
             ResponseKind::GetPeers {
                 nodes,
@@ -1171,6 +1267,12 @@ impl DhtNode {
 
     async fn handle_command(&mut self, cmd: DhtCommand) {
         match cmd {
+            DhtCommand::Topic { request, reply } => {
+                let _ = reply.send(self.subscribe_to(request).await);
+            }
+            DhtCommand::ReadItem(read) => self.start_lookup(ActiveLookupKind::Item(read)).await,
+            DhtCommand::LocalItem(read) => read.finish(None, &self.items),
+            DhtCommand::WriteItem(write) => self.issue_put(write).await,
             DhtCommand::BootstrapContacts { reply } => {
                 let _ = reply.send(self.routing_table.bootstrap_contacts());
             }
@@ -1268,7 +1370,11 @@ impl DhtNode {
     }
 
     async fn start_lookup(&mut self, kind: ActiveLookupKind) {
-        let initial = if matches!(kind, ActiveLookupKind::Announce { .. }) {
+        let initial = if matches!(
+            kind,
+            ActiveLookupKind::Announce { .. } | ActiveLookupKind::Topic { .. }
+        ) || matches!(kind, ActiveLookupKind::Item(_))
+        {
             self.routing_table.storage_candidates(&kind.target())
         } else {
             self.routing_table.lookup_seeds(&kind.target())
@@ -1278,7 +1384,11 @@ impl DhtNode {
 
     async fn begin_lookup(&mut self, kind: ActiveLookupKind, initial: Vec<(NodeId, SocketAddr)>) {
         let mut lookup = IterativeLookup::new(kind.target(), initial);
-        if matches!(kind, ActiveLookupKind::Announce { .. }) {
+        if matches!(
+            kind,
+            ActiveLookupKind::Announce { .. } | ActiveLookupKind::Topic { .. }
+        ) || matches!(kind, ActiveLookupKind::Item(_))
+        {
             lookup = lookup.for_storage();
         }
         let actions = lookup.start();
@@ -1337,11 +1447,21 @@ impl DhtNode {
                 seed,
             } => {
                 for (id, addr, token) in lookup.announcements() {
-                    self.send_announce_peer_to(info_hash, port, seed, token, addr, id)
-                        .await;
+                    self.send_announce_peer_to(
+                        info_hash,
+                        AnnouncedListener::Peer { port, seed },
+                        token,
+                        addr,
+                        id,
+                    )
+                    .await;
                 }
             }
+            ActiveLookupKind::Item(read) => read.finish(Some(lookup), &self.items),
             ActiveLookupKind::FindNode { .. } => {}
+            ActiveLookupKind::Topic { info_hash } => {
+                self.topic_bootstrapped(info_hash, lookup).await
+            }
         }
     }
 
@@ -1359,6 +1479,7 @@ impl DhtNode {
     }
 
     async fn cleanup_transactions(&mut self) {
+        self.service_topics().await;
         let timed_out: Vec<_> = self
             .pending_queries
             .iter()
@@ -1393,6 +1514,10 @@ impl DhtNode {
                 self.execute_routing_actions(actions).await;
             }
             if let Some(lid) = pending.lookup {
+                if let Some(reply) = self.item_writes.remove(&lid) {
+                    let _ = reply.send(Err(anyhow::anyhow!("DHT put timed out")));
+                    return;
+                }
                 self.advance_lookup(lid, LookupEvent::Timeout { node_id })
                     .await;
             }
@@ -1402,6 +1527,12 @@ impl DhtNode {
 
 #[cfg(test)]
 mod addresses;
+#[cfg(test)]
+mod topic_port;
+mod topics;
+
+#[cfg(test)]
+mod envelope;
 #[cfg(test)]
 mod identity;
 #[cfg(test)]

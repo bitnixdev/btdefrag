@@ -146,6 +146,12 @@ Each address has its own DHT identity and routing table. It probes saved contact
 
 Use `--dht-read-only` or `BTDEFRAG_DHT_READ_ONLY=true` with DHT listeners if your server cannot accept DHT queries. This applies to every configured socket. The server still performs lookups and announces public peers. Omit DHT listeners to disable DHT traffic.
 
+### DHT data and updates
+
+A serving DHT socket also accepts immutable data and signed updates. It keeps at most 2,048 items in memory, with a limit of 64 per source IP. Entries expire after two hours without renewal. Each encoded value must fit in 1,000 bytes and the complete datagram must fit in 1,024 bytes. Longer transaction IDs and signatures reduce the space available for content.
+
+Publishers and subscribers exchange signed updates over the same UDP sockets. Each topic has separate routing and transaction state. Notifications are best effort. A subscriber can still retrieve the current value by polling.
+
 ### Tracker discovery and statistics
 
 The server announces through local addresses covered by `--bt-listen`. To choose specific addresses, repeat `--bt-announce-source` or set `BTDEFRAG_BT_ANNOUNCE_SOURCE` to a comma-separated list. Port zero uses the port assigned by the OS. A second public magnet selection can add trackers to a running swarm. Successful announcements keep their existing interval. Temporary refusals expire in memory and permanent refusals survive restart.
@@ -252,9 +258,11 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [41](btdefrag-server/src/bep/bep_0041.rs) | UDP tracker options | Announce URL path and query |
 | [42](btdefrag-server/src/bep/bep_0042/mod.rs) | DHT security extension | Address-bound node IDs and storage token checks |
 | [43](btdefrag-server/src/bep/bep_0043.rs) | Read-only DHT | Query without offering routing service |
+| [44](btdefrag-server/src/bep/bep_0044/mod.rs) | DHT data store | Immutable and signed mutable items, conditional reads and compare-and-swap |
 | [45](btdefrag-server/src/bep/bep_0045.rs) | Multiple DHT addresses | Independent IDs, source-specific replies and tokens, staggered lookups |
 | [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
 | [48](btdefrag-server/src/bep/bep_0048.rs) | Tracker scrape | HTTP and UDP statistics for selected hashes |
+| [50](btdefrag-server/src/bep/bep_0050/mod.rs) | DHT publish/subscribe | Best-effort signed updates on a separate topic network |
 | [51](btdefrag-server/src/bep/bep_0051.rs) | DHT sampling | Live peer-store sampling and explicit requests |
 | [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade |
 | [53](btdefrag-server/src/bep/bep_0053.rs) | Magnet file selection | Combined ranges, zero-length files and repeated links |
@@ -273,9 +281,7 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 
 | BEP | Description             | Depends on                    |
 | --- | ----------------------- | ----------------------------- |
-| 44  | DHT Data Store          | BEP 5 (ED25519 mutable items) |
 | 46  | Torrent Updates via DHT | BEP 44                        |
-| 50  | Pub/Sub                 | BEP 5 + BEP 44                |
 
 ### Deferred / Niche
 

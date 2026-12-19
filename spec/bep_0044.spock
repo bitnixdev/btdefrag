@@ -1,0 +1,195 @@
+// BEP 44. One mutable target, two distinct payloads and three sequence
+// numbers including zero. -1 denotes absence. A tick is one hour. At two
+// hours this store discards unrefreshed data. A repeat put with equal seq
+// refreshes its lease only when it reproduces the same value. It is not
+// an update, so the response is still 302.
+type Revision = 0..=2;
+
+type Compare = -1..=2;
+
+struct Slot {
+    sequence: Int,
+    payload: Int,
+    age: Nat,
+    status: Nat,
+    returned: Int,
+}
+
+impl Slot {
+    action init() -> Slot {
+        Self { sequence: -1, payload: -1, age: 0, status: 0, returned: -1 }
+    }
+
+    action put(self, seq: Revision, data: Bool, cas: Compare) -> Slot {
+        let v = if data { 1 } else { 0 };
+        let wrong = self.sequence >= 0 && cas >= 0 && cas != self.sequence;
+        if wrong {
+            Self {
+                ..self,
+                status: 301,
+                returned: -1,
+            }
+        } else if seq <= self.sequence {
+            let repeat = seq == self.sequence && v == self.payload;
+            Self {
+                ..self,
+                age: if repeat { 0 } else { self.age },
+                status: 302,
+                returned: -1,
+            }
+        } else {
+            Self { sequence: seq, payload: v, age: 0, status: 0, returned: -1 }
+        }
+    }
+
+    // Invalid token, noncanonical value, oversize value, bad signature,
+    // oversized salt. No malformed write may change the slot or its lease.
+    action invalid(self, what: 0..=4) -> Slot {
+        let code = if what < 2 { 203 } else { 203 + what };
+        Self {
+            ..self,
+            status: code,
+            returned: -1,
+        }
+    }
+
+    action get(self, since: Compare) -> Slot {
+        Self {
+            ..self,
+            status: 0,
+            returned: if self.sequence > since { self.payload } else { -1 },
+        }
+    }
+
+    action tick(self) -> Slot {
+        if self.sequence < 0 || self.age == 1 {
+            Self { sequence: -1, payload: -1, age: 0, status: 0, returned: -1 }
+        } else {
+            Self {
+                ..self,
+                age: 1,
+                status: 0,
+                returned: -1,
+            }
+        }
+    }
+
+    action next(self) -> Slot {
+        any {
+            any seq: Revision,
+            data: Bool,
+            cas: Compare {
+                self.put(seq, data, cas)
+            },
+            any what: 0..=4 {
+                self.invalid(what)
+            },
+            any since: Compare {
+                self.get(since)
+            },
+            self.tick(),
+        }
+    }
+
+    fn shape(self) -> Bool {
+        (self.sequence == -1) == (self.payload == -1)
+        && (self.returned == -1 || self.returned == self.payload)
+        && self.age <= 1
+    }
+
+    fn monotonic(self, after: Slot) -> Bool {
+        (after.sequence == -1 ==> (self.sequence == -1 || self.age == 1))
+        && (after.sequence >= 0 ==> after.sequence >= self.sequence)
+        && (after.sequence == self.sequence ==> after.payload == self.payload)
+    }
+
+    fn reject(self, after: Slot) -> Bool {
+        (after.status != 0 ==> after.sequence == self.sequence && after.payload == self.payload)
+        && (after.status != 0 && after.status != 302 ==> after.age == self.age)
+    }
+}
+
+model bep_0044 {
+    init = Slot::init;
+    next = Slot::next;
+    invariants = [Slot::shape];
+    step_properties = [
+        Slot::monotonic,
+        Slot::reject,
+    ];
+}
+
+// A requester knows the mutable key, its salt, and optionally a lower
+// bound. Supplied responses can carry a valid update, an unrelated signed
+// value, the wrong key or salt, or an invalid signature. Their order is
+// arbitrary. Sequence-only responses are hints, never authenticated data.
+struct Reader {
+    best: Int,
+    good: Bool,
+    reported: Int,
+}
+
+impl Reader {
+    action init() -> Reader {
+        Self { best: -1, good: true, reported: -1 }
+    }
+
+    action response(self, seq: Revision, kind: 0..=4) -> Reader {
+        let accepted = kind == 0 && seq > self.best;
+        Self { best: if accepted { seq } else { self.best }, good: kind == 0, reported: seq }
+    }
+
+    action next(self) -> Reader {
+        any seq: Revision,
+        kind: 0..=4 {
+            self.response(seq, kind)
+        }
+    }
+
+    fn monotonic(self, after: Reader) -> Bool {
+        after.best >= self.best
+        && (after.best > self.best ==> after.good && after.best == after.reported)
+    }
+}
+
+model bep_0044_reader {
+    init = Reader::init;
+    next = Reader::next;
+    step_properties = [Reader::monotonic];
+}
+
+// The eight closest eligible storage nodes must have the current item
+// and more than eight distinct nodes must hold it. Count only verified
+// latest data. At most two additional locations are represented.
+struct Renewal {
+    nearest: Nat,
+    extra: Nat,
+    skip: Bool,
+}
+
+impl Renewal {
+    action init() -> Renewal {
+        Self { nearest: 0, extra: 0, skip: false }
+    }
+
+    action observed(self, nearest: 0..=8, extra: 0..=2) -> Renewal {
+        Self { nearest, extra, skip: nearest == 8 && nearest + extra > 8 }
+    }
+
+    action next(self) -> Renewal {
+        any nearest: 0..=8,
+        extra: 0..=2 {
+            self.observed(nearest, extra)
+        }
+    }
+
+    fn redundant(self) -> Bool {
+        self.skip == (self.nearest == 8 && self.extra > 0)
+    }
+}
+
+model bep_0044_renewal {
+    init = Renewal::init;
+    next = Renewal::next;
+    invariants = [Renewal::redundant];
+}

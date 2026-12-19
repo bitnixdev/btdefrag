@@ -214,11 +214,33 @@ impl SharedTable {
 
 /// BEP 5 Kademlia routing table.
 pub struct RoutingTable {
+    distal: usize,
     own_id: NodeId,
     buckets: Vec<KBucket>,
 }
 
 impl RoutingTable {
+    /// BEP 50 keeps one contact except for our own bucket and its sibling.
+    pub(crate) fn for_topic(own_id: NodeId) -> Self {
+        Self {
+            distal: 1,
+            ..Self::new(own_id)
+        }
+    }
+
+    pub(crate) fn contacts(&self) -> Vec<(NodeId, SocketAddr)> {
+        self.nearest(&self.own_id, true)
+            .into_iter()
+            .map(|n| (n.id, n.addr))
+            .collect()
+    }
+
+    pub(crate) fn knows(&self, id: NodeId, addr: SocketAddr) -> bool {
+        self.buckets[self.bucket_index(&id)]
+            .verified_contact(id, addr)
+            .is_some()
+    }
+
     pub fn new(own_id: NodeId) -> Self {
         Self::new_with_time(own_id, Instant::now())
     }
@@ -227,6 +249,7 @@ impl RoutingTable {
         Self {
             own_id,
             buckets: vec![KBucket::new(now)],
+            distal: K,
         }
     }
 
@@ -238,6 +261,13 @@ impl RoutingTable {
 
     fn split_last(&mut self, now: Instant) {
         let prefix = self.buckets.len() - 1;
+        // The old sibling becomes a distant bucket on this split.
+        if prefix > 0 && self.distal < K {
+            let uncle = &mut self.buckets[prefix - 1];
+            uncle
+                .nodes
+                .drain(..uncle.nodes.len().saturating_sub(self.distal));
+        }
         let bucket = &mut self.buckets[prefix];
         let mut closer = KBucket::new(now);
         for node in std::mem::take(&mut bucket.nodes) {
@@ -282,6 +312,11 @@ impl RoutingTable {
                 };
                 loop {
                     let idx = self.bucket_index(&id);
+                    let limit = if idx + 2 < self.buckets.len() {
+                        self.distal
+                    } else {
+                        K
+                    };
                     let can_split = idx + 1 == self.buckets.len() && self.buckets.len() < ID_BITS;
                     let bucket = &mut self.buckets[idx];
                     if let Some(pos) = bucket.find_replacement(&id) {
@@ -295,7 +330,7 @@ impl RoutingTable {
                         .position(|entry| entry.status(now) == NodeStatus::Bad)
                     {
                         bucket.nodes.remove(pos);
-                    } else if bucket.nodes.len() == K {
+                    } else if bucket.nodes.len() == limit {
                         if can_split {
                             self.split_last(now);
                             continue;
@@ -366,7 +401,7 @@ impl RoutingTable {
     }
 
     pub fn referrals(&self, target: &NodeId) -> Vec<super::rpc::CompactNodeInfo> {
-        self.closest_nodes(target, K)
+        self.closest_nodes(target, self.distal)
             .into_iter()
             .map(|n| super::rpc::CompactNodeInfo {
                 id: n.id,

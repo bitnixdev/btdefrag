@@ -1,0 +1,264 @@
+// BEP 50, BEP 44. Two subscribed topics share an address and each has
+// two verified neighbors. -1 denotes no value yet. Problems are 0 valid,
+// 1 wrong token, 2 invalid signature, 3 another topic's item, 4 CAS miss,
+// 5 unsorted signed data. Observe sequence and actual forwarding to peers.
+type Sequence = 0..=2;
+
+type Problem = 0..=5;
+
+struct Delivery {
+    a: Int,
+    b: Int,
+    reply: Int,
+    contacts: Nat,
+}
+
+impl Delivery {
+    action init() -> Delivery {
+        Self { a: -1, b: -1, reply: 0, contacts: 0 }
+    }
+
+    action put(self, second: Bool, seq: Sequence, problem: Problem) -> Delivery {
+        let current = if second { self.b } else { self.a };
+        let rejected = if problem == 2 {
+            206
+        } else if problem in {1, 3, 5} {
+            203
+        } else if problem == 4 && current >= 0 {
+            301
+        } else if seq <= current {
+            302
+        } else {
+            0
+        };
+        Self {
+            a: if rejected == 0 && !second { seq } else { self.a },
+            b: if rejected == 0 && second { seq } else { self.b },
+            reply: rejected,
+            contacts: if rejected == 0 { 2 } else { 0 },
+        }
+    }
+
+    action next(self) -> Delivery {
+        any second: Bool,
+        seq: Sequence,
+        problem: Problem {
+            self.put(second, seq, problem)
+        }
+    }
+
+    fn monotone(self, next: Delivery) -> Bool {
+        self.a <= next.a && self.b <= next.b && (self.a == next.a || self.b == next.b)
+    }
+
+    fn fanout(self, next: Delivery) -> Bool {
+        let changed = self.a != next.a || self.b != next.b;
+        (changed == (next.contacts == 2)) && (changed == (next.reply == 0))
+    }
+}
+
+model bep_0050 {
+    init = Delivery::init;
+    next = Delivery::next;
+    step_properties = [
+        Delivery::monotone,
+        Delivery::fanout,
+    ];
+}
+
+// BEP 5 and 50 demultiplexing. 0 ordinary DHT, 1/2 joined, 3 unknown,
+// 4 wrong length, 5 wrong type. Methods are ping, find_node, get_peers,
+// announce_peer without valid token, topic get, wrong get, immutable put,
+// and unknown. A reply carries the input tag, including every error.
+type Channel = 0..=5;
+
+type Method = 0..=7;
+
+struct Scope {
+    input: Channel,
+    reply: Int,
+    success: Bool,
+    prohibited: Bool,
+}
+
+impl Scope {
+    action init() -> Scope {
+        Self { input: 0, reply: -1, success: false, prohibited: false }
+    }
+
+    action receive(self, channel: Channel, method: Method) -> Scope {
+        require channel != 0 || method <= 3;
+        Self {
+            input: channel,
+            reply: if channel <= 2 { channel } else { -1 },
+            success: if channel == 0 { method < 3 } else { channel <= 2 && method in {0, 1, 4} },
+            prohibited: channel != 0 && method in {2, 3, 5, 6, 7},
+        }
+    }
+
+    action next(self) -> Scope {
+        any channel: Channel,
+        method: Method {
+            self.receive(channel, method)
+        }
+    }
+
+    fn separated(self) -> Bool {
+        (self.reply < 0 || self.input == self.reply) && (self.prohibited ==> !self.success)
+    }
+}
+
+model bep_0050_scope {
+    init = Scope::init;
+    next = Scope::next;
+    invariants = [Scope::separated];
+}
+
+// A joined topic solicits one node using GET. Only a timely response to
+// this topic's actual transaction, expected endpoint and node can enroll
+// the contact. A later publication must reach only the verified route.
+// Reply kinds 0 authentic, 1 other channel, 2 other endpoint, 3 other ID,
+// 4 unrelated transaction, 5 missing token, 6 error, 7 expired,
+// 8 get_peers payload, 9 invalid signature, 10 another mutable target.
+type Response = 0..=10;
+
+struct Request {
+    pending: Bool,
+    verified: Bool,
+    retained: Int,
+}
+
+impl Request {
+    action init() -> Request {
+        Self { pending: true, verified: false, retained: -1 }
+    }
+
+    action receive(self, kind: Response) -> Request {
+        let accept = self.pending && kind == 0;
+        Self {
+            pending: self.pending && !(kind in {0, 6, 7}),
+            verified: self.verified || accept,
+            retained: if accept { 1 } else { self.retained },
+        }
+    }
+
+    action next(self) -> Request {
+        any kind: Response {
+            self.receive(kind)
+        }
+    }
+
+    fn verified_updates(self) -> Bool {
+        self.verified == (self.retained == 1) && (self.verified ==> !self.pending)
+    }
+
+    fn once(self, next: Request) -> Bool {
+        !self.pending ==> next == self
+    }
+}
+
+model bep_0050_transaction {
+    init = Request::init;
+    next = Request::next;
+    invariants = [Request::verified_updates];
+    step_properties = [Request::once];
+}
+
+// The home node starts at ID 0. Eight contacts per prefix 1, 01, 001.
+// The 9th and 17th insertions split the home bucket. Former siblings
+// retain one contact. Five more distant contacts must not grow the uncle.
+struct Buckets {
+    seen: Nat,
+    high: Nat,
+    mid: Nat,
+    low: Nat,
+    returned: Nat,
+}
+
+impl Buckets {
+    action init() -> Buckets {
+        Self { seen: 0, high: 0, mid: 0, low: 0, returned: 0 }
+    }
+
+    action contact(self) -> Buckets {
+        require self.seen < 29;
+        let n = self.seen + 1;
+        Self {
+            seen: n,
+            high: if n <= 8 { n } else if n <= 16 { 8 } else { 1 },
+            mid: if n <= 8 { 0 } else if n <= 16 { n - 8 } else { 8 },
+            low: if n <= 16 { 0 } else if n <= 24 { n - 16 } else { 8 },
+            returned: 1,
+        }
+    }
+
+    fn complete(self) -> Bool {
+        self.seen == 29
+    }
+
+    fn limited(self) -> Bool {
+        (self.low > 0 ==> self.high == 1)
+        && self.returned <= 1
+        && self.high <= 8
+        && self.mid <= 8
+        && self.low <= 8
+    }
+}
+
+model bep_0050_routing {
+    init = Buckets::init;
+    next = Buckets::contact;
+    terminal = Buckets::complete;
+    invariants = [Buckets::limited];
+}
+
+// Conditional GET on a topic with no revision, then one known publication.
+// -1 indicates an absent seq. Fresh means k, sig and v authenticate together.
+type Since = -1..=2;
+
+struct Snapshot {
+    stored: Int,
+    requested: Int,
+    sequence: Int,
+    fresh: Bool,
+    authorized: Bool,
+}
+
+impl Snapshot {
+    action init() -> Snapshot {
+        Self { stored: -1, requested: -1, sequence: -1, fresh: false, authorized: false }
+    }
+
+    action publish(self) -> Snapshot {
+        require self.stored < 0;
+        Self { stored: 1, requested: -1, sequence: -1, fresh: false, authorized: false }
+    }
+
+    action get(self, since: Since) -> Snapshot {
+        Self {
+            stored: self.stored,
+            requested: since,
+            sequence: self.stored,
+            fresh: self.stored > since,
+            authorized: true,
+        }
+    }
+
+    action next(self) -> Snapshot {
+        any since: Since,
+        write: Bool {
+            if write { self.publish() } else { self.get(since) }
+        }
+    }
+
+    fn conditional(self) -> Bool {
+        self.authorized
+        ==> self.sequence == self.stored && self.fresh == (self.requested < self.sequence)
+    }
+}
+
+model bep_0050_read {
+    init = Snapshot::init;
+    next = Snapshot::next;
+    invariants = [Snapshot::conditional];
+}
