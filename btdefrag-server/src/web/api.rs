@@ -1,9 +1,9 @@
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bluth::datastar::{PatchElements, PatchMode};
 use bluth::Element;
+use bluth::datastar::{PatchElements, PatchMode};
 use bytes::Bytes;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
@@ -14,7 +14,7 @@ use crate::db::own::OwnDb;
 use crate::swarm::commands::Command;
 use crate::web::AppState;
 
-use super::pages::dashboard::{format_bytes, StatCard, StatLabel, StatValue, TdCell, TorrentRowEl};
+use super::pages::dashboard::{StatCard, StatLabel, StatValue, TdCell, TorrentRowEl, format_bytes};
 
 // --- Action button elements ---
 
@@ -52,7 +52,9 @@ struct FileActions {
 
 #[derive(Element)]
 #[element("a")]
-#[attr(class = "inline-block px-2 py-0.5 rounded text-xs font-mono bg-blue-900/50 text-blue-300 hover:bg-blue-800/50 mr-1 mb-1")]
+#[attr(
+    class = "inline-block px-2 py-0.5 rounded text-xs font-mono bg-blue-900/50 text-blue-300 hover:bg-blue-800/50 mr-1 mb-1"
+)]
 struct TorrentPill {
     #[attr]
     href: String,
@@ -95,11 +97,26 @@ struct StateBadge {
 
 fn state_badge(state: &str) -> StateBadge {
     let (class, text) = match state {
-        "seeding" => ("px-2 py-0.5 rounded text-xs font-medium bg-green-900/50 text-green-400", "seeding"),
-        "registered" => ("px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400", "registered"),
-        "verifying" => ("px-2 py-0.5 rounded text-xs font-medium bg-yellow-900/50 text-yellow-400", "verifying"),
-        "stopped" => ("px-2 py-0.5 rounded text-xs font-medium bg-red-900/50 text-red-400", "stopped"),
-        _ => ("px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400", "unknown"),
+        "seeding" => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-green-900/50 text-green-400",
+            "seeding",
+        ),
+        "registered" => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400",
+            "registered",
+        ),
+        "verifying" => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-yellow-900/50 text-yellow-400",
+            "verifying",
+        ),
+        "stopped" => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-red-900/50 text-red-400",
+            "stopped",
+        ),
+        _ => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400",
+            "unknown",
+        ),
     };
     StateBadge {
         class: class.to_string(),
@@ -174,7 +191,9 @@ struct ToastMessage {
 
 // --- SSE helpers ---
 
-fn sse_response(stream: impl futures::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + 'static) -> Response {
+fn sse_response(
+    stream: impl futures::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + 'static,
+) -> Response {
     let body = StreamBody::new(stream);
     let body = Body::new(body);
 
@@ -191,19 +210,33 @@ fn sse_response(stream: impl futures::Stream<Item = Result<Frame<Bytes>, Infalli
 async fn build_stats_patch(db: &OwnDb) -> Frame<Bytes> {
     let file_count = db.count_managed_files().await.unwrap_or(0);
     let torrent_count = db.count_tracked_torrents().await.unwrap_or(0);
-    let seeding_count = db.get_seeding_torrents().await.map(|t| t.len()).unwrap_or(0);
+    let seeding_count = db
+        .get_seeding_torrents()
+        .await
+        .map(|t| t.len())
+        .unwrap_or(0);
 
     let html = vec![
         StatCard {
-            value: StatValue { text: file_count.to_string() },
-            label: StatLabel { text: "managed files" },
+            value: StatValue {
+                text: file_count.to_string(),
+            },
+            label: StatLabel {
+                text: "managed files",
+            },
         },
         StatCard {
-            value: StatValue { text: torrent_count.to_string() },
-            label: StatLabel { text: "tracked torrents" },
+            value: StatValue {
+                text: torrent_count.to_string(),
+            },
+            label: StatLabel {
+                text: "tracked torrents",
+            },
         },
         StatCard {
-            value: StatValue { text: seeding_count.to_string() },
+            value: StatValue {
+                text: seeding_count.to_string(),
+            },
             label: StatLabel { text: "seeding" },
         },
     ]
@@ -223,22 +256,38 @@ async fn build_torrents_patch(db: &OwnDb) -> Frame<Bytes> {
 
     let html = if all_torrents.is_empty() {
         EmptyTorrentRow {
-            cell: EmptyTd6 { text: "No torrents tracked" },
+            cell: EmptyTd6 {
+                text: "No torrents tracked",
+            },
         }
         .to_string()
     } else {
         let mut rows = String::new();
         for torrent in &all_torrents {
-            let (have, total) = db.count_have_pieces(&torrent.info_hash).await.unwrap_or((0, 0));
+            let (have, total) = db
+                .count_have_pieces(&torrent.info_hash)
+                .await
+                .unwrap_or((0, 0));
             let hex_hash = hex::encode(&torrent.info_hash);
 
-            let file_count = db.count_torrent_contributing_files(&torrent.info_hash).await.unwrap_or(0);
-            let downloading_count = db.count_torrent_downloading_files(&torrent.info_hash).await.unwrap_or(0);
+            let file_count = db
+                .count_torrent_contributing_files(&torrent.info_hash)
+                .await
+                .unwrap_or(0);
+            let downloading_count = db
+                .count_torrent_downloading_files(&torrent.info_hash)
+                .await
+                .unwrap_or(0);
             let files_display = match (file_count, downloading_count) {
                 (0, 0) => EmptyLabel { text: "none" }.to_string(),
                 (0, dl) => format!("{} downloading", dl),
                 (f, 0) => format!("{} file{}", f, if f == 1 { "" } else { "s" }),
-                (f, dl) => format!("{} file{} + {} downloading", f, if f == 1 { "" } else { "s" }, dl),
+                (f, dl) => format!(
+                    "{} file{} + {} downloading",
+                    f,
+                    if f == 1 { "" } else { "s" },
+                    dl
+                ),
             };
 
             let name_link = TorrentNameLink {
@@ -248,12 +297,24 @@ async fn build_torrents_patch(db: &OwnDb) -> Frame<Bytes> {
 
             let row = TorrentRowEl {
                 cells: vec![
-                    TdCell { content: name_link.to_string() },
-                    TdCell { content: state_badge(&torrent.state).to_string() },
-                    TdCell { content: format!("{}/{}", have, total) },
-                    TdCell { content: format_bytes(torrent.uploaded) },
-                    TdCell { content: torrent.peer_count.to_string() },
-                    TdCell { content: files_display },
+                    TdCell {
+                        content: name_link.to_string(),
+                    },
+                    TdCell {
+                        content: state_badge(&torrent.state).to_string(),
+                    },
+                    TdCell {
+                        content: format!("{}/{}", have, total),
+                    },
+                    TdCell {
+                        content: format_bytes(torrent.uploaded),
+                    },
+                    TdCell {
+                        content: torrent.peer_count.to_string(),
+                    },
+                    TdCell {
+                        content: files_display,
+                    },
                 ],
             };
             rows.push_str(&row.to_string());
@@ -273,7 +334,9 @@ async fn build_files_patch(db: &OwnDb) -> Frame<Bytes> {
 
     let html = if managed_files.is_empty() {
         EmptyFileRow {
-            cell: EmptyTd5 { text: "No managed files" },
+            cell: EmptyTd5 {
+                text: "No managed files",
+            },
         }
         .to_string()
     } else {
@@ -298,14 +361,17 @@ async fn build_files_patch(db: &OwnDb) -> Frame<Bytes> {
             let torrent_display = if torrent_info.is_empty() {
                 EmptyLabel { text: "none" }.to_string()
             } else {
-                let pills: Vec<TorrentPill> = torrent_info.iter().map(|ti| {
-                    let hex_hash = hex::encode(&ti.info_hash);
-                    TorrentPill {
-                        href: format!("/torrents/{hex_hash}"),
-                        title: format!("{} ({})", ti.torrent_name, hex_hash),
-                        text: hex_hash[..8].to_string(),
-                    }
-                }).collect();
+                let pills: Vec<TorrentPill> = torrent_info
+                    .iter()
+                    .map(|ti| {
+                        let hex_hash = hex::encode(&ti.info_hash);
+                        TorrentPill {
+                            href: format!("/torrents/{hex_hash}"),
+                            title: format!("{} ({})", ti.torrent_name, hex_hash),
+                            text: hex_hash[..8].to_string(),
+                        }
+                    })
+                    .collect();
                 TorrentPillList { pills }.to_string()
             };
 
@@ -322,11 +388,21 @@ async fn build_files_patch(db: &OwnDb) -> Frame<Bytes> {
 
             let row = TorrentRowEl {
                 cells: vec![
-                    TdCell { content: file.id.to_string() },
-                    TdCell { content: format_bytes(file.size) },
-                    TdCell { content: paths_display },
-                    TdCell { content: torrent_display },
-                    TdCell { content: file_actions.to_string() },
+                    TdCell {
+                        content: file.id.to_string(),
+                    },
+                    TdCell {
+                        content: format_bytes(file.size),
+                    },
+                    TdCell {
+                        content: paths_display,
+                    },
+                    TdCell {
+                        content: torrent_display,
+                    },
+                    TdCell {
+                        content: file_actions.to_string(),
+                    },
                 ],
             };
             rows.push_str(&row.to_string());
@@ -423,10 +499,7 @@ fn toast_response(message: &str, success: bool) -> Response {
 
 // --- Action handlers ---
 
-pub async fn detach_paths(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Response {
+pub async fn detach_paths(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     let command_tx = match get_command_tx(&state) {
         Ok(tx) => tx,
         Err(status) => return status.into_response(),
@@ -453,7 +526,7 @@ pub async fn detach_paths(
         .await
         .is_err()
     {
-        return toast_response("command processor unavailable", false);
+        return toast_response("seeding loop unavailable", false);
     }
 
     let events = state.events.clone();
@@ -466,7 +539,7 @@ pub async fn detach_paths(
             )
         }
         Ok(Err(e)) => toast_response(&format!("{e:#}"), false),
-        Err(_) => toast_response("command processor dropped reply", false),
+        Err(_) => toast_response("seeding loop dropped reply", false),
     }
 }
 
@@ -510,7 +583,7 @@ pub async fn detach_file_from_torrent(
         .await
         .is_err()
     {
-        return toast_response("command processor unavailable", false);
+        return toast_response("seeding loop unavailable", false);
     }
 
     let events = state.events.clone();
@@ -523,7 +596,7 @@ pub async fn detach_file_from_torrent(
             )
         }
         Ok(Err(e)) => toast_response(&format!("{e:#}"), false),
-        Err(_) => toast_response("command processor dropped reply", false),
+        Err(_) => toast_response("seeding loop dropped reply", false),
     }
 }
 
@@ -548,11 +621,20 @@ pub async fn download_torrent_file(
     let db = &state.db;
 
     // Resolve download directory: torrent-specific, then default setting
-    let download_dir = match db.get_torrent_download_dir(&info_hash_bytes).await.unwrap_or(None) {
+    let download_dir = match db
+        .get_torrent_download_dir(&info_hash_bytes)
+        .await
+        .unwrap_or(None)
+    {
         Some(dir) => dir,
         None => match db.get_setting("default_download_dir").await.unwrap_or(None) {
             Some(dir) => dir,
-            None => return toast_response("no download directory configured (set --default-download-dir)", false),
+            None => {
+                return toast_response(
+                    "no download directory configured (set --default-download-dir)",
+                    false,
+                );
+            }
         },
     };
 
@@ -587,7 +669,10 @@ pub async fn download_torrent_file(
 
     // Start the download
     let mut coord = dl_coord.lock().await;
-    match coord.start_download_from_db(&info_hash_bytes, file_index, &target_str).await {
+    match coord
+        .start_download_from_db(&info_hash_bytes, file_index, &target_str)
+        .await
+    {
         Ok(_download_id) => {
             drop(coord);
             let _ = state.events.send(super::events::StateEvent::DataChanged);
@@ -597,10 +682,7 @@ pub async fn download_torrent_file(
     }
 }
 
-pub async fn unregister_file(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Response {
+pub async fn unregister_file(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     let command_tx = match get_command_tx(&state) {
         Ok(tx) => tx,
         Err(status) => return status.into_response(),
@@ -616,7 +698,7 @@ pub async fn unregister_file(
         .await
         .is_err()
     {
-        return toast_response("command processor unavailable", false);
+        return toast_response("seeding loop unavailable", false);
     }
 
     let events = state.events.clone();
@@ -627,6 +709,6 @@ pub async fn unregister_file(
         }
         Ok(Ok((false, label))) => toast_response(&format!("no registered file for {label}"), false),
         Ok(Err(e)) => toast_response(&format!("{e:#}"), false),
-        Err(_) => toast_response("command processor dropped reply", false),
+        Err(_) => toast_response("seeding loop dropped reply", false),
     }
 }

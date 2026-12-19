@@ -1,7 +1,7 @@
 // CQRS command definitions for the seeding coordinator.
 //
 // All mutation operations flow as messages through a channel to the
-// CommandProcessor actor, which owns the mutable state (active_swarms, etc.).
+// SeedingLoop actor, which owns the mutable state (active_swarms, etc.).
 
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};

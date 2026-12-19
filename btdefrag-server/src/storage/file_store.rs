@@ -33,10 +33,7 @@ impl FileStore {
         let path = tokio::fs::canonicalize(path)
             .await
             .with_context(|| format!("canonicalize failed: {}", path.display()))?;
-        let path_str = path
-            .to_str()
-            .context("non-UTF-8 path")?
-            .to_string();
+        let path_str = path.to_str().context("non-UTF-8 path")?.to_string();
 
         let meta = tokio::fs::metadata(&path)
             .await
@@ -95,8 +92,8 @@ impl FileStore {
 
 /// Compute SHA-256 of a file using 64KB buffered reads.
 fn compute_sha256(path: &Path) -> Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("open failed: {}", path.display()))?;
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("open failed: {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {

@@ -66,15 +66,16 @@ disk paths (file_locations) →many:1→ files (managed_files) ←many:many→ t
 
 ## BEP Reference Specs
 
-The `bittorrent.org/` submodule contains the full BEP specification documents (`.rst` and `.html`). Always read the relevant `bittorrent.org/beps/bep_NNNN.rst` before implementing or testing a BEP — the specs contain edge cases and format details that are easy to miss.
+The `bittorrent.org/` submodule contains the full BEP specification documents (`.rst` and `.html`). Always read the relevant `bittorrent.org/bep_NNNN.rst` before implementing or testing a BEP — the specs contain edge cases and format details that are easy to miss.
 
 ## Protocol Types
 
-Protocol primitives should be proper value types in `protocol/`, not raw byte arrays scattered across the codebase. When adding a new BEP, create a dedicated type in the appropriate module:
+Put specification behavior and its tests in `btdefrag-server/src/bep/bep_NNNN.rs` or a directory of that name. Register it in `bep/mod.rs`. Keep wire rules, parsing and state transitions on the domain objects that own them. Prefer specific names such as `SeedingSwarm` and `AnnounceTokens`. Use private state, enums and checked construction for invariants.
 
-- **Wire-format primitives** (peer messages, handshakes, IDs) → `protocol/`
-- **Tracker-layer logic** (announce strategies, scrape, UDP protocol) → `tracker/`
-- **Torrent metadata logic** (piece mapping, file layout) → `torrent/`
+- `protocol/peer.rs` owns connection I/O and delegates negotiated messages.
+- `tracker/` composes tracker transports and tiered announces.
+- `torrent/` selects the torrent identity and compares file content across torrents.
+- `swarm/` coordinates these objects with storage and persistence.
 
 ### Handshake Reserved Bits Registry
 
@@ -89,51 +90,53 @@ Unallocated: `reserved[7] & 0x02`. BEP 29 (uTP) uses `reserved[7] & 0x08`. Alway
 
 ## Implemented BEP Reference
 
-- **BEP 3** — `protocol/`
+- **BEP 3** — `bep/bep_0003`
   - Types: `Handshake`, `PeerCodec`, `PeerConnection<S>`
   - Fully wired
-- **BEP 5** — `dht/`
+- **BEP 5** — `bep/bep_0005`
   - Types: `NodeId`, `RoutingTable`, `IterativeLookup`, `DhtNode`/`DhtHandle`
-  - Seams: DhtHandle not passed to swarm managers; no DB persistence of routing table
-- **BEP 6** — `protocol/fast_extension`
+  - Seams: DhtHandle not passed to swarms; no DB persistence of routing table
+- **BEP 6** — `bep/bep_0006`
   - Types: `AllowedFastSet`
   - Seams: `peer_supports_fast_extension` defaults `false` in prod; AllowedFast not auto-sent on connect
-- **BEP 7** — `tracker/`
-  - Types: `AnnounceRequest.key`, `parse_compact_peers_v6`, dual-stack HTTP/UDP clients, `AnnounceResponse::merge()`, `resolve_tracker_families()`
+- **BEP 7** — `bep/bep_0007`
+  - Types: `AnnounceRequest.key`, `CompactPeersV6`, dual-stack HTTP/UDP clients, `AnnounceResponse::merge()`, `TrackerAddresses`
   - Fully wired
-- **BEP 9** — `protocol/metadata`
+- **BEP 9** — `bep/bep_0009`
   - Types: `UtMetadataMessage`, `MetadataDownload`
   - Seams: MetadataDownload not hosted by any async task; no magnet URI parsing
-- **BEP 10** — `protocol/extensions`
+- **BEP 10** — `bep/bep_0010`
   - Types: `ExtensionHandshake`, `PeerExtensionMap`, `LocalExtensionMap`
   - Fully wired
-- **BEP 11** — `protocol/pex`
+- **BEP 11** — `bep/bep_0011`
   - Types: `PeerFlags`, `PexMessage`, `PexState` (CQRS: `apply(PexEvent)`)
-  - Fully wired: registered in LocalExtensionMap, handled in PeerConnection, integrated in both swarm managers
-- **BEP 12** — `tracker/announce_list`
+  - Fully wired: registered in LocalExtensionMap, handled in PeerConnection, integrated in both swarms
+- **BEP 12** — `bep/bep_0012`
   - Types: `AnnounceList` (CQRS: `apply(AnnounceOutcome)`)
   - Fully wired
-- **BEP 15** — `tracker/udp`
+- **BEP 15** — `bep/bep_0015`
   - Types: `UdpAnnounce` (state machine), `UdpTrackerClient`
   - Transparent dispatch via `TrackerClient`
-- **BEP 20** — `protocol/peer_id`
+- **BEP 20** — `bep/bep_0020`
   - Types: `PeerId`
-- **BEP 21** — `protocol/extensions`, `swarm/manager`
+- **BEP 21** — `bep/bep_0021`
   - Types: `upload_only` field, `AnnounceEvent::Paused`
   - Deferred: `downloaders` field in scrape (BEP 48)
-- **BEP 24** — `protocol/external_ip`
-  - Types: `parse_packed_ip()`, `ExternalIpObserver`
-  - Seams: observer not hosted; BEP 10 `yourip` not fed to it
-- **BEP 47** — `torrent/file_attributes`
+- **BEP 23** — `bep/bep_0023`
+  - CompactPeersV4 handles IPv4 peer lists shared by trackers and PEX.
+- **BEP 24** — `bep/bep_0024`
+  - Types: `parse_packed_ip()`, `ExternalIpConsensus`
+  - Swarms do not yet feed BEP 10 `yourip` reports into `ExternalIpConsensus`.
+- **BEP 47** — `bep/bep_0047`
   - Types: `FileAttributes`
   - Fully wired
-- **BEP 52** — `torrent/merkle`, `torrent/v2`, `swarm/coordinator`
-  - Types: `MerkleVerifier`, `V2TorrentInfo`, `TorrentVersion`, `PieceVerification`, `HashRequest`/`Hashes`/`HashReject`
+- **BEP 52** — `bep/bep_0052`
+  - Types: `MerkleVerification`, `V2TorrentInfo`, `TorrentVersion`, `VerificationPlan`, `HashRequest`/`Hashes`/`HashReject`
   - Deferred: magnet URIs, full v2 upgrade handshake protocol, v2 DHT announces (32-byte info hash), download-side merkle verification
 
 **BEP 47 parsing pattern**: two-layer (`from_attr_elem` for raw bencode + `from_lava_file` convenience wrapper). Reuse for any BEP adding fields to torrent file entries via `extra_fields`.
 
-**BEP 52 and btdefrag**: Per-file piece addressing eliminates cross-file boundary calculations. `pieces_root` (SHA-256 merkle root) is a deterministic content identifier — two v2 torrents with the same file always share the same root. No more padding files.
+BEP 52 assigns each nonempty file its own pieces. For v2-only torrents, `TorrentLayout::from_resolved` aligns the next file and excludes the gap from reads, hashes and tracker byte counts. Hybrids use the explicit BEP 47 padding in their v1 file list. A file’s `pieces_root` stays the same across torrents even when their piece lengths differ.
 
 ## Ripple Patterns
 
@@ -143,34 +146,34 @@ These are the most common change patterns when implementing BEPs. They save sign
 
 ~20 sites to touch. The full ripple:
 
-1. `protocol/extensions.rs` struct — add `pub field_name: Option<Type>`
+1. `bep/bep_0010.rs` struct — add `pub field_name: Option<Type>`
 2. `encode()` / `decode()` — add serialization
 3. `ours()` — add parameter if outgoing. Boolean toggles: `bool` → `Some(true)` / `None`
-4. All struct literals in tests (~15 across `extensions.rs` and `peer.rs`) — use `None` for unrelated tests
+4. All struct literals in tests (~15 across `bep_0010.rs` and `peer.rs`) — use `None` for unrelated tests
 5. `PeerEvent::ExtensionHandshake` — add field, map from `hs.field_name` in `handle_extended()`
-6. `PeerConnection` struct — if advertised outbound, thread through `new()`, `new_leeching()`, all 4 test constructors, both managers' `handle_incoming_peer()` + `connect_to_new_peers()`
+6. `PeerConnection` struct — if advertised outbound, thread through `new()`, `new_leeching()`, all 4 test constructors, both swarms' `handle_incoming_peer()` + `connect_to_new_peers()`
 
 ### Adding Variants to `AnnounceEvent`
 
 1. `as_str()` — HTTP query string value, or `None` if omitted
 2. `to_udp_event_id()` — BEP 15 integer code (use `0` if BEP doesn't define one)
-3. Swarm manager announce loops — conditional override logic in `announce_all()`
+3. Swarm announce loops — conditional override logic in `announce_all()`
 
-### Adding Enum Variants (PeerMessage, PeerEvent, ManagerCommand)
+### Adding Enum Variants (PeerMessage, PeerEvent, PeerCommand)
 
-- **`PeerMessage`**: `protocol/messages.rs` (encode + decode), `protocol/peer.rs` (`handle_message`)
-- **`PeerEvent`**: `protocol/peer.rs` (emit), `swarm/manager.rs` + `swarm/leeching_manager.rs` (match)
-- **`ManagerCommand`**: `protocol/peer.rs` (`run()` match only)
+- **`PeerMessage`**: `bep/bep_0003/messages.rs` (encode + decode), `protocol/peer.rs` (`handle_message`)
+- **`PeerEvent`**: `protocol/peer.rs` (emit), `swarm/seeding.rs` + `swarm/leeching.rs` (match)
+- **`PeerCommand`**: `protocol/peer.rs` (`run()` match only)
 
-Feature-gated messages: `bail!` if not negotiated. Non-gated (like PORT): no guard needed — check the BEP. New swarm manager arms: log-and-ignore initially.
+Feature-gated messages: `bail!` if not negotiated. Non-gated (like PORT): no guard needed — check the BEP. New swarm arms: log-and-ignore initially.
 
-### Adding Fields to SwarmManager / LeechingSwarmManager
+### Adding Fields to SeedingSwarm / LeechingSwarm
 
-**`SwarmManager::new()`** call sites (via `start_swarm()`): `resume_all()`, `check_inactive_torrents()`, `add_torrent_load()`, `attach_paths()`, `detach_paths()`.
+**`SeedingSwarm::new()`** call sites (via `start_swarm()`): `resume_seeding()`, `check_inactive_torrents()`, `add_torrent()`, `attach_paths()`, `detach_paths()`.
 
-**`LeechingSwarmManager::new()`** call sites (via `MultiSourceDownload::new()`): `start_download()`, `start_download_from_db()`, `resume_downloads()`.
+**`LeechingSwarm::new()`** call sites (via `MultiSourceDownload::new()`): `start_download()`, `start_download_from_db()`, `resume_downloads()`.
 
-Data flows: `TorrentRow` (DB) → coordinator → manager constructor. Raw types in `TorrentRow`/`DownloadSource`, domain types at the manager boundary.
+Data flows: `TorrentRow` (DB) → coordinator → swarm constructor. Raw types in `TorrentRow`/`DownloadSource`, domain types at the swarm boundary.
 
 ### Adding a Column to the `torrents` Table
 
@@ -189,23 +192,23 @@ Nullable columns: use `COALESCE(EXCLUDED.col, torrents.col)` in ON CONFLICT (see
 
 1. Struct + both TcpStream constructors (`new`, `new_leeching`)
 2. All `#[cfg(test)]` constructors (sensible defaults)
-3. Both managers' `handle_incoming_peer` + `connect_to_new_peers`
-4. If from handshake: update `IncomingPeer`, `listener.rs`, `connector.rs`
+3. Both swarms' `handle_incoming_peer` + `connect_to_new_peers`
+4. If from handshake: update `IncomingPeer`, `inbound.rs`, `outbound.rs`
 
 ### Adding Fields to `AnnounceResponse`
 
-1. `tracker/http.rs` `parse_announce_response()` — serde struct + mapping. Bencode keys with spaces: `#[serde(rename = "key name")]`. Binary fields: deserialize as `Option<Value>`, match on `Value::Bytes`
-2. `tracker/udp.rs` `UdpAnnounce::apply()` — usually `None`
-3. Swarm manager announce loops — wire up consumption as follow-up
+1. `bep/bep_0003/http.rs` `AnnounceResponse::from_http()` — serde struct + mapping. Bencode keys with spaces: `#[serde(rename = "key name")]`. Binary fields: deserialize as `Option<Value>`, match on `Value::Bytes`
+2. `bep/bep_0015.rs` `UdpAnnounce::apply()` — usually `None`
+3. Swarm announce loops — wire up consumption as follow-up
 4. Tests — HTTP (present + absent), UDP (assert `None`)
 
 ## Adding a New BEP 10 Extension
 
 1. Register in `LocalExtensionMap` `Default` impl (pick a stable u8 ID) — auto-advertised in handshake
 2. Handle incoming in `PeerConnection::handle_extended()` — add match arm for the name
-3. Send outgoing via `peer_extensions.id_for("ext_name")` for remote's assigned ID
+3. Send outgoing via `PeerExtensionMap::frame()` for remote's assigned ID
 4. Add `PeerEvent` variant if swarm layer needs to react
-5. Tests: encode/decode in `protocol/extensions.rs`; state machine in `protocol/peer.rs`
+5. Tests: encode/decode in `bep/bep_0010.rs`; state machine in `protocol/peer.rs`
 
 Key: extension IDs are per-peer, per-direction. `PeerExtensionMap` = IDs to send, `LocalExtensionMap` = IDs we receive. Subsequent handshakes are additive. Unknown ext_ids: log and ignore.
 
@@ -233,12 +236,7 @@ FooCommand { ... }        // commands with oneshot reply channels
 
 ## Torrent Metadata Extraction
 
-Extracted in **two independent locations** that must stay in sync:
-
-1. `swarm/coordinator.rs` — `add_torrent_load()` (seeding)
-2. `swarm/download_coordinator.rs` — `start_download()` (downloading)
-
-Data flow: extract from `lava_torrent` → store in SQLite → load via `TorrentRow` → construct domain type → pass to manager. Backward-compatible JSON parsing required when changing column formats.
+The seeding and download paths share `V1Metainfo` from BEP 3. BEP 9 preserves the raw info dictionary. BEP 12 owns tier selection. BEP 52 validates v2 piece layers. `torrent::Metainfo` uses the v1 wire identity, explicit padding and SHA-1 pieces for hybrids while retaining v2 hash exchange. Only pure v2 layouts add implicit alignment. Keep stored JSON backward compatible.
 
 ## Protocol Testing Patterns
 
@@ -252,7 +250,7 @@ Data flow: extract from `lava_torrent` → store in SQLite → load via `Torrent
 - **lava_torrent in tests**: `File::extra_fields` uses `HashMap<String, BencodeElem>` (String keys, not Vec<u8>)
 - **Deterministic constructors**: provide `#[cfg(test)]` variants that skip randomization
 - **Feature flags in tests**: mutate fields directly on base peer rather than combinatorial constructors
-- **Shared types**: put cross-variant types in parent module (e.g., `tracker/mod.rs` not `tracker/http.rs`)
+- **Shared types**: put cross-variant types in parent module (e.g., `tracker/mod.rs` not `bep/bep_0003/http.rs`)
 
 ## Dependency Notes
 

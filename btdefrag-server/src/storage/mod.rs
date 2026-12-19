@@ -1,5 +1,5 @@
+pub mod deduplication;
 pub mod file_store;
-pub mod linker;
-pub mod piece_reader;
-pub mod piece_writer;
-pub mod scanner;
+pub mod layout;
+pub mod output;
+pub mod scan;

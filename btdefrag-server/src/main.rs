@@ -1,6 +1,6 @@
 mod api;
+mod bep;
 mod db;
-mod dht;
 mod discovery;
 mod protocol;
 mod storage;
@@ -22,15 +22,15 @@ use tonic::transport::Server;
 use btdefrag_proto::btdefrag::bt_defrag_server::BtDefragServer;
 
 use crate::api::{BtDefragService, ServerState};
+use crate::bep::bep_0020::PeerId;
 use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
-use crate::swarm::command_processor::CommandProcessor;
+use crate::swarm::command_loop::SeedingLoop;
 use crate::swarm::commands::Command;
 use crate::swarm::coordinator::SeedingCoordinator;
 use crate::swarm::download_coordinator::DownloadCoordinator;
-use crate::protocol::peer_id::PeerId;
-use crate::swarm::listener::{PeerListener, SwarmRoutes};
+use crate::swarm::inbound::{InboundPeers, SwarmRoutes};
 
 #[derive(Parser, Debug)]
 #[command(name = "btdefrag-server")]
@@ -77,8 +77,9 @@ async fn main() -> Result<()> {
         }
     };
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create database directory: {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("failed to create database directory: {}", parent.display())
+        })?;
     }
     info!("using database: {}", db_path.display());
 
@@ -100,7 +101,7 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Set up command channel and processor if database is available
+    // Swarms share a local peer identity and an inbound route table.
     let peer_id: [u8; 20] = PeerId::generate().into();
     let routes: SwarmRoutes = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
@@ -118,9 +119,9 @@ async fn main() -> Result<()> {
 
         // Start the BT peer listener
         let cancel = tokio_util::sync::CancellationToken::new();
-        let listener = PeerListener::new(bt_addr, peer_id, routes.clone(), cancel.clone());
+        let inbound = InboundPeers::new(bt_addr, peer_id, routes.clone(), cancel.clone());
         tokio::spawn(async move {
-            if let Err(e) = listener.run().await {
+            if let Err(e) = inbound.run().await {
                 log::error!("BT listener error: {e}");
             }
         });
@@ -128,11 +129,9 @@ async fn main() -> Result<()> {
         // Create command channel (buffer 64 for natural backpressure)
         let (tx, rx) = tokio::sync::mpsc::channel::<Command>(64);
 
-        // Spawn the command processor actor — it resumes seeding on startup
-        let processor = CommandProcessor::new(coordinator, rx, event_tx.clone());
-        tokio::spawn(async move {
-            processor.run().await;
-        });
+        // Spawn the seeding loop actor — it resumes seeding on startup
+        let seeding = SeedingLoop::new(coordinator, rx, event_tx.clone());
+        tokio::spawn(seeding.run());
 
         Some(tx)
     } else {
@@ -151,7 +150,8 @@ async fn main() -> Result<()> {
         }
     };
     if let Some(db) = &own_db {
-        db.set_setting("default_download_dir", &download_dir).await?;
+        db.set_setting("default_download_dir", &download_dir)
+            .await?;
         info!("default download directory: {}", download_dir);
     }
 
@@ -162,7 +162,7 @@ async fn main() -> Result<()> {
             .parse()
             .context("invalid bt-listen address")?;
 
-        let tracker_client = Arc::new(crate::tracker::http::TrackerClient::new());
+        let tracker_client = Arc::new(crate::tracker::TrackerClient::new());
         let dl_coord = DownloadCoordinator::new(
             db.clone(),
             tracker_client,
@@ -221,10 +221,7 @@ async fn main() -> Result<()> {
         state: state.clone(),
     };
 
-    let addr = args
-        .listen
-        .parse()
-        .context("invalid listen address")?;
+    let addr = args.listen.parse().context("invalid listen address")?;
 
     info!("btdefrag-server listening on {}", addr);
 

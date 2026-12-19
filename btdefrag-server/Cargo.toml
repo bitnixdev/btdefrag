@@ -26,7 +26,6 @@ reqwest.workspace = true
 serde_bencode.workspace = true
 rand.workspace = true
 bytes.workspace = true
-bitvec.workspace = true
 tokio-util.workspace = true
 url.workspace = true
 tokio-stream.workspace = true

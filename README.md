@@ -28,16 +28,22 @@ btdefrag-cli          gRPC client (scan, seed, download, list, attach/detach)
     | gRPC
     v
 btdefrag-server       daemon process
-    +-- api/           gRPC handlers
+    +-- api/           gRPC service
     +-- db/            SQLite for state, optional PostgreSQL for Bitmagnet
     +-- web/           web UI and live updates
-    +-- storage/       content-addressed file store, piece reader/writer, scanner
-    +-- swarm/         per-torrent swarm managers (seeding + leeching), coordinators
-    +-- protocol/      peer wire protocol, peer connection state machine
-    +-- tracker/       HTTP + UDP tracker announces
-    +-- dht/           Kademlia DHT (routing, lookups, peer/announce store)
-    +-- torrent/       metadata parsing, cross-torrent piece index translation
+    +-- storage/       content-addressed file store, torrent layouts, disk I/O
+    +-- bep/           one module per implemented BitTorrent specification
+    +-- swarm/         seeding, leeching, and cross-swarm scheduling
+    +-- protocol/      peer connection state machine and asynchronous I/O
+    +-- tracker/       announce sessions and transport dispatch
+    +-- torrent/       version selection and cross-torrent file comparison
 ```
+
+[The BEP index](btdefrag-server/src/bep/mod.rs) follows the numbers in [bittorrent.org](bittorrent.org). For example, BEP 3 owns wire framing, BEP 10 negotiates extension IDs, and BEP 11 owns PEX messages. A peer connection asks its negotiated extension map to frame a PEX message for that peer. Swarms decide when to send it.
+
+Run `cargo test -p btdefrag-server -- bep::bep_0011` to exercise a single specification. Run `cargo test --workspace` for the interactions between them.
+
+A [torrent layout](btdefrag-server/src/storage/layout.rs) gives imports and restored swarms the same piece boundaries. In v2-only torrents, each file starts on a piece boundary and its final piece can be short. Hybrid torrents use the v1 file order, including explicit padding, for SHA-1 verification and retain the v2 piece layers for hash exchange.
 
 ### Key Data Flow
 
@@ -80,7 +86,7 @@ Torrent A:    |--256KB--|--256KB--|--256KB--|  ...
 Torrent B:    |----1MB----|----1MB----|  ...
 ```
 
-btdefrag uses `file_byte_range_to_pieces()` to translate file byte ranges into per-torrent piece indices. Verification requires downloading complete torrent pieces (SHA-1 covers the whole piece), but only the bytes overlapping the target file get written to disk. Each source has separate verified ranges. The server reuses a range when it can verify the receiving piece, even across different piece sizes. Boundary pieces that include neighboring files may need their own swarm. Already verified pieces skip queued requests. In-flight requests can still overlap. After restart, the server checks published files against their stored SHA-256 digests and reuses their verified ranges. Unfinished files restart from the available verified data.
+The [BEP 3 piece map](btdefrag-server/src/bep/bep_0003/piece_map.rs) translates file byte ranges into per-torrent piece indices. Verification requires downloading complete torrent pieces (SHA-1 covers the whole piece), but only the bytes overlapping the target file get written to disk. Each source has separate verified ranges. The server reuses a range when it can verify the receiving piece, even across different piece sizes. Boundary pieces that include neighboring files may need their own swarm. Already verified pieces skip queued requests. In-flight requests can still overlap. After restart, the server checks published files against their stored SHA-256 digests and reuses their verified ranges. Unfinished files restart from the available verified data.
 
 ## Quick start
 
@@ -137,30 +143,30 @@ btdefrag is under active development.
 
 - **Seeding**: functional. Content-based file resolution, partial piece verification, tracker announces, choking algorithm, multi-torrent concurrent seeding.
 - **Downloading**: implemented. Multi-source downloads across swarms with different piece sizes, in-memory block assembly, SHA-1 verification, SHA-256 finalization.
-- **DHT**: implemented. Kademlia routing, iterative lookups, peer/announce store. Not yet wired to swarm managers.
+- **DHT**: implemented. Kademlia routing, iterative lookups, peer/announce store. Not yet wired to swarms.
 - **Discovery**: `search` and `find-alternatives` query Bitmagnet. A `VERIFIED` alternative matches the compared interior pieces. Boundary bytes can still differ. A `PARTIAL` result includes matching and mismatching piece counts. Files with zero matches among comparable pieces are omitted. A `SIZE ONLY` result has no comparable pieces.
 
 ## BEP Roadmap
 
 ### Implemented
 
-| BEP | Description             | Notes                                                                        |
-| --- | ----------------------- | ---------------------------------------------------------------------------- |
-| 3   | Core Protocol           | Peer wire, HTTP tracker, SHA-1 verification                                  |
-| 5   | DHT Protocol            | KRPC, routing table, iterative lookup, peer store                            |
-| 6   | Fast Extension          | HaveAll/None, Reject, AllowedFast, Suggest                                   |
-| 9   | Metadata Transfer       | ut_metadata, CQRS download state machine                                     |
-| 10  | Extension Protocol      | Handshake, per-peer extension maps, fully wired                              |
-| 12  | Multitracker            | Tiered announce, shuffle, success-to-front                                   |
-| 15  | UDP Tracker             | Binary connect-announce, transparent dispatch                                |
-| 20  | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification                              |
-| 21  | Partial Seeds           | upload_only handshake, paused announce event                                 |
-| 23  | Compact Peer Lists      | 6-byte format with dictionary fallback                                       |
-| 24  | External IP             | Packed IP parsing, majority-vote observer                                    |
-| 47  | Padding/File Attributes | Padding detection, attr field parsing                                        |
-| 52  | Protocol v2             | V2/hybrid torrent parsing, merkle verification, hash serving, v2 upgrade bit |
-| 7   | IPv6 Tracker            | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP    |
-| 11  | Peer Exchange (PEX)     | ut_pex via BEP 10, CQRS state machine, 60s batching                         |
+| BEP                                           | Description             | Notes                                                                        |
+| --------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------- |
+| [3](btdefrag-server/src/bep/bep_0003/mod.rs)  | Core Protocol           | Peer wire, HTTP tracker, SHA-1 verification                                  |
+| [5](btdefrag-server/src/bep/bep_0005/mod.rs)  | DHT Protocol            | KRPC, routing table, iterative lookup, peer store                            |
+| [6](btdefrag-server/src/bep/bep_0006.rs)      | Fast Extension          | HaveAll/None, Reject, AllowedFast, Suggest                                   |
+| [7](btdefrag-server/src/bep/bep_0007.rs)      | IPv6 Tracker            | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP    |
+| [9](btdefrag-server/src/bep/bep_0009.rs)      | Metadata Transfer       | ut_metadata, CQRS download state machine                                     |
+| [10](btdefrag-server/src/bep/bep_0010.rs)     | Extension Protocol      | Handshake, per-peer extension maps, fully wired                              |
+| [11](btdefrag-server/src/bep/bep_0011.rs)     | Peer Exchange (PEX)     | ut_pex via BEP 10, CQRS state machine, 60s batching                          |
+| [12](btdefrag-server/src/bep/bep_0012.rs)     | Multitracker            | Tiered announce, shuffle, success-to-front                                   |
+| [15](btdefrag-server/src/bep/bep_0015.rs)     | UDP Tracker             | Binary connect-announce, transparent dispatch                                |
+| [20](btdefrag-server/src/bep/bep_0020.rs)     | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification                              |
+| [21](btdefrag-server/src/bep/bep_0021.rs)     | Partial Seeds           | upload_only handshake, paused announce event                                 |
+| [23](btdefrag-server/src/bep/bep_0023.rs)     | Compact Peer Lists      | 6-byte format with dictionary fallback                                       |
+| [24](btdefrag-server/src/bep/bep_0024.rs)     | External IP             | Packed IP parsing and consensus from IP reports                              |
+| [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
+| [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2/hybrid torrent parsing, merkle verification, hash serving, v2 upgrade bit |
 
 ### Phase 4: Swarm Intelligence — all dependencies satisfied
 

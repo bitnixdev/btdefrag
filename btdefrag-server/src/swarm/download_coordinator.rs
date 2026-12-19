@@ -4,19 +4,20 @@
 
 use anyhow::{Context, Result, ensure};
 use log::info;
+#[cfg(test)]
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::own::{DownloadInput, NewTorrent, OwnDb, TorrentFileInsert};
-use crate::swarm::listener::SwarmRoutes;
+use crate::bep::bep_0003::metainfo::{PieceHashes, V1Metainfo};
+use crate::bep::bep_0052::metainfo::TorrentVersion;
+use crate::db::own::{DownloadInput, NewTorrent, OwnDb};
+use crate::storage::layout::TorrentFile;
+use crate::swarm::inbound::SwarmRoutes;
 use crate::swarm::multi_source::{DownloadOutcome, DownloadSource, MultiSourceDownload};
-use crate::torrent::v2::TorrentVersion;
-use crate::torrent::{file_attributes::FileAttributes, info_dict::extract_raw_info_dict};
-use crate::tracker::announce_list::AnnounceList;
-use crate::tracker::http::TrackerClient;
+use crate::tracker::TrackerClient;
 
 struct ActiveDownload {
     cancel: CancellationToken,
@@ -88,37 +89,23 @@ impl DownloadCoordinator {
         let bytes = tokio::fs::read(&torrent_path)
             .await
             .with_context(|| format!("read {torrent_path}"))?;
-        let info_dict = extract_raw_info_dict(&bytes)?;
+        let source = V1Metainfo::parse(&bytes)?;
         ensure!(
-            Sha1::digest(&info_dict)[..] == info_hash,
+            source.matches(&info_hash),
             "info hash mismatch for {torrent_path}"
         );
-        let torrent = lava_torrent::torrent::v1::Torrent::read_from_bytes(&bytes)?;
-        let tracker_tiers = AnnounceList::from_torrent(
-            torrent.announce.as_deref(),
-            torrent.announce_list.as_deref(),
-        )
-        .to_tiers();
-        let files = match torrent.files {
-            Some(files) => files
-                .into_iter()
-                .enumerate()
-                .map(|(i, f)| TorrentFileInsert {
-                    file_index: i as i32,
-                    path: f.path.to_string_lossy().into_owned(),
-                    size: f.length,
-                    disk_path: String::new(),
-                    is_padding: FileAttributes::from_lava_file(&f).is_padding(),
-                })
-                .collect(),
-            None => vec![TorrentFileInsert {
-                file_index: 0,
-                path: torrent.name.clone(),
-                size: torrent.length,
+        let tracker_tiers = source.announce_list().to_tiers();
+        let files: Vec<_> = source
+            .files()
+            .into_iter()
+            .map(|f| TorrentFile {
+                file_index: f.file_index,
+                path: f.path,
+                size: f.size,
                 disk_path: String::new(),
-                is_padding: false,
-            }],
-        };
+                is_padding: f.is_padding,
+            })
+            .collect();
         let index = usize::try_from(file_index)?;
         let file = files.get(index).context("invalid source file index")?;
         ensure!(
@@ -136,15 +123,10 @@ impl DownloadCoordinator {
                 .checked_add(f.size)
                 .context("torrent too large")?;
         }
-        let hashes = torrent
-            .pieces
-            .into_iter()
-            .map(|p| {
-                p.try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid piece hash"))
-            })
-            .collect::<Result<Vec<[u8; 20]>>>()?;
-        check_pieces(torrent.piece_length, total_size, hashes.len())?;
+        let torrent = source.into_metadata()?;
+        let hashes =
+            PieceHashes::new(torrent.hashes).for_download(torrent.piece_length, total_size)?;
+        let info_dict = torrent.info_dict;
         Ok(DownloadInput {
             info_hash,
             file_index,
@@ -221,39 +203,15 @@ impl DownloadCoordinator {
         let (file_offset_in_torrent, file_size, total) =
             self.db.download_file_range(&info_hash, file_index).await?;
         ensure!(total == torrent.total_size, "inconsistent torrent layout");
-        let piece_hashes = if torrent.meta_version == TorrentVersion::Hybrid {
-            // Hybrid seeding stores v2 availability with placeholder SHA-1
-            // values. The original v1 hashes are in the raw info dictionary.
-            use serde_bencode::value::Value;
-            let info = torrent
-                .info_dict
-                .context("missing hybrid info dictionary")?;
-            ensure!(
-                Sha1::digest(&info)[..] == info_hash,
-                "hybrid info hash mismatch"
-            );
-            let Value::Dict(dict) = serde_bencode::from_bytes(&info)? else {
-                anyhow::bail!("invalid info dictionary")
-            };
-            let Some(Value::Bytes(bytes)) = dict.get(&b"pieces"[..]) else {
-                anyhow::bail!("missing hybrid v1 hashes")
-            };
-            let (hashes, tail) = bytes.as_chunks::<20>();
-            ensure!(tail.is_empty(), "invalid hybrid v1 hashes");
-            hashes.to_vec()
-        } else {
-            self.db
-                .get_piece_hashes(&info_hash)
-                .await?
-                .into_iter()
-                .enumerate()
-                .map(|(i, (index, hash))| {
-                    ensure!(index == i as i32, "missing piece hashes");
-                    Ok(hash)
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        check_pieces(torrent.piece_length, total, piece_hashes.len())?;
+        let piece_hashes = self
+            .db
+            .wire_hashes(
+                &info_hash,
+                torrent.meta_version,
+                torrent.info_dict.as_deref(),
+            )
+            .await?
+            .for_download(torrent.piece_length, total)?;
         Ok(DownloadSource {
             info_hash,
             piece_length: torrent.piece_length,
@@ -388,7 +346,7 @@ impl DownloadCoordinator {
                 bytes_downloaded: row.bytes_downloaded,
                 bytes_verified: row.bytes_verified,
                 source_count: sources.len() as i32,
-                peers_connected: 0, // Would require querying swarm managers
+                peers_connected: 0, // Would require querying swarms
             });
         }
 
@@ -405,18 +363,6 @@ impl DownloadCoordinator {
         }
         self.db.cancel_resumable_download(download_id).await
     }
-}
-
-fn check_pieces(length: i64, total: i64, count: usize) -> Result<()> {
-    ensure!(
-        length > 0
-            && length <= i64::from(u32::MAX)
-            && total > 0
-            && count <= i32::MAX as usize
-            && (total - 1) / length + 1 == count as i64,
-        "invalid torrent piece layout"
-    );
-    Ok(())
 }
 
 #[cfg(test)]

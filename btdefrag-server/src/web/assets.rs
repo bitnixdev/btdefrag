@@ -52,7 +52,7 @@ pub async fn serve(
     axum::extract::Path(name): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
 ) -> impl axum::response::IntoResponse {
-    use axum::http::{header, StatusCode};
+    use axum::http::{StatusCode, header};
     use axum::response::IntoResponse;
 
     if let (Some(content), Some(etag), Some(content_type)) = (

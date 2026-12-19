@@ -108,11 +108,11 @@ impl BtDefrag for BtDefragService {
                 .await;
 
             let result = if send_result.is_err() {
-                Err(anyhow::anyhow!("command processor unavailable"))
+                Err(anyhow::anyhow!("seeding loop unavailable"))
             } else {
                 match reply_rx.await {
                     Ok(r) => r,
-                    Err(_) => Err(anyhow::anyhow!("command processor dropped reply")),
+                    Err(_) => Err(anyhow::anyhow!("seeding loop dropped reply")),
                 }
             };
 
@@ -430,11 +430,11 @@ impl BtDefrag for BtDefragService {
                 .await;
 
             let result = if send_result.is_err() {
-                Err(anyhow::anyhow!("command processor unavailable"))
+                Err(anyhow::anyhow!("seeding loop unavailable"))
             } else {
                 match reply_rx.await {
                     Ok(r) => r,
-                    Err(_) => Err(anyhow::anyhow!("command processor dropped reply")),
+                    Err(_) => Err(anyhow::anyhow!("seeding loop dropped reply")),
                 }
             };
 
@@ -548,11 +548,11 @@ impl BtDefrag for BtDefragService {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| Status::internal("command processor unavailable"))?;
+            .map_err(|_| Status::internal("seeding loop unavailable"))?;
 
         match reply_rx
             .await
-            .map_err(|_| Status::internal("command processor dropped reply"))?
+            .map_err(|_| Status::internal("seeding loop dropped reply"))?
         {
             Ok(()) => Ok(Response::new(StopTorrentResponse {
                 success: true,
@@ -583,11 +583,11 @@ impl BtDefrag for BtDefragService {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| Status::internal("command processor unavailable"))?;
+            .map_err(|_| Status::internal("seeding loop unavailable"))?;
 
         match reply_rx
             .await
-            .map_err(|_| Status::internal("command processor dropped reply"))?
+            .map_err(|_| Status::internal("seeding loop dropped reply"))?
         {
             Ok(stopped) => Ok(Response::new(StopFileResponse {
                 stopped_info_hashes: stopped,
@@ -618,11 +618,11 @@ impl BtDefrag for BtDefragService {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| Status::internal("command processor unavailable"))?;
+            .map_err(|_| Status::internal("seeding loop unavailable"))?;
 
         match reply_rx
             .await
-            .map_err(|_| Status::internal("command processor dropped reply"))?
+            .map_err(|_| Status::internal("seeding loop dropped reply"))?
         {
             Ok(removed) => Ok(Response::new(RemoveFileResponse {
                 removed_info_hashes: removed,
@@ -825,11 +825,11 @@ impl BtDefrag for BtDefragService {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| Status::internal("command processor unavailable"))?;
+            .map_err(|_| Status::internal("seeding loop unavailable"))?;
 
         match reply_rx
             .await
-            .map_err(|_| Status::internal("command processor dropped reply"))?
+            .map_err(|_| Status::internal("seeding loop dropped reply"))?
         {
             Ok((true, label)) => Ok(Response::new(UnregisterFileResponse {
                 success: true,
@@ -874,11 +874,11 @@ impl BtDefrag for BtDefragService {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| Status::internal("command processor unavailable"))?;
+            .map_err(|_| Status::internal("seeding loop unavailable"))?;
 
         match reply_rx
             .await
-            .map_err(|_| Status::internal("command processor dropped reply"))?
+            .map_err(|_| Status::internal("seeding loop dropped reply"))?
         {
             Ok(r) => Ok(Response::new(AttachPathsResponse {
                 files_resolved: r.files_resolved,
@@ -926,11 +926,11 @@ impl BtDefrag for BtDefragService {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| Status::internal("command processor unavailable"))?;
+            .map_err(|_| Status::internal("seeding loop unavailable"))?;
 
         match reply_rx
             .await
-            .map_err(|_| Status::internal("command processor dropped reply"))?
+            .map_err(|_| Status::internal("seeding loop dropped reply"))?
         {
             Ok(r) => Ok(Response::new(FillFileResponse {
                 pieces_checked: r.pieces_checked,
@@ -978,11 +978,11 @@ impl BtDefrag for BtDefragService {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| Status::internal("command processor unavailable"))?;
+            .map_err(|_| Status::internal("seeding loop unavailable"))?;
 
         match reply_rx
             .await
-            .map_err(|_| Status::internal("command processor dropped reply"))?
+            .map_err(|_| Status::internal("seeding loop dropped reply"))?
         {
             Ok(r) => Ok(Response::new(DetachPathsResponse {
                 files_detached: r.files_detached,

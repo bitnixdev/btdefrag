@@ -1,0 +1,33 @@
+//! Protocol implementations indexed by the corresponding bittorrent.org specification.
+//! Connections, tracker dispatch and swarm lifetimes live outside this module.
+
+/// Base protocol, v1 metainfo and HTTP announces.
+pub mod bep_0003;
+/// Distributed hash table.
+pub mod bep_0005;
+/// Fast extension.
+pub mod bep_0006;
+/// IPv6 tracker support.
+pub mod bep_0007;
+/// Metadata exchange.
+pub mod bep_0009;
+/// Extension negotiation.
+pub mod bep_0010;
+/// Peer exchange.
+pub mod bep_0011;
+/// Multitracker tiers.
+pub mod bep_0012;
+/// UDP tracker protocol.
+pub mod bep_0015;
+/// Peer ID conventions.
+pub mod bep_0020;
+/// Partial seeds.
+pub mod bep_0021;
+/// Compact peer lists.
+pub mod bep_0023;
+/// External IP address.
+pub mod bep_0024;
+/// File attributes.
+pub mod bep_0047;
+/// BitTorrent v2 and hybrid metainfo, Merkle trees and hash exchange.
+pub mod bep_0052;

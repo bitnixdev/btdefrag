@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use sqlx::QueryBuilder;
 use sqlx::sqlite::SqlitePool;
 
-use crate::torrent::v2::TorrentVersion;
+use crate::bep::bep_0052::metainfo::TorrentVersion;
+use crate::storage::layout::{TorrentFile, TorrentLayout};
 
 /// btdefrag's own SQLite database for tracking managed files,
 /// locations, and torrent memberships.
@@ -96,7 +97,7 @@ pub struct NewTorrent {
     pub total_size: i64,
     pub tracker_tiers: Vec<Vec<String>>,
     pub info_dict: Vec<u8>,
-    pub files: Vec<TorrentFileInsert>,
+    pub files: Vec<TorrentFile>,
     pub hashes: Vec<[u8; 20]>,
 }
 
@@ -817,7 +818,7 @@ impl OwnDb {
     pub async fn insert_torrent_files(
         &self,
         info_hash: &[u8],
-        files: &[TorrentFileInsert],
+        files: &[TorrentFile],
     ) -> Result<()> {
         for f in files {
             sqlx::query(
@@ -1696,6 +1697,34 @@ impl OwnDb {
         Ok(rows)
     }
 
+    /// Older hybrid registrations stored placeholder hashes. Their raw info
+    /// dictionary remains authoritative for the v1 swarm.
+    pub async fn wire_hashes(
+        &self,
+        hash: &[u8; 20],
+        version: TorrentVersion,
+        info: Option<&[u8]>,
+    ) -> Result<crate::bep::bep_0003::metainfo::PieceHashes> {
+        use crate::bep::bep_0003::metainfo::PieceHashes;
+        if version == TorrentVersion::Hybrid {
+            return PieceHashes::from_info(
+                info.context("missing hybrid info dictionary")?.to_vec(),
+                hash,
+            );
+        }
+        let hashes = self
+            .get_piece_hashes(hash)
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(i, (index, hash))| {
+                anyhow::ensure!(index == i as i32, "missing piece hashes");
+                Ok(hash)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PieceHashes::new(hashes))
+    }
+
     /// Get piece hashes for a torrent.
     pub async fn get_piece_hashes(&self, info_hash: &[u8]) -> Result<Vec<(i32, [u8; 20])>> {
         let rows = sqlx::query_as::<_, (i32, Vec<u8>)>(
@@ -1725,27 +1754,25 @@ impl OwnDb {
     /// 3. Empty PathBuf (file has no known disk location)
     pub async fn get_torrent_layout(
         &self,
-        info_hash: &[u8],
+        info_hash: &[u8; 20],
         meta_version: TorrentVersion,
         piece_length: i64,
-    ) -> Result<Vec<TorrentFileLayout>> {
+    ) -> Result<TorrentLayout> {
         let rows = sqlx::query_as::<_, (i32, String, i64, Option<String>, bool)>(
             "SELECT tf.file_index, tf.path, tf.size, tf.disk_path, tf.is_padding
              FROM torrent_files tf
              WHERE tf.info_hash = ?1
              ORDER BY tf.file_index",
         )
-        .bind(info_hash)
+        .bind(info_hash.as_slice())
         .fetch_all(&self.pool)
         .await
         .context("get_torrent_layout failed")?;
 
-        let mut layout = Vec::new();
-        let mut offset = 0i64;
-
-        for (file_index, _path, size, stored_disk_path, is_padding) in rows {
+        let mut files = Vec::with_capacity(rows.len());
+        for (file_index, path, size, stored_disk_path, is_padding) in rows {
             let disk_path = match stored_disk_path.filter(|p| !p.is_empty()) {
-                Some(p) => std::path::PathBuf::from(p),
+                Some(p) => p,
                 None => {
                     // Fallback: look up via live memberships
                     let membership_path = sqlx::query_scalar::<_, String>(
@@ -1754,34 +1781,30 @@ impl OwnDb {
                          WHERE tm.info_hash = ?1 AND tm.file_index = ?2
                          LIMIT 1",
                     )
-                    .bind(info_hash)
+                    .bind(info_hash.as_slice())
                     .bind(file_index)
                     .fetch_optional(&self.pool)
                     .await
                     .context("get disk path via membership failed")?;
 
-                    match membership_path {
-                        Some(p) => std::path::PathBuf::from(p),
-                        None => std::path::PathBuf::new(),
-                    }
+                    membership_path.unwrap_or_default()
                 }
             };
 
-            layout.push(TorrentFileLayout {
+            files.push(TorrentFile {
                 file_index,
-                disk_path,
+                path,
                 size,
-                offset_in_torrent: offset,
+                disk_path,
                 is_padding,
             });
-            offset += size;
-            // V2: pad each non-empty file to piece-aligned boundary
-            if meta_version.has_v2() && size > 0 && piece_length > 0 {
-                offset = ((offset + piece_length - 1) / piece_length) * piece_length;
-            }
         }
-
-        Ok(layout)
+        Ok(TorrentLayout::from_resolved(
+            *info_hash,
+            piece_length,
+            meta_version,
+            files,
+        ))
     }
 
     /// Remove file_locations for the given paths where the file has no remaining
@@ -1937,24 +1960,6 @@ pub struct DownloadingTorrentFile {
     pub download_id: i64,
     pub bytes_downloaded: i64,
     pub bytes_verified: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct TorrentFileLayout {
-    pub file_index: i32,
-    pub disk_path: std::path::PathBuf,
-    pub size: i64,
-    pub offset_in_torrent: i64,
-    pub is_padding: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct TorrentFileInsert {
-    pub file_index: i32,
-    pub path: String,
-    pub size: i64,
-    pub disk_path: String,
-    pub is_padding: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2128,7 +2133,7 @@ mod tests {
             // torrent file
             db.insert_torrent_files(
                 &info_hash,
-                &[TorrentFileInsert {
+                &[TorrentFile {
                     file_index: 0,
                     path: "test.iso".to_string(),
                     size: file_size,
@@ -2275,11 +2280,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let total_pieces = ((torrent_row.total_size + torrent_row.piece_length - 1)
-            / torrent_row.piece_length) as u32;
+        let total_pieces = layout.total_pieces;
         let mut invalidated: Vec<i32> = Vec::new();
         let piece_length = torrent_row.piece_length;
-        for f in &layout {
+        for f in layout.files.iter() {
             if !f.disk_path.as_os_str().is_empty() {
                 // In coordinator, this also checks exists() — in tests, non-existent
                 // paths won't exist, so we skip this continue to match production
@@ -2382,11 +2386,11 @@ mod tests {
             t.db.get_torrent_layout(&t.info_hash, TorrentVersion::V1Only, t.piece_length)
                 .await
                 .unwrap();
-        assert_eq!(layout.len(), 1);
+        assert_eq!(layout.files.len(), 1);
         assert!(
-            layout[0].disk_path.as_os_str().is_empty(),
+            layout.files[0].disk_path.as_os_str().is_empty(),
             "disk_path should be empty after detach, but got: {:?}",
-            layout[0].disk_path
+            layout.files[0].disk_path
         );
     }
 
@@ -2415,7 +2419,7 @@ mod tests {
         );
     }
 
-    /// Simulate the DB operations that command_processor.detach_from_all_torrents performs.
+    /// Simulate the DB operations that SeedingLoop::detach_from_all_torrents performs.
     async fn simulate_detach_from_all(db: &OwnDb, paths: &[String]) -> (u32, usize) {
         let matching_paths = db.find_file_paths_matching(paths).await.unwrap();
 
@@ -2527,7 +2531,7 @@ mod tests {
             .unwrap();
         db.insert_torrent_files(
             &info_hash,
-            &[TorrentFileInsert {
+            &[TorrentFile {
                 file_index: 0,
                 path: "test.iso".to_string(),
                 size: file_size,
@@ -2585,9 +2589,9 @@ mod tests {
             .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
             .await
             .unwrap();
-        assert_eq!(layout.len(), 1);
+        assert_eq!(layout.files.len(), 1);
         assert_eq!(
-            layout[0].disk_path,
+            layout.files[0].disk_path,
             std::path::PathBuf::from("/data/copy-b/test.iso"),
             "torrent should reroute to remaining path"
         );
@@ -2648,7 +2652,7 @@ mod tests {
             .unwrap();
         db.insert_torrent_files(
             &info_hash,
-            &[TorrentFileInsert {
+            &[TorrentFile {
                 file_index: 0,
                 path: "test.iso".to_string(),
                 size: file_size,
@@ -2702,9 +2706,9 @@ mod tests {
             .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
             .await
             .unwrap();
-        assert_eq!(layout.len(), 1);
+        assert_eq!(layout.files.len(), 1);
         assert!(
-            !layout[0].disk_path.as_os_str().is_empty(),
+            !layout.files[0].disk_path.as_os_str().is_empty(),
             "rerouted torrent file should have a disk_path, got empty"
         );
 

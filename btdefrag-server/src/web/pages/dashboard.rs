@@ -272,7 +272,11 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
 
     let file_count = db.count_managed_files().await.unwrap_or(0);
     let torrent_count = db.count_tracked_torrents().await.unwrap_or(0);
-    let seeding_count = db.get_seeding_torrents().await.map(|t| t.len()).unwrap_or(0);
+    let seeding_count = db
+        .get_seeding_torrents()
+        .await
+        .map(|t| t.len())
+        .unwrap_or(0);
 
     let page = Dashboard {
         header: DashboardHeader {
@@ -287,7 +291,9 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
                 value: StatValue {
                     text: file_count.to_string(),
                 },
-                label: StatLabel { text: "managed files" },
+                label: StatLabel {
+                    text: "managed files",
+                },
             },
             torrents: StatCard {
                 value: StatValue {

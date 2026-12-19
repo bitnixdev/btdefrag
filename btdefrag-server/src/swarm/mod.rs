@@ -1,11 +1,9 @@
-pub mod choking;
-pub mod command_processor;
+pub mod command_loop;
 pub mod commands;
-pub mod connector;
 pub mod coordinator;
 pub mod download_coordinator;
-pub mod leeching_manager;
-pub mod listener;
-pub mod manager;
+pub mod inbound;
+pub mod leeching;
 pub mod multi_source;
-pub mod piece_assembler;
+pub mod outbound;
+pub mod seeding;

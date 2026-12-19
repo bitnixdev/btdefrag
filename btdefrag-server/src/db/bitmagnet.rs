@@ -116,7 +116,10 @@ impl BitmagnetDb {
                 },
             );
         }
-        debug!("{} candidates have seeders from torrent_contents", map.len());
+        debug!(
+            "{} candidates have seeders from torrent_contents",
+            map.len()
+        );
 
         // Fallback: torrents_torrent_sources for any not found
         let missing: Vec<Vec<u8>> = info_hashes
@@ -205,7 +208,13 @@ impl BitmagnetDb {
                 let ih: Vec<u8> = row.get(0);
                 let piece_length: i64 = row.get(1);
                 let pieces: Vec<u8> = row.get(2);
-                (ih, PieceData { piece_length, pieces })
+                (
+                    ih,
+                    PieceData {
+                        piece_length,
+                        pieces,
+                    },
+                )
             })
             .collect())
     }
