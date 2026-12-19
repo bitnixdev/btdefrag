@@ -11,6 +11,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, timeout};
 use tokio_util::codec::Framed;
 
+mod progress;
+
 const DATA: &[u8] = b"abcDefgHijK!";
 type Wire = Framed<TcpStream, PeerCodec>;
 

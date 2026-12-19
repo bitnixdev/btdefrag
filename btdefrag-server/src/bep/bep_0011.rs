@@ -167,30 +167,7 @@ struct PeerEndpoint(SocketAddr);
 
 impl PeerEndpoint {
     fn shareable(&self) -> bool {
-        self.0.port() != 0
-            && match self.0.ip() {
-                IpAddr::V4(ip) => {
-                    let [a, b, c, _] = ip.octets();
-                    (1..224).contains(&a)
-                        && !ip.is_loopback()
-                        && !ip.is_private()
-                        && !ip.is_link_local()
-                        && !ip.is_documentation()
-                        && !matches!(
-                            (a, b, c),
-                            (100, 64..=127, _) | (198, 18..=19, _) | (192, 0, 0) | (192, 88, 99)
-                        )
-                }
-                IpAddr::V6(ip) => {
-                    let [prefix, next, ..] = ip.segments();
-                    // Global unicast only. Exclude transition and documentation ranges.
-                    (0x2000..=0x3fff).contains(&prefix)
-                        && !matches!(
-                            (prefix, next),
-                            (0x2001, 0..=0x01ff | 0x0db8) | (0x2002, _) | (0x3fff, 0..=0x0fff)
-                        )
-                }
-            }
+        self.0.port() != 0 && crate::bep::bep_0024::PublicAddress::try_from(self.0.ip()).is_ok()
     }
 }
 

@@ -199,7 +199,7 @@ impl SwarmRoutes {
 }
 
 pub struct InboundPeers {
-    listen_addr: SocketAddr,
+    listener: TcpListener,
     our_peer_id: [u8; 20],
     routes: SwarmRoutes,
     cancel: CancellationToken,
@@ -207,13 +207,13 @@ pub struct InboundPeers {
 
 impl InboundPeers {
     pub fn new(
-        listen_addr: SocketAddr,
+        listener: TcpListener,
         our_peer_id: [u8; 20],
         routes: SwarmRoutes,
         cancel: CancellationToken,
     ) -> Self {
         Self {
-            listen_addr,
+            listener,
             our_peer_id,
             routes,
             cancel,
@@ -221,10 +221,8 @@ impl InboundPeers {
     }
 
     pub async fn run(self) -> Result<()> {
-        let listener = TcpListener::bind(self.listen_addr)
-            .await
-            .with_context(|| format!("failed to bind BT listener on {}", self.listen_addr))?;
-        info!("BitTorrent peer listener on {}", self.listen_addr);
+        let listener = self.listener;
+        info!("BitTorrent peer listener on {}", listener.local_addr()?);
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => return Ok(()),

@@ -1,0 +1,107 @@
+// BEP 7 Announcing and Announce Response. Sources 0 and 1 are IPv4
+// and IPv6 respectively. Source 2 is an optional second IPv4 address.
+// One private HTTP tracker, with BEP 3/23 mixed compact, compact IPv6,
+// expanded IPv6, or failed replies. The two-source rounds return one peer
+// per success, requesting 300s and 900s between regular announces.
+// BEP 15: the next combined round must respect both successful intervals.
+// Identity combines source IP, advertised port, and stable session key.
+type Family = 0..=1;
+
+type Source = 0..=2;
+
+type Reply =
+    | Mixed
+    | V6
+    | Expanded
+    | Failed
+
+struct Round {
+    listens: Set<Source>,
+    contacted: Set<Source>,
+    sent: Int,
+    identity: Bool,
+    accepted: Bool,
+    delay: Int,
+    peers: Set<Family>,
+}
+
+impl Round {
+    action init() -> Round {
+        Round {
+            listens: {},
+            contacted: {},
+            sent: 0,
+            identity: true,
+            accepted: false,
+            delay: 0,
+            peers: {},
+        }
+    }
+
+    action announce(self, source: Family, target: Family, reply: Reply) -> Round {
+        let reachable = source == target;
+        let success = reachable && reply != Failed;
+        Self {
+            listens: {source},
+            contacted: if reachable { {target} } else { {} },
+            sent: if reachable { 1 } else { 0 },
+            identity: true,
+            accepted: success,
+            delay: if success { 300 } else { 0 },
+            peers: if !success { {} } else if reply == Mixed { {0, 1} } else { {1} },
+        }
+    }
+
+    action dual(self, same_family: Bool, one: Bool, two: Bool) -> Round {
+        let first: Set<Family> = if one { {0} } else { {} };
+        let second: Set<Family> = if two { {1} } else { {} };
+        let sources: Set<Source> = if same_family { {0, 2} } else { {0, 1} };
+        Self {
+            listens: sources,
+            contacted: sources,
+            sent: 2,
+            identity: true,
+            accepted: one || two,
+            delay: if two { 900 } else if one { 300 } else { 0 },
+            peers: first | second,
+        }
+    }
+
+    action next(self) -> Round {
+        any {
+            any source: Family,
+            target: Family,
+            reply: Reply {
+                self.announce(source, target, reply)
+            },
+            any same: Bool,
+            one: Bool,
+            two: Bool {
+                self.dual(same, one, two)
+            },
+        }
+    }
+
+    fn eligible_sources(self) -> Bool {
+        self.contacted <= self.listens && self.sent == self.contacted.len() && self.identity
+    }
+
+    fn successful_replies(self) -> Bool {
+        (self.accepted == (self.peers.len() > 0)) && (self.accepted ==> self.sent > 0)
+    }
+
+    fn wait_for_every_interval(self) -> Bool {
+        (self.accepted ==> self.delay >= 300)
+        && (self.sent == 2 && 1 in self.peers ==> self.delay >= 900)
+    }
+}
+
+model bep_0007 {
+    init = Round::init;
+    next = Round::next;
+    invariants = [
+        Round::eligible_sources,
+        Round::successful_replies,
+        Round::wait_for_every_interval,
+    ];
+}

@@ -118,6 +118,24 @@ btdefrag torrents
 btdefrag files
 ```
 
+### Tracker discovery and statistics
+
+The server announces through local addresses covered by `--bt-listen`. To choose specific addresses, repeat `--bt-announce-source` or set `BTDEFRAG_BT_ANNOUNCE_SOURCE` to a comma-separated list. Port zero uses the port assigned by the OS. A second public magnet selection can add trackers to a running swarm. Successful announcements keep their existing interval. Temporary refusals expire in memory and permanent refusals survive restart.
+
+HTTP announce URLs can carry credentials, including a single explicit `key`. This preserves the tracker's key across address families. Otherwise the server generates a per-session key. URLs that try to supply a peer identity, announce counters or a source address are skipped. UDP tracker path and query data remain opaque.
+
+Announces count received payload bytes even when a piece needs another attempt. Bytes left exclude padding and fall as data verifies. The server reports completion only after publishing the remaining files. Opening an already complete selection does not report a new completion.
+
+Enable `--cache-discovery` or `BTDEFRAG_CACHE_DISCOVERY=true` only if you want to share public torrent hashes with an additional ISP tracker. Discovery requires a confirmed external address. It looks up cache hosts through DNS and uses HTTP port 80 with `/announce`. Private torrents and unresolved metadata skip cache discovery.
+
+To query tracker statistics without joining a swarm, supply a trusted HTTP(S) announce URL or UDP tracker URL followed by 1 to 1024 hexadecimal hashes.
+
+```sh
+btdefrag scrape 'https://tracker.example/announce' 0123456789abcdef0123456789abcdef01234567
+```
+
+The command uses the first 20 bytes of full v2 digests. Each distinct wire hash produces one row in request order. Complete and incomplete count active peers. Downloaded counts past completions. Partial seeds equal incomplete minus downloaders when both counts are available. Dashes mark unavailable data.
+
 ### Initial distribution
 
 When seeding a new torrent to several peers, start the server with `--super-seed` or `BTDEFRAG_SUPER_SEED=true`. A complete seed reveals pieces individually. It waits for evidence that other peers received each piece before offering more to the recipient. A lone downloader can stall, so this mode defaults off. Partial seeds continue to advertise only the pieces they hold.
@@ -187,20 +205,19 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [16](btdefrag-server/src/bep/bep_0016.rs) | Super-seeding | Selective announcements for initial distribution |
 | [20](btdefrag-server/src/bep/bep_0020.rs)     | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification                              |
 | [21](btdefrag-server/src/bep/bep_0021.rs)     | Partial Seeds           | upload_only handshake, paused announce event                                 |
-| [23](btdefrag-server/src/bep/bep_0023.rs)     | Compact Peer Lists      | 6-byte format with dictionary fallback                                       |
-| [24](btdefrag-server/src/bep/bep_0024.rs)     | External IP             | Packed IP parsing and consensus from IP reports                              |
+| [23](btdefrag-server/src/bep/bep_0023.rs) | Tracker peer lists | Compact IPv4 and IPv6, expanded peers and handshake identity checks |
+| [24](btdefrag-server/src/bep/bep_0024.rs) | External address | Tracker and peer consensus per address family |
+| [25](btdefrag-server/src/bep/bep_0025.rs) | Cache discovery | Optional ISP tracker for confirmed public swarms |
 | [27](btdefrag-server/src/bep/bep_0027.rs) | Private torrents | Tracker-only discovery, per-swarm tracker selection and peer revocation |
+| [31](btdefrag-server/src/bep/bep_0031.rs) | Failure retry | Timed backoff and persisted tracker refusals |
+| [34](btdefrag-server/src/bep/bep_0034.rs) | DNS tracker preferences | TXT endpoint selection for eligible public trackers |
+| [40](btdefrag-server/src/bep/bep_0040.rs) | Canonical peer priority | Address consensus, dial order and peer replacement |
+| [41](btdefrag-server/src/bep/bep_0041.rs) | UDP tracker options | Announce URL path and query |
 | [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
+| [48](btdefrag-server/src/bep/bep_0048.rs) | Tracker scrape | HTTP and UDP statistics for selected hashes |
 | [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade |
 | [53](btdefrag-server/src/bep/bep_0053.rs) | Magnet file selection | Combined ranges, zero-length files and repeated links |
 | [54](btdefrag-server/src/bep/bep_0054.rs) | Piece withdrawal | Negotiated lt_donthave, FAST rejection and live detach |
-
-### Phase 4: Swarm Intelligence — all dependencies satisfied
-
-| BEP | Description             | Why it matters for btdefrag                                          |
-| --- | ----------------------- | -------------------------------------------------------------------- |
-| 40  | Canonical Peer Priority | Connection fairness, DDoS resistance                                 |
-| 48  | Tracker Scrape          | Monitoring, BEP 21 `downloaders` field                               |
 
 ### Phase 5: Secure discovery
 
@@ -243,15 +260,11 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | 8   | Tracker Peer Obfuscation       | Deferred in spec                      |
 | 18  | Search Engine Specification    | Deferred in spec                      |
 | 22  | Local Tracker Discovery        | Deferred in spec                      |
-| 25  | Alt Cache Discovery            | Depends on BEP 22 (deferred)          |
 | 26  | Zeroconf Peer Advertising      | Deferred in spec                      |
 | 28  | Tracker Exchange               | Deferred in spec                      |
 | 30  | Merkle Hash Torrents           | Superseded by BEP 52                  |
-| 31  | Tracker Failure Retry          | Low priority, simple inline           |
-| 34  | DNS Tracker Preferences        | Rarely used in practice               |
 | 35  | Torrent Signing                | No ecosystem adoption                 |
 | 36  | Torrent RSS Feeds              | Application-layer concern             |
 | 37  | Anonymous BitTorrent           | Informational only                    |
 | 39  | Updating Torrents via Feed URL | Depends on BEP 35 + 38                |
-| 41  | UDP Tracker Extensions         | Optional fields for BEP 15            |
 | 49  | Distributed Torrent Feeds      | Niche, minimal client support         |

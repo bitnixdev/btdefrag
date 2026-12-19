@@ -1,0 +1,146 @@
+// BEP 41 "Extension Format", "Option Types" and "Examples", over BEP 15.
+// Capture every byte after the announce port. A shared tracker lease carries
+// nine distinct targets and a one-hash scrape. Bare URLs omit optional
+// URLData. Repeated blocks use x and y, with a distinct final byte.
+type Target =
+    | bare
+    | directory
+    | query
+    | delimiter
+    | escaped
+    | fragment
+    | full
+    | split
+    | third
+
+fn copies(byte: Int, n: 1..=255) -> Seq<Int> {
+    if n == 1 {
+        [byte]
+    } else {
+        let half = copies(byte, n / 2);
+        if n % 2 == 0 { half ++ half } else { half ++ half ++ [byte] }
+    }
+}
+
+fn options(target: Target) -> Seq<Int> {
+    match target {
+        bare => [],
+        directory => [2, 12, 47, 100, 105, 114, 63, 97, 61, 98, 38, 99, 61, 100],
+        query => [2, 4, 63, 97, 61, 98],
+        delimiter => [2, 2, 47, 63],
+        escaped => [2, 11, 47, 37, 50, 70, 63, 120, 61, 37, 50, 98, 43],
+        fragment => [],
+        full => [2, 255, 47] ++ copies(120, 254),
+        split => [2, 255, 47] ++ copies(120, 254) ++ [2, 1, 122],
+        third => [2, 255, 47] ++ copies(120, 254) ++ [2, 255] ++ copies(121, 255) ++ [2, 1, 122]
+    }
+}
+
+struct Datagram {
+    code: 0..=2,
+    size: Int,
+    tail: Seq<Int>,
+}
+
+impl Datagram {
+    action init() -> Datagram {
+        Self { code: 0, size: 16, tail: [] }
+    }
+
+    action announce(self, target: Target) -> Datagram {
+        let tail = options(target);
+        Self { code: 1, size: 98 + tail.len(), tail }
+    }
+
+    action scrape(self) -> Datagram {
+        Self { code: 2, size: 36, tail: [] }
+    }
+
+    action next(self) -> Datagram {
+        any {
+            any target: Target {
+                self.announce(target)
+            },
+            self.scrape(),
+        }
+    }
+
+    fn announce_only(self) -> Bool {
+        self.tail.len() > 0 ==> (self.code == 1 && self.size == 98 + self.tail.len())
+    }
+
+    fn whole_options(self) -> Bool {
+        framed(self.tail, 0)
+    }
+}
+
+fn framed(tail: Seq<Int>, offset: Int) -> Bool {
+    offset == tail.len()
+    || (
+        offset + 1 < tail.len()
+        && tail[offset] == 2
+        && tail[offset + 1] > 0
+        && tail[offset + 1] <= 255
+        && framed(tail, offset + 2 + tail[offset + 1])
+    )
+}
+
+model bep_0041 {
+    init = Datagram::init;
+    next = Datagram::next;
+    invariants = [
+        Datagram::announce_only,
+        Datagram::whole_options,
+    ];
+}
+
+// Two options of types 0, 1, 2, 3 or 255. The first TLV has zero or one
+// byte, the second has one. Only a preceding EndOfOptions can hide a
+// trailing TLV with a missing length byte or a truncated body.
+type Code = 0..=255;
+
+type Suffix =
+    | clean
+    | no_length
+    | short_body
+
+struct Extension {
+    valid: Bool,
+    present: Bool,
+    data: Seq<Int>,
+}
+
+impl Extension {
+    action init() -> Extension {
+        Self { valid: true, present: false, data: [] }
+    }
+
+    action parse(self, first: Code, second: Code, empty: Bool, suffix: Suffix) -> Extension {
+        let first_url = first == 2;
+        let second_url = first != 0 && second == 2;
+        let valid = suffix == clean || first == 0 || second == 0;
+        let present = valid && (first_url || second_url);
+        let prefix: Seq<Int> = if present && first_url && !empty { [47] } else { [] };
+        let data = if present && second_url { prefix.push(63) } else { prefix };
+        Self { valid, present, data }
+    }
+
+    action next(self) -> Extension {
+        any first in {0, 1, 2, 3, 255},
+        second in {0, 1, 2, 3, 255},
+        empty: Bool,
+        suffix: Suffix {
+            self.parse(first, second, empty, suffix)
+        }
+    }
+
+    fn all_or_nothing(self) -> Bool {
+        (self.present ==> self.valid) && (self.data.len() > 0 ==> self.present)
+    }
+}
+
+model bep_0041_options {
+    init = Extension::init;
+    next = Extension::next;
+    invariants = [Extension::all_or_nothing];
+}

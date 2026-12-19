@@ -1,6 +1,7 @@
 //! Outgoing connections authenticate the swarm identity before registration.
 use super::{inbound::IncomingPeer, network::SwarmNetwork};
 use crate::bep::bep_0003::handshake::Handshake;
+use crate::bep::bep_0023::PeerEndpoint;
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -20,12 +21,17 @@ impl OutboundHandshake {
     }
 
     pub async fn connect(&self, addr: SocketAddr, timeout: Duration) -> Result<IncomingPeer> {
+        self.dial(addr.into(), timeout).await
+    }
+    pub(crate) async fn dial(&self, peer: PeerEndpoint, timeout: Duration) -> Result<IncomingPeer> {
+        let addr = *peer.as_ref();
         tokio::time::timeout(timeout, async {
             let mut stream = TcpStream::connect(addr).await.context("connect to peer")?;
             let offer = self.network.offer(self.our_peer_id);
             offer.write(&mut stream).await?;
             let response = Handshake::read(&mut stream).await?;
             let (id, negotiated) = self.network.accept(&offer, &response)?;
+            peer.verify(id)?;
             Ok(IncomingPeer::new(stream, addr, id, negotiated, response))
         })
         .await

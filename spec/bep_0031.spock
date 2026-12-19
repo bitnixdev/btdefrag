@@ -1,0 +1,242 @@
+// BEPs 3, 12, 23, 31. Two public tiers, one tracker each. The second
+// tracker is up throughout. A round includes any elapsed whole seconds.
+// Replies 0..7: success, 1 minute (integer then decimal string), never,
+// never in an HTTP error body, invalid duration, warning only, plain failure.
+type Reply = 0..=7;
+
+type Tier = 0..=1;
+
+type Time = 0..=60;
+
+struct Retry {
+    elapsed: Time,
+    remaining: Time,
+    permanent: Bool,
+    contacted: Seq<Tier>,
+    accepted: Seq<Tier>,
+    warning: Bool,
+}
+
+impl Retry {
+    action init() -> Retry {
+        Self {
+            elapsed: 0,
+            remaining: 0,
+            permanent: false,
+            contacted: [],
+            accepted: [],
+            warning: false,
+        }
+    }
+
+    action announce(self, elapsed: Time, reply: Reply) -> Retry {
+        if self.permanent || elapsed < self.remaining {
+            Self {
+                ..self,
+                elapsed,
+                remaining: if self.permanent { 0 } else { self.remaining - elapsed },
+                contacted: [1],
+                accepted: [1],
+                warning: false,
+            }
+        } else {
+            let ok = reply in {0, 6};
+            Self {
+                elapsed,
+                remaining: if reply in {1, 2} { 60 } else { 0 },
+                permanent: reply in {3, 4},
+                contacted: if ok { [0] } else { [0, 1] },
+                accepted: if ok { [0] } else { [1] },
+                warning: reply == 6,
+            }
+        }
+    }
+
+    action next(self) -> Retry {
+        any elapsed: Time,
+        reply: Reply {
+            self.announce(elapsed, reply)
+        }
+    }
+
+    fn obey_permanent(self, next: Retry) -> Bool {
+        self.permanent ==> (next.permanent && next.contacted == [1])
+    }
+
+    fn obey_delay(self, next: Retry) -> Bool {
+        !self.permanent ==> ((next.elapsed < self.remaining) == (next.contacted == [1]))
+    }
+
+    fn fallback(self) -> Bool {
+        (
+            self.contacted.len() > 0
+            ==> (
+                self.accepted.len() == 1
+                && self.accepted[0] == self.contacted[self.contacted.len() - 1]
+            )
+        )
+        && (self.warning ==> self.accepted == [0])
+        && (self.permanent ==> self.remaining == 0)
+    }
+}
+
+model bep_0031 {
+    init = Retry::init;
+    next = Retry::next;
+    invariants = [Retry::fallback];
+    step_properties = [
+        Retry::obey_permanent,
+        Retry::obey_delay,
+    ];
+}
+
+// A single endpoint, three distinct scheduling outcomes. Permanent failures
+// must stay dormant. Temporary failures wake after 60 seconds, ordinary
+// failures use BEP 12's local 30-minute fallback. A tick advances by 1 second.
+type FailureKind = 0..=2;
+
+type Left = 0..=1800;
+
+struct Alarm {
+    kind: FailureKind,
+    waiting: Bool,
+    remaining: Left,
+    due: Bool,
+}
+
+impl Alarm {
+    action init() -> Alarm {
+        Self { kind: 0, waiting: false, remaining: 0, due: true }
+    }
+
+    action fail(self, kind: FailureKind) -> Alarm {
+        require self.due;
+        Self {
+            kind,
+            waiting: true,
+            remaining: if kind == 0 { 1800 } else if kind == 1 { 60 } else { 0 },
+            due: false,
+        }
+    }
+
+    action tick(self) -> Alarm {
+        require self.waiting;
+        if self.kind == 2 {
+            self
+        } else {
+            Self {
+                ..self,
+                waiting: self.remaining > 1,
+                remaining: self.remaining - 1,
+                due: self.remaining == 1,
+            }
+        }
+    }
+
+    action next(self) -> Alarm {
+        any {
+            any kind: FailureKind {
+                self.fail(kind)
+            },
+            self.tick(),
+        }
+    }
+
+    fn silence(self) -> Bool {
+        (self.waiting != self.due) && (self.kind == 2 ==> self.waiting)
+    }
+
+    fn timely(self, next: Alarm) -> Bool {
+        self.waiting ==> (next.due == (self.remaining == 1))
+    }
+}
+
+model bep_0031_pace {
+    init = Alarm::init;
+    next = Alarm::next;
+    invariants = [Alarm::silence];
+    step_properties = [Alarm::timely];
+}
+
+// BEPs 12, 27 and 31. A private session talks to one tracker. A new daemon
+// opens the saved database and tries that tier, then a healthy backup. Each
+// restart uses a fresh tracker registry. A skipped URL cannot trigger a switch.
+struct PrivateRetry {
+    active: Bool,
+    refused: Bool,
+    contacted: Seq<Tier>,
+    accepted: Seq<Tier>,
+    changes: 0..=1,
+}
+
+impl PrivateRetry {
+    action init() -> PrivateRetry {
+        Self { active: false, refused: false, contacted: [], accepted: [], changes: 0 }
+    }
+
+    action start(self) -> PrivateRetry {
+        require !self.active && !self.refused;
+        Self {
+            ..self,
+            active: true,
+            contacted: [0],
+            accepted: [0],
+        }
+    }
+
+    action refuse(self) -> PrivateRetry {
+        require self.active && !self.refused;
+        Self {
+            ..self,
+            refused: true,
+            contacted: [0],
+            accepted: [],
+        }
+    }
+
+    action stop(self) -> PrivateRetry {
+        require self.active;
+        Self {
+            ..self,
+            active: false,
+            contacted: if self.refused { [] } else { [0] },
+            accepted: [],
+        }
+    }
+
+    action restart(self, same_hash: Bool) -> PrivateRetry {
+        require !self.active;
+        let tier = if self.refused && same_hash { 1 } else { 0 };
+        Self {
+            ..self,
+            contacted: [tier],
+            accepted: [tier],
+        }
+    }
+
+    action next(self) -> PrivateRetry {
+        any {
+            self.start(),
+            self.refuse(),
+            self.stop(),
+            any same_hash: Bool {
+                self.restart(same_hash)
+            },
+        }
+    }
+
+    fn no_switch(self) -> Bool {
+        self.changes == 0 && self.contacted.len() <= 1
+    }
+
+    fn durable(self, next: PrivateRetry) -> Bool {
+        self.refused ==> (next.refused && (!self.active || next.contacted == []))
+    }
+}
+
+model bep_0031_private {
+    init = PrivateRetry::init;
+    next = PrivateRetry::next;
+    invariants = [PrivateRetry::no_switch];
+    step_properties = [PrivateRetry::durable];
+}

@@ -1062,33 +1062,68 @@ impl OwnDb {
              .bind(hash).fetch_all(&self.pool).await?)
     }
 
+    /// A previous selection can have published files that this session
+    /// will not open. Carry their verified payload into the first announce.
+    pub(crate) async fn verified_outputs(
+        &self,
+        hash: &[u8; 20],
+    ) -> Result<std::collections::HashMap<i64, u64>> {
+        let rows=sqlx::query_as::<_,(i64,i64,String,i64,i64,Vec<u8>)>(
+            "SELECT DISTINCT ds.file_offset_in_torrent,tf.size,fl.path,fl.inode,fl.device,mf.content_sha256
+             FROM download_sources ds
+             JOIN torrent_files tf ON tf.info_hash=ds.info_hash AND tf.file_index=ds.file_index
+             JOIN file_locations fl ON fl.file_id=ds.file_id AND fl.path=ds.output_path
+             JOIN managed_files mf ON mf.id=fl.file_id
+             WHERE ds.info_hash=?1 AND tf.is_padding=0 AND tf.size=mf.size AND tf.size>0")
+            .bind(hash.as_slice()).fetch_all(&self.pool).await?;
+        let mut verified = std::collections::HashMap::new();
+        for (offset, size, path, inode, device, digest) in rows {
+            if verified.contains_key(&offset) {
+                continue;
+            }
+            let file = detach::RegisteredFile {
+                path: &path,
+                size,
+                inode,
+                device,
+            };
+            if file.matches(&digest).await? {
+                verified.insert(offset, size as u64);
+            }
+        }
+        Ok(verified)
+    }
+
     /// Repeated magnet links add only missing or previously cancelled files.
     pub async fn selected_files(&self, hash: &[u8; 20]) -> Result<std::collections::HashSet<i32>> {
         // History persists after unregister. Only live jobs and a registered
-        // output still backed by its original regular file suppress re-adding.
-        let rows = sqlx::query_as::<_, (i32, bool, Option<String>, i64, i64, i64)>(
-            "SELECT DISTINCT ds.file_index, d.state='complete', fl.path, d.target_size,
-                    COALESCE(fl.inode,0), COALESCE(fl.device,0)
+        // output matching its original identity and digest suppress re-adding.
+        let rows =
+            sqlx::query_as::<_, (i32, bool, Option<String>, i64, i64, i64, Option<Vec<u8>>)>(
+                "SELECT DISTINCT ds.file_index, d.state='complete', fl.path, d.target_size,
+                    COALESCE(fl.inode,0), COALESCE(fl.device,0), mf.content_sha256
              FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
              LEFT JOIN file_locations fl ON fl.file_id=ds.file_id AND fl.path=ds.output_path
+             LEFT JOIN managed_files mf ON mf.id=fl.file_id AND mf.size=d.target_size
              WHERE ds.info_hash=?1 AND d.state IN ('pending','downloading','complete')",
-        )
-        .bind(hash.as_slice())
-        .fetch_all(&self.pool)
-        .await?;
+            )
+            .bind(hash.as_slice())
+            .fetch_all(&self.pool)
+            .await?;
         let mut files = std::collections::HashSet::new();
-        for (index, complete, path, size, inode, device) in rows {
+        for (index, complete, path, size, inode, device, digest) in rows {
             if !complete {
                 files.insert(index);
-            } else if let Some(path) = path
+            } else if !files.contains(&index)
+                && let (Some(path), Some(digest)) = (path, digest)
                 && (detach::RegisteredFile {
                     path: &path,
                     size,
                     inode,
                     device,
                 })
-                .present()
-                .await
+                .matches(&digest)
+                .await?
             {
                 files.insert(index);
             }

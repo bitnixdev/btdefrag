@@ -1,8 +1,12 @@
 //! Shared announce data and transport selection.
-use crate::bep::bep_0003::http::HttpTrackerClient;
-use crate::bep::bep_0012::{AnnounceList, AnnounceOutcome};
+use crate::bep::bep_0003::http::{AnnounceQuery, HttpTrackerClient};
+use crate::bep::bep_0007::AnnounceSources;
+use crate::bep::bep_0012::AnnounceList;
 use crate::bep::bep_0015::UdpTrackerClient;
+use crate::bep::bep_0025::CacheLookup;
 use crate::bep::bep_0027::{PeerScope, TrackerAccess};
+use crate::bep::bep_0031::{RetryAt, RetryPolicy, TrackerQuery};
+use crate::bep::bep_0048::{Scrape, ScrapeReport};
 use anyhow::Result;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -15,6 +19,12 @@ pub enum AnnounceEvent {
     None,
     /// BEP 21: partial seed — sent on every announce while peer is upload-only.
     Paused,
+}
+
+impl AnnounceEvent {
+    fn registered_only(self) -> bool {
+        matches!(self, Self::Completed | Self::Stopped)
+    }
 }
 
 #[derive(Debug)]
@@ -38,6 +48,7 @@ pub struct AnnounceRequest {
 pub struct AnnounceResponse {
     pub interval: u32,
     pub peers: Vec<SocketAddr>,
+    pub identities: crate::bep::bep_0023::PeerIdentities,
     pub warning_message: Option<String>,
     pub tracker_id: Option<String>,
     pub external_ip: Option<IpAddr>,
@@ -56,6 +67,8 @@ pub enum Announcement {
 pub struct TrackerSession {
     client: Arc<TrackerClient>,
     list: AnnounceList,
+    active: Option<(usize, String)>,
+    cache: Option<SocketAddr>,
     access: TrackerAccess,
     peers: PeerScope,
     info_hash: [u8; 20],
@@ -67,6 +80,10 @@ pub struct TrackerSession {
 }
 
 impl TrackerSession {
+    pub fn observations(&self) -> crate::bep::bep_0024::ExternalIpConsensus {
+        self.client.observations()
+    }
+
     pub fn new(
         client: Arc<TrackerClient>,
         list: AnnounceList,
@@ -79,13 +96,21 @@ impl TrackerSession {
         Self {
             client,
             list,
+            active: None,
+            cache: None,
+            peers: access.bind_inbound().unwrap_or_default(),
             access,
-            peers: PeerScope::default(),
             info_hash,
             peer_id,
             port,
             left,
             key: rand::random(),
+        }
+    }
+
+    pub(crate) fn additional_trackers(&mut self, extra: crate::bep::bep_0012::TrackerTiers) {
+        if self.access.allows_public_sources() {
+            self.list.append(extra);
         }
     }
 
@@ -101,106 +126,563 @@ impl TrackerSession {
         async move { peers.run(task).await }
     }
 
-    pub async fn tracker_changed(&self) {
-        self.peers.changed().await;
-    }
-
-    /// Apply each response to the swarm before contacting the next tracker.
+    /// Explicit announces include metadata discovery and shutdown. Regular
+    /// swarm announces are driven by TrackerSchedule without blocking peer I/O.
     pub fn announce(
         &mut self,
         event: AnnounceEvent,
         uploaded: u64,
         downloaded: u64,
     ) -> impl futures::Stream<Item = Announcement> + '_ {
-        self.announce_with_left(event, uploaded, downloaded, self.left)
+        let mut contacts = self.all_contacts(event, uploaded, downloaded, self.left);
+        async_stream::stream! {
+            use futures::StreamExt;
+            while let Some(contact) = contacts.next().await {
+                if let Some(notice) = self.apply(contact) {
+                    yield notice;
+                }
+            }
+        }
     }
 
-    /// A seeding layout may change between rounds without replacing the session.
-    pub fn announce_with_left(
-        &mut self,
+    pub(crate) fn event(&self) -> AnnounceEvent {
+        if self.active.is_some() {
+            AnnounceEvent::None
+        } else {
+            AnnounceEvent::Started
+        }
+    }
+
+    pub(crate) async fn stop(&mut self, uploaded: u64, downloaded: u64, left: Option<u64>) {
+        self.notify(
+            AnnounceEvent::Stopped,
+            uploaded,
+            downloaded,
+            left.unwrap_or(self.left),
+        )
+        .await;
+    }
+
+    async fn notify(&self, event: AnnounceEvent, uploaded: u64, downloaded: u64, left: u64) {
+        use futures::StreamExt;
+        if self.active.is_none() && self.cache.is_none() {
+            return;
+        }
+        let mut contacts = self.all_contacts(event, uploaded, downloaded, left);
+        // Shutdown is best effort. A lost UDP reply must not hold a stopped
+        // swarm through the full retransmission schedule.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while contacts.next().await.is_some() {}
+        })
+        .await;
+    }
+
+    fn apply(&mut self, contact: Contact) -> Option<Announcement> {
+        Some(match contact {
+            Contact::Wait(_) => return None,
+            Contact::Cache { address, response } => {
+                self.cache = Some(address);
+                Announcement::Response {
+                    tier: self.list.url_count(),
+                    response,
+                }
+            }
+            Contact::Changed(scope) => {
+                self.peers = scope;
+                self.active = None;
+                Announcement::TrackerChanged
+            }
+            Contact::Accepted {
+                tier,
+                original,
+                url,
+                response,
+            } => {
+                self.list.succeeded(tier, &original);
+                self.active = Some((tier, url));
+                Announcement::Response { tier, response }
+            }
+        })
+    }
+
+    /// Freeze this announce round's counters and identity before resolving
+    /// destinations. The same request policy applies to trackers and caches.
+    fn requests(
+        &self,
+        uploaded: u64,
+        downloaded: u64,
+        left: u64,
+    ) -> impl Fn(String, AnnounceEvent) -> AnnounceRequest + use<> {
+        let (info_hash, peer_id, port, key) = (self.info_hash, self.peer_id, self.port, self.key);
+        move |tracker_url, event| AnnounceRequest {
+            tracker_url,
+            info_hash,
+            peer_id,
+            port,
+            uploaded,
+            downloaded,
+            left,
+            event,
+            compact: true,
+            key,
+            numwant: Some(200),
+        }
+    }
+
+    /// Cache requests are a separate public discovery source. They never
+    /// promote a URL into the torrent's tiers or inherit the tier's passkey.
+    fn cache_contacts(
+        &self,
         event: AnnounceEvent,
         uploaded: u64,
         downloaded: u64,
         left: u64,
-    ) -> impl futures::Stream<Item = Announcement> + '_ {
-        async_stream::stream! {
-            let mut round = self.access.begin().await;
-            let changed_elsewhere = round.participate(&mut self.peers);
-            if changed_elsewhere {
-                yield Announcement::TrackerChanged;
+    ) -> futures::stream::BoxStream<'static, Contact> {
+        use futures::StreamExt;
+        let client = self.client.clone();
+        let last = self.cache;
+        let request_for = self.requests(uploaded, downloaded, left);
+        let info_hash = self.info_hash;
+        futures::stream::once(async move {
+            let address = if event.registered_only() {
+                last
+            } else {
+                client.discover_cache().await
+            };
+            let Some(address) = address else {
+                return Contact::Wait(RetryAt::after(60));
+            };
+            // BEP 25 supplies an IP, with no path or port. Start a fresh
+            // BEP 3 HTTP announce at that exact address, without redirects.
+            let url = format!("http://{address}/announce");
+            let query = client.retries.announce(&url, info_hash);
+            if let Some(at) = query.deferred().await {
+                return Contact::Wait(at);
             }
-            // A concurrent seed or download just exhausted its candidates.
-            // Avoid a cycle of immediate cross-swarm failovers if all are down.
-            let current_only = changed_elsewhere || event == AnnounceEvent::Stopped;
-            for (tier, tracker_url) in round.candidates(self.list.round(), current_only) {
-                round.select(&tracker_url).await;
-                if round.participate(&mut self.peers) {
-                    yield Announcement::TrackerChanged;
+            let event = match event {
+                AnnounceEvent::Started | AnnounceEvent::None if Some(address) == last => {
+                    AnnounceEvent::None
                 }
-                let request = AnnounceRequest {
-                    tracker_url,
-                    info_hash: self.info_hash,
-                    peer_id: self.peer_id,
-                    port: self.port,
-                    uploaded,
-                    downloaded,
-                    left,
-                    event,
-                    compact: true,
-                    key: self.key,
-                    numwant: Some(200),
-                };
-                match self.client.announce(&request, round.is_private()).await {
-                    Ok(response) => {
-                        self.list.apply(AnnounceOutcome::Success {
-                            url: request.tracker_url.clone(),
-                        });
-                        yield Announcement::Response { tier, response };
-                        if round.is_private() {
-                            break;
+                AnnounceEvent::Started | AnnounceEvent::None => AnnounceEvent::Started,
+                other => other,
+            };
+            let request = request_for(url, event);
+            match client.announce(&request, true, &query).await {
+                Ok(mut response) => {
+                    if response.interval == 0 {
+                        response.interval = DEFAULT_INTERVAL;
+                    }
+                    Contact::Cache { address, response }
+                }
+                Err(_) => Contact::Wait(
+                    query
+                        .deferred()
+                        .await
+                        .unwrap_or_else(|| RetryAt::after(DEFAULT_INTERVAL)),
+                ),
+            }
+        })
+        .boxed()
+    }
+
+    fn cache_enabled(&self) -> bool {
+        self.client.caches.is_some() && self.access.allows_public_sources()
+    }
+
+    fn all_contacts(
+        &self,
+        event: AnnounceEvent,
+        uploaded: u64,
+        downloaded: u64,
+        left: u64,
+    ) -> futures::stream::BoxStream<'static, Contact> {
+        use futures::StreamExt;
+        let ordinary = self.contacts(event, uploaded, downloaded, left, 0);
+        if self.cache_enabled() && (!event.registered_only() || self.cache.is_some()) {
+            futures::stream::select(
+                ordinary,
+                self.cache_contacts(event, uploaded, downloaded, left),
+            )
+            .boxed()
+        } else {
+            ordinary
+        }
+    }
+
+    fn contacts(
+        &self,
+        event: AnnounceEvent,
+        uploaded: u64,
+        downloaded: u64,
+        left: u64,
+        start: usize,
+    ) -> futures::stream::BoxStream<'static, Contact> {
+        use futures::StreamExt;
+        let access = self.access.clone();
+        let client = self.client.clone();
+        let mut peers = self.peers.clone();
+        let endpoints = if event.registered_only() {
+            self.active.iter().cloned().collect()
+        } else {
+            self.list.after(start)
+        };
+        let request_for = self.requests(uploaded, downloaded, left);
+        let info_hash = self.info_hash;
+        async_stream::stream! {
+            let mut round = access.begin().await;
+            let changed_elsewhere = round.participate(&mut peers);
+            if changed_elsewhere {
+                yield Contact::Changed(peers.clone());
+            }
+            // A concurrent private session already tried the alternatives.
+            let current_only = changed_elsewhere || event.registered_only();
+            let mut earliest = RetryAt::Never;
+            for (tier, original) in round.candidates(endpoints, current_only) {
+                // Reject conflicting metainfo parameters before DNS lookup or
+                // expiring the private peer scope for this candidate.
+                if AnnounceQuery::try_from(original.as_str()).is_err() {
+                    continue;
+                }
+                let targets = client.endpoints(&original, round.is_private() || current_only).await;
+                if targets.is_empty() {
+                    earliest = earliest.min(RetryAt::after(DEFAULT_INTERVAL));
+                }
+                for tracker_url in targets {
+                    let query = client.retries.announce(&tracker_url, info_hash);
+                    if let Some(at) = query.deferred().await {
+                        earliest = earliest.min(at);
+                        continue;
+                    }
+                    round.select(&tracker_url).await;
+                    if round.participate(&mut peers) {
+                        yield Contact::Changed(peers.clone());
+                    }
+                    let request = request_for(tracker_url, event);
+                    match client.announce(&request, round.is_private(), &query).await {
+                        Ok(mut response) => {
+                            if response.interval == 0 {
+                                response.interval = DEFAULT_INTERVAL;
+                            }
+                            yield Contact::Accepted { tier, original, url: request.tracker_url, response };
+                            return;
+                        }
+                        Err(_) => {
+                            let retry = query.deferred().await
+                                .unwrap_or_else(|| RetryAt::after(DEFAULT_INTERVAL));
+                            earliest = earliest.min(retry);
+                            log::warn!("tracker announce (tier {tier}) failed");
                         }
                     }
-                    Err(_) => {
-                        // Tracker URLs often contain an account passkey. Never log them.
-                        log::warn!("tracker announce (tier {tier}) failed");
-                        self.list.apply(AnnounceOutcome::Failure {
-                            url: request.tracker_url,
-                        });
-                    }
                 }
             }
+            yield Contact::Wait(earliest);
         }
+        .boxed()
+    }
+}
+
+const DEFAULT_INTERVAL: u32 = 1800;
+
+/// A tracker switch is delivered before the next HTTP or UDP attempt.
+/// Unlike a spawned task this stream cannot race ahead of swarm cleanup.
+enum Contact {
+    Wait(RetryAt),
+    Changed(PeerScope),
+    Cache {
+        address: SocketAddr,
+        response: AnnounceResponse,
+    },
+    Accepted {
+        tier: usize,
+        original: String,
+        url: String,
+        response: AnnounceResponse,
+    },
+}
+
+/// A cache discovery or announce can be slow. Each schedule owns its
+/// pending transport and deadline independently, across peer events.
+#[derive(Default)]
+pub(crate) struct TrackerSchedule {
+    completed: bool,
+    tiers: Schedule,
+    cache: Schedule,
+}
+
+impl TrackerSchedule {
+    /// Completion is an event, independent of the next periodic deadline.
+    /// A pending private round can hold the selection lock. Release it
+    /// before contacting the accepted endpoints with their same identity.
+    pub(crate) async fn complete(
+        &mut self,
+        session: &TrackerSession,
+        uploaded: u64,
+        downloaded: u64,
+    ) {
+        if self.completed || (session.active.is_none() && session.cache.is_none()) {
+            return;
+        }
+        self.completed = true;
+        for schedule in [&mut self.tiers, &mut self.cache] {
+            if schedule.pending.take().is_some() {
+                schedule.deadline = Some(RetryAt::after(DEFAULT_INTERVAL));
+            }
+        }
+        session
+            .notify(AnnounceEvent::Completed, uploaded, downloaded, 0)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn due(&mut self, session: &TrackerSession) {
+        self.tiers.due(session, session.list.depth()).await;
+    }
+
+    pub(crate) async fn next(
+        &mut self,
+        session: &mut TrackerSession,
+        event: AnnounceEvent,
+        uploaded: u64,
+        downloaded: u64,
+        left: Option<u64>,
+    ) -> Option<Announcement> {
+        let left = left.unwrap_or(session.left);
+        let result = tokio::select! {
+            value = self.tiers.next(session, session.list.depth(), |start| session.contacts(event, uploaded, downloaded, left, start))=>value,
+            value = self.cache.next(session, 0, |_| session.cache_contacts(event,uploaded,downloaded,left)), if session.cache_enabled()=>value,
+        };
+        result.and_then(|contact| session.apply(contact))
+    }
+}
+
+#[derive(Default)]
+struct Schedule {
+    // A failed round can continue into newly supplied public tiers. The
+    // snapshot depth also records which tiers an in-flight request covers.
+    attempted: Option<usize>,
+    deadline: Option<RetryAt>,
+    pending: Option<futures::stream::BoxStream<'static, Contact>>,
+}
+
+impl Schedule {
+    async fn due(&mut self, session: &TrackerSession, depth: usize) -> usize {
+        if let Some(at) = self.deadline {
+            if let Some(done) = self.attempted
+                && done < depth
+                && at > RetryAt::after(0)
+            {
+                return done;
+            }
+            tokio::select! {
+                _ = at.wait() => {},
+                _ = session.peers.changed() => {},
+            }
+        }
+        0
+    }
+    async fn next(
+        &mut self,
+        session: &TrackerSession,
+        depth: usize,
+        prepare: impl FnOnce(usize) -> futures::stream::BoxStream<'static, Contact>,
+    ) -> Option<Contact> {
+        use futures::StreamExt;
+        if self.pending.is_none() {
+            let start = self.due(session, depth).await;
+            if start == 0 {
+                self.deadline = None;
+            }
+            self.pending = Some(prepare(start));
+            self.attempted = Some(depth);
+        }
+        let result = self.pending.as_mut().unwrap().next().await;
+        let deadline = match &result {
+            Some(Contact::Accepted { response, .. } | Contact::Cache { response, .. }) => {
+                self.attempted = None;
+                Some(RetryAt::after(response.interval))
+            }
+            Some(Contact::Changed(_)) => None,
+            Some(Contact::Wait(at)) => Some(self.deadline.map_or(*at, |prior| prior.min(*at))),
+            None => Some(RetryAt::after(DEFAULT_INTERVAL)),
+        };
+        if let Some(at) = deadline {
+            self.pending = None;
+            self.deadline = Some(at);
+        }
+        result
     }
 }
 
 pub struct TrackerClient {
+    caches: Option<Arc<dyn CacheLookup>>,
+    dns: Option<hickory_resolver::TokioResolver>,
+    #[cfg(test)]
+    loopback_txt: Option<Vec<u8>>,
+    retries: RetryPolicy,
+    sources: AnnounceSources,
     http: HttpTrackerClient,
-    private_http: std::sync::OnceLock<HttpTrackerClient>,
+    private_http: tokio::sync::OnceCell<HttpTrackerClient>,
     udp_client: tokio::sync::OnceCell<UdpTrackerClient>,
 }
 
 impl TrackerClient {
-    pub fn new() -> Self {
+    /// BEP 25 reveals public info hashes to another tracker. Explicit opt-in.
+    pub fn with_cache_discovery(self, enabled: bool) -> Self {
+        let caches = self
+            .dns
+            .as_ref()
+            .filter(|_| enabled)
+            .map(|resolver| Arc::new(resolver.clone()) as Arc<dyn CacheLookup>);
+        Self { caches, ..self }
+    }
+
+    async fn discover_cache(&self) -> Option<SocketAddr> {
+        let lookup = self.caches.as_ref()?;
+        let addresses = self.observations().confirmed();
+        // At most one confirmed endpoint per family. A DNS name has at
+        // most 127 labels and the deadline covers the complete search.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for external in addresses {
+                if let Some(cache) = lookup.locate(external, &self.sources).await {
+                    return Some(cache);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_loopback_txt(self, declaration: &str) -> Self {
         Self {
-            http: HttpTrackerClient::new(),
-            private_http: std::sync::OnceLock::new(),
-            udp_client: tokio::sync::OnceCell::new(),
+            loopback_txt: Some(declaration.as_bytes().to_vec()),
+            ..self
         }
     }
 
-    async fn announce(&self, req: &AnnounceRequest, private: bool) -> Result<AnnounceResponse> {
-        if req.tracker_url.starts_with("udp://") {
-            let udp: &UdpTrackerClient = self
-                .udp_client
-                .get_or_try_init(|| async { UdpTrackerClient::new() })
-                .await?;
-            return udp.announce(req).await;
+    async fn endpoints(&self, original: &str, pinned: bool) -> Vec<String> {
+        use crate::bep::bep_0034::TrackerPreferences;
+        let Ok(url) = url::Url::parse(original) else {
+            return Vec::new();
+        };
+        if !matches!(url.scheme(), "http" | "https" | "udp") || !url.has_host() {
+            return Vec::new();
+        }
+        #[cfg(test)]
+        if url.host_str() == Some("localhost")
+            && let Some(txt) = &self.loopback_txt
+        {
+            return TrackerPreferences::records([txt.clone()]).routes(original, &url, pinned);
+        }
+        TrackerPreferences::lookup(self.dns.as_ref(), &url)
+            .await
+            .routes(original, &url, pinned)
+    }
+
+    pub fn with_retry_storage(self, db: Option<crate::db::own::OwnDb>) -> Self {
+        Self {
+            retries: RetryPolicy::new(db),
+            ..self
+        }
+    }
+
+    pub(crate) fn scrape_query(&self, tracker_url: &str, hashes: &[[u8; 20]]) -> TrackerQuery<'_> {
+        self.retries.scrape(tracker_url, hashes)
+    }
+
+    pub fn observations(&self) -> crate::bep::bep_0024::ExternalIpConsensus {
+        self.http.observations()
+    }
+
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self::from_sources(AnnounceSources::default()).unwrap()
+    }
+
+    pub fn for_listener(listener: &tokio::net::TcpListener, publish: &[IpAddr]) -> Result<Self> {
+        Self::from_sources(AnnounceSources::for_listener(listener, publish)?)
+    }
+
+    pub(crate) fn from_sources(sources: AnnounceSources) -> Result<Self> {
+        Ok(Self {
+            http: HttpTrackerClient::new(sources.clone())?,
+            dns: hickory_resolver::TokioResolver::builder_tokio()
+                .ok()
+                .map(|builder| builder.build()),
+            #[cfg(test)]
+            loopback_txt: None,
+            retries: RetryPolicy::default(),
+            caches: None,
+            sources,
+            private_http: tokio::sync::OnceCell::new(),
+            udp_client: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    async fn udp(&self) -> Result<&UdpTrackerClient> {
+        self.udp_client
+            .get_or_try_init(|| async { UdpTrackerClient::from_sources(self.sources.clone()) })
+            .await
+    }
+
+    pub(crate) async fn scrape(&self, request: Scrape) -> Result<ScrapeReport> {
+        let mut result = Err(anyhow::anyhow!("no permitted tracker endpoint"));
+        for endpoint in self.endpoints(request.as_ref().as_str(), false).await {
+            let candidate = request.targeting(url::Url::parse(&endpoint)?)?;
+            result = candidate.exchange(self).await;
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
+    }
+
+    pub(crate) async fn scrape_http(&self, url: &url::Url) -> Result<Vec<u8>> {
+        self.non_redirecting().await?.scrape(url).await
+    }
+
+    async fn non_redirecting(&self) -> Result<&HttpTrackerClient> {
+        self.private_http
+            .get_or_try_init(|| async {
+                HttpTrackerClient::private(self.sources.clone())
+                    .map(|client| client.observing(self.observations()))
+            })
+            .await
+    }
+
+    pub(crate) async fn scrape_udp(
+        &self,
+        url: &str,
+        hashes: &[[u8; 20]],
+    ) -> Result<Vec<([u8; 20], crate::bep::bep_0015::ScrapeResult)>> {
+        self.udp().await?.scrape(url, hashes).await
+    }
+
+    async fn announce(
+        &self,
+        req: &AnnounceRequest,
+        private: bool,
+        query: &TrackerQuery<'_>,
+    ) -> Result<AnnounceResponse> {
+        if req
+            .tracker_url
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("udp://"))
+        {
+            return self.udp().await?.announce(req).await;
         }
         let http = if private {
-            self.private_http.get_or_init(HttpTrackerClient::private)
+            self.non_redirecting().await?
         } else {
             &self.http
         };
-        http.announce(req).await
+        http.announce_with_policy(req, query).await
     }
 }
+
+#[cfg(test)]
+mod cache;
+#[cfg(test)]
+mod request;

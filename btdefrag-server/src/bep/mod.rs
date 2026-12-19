@@ -31,10 +31,22 @@ pub mod bep_0021;
 pub mod bep_0023;
 /// External IP address.
 pub mod bep_0024;
+/// Alternate ISP cache discovery.
+pub mod bep_0025;
 /// Private tracker isolation.
 pub mod bep_0027;
+/// Failure retry intervals for tracker queries.
+pub mod bep_0031;
+/// DNS tracker preferences.
+pub mod bep_0034;
+/// Canonical peer priority.
+pub mod bep_0040;
+/// UDP tracker URL options.
+pub mod bep_0041;
 /// File attributes.
 pub mod bep_0047;
+/// HTTP and UDP tracker statistics.
+pub mod bep_0048;
 /// BitTorrent v2 and hybrid metainfo, Merkle trees and hash exchange.
 pub mod bep_0052;
 

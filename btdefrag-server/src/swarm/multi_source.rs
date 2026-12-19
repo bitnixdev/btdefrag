@@ -33,6 +33,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 pub struct DownloadSource {
     info_hash: [u8; 20],
     total_size: i64,
+    payload_size: u64,
     file_offset: i64,
     size: i64,
     map: PieceMap,
@@ -99,6 +100,7 @@ pub(super) struct SourceLayout<M> {
     meta: M,
     positions: Vec<(i64, usize)>,
     total_size: i64,
+    payload_size: u64,
     count: u32,
     hashes: Option<Arc<[[u8; 20]]>>,
     identity: SwarmIdentity,
@@ -133,6 +135,12 @@ impl<M: std::borrow::Borrow<Metainfo>> SourceLayout<M> {
             positions,
             hashes,
             total_size: meta.total_size(),
+            payload_size: meta
+                .file_metas
+                .iter()
+                .filter(|f| !f.is_padding() && !f.is_symlink())
+                .map(|f| f.size as u64)
+                .sum(),
             count: meta.piece_count(),
             identity: SwarmIdentity::from_info(
                 meta.info_hash,
@@ -197,6 +205,7 @@ impl<M: std::borrow::Borrow<Metainfo>> SourceLayout<M> {
         Ok(DownloadSource {
             info_hash: meta.info_hash,
             total_size,
+            payload_size: self.payload_size,
             file_offset,
             size: file.size,
             map,
@@ -221,6 +230,7 @@ impl DownloadSource {
     pub(super) fn legacy(
         hash: [u8; 20],
         row: &TorrentRow,
+        payload_size: u64,
         offset: i64,
         size: i64,
         hashes: Arc<[[u8; 20]]>,
@@ -228,6 +238,7 @@ impl DownloadSource {
         Ok(Self {
             info_hash: hash,
             total_size: row.total_size,
+            payload_size,
             size,
             file_offset: offset,
             map: PieceMap::new(row.piece_length, row.total_size, offset, size),
@@ -348,7 +359,7 @@ impl MultiSourceDownload {
         swarms: &mut SwarmPool,
     ) -> Self {
         let sources: Vec<_> = sources.into_iter().map(Arc::new).collect();
-        let transfer = swarms.open(&sources);
+        let transfer = swarms.open(&sources, download_id);
         Self {
             download_id,
             target_path,
@@ -438,6 +449,7 @@ impl MultiSourceDownload {
         let mut ready = VecDeque::from([(origin, index)]);
         while let Some((donor, index)) = ready.pop_front() {
             let source = &self.sources[donor];
+            self.transfer.verified(donor, files[donor].bytes_verified);
             let (changed, _) = source.piece_map().file_slice(index);
             for (dest, target) in self.sources.iter().enumerate() {
                 if dest == donor {
@@ -478,6 +490,7 @@ impl MultiSourceDownload {
                     .try_into()
                     .context("invalid registered digest")?;
                 if let Some(output) = OutputFile::restore(path.as_ref(), size, digest).await? {
+                    self.transfer.restored(i, size);
                     outputs.file_ids[i] = Some(id);
                     outputs.versions.insert(digest, (path.clone(), id));
                     outputs.files.push(output);
@@ -557,6 +570,7 @@ impl MultiSourceDownload {
             self.db
                 .set_download_output(self.download_id, &source.info_hash, &path, file_id)
                 .await?;
+            self.transfer.published(i, output.bytes_verified);
             outputs.file_ids[i] = Some(file_id);
             published = true;
             info!("download {} published {}", self.download_id, path);
@@ -677,6 +691,7 @@ mod tests {
         let source = |id: u8, bytes: &[u8], offset, length: usize| DownloadSource {
             info_hash: [id; 20],
             total_size: bytes.len() as i64,
+            payload_size: bytes.len() as u64,
             file_offset: offset,
             size: 8,
             map: PieceMap::new(length as i64, bytes.len() as i64, offset, 8),

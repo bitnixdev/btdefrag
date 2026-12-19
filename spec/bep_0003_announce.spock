@@ -1,0 +1,129 @@
+// BEPs 3, 7, 12, 15, 23, 27, 31, 34 and 41. Two tracker tiers.
+// The primary permanently refuses the second round. The backup is either
+// permitted or denied by a TXT policy. Its metainfo URL can carry opaque
+// tracker data but cannot set client-owned HTTP announce fields. A single
+// authentication key must survive verbatim. UDP carries separate URLData.
+type Query =
+    | Opaque
+    | Authentication
+    | Conflicting
+    | Duplicate
+    | URLData
+
+struct Switchover {
+    phase: 0..=3,
+    restricted: Bool,
+    allowed: Bool,
+    transport: Int,
+    calls: Seq<Int>,
+    keys: Nat,
+    auth: Bool,
+    accepted: Bool,
+    expired: Bool,
+    changed: Bool,
+}
+
+impl Switchover {
+    action init() -> Switchover {
+        Self {
+            phase: 0,
+            restricted: false,
+            allowed: false,
+            transport: 0,
+            calls: [],
+            keys: 0,
+            auth: false,
+            accepted: false,
+            expired: false,
+            changed: false,
+        }
+    }
+
+    action start(self, restricted: Bool) -> Switchover {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            restricted,
+            calls: [0],
+            keys: 1,
+            accepted: true,
+        }
+    }
+
+    action refresh(self, query: Query, permitted: Bool) -> Switchover {
+        require self.phase == 1;
+        let allowed = permitted && query != Conflicting && query != Duplicate;
+        let transport = if query == URLData { 2 } else { 1 };
+        Self {
+            ..self,
+            phase: 2,
+            allowed,
+            transport,
+            calls: if allowed { [0, transport] } else { [0] },
+            accepted: allowed,
+            keys: if allowed { 2 } else { 1 },
+            auth: allowed && query == Authentication,
+            expired: self.restricted && allowed,
+            changed: self.restricted && allowed,
+        }
+    }
+
+    action stop(self) -> Switchover {
+        require self.phase == 2;
+        Self {
+            ..self,
+            phase: 3,
+            calls: if self.allowed { [self.transport] } else { [] },
+            keys: if self.allowed { 1 } else { 0 },
+            expired: false,
+            changed: false,
+        }
+    }
+
+    action next(self) -> Switchover {
+        any {
+            any restricted: Bool {
+                self.start(restricted)
+            },
+            any query: Query,
+            permitted: Bool {
+                self.refresh(query, permitted)
+            },
+            self.stop(),
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 3
+    }
+
+    fn unambiguous(self) -> Bool {
+        self.keys == self.calls.len() && (self.auth ==> self.allowed)
+    }
+
+    fn private_scope(self) -> Bool {
+        self.expired == self.changed && (self.changed ==> (self.restricted && self.allowed))
+    }
+
+    fn skipped(self) -> Bool {
+        (self.phase == 2 && !self.allowed)
+        ==> (self.calls == [0] && !self.accepted && !self.expired)
+    }
+
+    fn revoked(self) -> Bool {
+        self.done() ==> self.calls == if self.allowed { [self.transport] } else { [] }
+    }
+}
+
+model bep_0003_announce {
+    init = Switchover::init;
+    next = Switchover::next;
+    terminal = Switchover::done;
+    invariants = [
+        Switchover::unambiguous,
+        Switchover::private_scope,
+        Switchover::skipped,
+        Switchover::revoked,
+    ];
+}

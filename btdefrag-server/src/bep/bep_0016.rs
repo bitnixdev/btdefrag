@@ -390,9 +390,10 @@ mod tests {
         };
         // Connect, upload, recipient's completion, independent reports
         // and withdrawals in both arrival orders. Repeated reports never
-        // turn a pre-existing copy into a fresh witness.
+        // turn a pre-existing copy into a fresh witness. A recipient
+        // withdrawing its HAVE (W) can retry only that same piece.
         for events in [
-            "UF+", "U+F", "++UF+-+", "UFFF+", "U+-F", "U++-+F", "-UUF+", "+-U+F",
+            "UF+", "U+F", "++UF+-+", "UFFF+", "U+-F", "U++-+F", "-UUF+", "+-U+F", "UFWUF+", "UFW+F",
         ] {
             let mut seed = SuperSeed::activate(true, 2, &bits).unwrap();
             let mut first = seed.join(A);
@@ -410,6 +411,10 @@ mod tests {
                     'F' => {
                         seed.have(A, 0);
                         ("finish", json!([]))
+                    }
+                    'W' => {
+                        seed.withdrawn(A, 0);
+                        ("withdraw", json!([]))
                     }
                     '+' => {
                         seed.have(B, 0);

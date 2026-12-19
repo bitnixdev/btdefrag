@@ -1,0 +1,166 @@
+// BEP 25. A public client starts from its confirmed external address.
+// A four-label PTR name gives three eligible suffixes under .net and a
+// fourth under .nz. A second-level label named net is not itself a TLD.
+// Positions are the number of labels remaining in the candidate suffix.
+type Depth = 0..=4;
+
+struct Lookup {
+    ptr: Bool,
+    country: Bool,
+    remaining: Depth,
+    attempted: Seq<Depth>,
+    found: Depth,
+}
+
+impl Lookup {
+    action init() -> Lookup {
+        Self { ptr: false, country: false, remaining: 0, attempted: [], found: 0 }
+    }
+
+    action join(self, enabled: Bool, private: Bool, confirmed: Bool) -> Lookup {
+        let fresh = Lookup::init();
+        Self {
+            ..fresh,
+            ptr: enabled && !private && confirmed,
+        }
+    }
+
+    action reverse(self, country: Bool, valid: Bool) -> Lookup {
+        require self.ptr && self.attempted.len() == 0 && self.remaining == 0;
+        Self {
+            ..self,
+            country,
+            remaining: if valid { 4 } else { 0 },
+        }
+    }
+
+    action forward(self, answers: Bool) -> Lookup {
+        require self.remaining > 0;
+        let last = self.remaining == 1 || (self.remaining == 2 && !self.country);
+        Self {
+            ..self,
+            attempted: self.attempted.push(self.remaining),
+            remaining: if answers || last { 0 } else { self.remaining - 1 },
+            found: if answers { self.remaining } else { 0 },
+        }
+    }
+
+    action next(self) -> Lookup {
+        any {
+            any enabled: Bool,
+            private: Bool,
+            confirmed: Bool {
+                self.join(enabled, private, confirmed)
+            },
+            any country: Bool,
+            valid: Bool {
+                self.reverse(country, valid)
+            },
+            any answers: Bool {
+                self.forward(answers)
+            },
+        }
+    }
+
+    fn no_root(self) -> Bool {
+        self.attempted.len() <= 4
+        && (self.attempted.len() > 0 ==> self.ptr)
+        && (self.attempted.len() == 4 ==> self.country)
+        && (self.found > 0 ==> self.remaining == 0 && self.found + self.attempted.len() == 5)
+    }
+
+    fn most_specific(self, next: Lookup) -> Bool {
+        (self.found > 0 ==> next.attempted.len() == 0)
+        && (
+            next.attempted.len() > 0
+            ==> next.attempted.len() == self.attempted.len() + 1
+            && next.attempted[next.attempted.len() - 1] + next.attempted.len() == 5
+        )
+    }
+}
+
+model bep_0025 {
+    init = Lookup::init;
+    next = Lookup::next;
+    invariants = [Lookup::no_root];
+    step_properties = [Lookup::most_specific];
+}
+
+// BEPs 3, 12, 24, 25 and 27. Both tracker requests may complete in
+// either order. Observe the set of returned peer sources at round end.
+// Index 0 is the ordinary tracker, 1 is the cache tracker.
+type Source = 0..=1;
+
+struct Round {
+    allowed: Bool,
+    sent: Set<Source>,
+    received: Set<Source>,
+    stopped: Set<Source>,
+    leaked: Bool,
+}
+
+impl Round {
+    action init() -> Round {
+        Self { allowed: false, sent: {}, received: {}, stopped: {}, leaked: false }
+    }
+
+    action start(self, enabled: Bool, private: Bool, confirmed: Bool) -> Round {
+        let fresh = Round::init();
+        Self {
+            ..fresh,
+            allowed: enabled && !private && confirmed,
+        }
+    }
+
+    action serve(self, ordinary: Bool, cache: Bool) -> Round {
+        require self.sent.len() == 0;
+        let sent = if self.allowed { {0, 1} } else { {0} };
+        Self {
+            ..self,
+            sent,
+            received: {i for i: Source if i in sent && (if i == 0 { ordinary } else { cache })},
+        }
+    }
+
+    action stop(self) -> Round {
+        require self.sent.len() > 0;
+        Self {
+            ..self,
+            stopped: self.received,
+        }
+    }
+
+    action next(self) -> Round {
+        any {
+            any enabled: Bool,
+            private: Bool,
+            confirmed: Bool {
+                self.start(enabled, private, confirmed)
+            },
+            any ordinary: Bool,
+            cache: Bool {
+                self.serve(ordinary, cache)
+            },
+            self.stop(),
+        }
+    }
+
+    fn private_isolated(self) -> Bool {
+        (!self.allowed ==> !(1 in self.sent)) && !self.leaked
+    }
+
+    fn independent(self) -> Bool {
+        self.stopped <= self.received
+        && self.received <= self.sent
+        && (1 in self.sent ==> 0 in self.sent)
+    }
+}
+
+model bep_0025_round {
+    init = Round::init;
+    next = Round::next;
+    invariants = [
+        Round::private_isolated,
+        Round::independent,
+    ];
+}

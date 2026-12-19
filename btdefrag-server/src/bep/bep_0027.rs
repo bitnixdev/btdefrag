@@ -59,6 +59,9 @@ impl TrackerRegistry {
 pub struct TrackerAccess(Option<Arc<PrivateTracker>>);
 
 impl TrackerAccess {
+    pub(crate) fn allows_public_sources(&self) -> bool {
+        self.0.is_none()
+    }
     /// Serializing the private round keeps concurrent swarms from successfully
     /// announcing to two different trackers. Public swarms do not take a lock.
     pub async fn begin(&self) -> TrackerRound<'_> {

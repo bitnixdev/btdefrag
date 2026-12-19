@@ -1,0 +1,167 @@
+// BEPs 3, 12, 21, 31, 47. Two output files. File A has 4 bytes
+// or 3 bytes followed by one deterministic pad byte. File B has 4.
+// A may be restored from a verified output or retried after corruption.
+// Reopen both after publication. A same-size overwrite invalidates A.
+// An optional first tier refuses permanently. The second accepts.
+// Wire observations encode started=1, regular=2, completed=3, stopped=4.
+// A peer that stops after A still lacks B, even if B was never selected.
+struct Download {
+    first: Int,
+    left: Int,
+    downloaded: Int,
+    refused: Bool,
+    events: Seq<Int>,
+    carried: Int,
+    reopened: Bool,
+    retried: Bool,
+    ended: Bool,
+}
+
+impl Download {
+    action init() -> Download {
+        Self {
+            first: 0,
+            left: 0,
+            downloaded: 0,
+            refused: false,
+            events: [],
+            carried: 0,
+            reopened: false,
+            retried: false,
+            ended: false,
+        }
+    }
+
+    action open(self, pad: Bool, restored: Bool, refuse: Bool) -> Download {
+        require self.first == 0;
+        let size = if pad { 3 } else { 4 };
+        Self {
+            ..self,
+            first: size,
+            left: if restored { 4 } else { 4 + size },
+            carried: if restored { size } else { 0 },
+            refused: refuse,
+            events: [1],
+        }
+    }
+
+    action reopen(self, pad: Bool, changed: Bool) -> Download {
+        require self.first == 0;
+        let size = if pad { 3 } else { 4 };
+        let intact = if changed { 0 } else { size };
+        Self {
+            ..self,
+            first: size,
+            carried: 4 + intact,
+            reopened: true,
+            left: size - intact,
+            events: [1],
+        }
+    }
+
+    action refresh(self) -> Download {
+        require self.reopened && self.events == [1];
+        Self {
+            ..self,
+            events: [2],
+        }
+    }
+
+    action corrupt(self) -> Download {
+        require self.left > 4 && !self.retried && !self.ended;
+        Self {
+            ..self,
+            downloaded: self.first,
+            retried: true,
+            events: [2],
+            refused: false,
+        }
+    }
+
+    action verify(self) -> Download {
+        require self.left > 4 && !self.ended;
+        Self {
+            ..self,
+            left: 4,
+            downloaded: self.downloaded + self.first,
+            events: [2],
+            refused: false,
+        }
+    }
+
+    action stop(self) -> Download {
+        require self.first > 0 && !self.ended;
+        Self {
+            ..self,
+            events: [4],
+            ended: true,
+            refused: false,
+        }
+    }
+
+    action finish(self) -> Download {
+        require self.left == 4 && !self.ended && !self.reopened;
+        Self {
+            ..self,
+            left: 0,
+            downloaded: self.downloaded + 4,
+            events: [3, 4],
+            ended: true,
+            refused: false,
+        }
+    }
+
+    action next(self) -> Download {
+        any {
+            any pad: Bool,
+            restored: Bool,
+            refuse: Bool {
+                self.open(pad, restored, refuse)
+            },
+            any pad: Bool,
+            changed: Bool {
+                self.reopen(pad, changed)
+            },
+            self.refresh(),
+            self.corrupt(),
+            self.verify(),
+            self.stop(),
+            self.finish(),
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.ended
+    }
+
+    fn conservation(self) -> Bool {
+        let failed = if self.retried { self.first } else { 0 };
+        self.first == 0 || self.left + self.downloaded + self.carried == 4 + self.first + failed
+    }
+
+    fn complete_once(self) -> Bool {
+        self.ended
+        ==> (
+            if self.left > 0 || self.reopened {
+                self.events == [4]
+            } else {
+                self.events == [3, 4]
+            }
+        )
+    }
+
+    fn refusal_is_final(self, next: Download) -> Bool {
+        self.first != 0 ==> !next.refused
+    }
+}
+
+model bep_0003_progress {
+    init = Download::init;
+    next = Download::next;
+    terminal = Download::done;
+    invariants = [
+        Download::conservation,
+        Download::complete_once,
+    ];
+    step_properties = [Download::refusal_is_final];
+}

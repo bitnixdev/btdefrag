@@ -1,0 +1,55 @@
+// A BEP 10 report at t=0 and a tracker report at t=30 minutes.
+// A second handshake arrives with the tracker report. Only a fresh
+// observation can extend the first vote through its hour of retention.
+// BEP 40 published IPv4 vectors must swap order only with quorum.
+type Update = 0..4;
+
+struct Evidence {
+    first: Bool,
+    quorum: Bool,
+    renewed: Bool,
+    reordered: Bool,
+}
+
+impl Evidence {
+    action init() -> Evidence {
+        Self { first: false, quorum: false, renewed: false, reordered: false }
+    }
+
+    action sample(self, same_prefix: Bool, update: Update) -> Evidence {
+        // New evidence, unrelated state, malformed address, or a new port.
+        let retained = !same_prefix && update == 0;
+        Self { first: false, quorum: !same_prefix, renewed: retained, reordered: retained }
+    }
+
+    action next(self) -> Evidence {
+        any prefix: Bool,
+        update: Update {
+            self.sample(prefix, update)
+        }
+    }
+
+    fn scope(self) -> Bool {
+        !self.first && (self.renewed ==> self.quorum) && self.reordered == self.renewed
+    }
+}
+
+model bep_0024_priority {
+    init = Evidence::init;
+    next = Evidence::next;
+    invariants = [Evidence::scope];
+}
+
+test priority {
+    model = bep_0024_priority;
+    mode = drive;
+    runtime = exec;
+    entry = "btdefrag-spock";
+    args = ["--drive", "priority"];
+    strategy = coverage;
+    seeds = 8;
+    steps = 16;
+    coverage = strict;
+    shrink = true;
+    expect = ok;
+}

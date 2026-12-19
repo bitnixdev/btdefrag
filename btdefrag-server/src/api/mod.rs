@@ -14,6 +14,7 @@ use crate::swarm::download_coordinator::DownloadCoordinator;
 
 /// Shared server state accessible to all API handlers.
 pub struct ServerState {
+    pub tracker_client: Arc<crate::tracker::TrackerClient>,
     pub bitmagnet: Option<BitmagnetDb>,
     pub own_db: Option<OwnDb>,
     pub file_store: Option<FileStore>,
@@ -45,6 +46,21 @@ async fn get_db(state: &tokio::sync::RwLock<ServerState>) -> Result<OwnDb, Statu
 
 #[tonic::async_trait]
 impl BtDefrag for BtDefragService {
+    async fn scrape(
+        &self,
+        request: Request<ScrapeRequest>,
+    ) -> Result<Response<ScrapeResponse>, Status> {
+        let scrape = crate::bep::bep_0048::Scrape::try_from(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let tracker = self.state.read().await.tracker_client.clone();
+        // Never send tracker passkeys or arbitrary refusal text to the CLI.
+        let report = tracker
+            .scrape(scrape)
+            .await
+            .map_err(|_| Status::unavailable("tracker scrape failed or deferred"))?;
+        Ok(Response::new(report.into()))
+    }
+
     async fn health(
         &self,
         _request: Request<HealthRequest>,

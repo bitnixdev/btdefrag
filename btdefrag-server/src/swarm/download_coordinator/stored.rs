@@ -9,6 +9,7 @@ enum StoredLayout {
     Legacy {
         hash: [u8; 20],
         torrent: TorrentRow,
+        payload_size: u64,
         ranges: Vec<Option<(i64, i64)>>,
         hashes: Arc<[[u8; 20]]>,
     },
@@ -60,11 +61,15 @@ impl StoredLayout {
         );
         let mut ranges = Vec::with_capacity(files.len());
         let mut offset = 0i64;
+        let mut payload_size = 0u64;
         for (index, size, padding) in files {
             ensure!(
                 index == i32::try_from(ranges.len())? && size >= 0,
                 "invalid legacy layout"
             );
+            if !padding {
+                payload_size += size as u64;
+            }
             ranges.push((!padding && size > 0).then_some((offset, size)));
             offset = offset.checked_add(size).context("invalid legacy layout")?;
         }
@@ -76,6 +81,7 @@ impl StoredLayout {
         Ok(Self::Legacy {
             hash,
             torrent,
+            payload_size,
             ranges,
             hashes: hashes.into(),
         })
@@ -87,6 +93,7 @@ impl StoredLayout {
             Self::Legacy {
                 hash,
                 torrent,
+                payload_size,
                 ranges,
                 hashes,
             } => {
@@ -95,7 +102,7 @@ impl StoredLayout {
                     .copied()
                     .flatten()
                     .context("empty, missing or padding target")?;
-                DownloadSource::legacy(*hash, torrent, offset, size, hashes.clone())
+                DownloadSource::legacy(*hash, torrent, *payload_size, offset, size, hashes.clone())
             }
         }
     }

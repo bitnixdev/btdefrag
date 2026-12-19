@@ -1,0 +1,125 @@
+// BEPs 3, 7, 12, 23, 27 and 31. A compact tracker response starts a
+// TCP connection. Before the handshake returns, a second announce can
+// replace that address with a known identity, including a mapped alias.
+// A permanent refusal can move the second announce to the backup.
+// With private metainfo only the new tracker's connections survive.
+type Referral =
+    | Compact
+    | Native
+    | Mapped
+
+struct Pending {
+    phase: 0..=4,
+    restricted: Bool,
+    switched: Bool,
+    identified: Bool,
+    matched: Bool,
+    calls: Seq<Int>,
+    contacts: Nat,
+    pending: Bool,
+    admitted: Bool,
+}
+
+impl Pending {
+    action init() -> Pending {
+        Self {
+            phase: 0,
+            restricted: false,
+            switched: false,
+            identified: false,
+            matched: false,
+            calls: [],
+            contacts: 0,
+            pending: false,
+            admitted: false,
+        }
+    }
+
+    action dial(self, restricted: Bool) -> Pending {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            restricted,
+            calls: [0],
+            contacts: 1,
+            pending: true,
+        }
+    }
+
+    action refresh(self, changed: Bool, referral: Referral) -> Pending {
+        require self.phase == 1;
+        Self {
+            ..self,
+            phase: 2,
+            switched: changed,
+            identified: referral != Compact,
+            calls: if changed { [0, 1] } else { [0] },
+            pending: !(self.restricted && changed),
+        }
+    }
+
+    action answer(self, matches: Bool) -> Pending {
+        require self.phase == 2;
+        Self {
+            ..self,
+            phase: 3,
+            pending: false,
+            matched: matches,
+            calls: [],
+            admitted: self.pending && (!self.identified || matches),
+        }
+    }
+
+    action repeat(self) -> Pending {
+        require self.phase == 3;
+        Self {
+            ..self,
+            phase: 4,
+            calls: if self.switched { [1] } else { [0] },
+        }
+    }
+
+    action next(self) -> Pending {
+        any {
+            any restricted: Bool {
+                self.dial(restricted)
+            },
+            any changed: Bool,
+            referral: Referral {
+                self.refresh(changed, referral)
+            },
+            any matches: Bool {
+                self.answer(matches)
+            },
+            self.repeat(),
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 4
+    }
+
+    fn only_expected_peer(self) -> Bool {
+        self.contacts <= 1 && (self.admitted ==> (!self.identified || self.matched))
+    }
+
+    fn private_disconnect(self) -> Bool {
+        (self.restricted && self.switched) ==> (!self.pending && !self.admitted)
+    }
+
+    fn permanent_refusal(self) -> Bool {
+        (self.done() && self.switched) ==> self.calls == [1]
+    }
+}
+
+model bep_0023_refresh {
+    init = Pending::init;
+    next = Pending::next;
+    terminal = Pending::done;
+    invariants = [
+        Pending::only_expected_peer,
+        Pending::private_disconnect,
+        Pending::permanent_refusal,
+    ];
+}

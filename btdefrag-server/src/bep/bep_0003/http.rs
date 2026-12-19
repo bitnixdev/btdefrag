@@ -1,11 +1,14 @@
 //! BEP 3 HTTP tracker announce + BEP 7 IPv6 tracker extension.
 
 use anyhow::{Context, Result, bail};
-use log::{debug, warn};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use log::warn;
+use std::net::IpAddr;
+#[cfg(test)]
+use std::net::SocketAddr;
 
-use crate::bep::bep_0007::{CompactPeersV6, TrackerAddresses};
-use crate::bep::bep_0023::CompactPeersV4;
+use crate::bep::bep_0007::{AnnounceSources, TrackerAddresses};
+use crate::bep::bep_0031::{TrackerFailure, TrackerQuery};
+use crate::bep::{bep_0003::bencode::Bencoded, bep_0023::TrackerPeers};
 use crate::tracker::{AnnounceEvent, AnnounceRequest, AnnounceResponse};
 
 impl AnnounceEvent {
@@ -20,63 +23,112 @@ impl AnnounceEvent {
     }
 }
 
+use crate::bep::bep_0024::{ExternalIpConsensus, PackedIp};
+
 pub(crate) struct HttpTrackerClient {
-    /// BEP 7: HTTP client bound to IPv4 (0.0.0.0).
-    client_v4: reqwest::Client,
-    /// BEP 7: HTTP client bound to IPv6 (::).
-    client_v6: reqwest::Client,
+    observations: ExternalIpConsensus,
+    sources: AnnounceSources,
+    clients: std::collections::HashMap<IpAddr, reqwest::Client>,
 }
 
 impl HttpTrackerClient {
-    pub fn new() -> Self {
-        Self::with_policy(reqwest::redirect::Policy::default)
+    pub(crate) fn observations(&self) -> ExternalIpConsensus {
+        self.observations.clone()
     }
-
-    /// BEP 27 limits the tracker to a URL supplied by the metainfo.
-    pub(crate) fn private() -> Self {
-        Self::with_policy(reqwest::redirect::Policy::none)
-    }
-
-    fn with_policy(policy: impl Fn() -> reqwest::redirect::Policy) -> Self {
-        let client_v4 = reqwest::Client::builder()
-            .redirect(policy())
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("failed to build reqwest IPv4 client");
-        let client_v6 = reqwest::Client::builder()
-            .redirect(policy())
-            .local_address(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("failed to build reqwest IPv6 client");
+    pub(crate) fn observing(self, observations: ExternalIpConsensus) -> Self {
         Self {
-            client_v4,
-            client_v6,
+            observations,
+            ..self
         }
     }
 
-    /// BEP 7: announce over HTTP to each address family the tracker resolves to,
-    /// then merge results. Tolerates per-family failures.
-    pub async fn announce(&self, req: &AnnounceRequest) -> Result<AnnounceResponse> {
-        TrackerAddresses::http(&req.tracker_url)?
-            .announce(|addr| {
-                // Keep the hostname in the request for TLS and HTTP virtual hosting.
-                let client = if addr.is_ipv4() {
-                    &self.client_v4
+    pub(crate) fn new(sources: AnnounceSources) -> Result<Self> {
+        // Never follow a redirect to an origin outside BEP 34's checked
+        // authority. This also prevents HTTPS downgrades and port changes.
+        Self::with_policy(sources, || {
+            reqwest::redirect::Policy::custom(|attempt| {
+                let chain = attempt.previous();
+                if chain.len() <= 3
+                    && chain
+                        .first()
+                        .is_some_and(|from| from.origin() == attempt.url().origin())
+                {
+                    attempt.follow()
                 } else {
-                    &self.client_v6
-                };
-                Self::announce_with(req, client)
+                    attempt.stop()
+                }
+            })
+        })
+    }
+
+    /// BEP 27 limits the tracker to a URL supplied by the metainfo.
+    pub(crate) fn private(sources: AnnounceSources) -> Result<Self> {
+        Self::with_policy(sources, reqwest::redirect::Policy::none)
+    }
+
+    fn with_policy(
+        sources: AnnounceSources,
+        policy: impl Fn() -> reqwest::redirect::Policy,
+    ) -> Result<Self> {
+        let mut clients = std::collections::HashMap::new();
+        for source in &sources {
+            let bound = reqwest::Client::builder()
+                .redirect(policy())
+                .local_address(source)
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .context("failed to build tracker client")?;
+            clients.insert(source, bound);
+        }
+        Ok(Self {
+            sources,
+            clients,
+            observations: ExternalIpConsensus::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn announce(&self, req: &AnnounceRequest) -> Result<AnnounceResponse> {
+        let policy = crate::bep::bep_0031::RetryPolicy::default();
+        self.announce_with_policy(req, &policy.announce(&req.tracker_url, req.info_hash))
+            .await
+    }
+
+    /// Keep the hostname for TLS and virtual hosting. Only reuse connections
+    /// with the same local bind, including multiple sources in one family.
+    pub(crate) async fn announce_with_policy(
+        &self,
+        req: &AnnounceRequest,
+        query: &TrackerQuery<'_>,
+    ) -> Result<AnnounceResponse> {
+        TrackerAddresses::http(&req.tracker_url)
+            .await?
+            .announce(&self.sources, |source, _| {
+                query.observe(self.announce_with(req, &self.clients[&source]))
             })
             .await
     }
 
+    /// One response is sufficient for a read-only operation. Try another
+    /// local address only when no HTTP reply was received.
+    pub(crate) async fn scrape(&self, url: &url::Url) -> Result<Vec<u8>> {
+        let destinations = TrackerAddresses::http(url.as_str()).await?;
+        let mut error = anyhow::anyhow!("tracker address family unavailable on peer listener");
+        for (source, _) in destinations.routes(&self.sources) {
+            match self.clients[&source].get(url.clone()).send().await {
+                Ok(reply) => return reply.tracker_body().await,
+                Err(e) => error = e.without_url().into(),
+            }
+        }
+        Err(error)
+    }
+
     async fn announce_with(
+        &self,
         req: &AnnounceRequest,
         client: &reqwest::Client,
     ) -> Result<AnnounceResponse> {
-        let url_str = req.http_url();
+        let url_str = req.http_url()?;
 
         let response = client
             .get(&url_str)
@@ -85,25 +137,129 @@ impl HttpTrackerClient {
             .map_err(reqwest::Error::without_url)
             .context("tracker HTTP request failed")?;
 
-        if !response.status().is_success() {
-            bail!("tracker returned HTTP {}", response.status());
+        // Observe each successful connection before BEP 7 merges the peer lists.
+        let remote = response.remote_addr();
+        let body = response.tracker_body().await?;
+        let reply = AnnounceResponse::from_http(&body).await?;
+        if let (Some(source), Some(seen)) = (remote, reply.external_ip) {
+            self.observations.record(source.ip(), seen);
         }
+        Ok(reply)
+    }
+}
 
-        let body = response
-            .bytes()
+/// The HTTP tracker can send a chunked body without declaring its size.
+/// Enforce the same limit with or without a Content-Length.
+pub(crate) trait TrackerBody {
+    async fn tracker_body(self) -> Result<Vec<u8>>;
+}
+
+impl TrackerBody for reqwest::Response {
+    async fn tracker_body(mut self) -> Result<Vec<u8>> {
+        const LIMIT: usize = 1024 * 1024;
+        let length = self.content_length().unwrap_or(0);
+        anyhow::ensure!(length <= LIMIT as u64, "oversized tracker response");
+        let mut bytes = Vec::with_capacity(length as usize);
+        while let Some(chunk) = self
+            .chunk()
             .await
             .map_err(reqwest::Error::without_url)
-            .context("failed to read tracker response")?;
+            .context("failed to read tracker response")?
+        {
+            anyhow::ensure!(
+                chunk.len() <= LIMIT - bytes.len(),
+                "oversized tracker response"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        // BEP 31 permits static failure bodies from a web server, including a 404.
+        if let Some(failure) = TrackerFailure::from_body(&bytes) {
+            return Err(failure.into());
+        }
+        if !self.status().is_success() {
+            bail!("tracker returned HTTP {}", self.status());
+        }
+        Ok(bytes)
+    }
+}
 
-        AnnounceResponse::from_http(&body)
+/// Some trackers use a query key for authentication. Preserve it and any
+/// explicit response preferences, but never delegate swarm, source or event
+/// selection to a metainfo URL. BEP 41 URLData is opaque to UDP announces.
+#[derive(Default)]
+pub(crate) struct AnnounceQuery {
+    key: bool,
+    compact: bool,
+    numwant: bool,
+}
+
+impl TryFrom<&str> for AnnounceQuery {
+    type Error = anyhow::Error;
+
+    fn try_from(tracker: &str) -> Result<Self> {
+        let mut supplied = Self::default();
+        if !tracker.contains('?') {
+            return Ok(supplied);
+        }
+        let url = url::Url::parse(tracker)?;
+        if url.scheme() == "udp" {
+            return Ok(supplied);
+        }
+        for (name, value) in url.query_pairs() {
+            let field = match name.to_ascii_lowercase().as_str() {
+                "info_hash" | "peer_id" | "ip" | "ipv4" | "ipv6" | "port" | "uploaded"
+                | "downloaded" | "left" | "event" => bail!("tracker URL overrides announce fields"),
+                "key" => &mut supplied.key,
+                "compact" => &mut supplied.compact,
+                "numwant" => &mut supplied.numwant,
+                _ => continue,
+            };
+            if *field || value.is_empty() {
+                bail!("ambiguous tracker parameter");
+            }
+            *field = true;
+        }
+        Ok(supplied)
+    }
+}
+
+impl AnnounceQuery {
+    fn append_options(self, request: &AnnounceRequest, url: &mut String) {
+        if !self.compact {
+            url.push_str(if request.compact {
+                "&compact=1"
+            } else {
+                "&compact=0"
+            });
+        }
+        if let Some(event) = request.event.as_str() {
+            url.push_str(&format!("&event={event}"));
+        }
+        if !self.key {
+            url.push_str(&format!("&key={:08x}", request.key));
+        }
+        if let Some(n) = request.numwant
+            && !self.numwant
+        {
+            url.push_str(&format!("&numwant={n}"));
+        }
     }
 }
 
 impl AnnounceRequest {
-    fn http_url(&self) -> String {
-        let mut url = self.tracker_url.clone();
-        let sep = if url.contains('?') { '&' } else { '?' };
-        url.push(sep);
+    fn http_url(&self) -> Result<String> {
+        let supplied = AnnounceQuery::try_from(self.tracker_url.as_str())?;
+        let mut url = self
+            .tracker_url
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        match url.split_once('?') {
+            None => url.push('?'),
+            Some((_, query)) if !query.is_empty() && !query.ends_with('&') => url.push('&'),
+            _ => (),
+        }
 
         url.push_str("info_hash=");
         url.push_str(&url_encode_bytes(&self.info_hash));
@@ -113,24 +269,13 @@ impl AnnounceRequest {
         url.push_str(&format!("&uploaded={}", self.uploaded));
         url.push_str(&format!("&downloaded={}", self.downloaded));
         url.push_str(&format!("&left={}", self.left));
-        if self.compact {
-            url.push_str("&compact=1");
-        }
-        if let Some(event_str) = self.event.as_str() {
-            url.push_str(&format!("&event={event_str}"));
-        }
-        // BEP 7: tracker correlation key
-        url.push_str(&format!("&key={:08x}", self.key));
-        if let Some(n) = self.numwant {
-            url.push_str(&format!("&numwant={n}"));
-        }
-
-        url
+        supplied.append_options(self, &mut url);
+        Ok(url)
     }
 }
 
 /// Percent-encode binary bytes for use in URL query strings.
-fn url_encode_bytes(bytes: &[u8]) -> String {
+pub(crate) fn url_encode_bytes(bytes: &[u8]) -> String {
     let mut result = String::with_capacity(bytes.len() * 3);
     for &b in bytes {
         match b {
@@ -146,7 +291,8 @@ fn url_encode_bytes(bytes: &[u8]) -> String {
 }
 
 impl AnnounceResponse {
-    fn from_http(data: &[u8]) -> Result<Self> {
+    async fn from_http(data: &[u8]) -> Result<Self> {
+        Bencoded::new(data).validate()?;
         use serde::Deserialize;
 
         // Try to parse as bencoded dictionary
@@ -178,36 +324,29 @@ impl AnnounceResponse {
             bail!("tracker failure: {failure}");
         }
 
-        let interval = resp.interval.unwrap_or(1800) as u32;
+        let interval = u32::try_from(
+            resp.interval
+                .filter(|&delay| delay > 0)
+                .unwrap_or(1800)
+                .max(resp.min_interval.unwrap_or(0)),
+        )
+        .context("tracker interval out of range")?;
 
-        let mut peers = match resp.peers {
-            Some(serde_bencode::value::Value::Bytes(ref compact)) => {
-                CompactPeersV4(compact).decode()
-            }
-            Some(serde_bencode::value::Value::List(ref list)) => parse_dict_peers(list),
-            _ => {
-                debug!("no peers in tracker response");
-                vec![]
-            }
-        };
-
-        // BEP 7: parse compact IPv6 peers
-        if let Some(serde_bencode::value::Value::Bytes(ref compact6)) = resp.peers6 {
-            peers.extend(CompactPeersV6(compact6).decode());
-        }
+        let (peers, identities) = TrackerPeers::try_from((resp.peers, resp.peers6))?
+            .resolve()
+            .await;
 
         if resp.warning_message.is_some() {
             warn!("tracker returned an announce warning");
         }
 
         let external_ip = match resp.external_ip {
-            Some(serde_bencode::value::Value::Bytes(ref b)) => {
-                crate::bep::bep_0024::parse_packed_ip(b)
-            }
+            Some(serde_bencode::value::Value::Bytes(ref b)) => PackedIp(b).decode(),
             _ => None,
         };
 
         Ok(AnnounceResponse {
+            identities,
             interval,
             peers,
             warning_message: resp.warning_message,
@@ -215,32 +354,6 @@ impl AnnounceResponse {
             external_ip,
         })
     }
-}
-
-/// Dictionary peer format (non-compact).
-fn parse_dict_peers(list: &[serde_bencode::value::Value]) -> Vec<SocketAddr> {
-    use serde::Deserialize;
-
-    #[derive(Deserialize)]
-    struct DictPeer {
-        ip: String,
-        port: u16,
-    }
-
-    let mut peers = Vec::new();
-    for item in list {
-        if let serde_bencode::value::Value::Dict(_d) = item {
-            // Re-encode and deserialize the individual dict
-            if let Ok(bytes) = serde_bencode::to_bytes(item) {
-                if let Ok(peer) = serde_bencode::from_bytes::<DictPeer>(&bytes) {
-                    if let Ok(addr) = peer.ip.parse::<IpAddr>() {
-                        peers.push(SocketAddr::new(addr, peer.port));
-                    }
-                }
-            }
-        }
-    }
-    peers
 }
 
 #[cfg(test)]
@@ -281,7 +394,7 @@ mod tests {
             key: 0,
             numwant: Some(200),
         };
-        let url = req.http_url();
+        let url = req.http_url().unwrap();
         assert!(url.contains("info_hash="));
         assert!(url.contains("peer_id="));
         assert!(url.contains("port=6881"));
@@ -309,9 +422,46 @@ mod tests {
             key: 0,
             numwant: None,
         };
-        let url = req.http_url();
+        let url = req.http_url().unwrap();
+        assert!(url.contains("&compact=0"));
         assert!(!url.contains("event="));
         assert!(!url.contains("numwant="));
+    }
+
+    #[test]
+    fn announce_fields_cannot_hide_behind_encoded_names_or_query_position() {
+        for field in [
+            "info_hash",
+            "peer_id",
+            "ip",
+            "ipv4",
+            "ipv6",
+            "port",
+            "uploaded",
+            "downloaded",
+            "left",
+            "event",
+            "key",
+            "compact",
+            "numwant",
+        ] {
+            for index in 0..field.len() {
+                let alias = format!(
+                    "{}%{:02X}{}",
+                    field[..index].to_ascii_uppercase(),
+                    field.as_bytes()[index],
+                    &field[index + 1..]
+                );
+                for before in ["", "opaque=one&", "token=one&&opaque=two&"] {
+                    let mut url = format!("https://tracker.invalid/announce?{before}{alias}=1");
+                    if matches!(field, "key" | "compact" | "numwant") {
+                        assert!(AnnounceQuery::try_from(url.as_str()).is_ok());
+                        url.push_str(&format!("&{field}=2"));
+                    }
+                    assert!(AnnounceQuery::try_from(url.as_str()).is_err(), "{url}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -329,9 +479,33 @@ mod tests {
             key: 0,
             numwant: None,
         };
-        let url = req.http_url();
+        let url = req.http_url().unwrap();
         // Should use & not ? since base URL already has ?
         assert!(url.contains("passkey=abc&info_hash="));
+        for (query, prefix) in [
+            ("?", "?info_hash="),
+            ("?token=ab?", "?token=ab?&info_hash="),
+            ("?token=ab&", "?token=ab&info_hash="),
+            ("?x=1&x=2#event=stopped", "?x=1&x=2&info_hash="),
+            ("?token=%26ip%3D1", "?token=%26ip%3D1&info_hash="),
+        ] {
+            let request = AnnounceRequest {
+                tracker_url: format!("http://tracker.invalid/announce{query}"),
+                ..req
+            };
+            let rendered = request.http_url().unwrap();
+            assert!(rendered.contains(prefix) && !rendered.contains('#'));
+        }
+        let request = AnnounceRequest {
+            tracker_url: "http://tracker.invalid/announce?key=auth&numwant=6&compact=1".into(),
+            numwant: Some(200),
+            ..req
+        };
+        let rendered = request.http_url().unwrap();
+        assert!(rendered.contains("key=auth&numwant=6&compact=1&info_hash="));
+        for name in ["key=", "numwant=", "compact="] {
+            assert_eq!(rendered.matches(name).count(), 1);
+        }
     }
 
     #[test]
@@ -349,7 +523,7 @@ mod tests {
             key: 0xDEADBEEF,
             numwant: None,
         };
-        let url = req.http_url();
+        let url = req.http_url().unwrap();
         assert!(url.contains("&key=deadbeef"));
     }
 
@@ -368,7 +542,7 @@ mod tests {
             key: 0,
             numwant: Some(200),
         };
-        let url = req.http_url();
+        let url = req.http_url().unwrap();
         assert!(
             url.contains("&numwant=200"),
             "numwant must appear in HTTP announce URL: {url}"
@@ -390,15 +564,15 @@ mod tests {
             key: 0,
             numwant: None,
         };
-        let url = req.http_url();
+        let url = req.http_url().unwrap();
         assert!(
             !url.contains("numwant"),
             "numwant must be absent when None: {url}"
         );
     }
 
-    #[test]
-    fn parse_announce_response_failure() {
+    #[tokio::test]
+    async fn parse_announce_response_failure() {
         use std::collections::HashMap;
         let mut dict = HashMap::new();
         dict.insert(
@@ -407,13 +581,13 @@ mod tests {
         );
         let resp = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
 
-        let result = AnnounceResponse::from_http(&resp);
+        let result = AnnounceResponse::from_http(&resp).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("banned"));
     }
 
-    #[test]
-    fn parse_announce_response_compact() {
+    #[tokio::test]
+    async fn parse_announce_response_compact() {
         use std::collections::HashMap;
 
         let mut data = Vec::new();
@@ -425,7 +599,7 @@ mod tests {
         dict.insert(b"peers".to_vec(), serde_bencode::value::Value::Bytes(data));
 
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
-        let resp = AnnounceResponse::from_http(&encoded).unwrap();
+        let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
         assert_eq!(resp.interval, 900);
         assert_eq!(resp.peers.len(), 1);
@@ -435,8 +609,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_announce_response_dict_peers() {
+    #[tokio::test]
+    async fn parse_announce_response_dict_peers() {
         use std::collections::HashMap;
 
         let mut peer_dict = HashMap::new();
@@ -458,7 +632,7 @@ mod tests {
         );
 
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
-        let resp = AnnounceResponse::from_http(&encoded).unwrap();
+        let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
         assert_eq!(resp.interval, 1800);
         assert_eq!(resp.peers.len(), 1);
@@ -468,8 +642,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_dict_peers_ipv6() {
+    #[tokio::test]
+    async fn parse_dict_peers_ipv6() {
         use std::collections::HashMap;
 
         let mut peer_dict = HashMap::new();
@@ -487,7 +661,7 @@ mod tests {
         );
 
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
-        let resp = AnnounceResponse::from_http(&encoded).unwrap();
+        let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
         assert_eq!(resp.peers.len(), 1);
         assert_eq!(
@@ -496,8 +670,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_announce_response_peers6() {
+    #[tokio::test]
+    async fn parse_announce_response_peers6() {
         use std::collections::HashMap;
 
         // IPv4 peer
@@ -524,7 +698,7 @@ mod tests {
         );
 
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
-        let resp = AnnounceResponse::from_http(&encoded).unwrap();
+        let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
         assert_eq!(resp.peers.len(), 2);
         assert_eq!(
@@ -537,8 +711,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_announce_response_peers6_only() {
+    #[tokio::test]
+    async fn parse_announce_response_peers6_only() {
         use std::collections::HashMap;
 
         let mut v6_data = Vec::new();
@@ -555,7 +729,7 @@ mod tests {
         );
 
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
-        let resp = AnnounceResponse::from_http(&encoded).unwrap();
+        let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
         assert_eq!(resp.peers.len(), 1);
         assert_eq!(
@@ -564,8 +738,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_announce_response_peers6_empty() {
+    #[tokio::test]
+    async fn parse_announce_response_peers6_empty() {
         use std::collections::HashMap;
 
         let mut dict = HashMap::new();
@@ -580,13 +754,13 @@ mod tests {
         );
 
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
-        let resp = AnnounceResponse::from_http(&encoded).unwrap();
+        let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
         assert!(resp.peers.is_empty());
     }
 
-    #[test]
-    fn parse_announce_response_external_ip_ipv4() {
+    #[tokio::test]
+    async fn parse_announce_response_external_ip_ipv4() {
         use std::collections::HashMap;
 
         let mut dict = HashMap::new();
@@ -601,7 +775,7 @@ mod tests {
         );
 
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
-        let resp = AnnounceResponse::from_http(&encoded).unwrap();
+        let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
         assert_eq!(
             resp.external_ip,
@@ -609,8 +783,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_announce_response_external_ip_ipv6() {
+    #[tokio::test]
+    async fn parse_announce_response_external_ip_ipv6() {
         use std::collections::HashMap;
 
         let mut dict = HashMap::new();
@@ -627,13 +801,13 @@ mod tests {
         );
 
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
-        let resp = AnnounceResponse::from_http(&encoded).unwrap();
+        let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
         assert_eq!(resp.external_ip, Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
     }
 
-    #[test]
-    fn parse_announce_response_no_external_ip() {
+    #[tokio::test]
+    async fn parse_announce_response_no_external_ip() {
         use std::collections::HashMap;
 
         let mut dict = HashMap::new();
@@ -644,7 +818,7 @@ mod tests {
         );
 
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
-        let resp = AnnounceResponse::from_http(&encoded).unwrap();
+        let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
         assert_eq!(resp.external_ip, None);
     }

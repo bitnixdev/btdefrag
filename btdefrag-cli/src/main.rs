@@ -21,6 +21,15 @@ enum Commands {
     /// Check server health
     Health,
 
+    /// Query tracker statistics without joining the listed swarms
+    Scrape {
+        /// HTTP(S) announce URL or UDP tracker URL
+        tracker_url: String,
+        /// 40 or 64 hex digits per hash
+        #[arg(required = true)]
+        info_hashes: Vec<String>,
+    },
+
     /// Scan directories for files
     Scan {
         /// Directories to scan
@@ -232,6 +241,35 @@ async fn main() -> Result<()> {
         .context(format!("failed to connect to server at {}", cli.server))?;
 
     match cli.command {
+        Commands::Scrape {
+            tracker_url,
+            info_hashes,
+        } => {
+            let reply = client
+                .scrape(ScrapeRequest {
+                    tracker_url,
+                    info_hashes,
+                })
+                .await?
+                .into_inner();
+            let count =
+                |value: Option<u64>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
+            println!("INFO_HASH\tCOMPLETE\tDOWNLOADED\tINCOMPLETE\tDOWNLOADERS\tPARTIAL_SEEDS");
+            for row in reply.rows {
+                match row.counts {
+                    Some(c) => println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        row.info_hash,
+                        c.complete,
+                        c.downloaded,
+                        c.incomplete,
+                        count(c.downloaders),
+                        count(c.partial_seeds)
+                    ),
+                    None => println!("{}\t-\t-\t-\t-\t-", row.info_hash),
+                }
+            }
+        }
         Commands::Health => {
             let response = client
                 .health(HealthRequest {})
@@ -866,6 +904,25 @@ fn format_size(bytes: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrape_requires_explicit_topics_and_preserves_the_announce_url() {
+        let url = "https://tracker.example/announce?passkey=a%2Fb";
+        assert!(Cli::try_parse_from(["btdefrag", "scrape", url]).is_err());
+        let hashes = ["01".repeat(20), "ff".repeat(32)];
+        let command = Cli::try_parse_from(["btdefrag", "scrape", url, &hashes[0], &hashes[1]])
+            .unwrap()
+            .command;
+        let Commands::Scrape {
+            tracker_url,
+            info_hashes,
+        } = command
+        else {
+            panic!("expected scrape")
+        };
+        assert_eq!(tracker_url, url);
+        assert_eq!(info_hashes, hashes);
+    }
 
     #[test]
     fn version_paths_keep_source_order_without_repeating_primary_or_shared_outputs() {

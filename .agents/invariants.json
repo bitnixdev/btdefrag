@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 1,
+  "invariants": [
+    {
+      "id": "INV-001",
+      "rule": "Keep the negotiated swarm identity with each discovered endpoint across tracker, PEX, cache and restart. Authenticate a hybrid against both supplied digests before using its file layout.",
+      "scope": "Hybrid routing and metadata",
+      "verifiedBy": "spock_bep_0009_route, spock_bep_0009_cached, spock_bep_0011_route and spock_bep_0052_hybrid",
+      "provenance": "BEP 9, 11 and 52 route loss on cached magnets, re-add and peer referral",
+      "owner": "btdefrag maintainers",
+      "enforcement": {
+        "status": "shadow",
+        "tool": "command",
+        "argv": [
+          "nix",
+          "develop",
+          "--no-write-lock-file",
+          "-c",
+          "cargo",
+          "test",
+          "-p",
+          "btdefrag-server",
+          "--lib",
+          "--locked",
+          "--",
+          "--include-ignored",
+          "spock_bep_0009_route",
+          "spock_bep_0009_cached",
+          "spock_bep_0011_route",
+          "spock_bep_0052_hybrid"
+        ]
+      }
+    },
+    {
+      "id": "INV-002",
+      "rule": "Once private metadata is authenticated, restrict that swarm to its own trackers. Revoke the previous tracker’s sockets, pending handshakes and queued work before the next tracker receives an announce.",
+      "scope": "Private discovery and tracker switching",
+      "verifiedBy": "spock_bep_0009_discovery_private, spock_bep_0027 and spock_bep_0031_private",
+      "provenance": "BEP 27 stale handshakes and BEP 9 private fallback after direct discovery",
+      "owner": "btdefrag maintainers",
+      "enforcement": {
+        "status": "shadow",
+        "tool": "command",
+        "argv": [
+          "nix",
+          "develop",
+          "--no-write-lock-file",
+          "-c",
+          "cargo",
+          "test",
+          "-p",
+          "btdefrag-server",
+          "--lib",
+          "--locked",
+          "--",
+          "--include-ignored",
+          "spock_bep_0009_discovery_private",
+          "spock_bep_0027",
+          "spock_bep_0031_private"
+        ]
+      }
+    },
+    {
+      "id": "INV-003",
+      "rule": "A block must still come from an authorized source when the read completes. Withdraw or retire obsolete offers. Settle each accepted FAST or v2 request exactly once. Observe the full order of frames in live replays.",
+      "scope": "Peer connections and storage changes",
+      "verifiedBy": "spock_bep_0006_upload, spock_bep_0054_reroute, spock_bep_0054_detach and the reassign driver",
+      "provenance": "BEP 6 and 52 lost replies, BEP 16 stale grants, BEP 54 suspended reads and shared-path rescans",
+      "owner": "btdefrag maintainers",
+      "enforcement": {
+        "status": "shadow",
+        "tool": "command",
+        "argv": [
+          "nix",
+          "develop",
+          "--no-write-lock-file",
+          "-c",
+          "cargo",
+          "test",
+          "-p",
+          "btdefrag-server",
+          "--lib",
+          "--locked",
+          "--",
+          "--include-ignored",
+          "spock_bep_0006_upload",
+          "spock_bep_0054_reroute",
+          "spock_bep_0054_detach"
+        ]
+      }
+    }
+  ]
+}

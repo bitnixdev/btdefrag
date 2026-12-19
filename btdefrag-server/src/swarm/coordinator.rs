@@ -43,12 +43,18 @@ pub struct SeedingCoordinator {
 }
 
 impl SeedingCoordinator {
-    pub fn new(db: OwnDb, routes: SwarmRoutes, peer_id: [u8; 20], listen_port: u16) -> Self {
+    pub fn new(
+        db: OwnDb,
+        routes: SwarmRoutes,
+        peer_id: [u8; 20],
+        listen_port: u16,
+        tracker_client: Arc<TrackerClient>,
+    ) -> Self {
         let file_store = FileStore::new(db.clone());
         Self {
             db,
             file_store,
-            tracker_client: Arc::new(TrackerClient::new()),
+            tracker_client,
             routes,
             peer_id,
             listen_port,
@@ -1680,7 +1686,7 @@ mod tests {
     async fn test_coordinator() -> SeedingCoordinator {
         let db = OwnDb::connect_in_memory().await.unwrap();
         let routes = SwarmRoutes::default();
-        SeedingCoordinator::new(db, routes, [0u8; 20], 0)
+        SeedingCoordinator::new(db, routes, [0u8; 20], 0, Arc::new(TrackerClient::new()))
     }
 
     /// Helper: compute SHA-1 of a chunk.

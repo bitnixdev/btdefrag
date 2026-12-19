@@ -1,0 +1,67 @@
+// BEPs 9, 12, 15 and 27. A private hybrid seed has one or two topics.
+// Its first tracker answers CONNECT but drops every announce on the
+// primary topic. With a backup it drops the alternate as well.
+// Metadata resolution has one finite budget. Serial tracker and topic
+// attempts must leave reachable candidates a chance before it expires.
+struct Search {
+    contacted: Bool,
+    retried: Bool,
+    alternate: Bool,
+    backup: Bool,
+    verified: Bool,
+    promoted: Bool,
+    stopped: Bool,
+}
+
+impl Search {
+    action init() -> Search {
+        Search {
+            contacted: false,
+            retried: false,
+            alternate: false,
+            backup: false,
+            verified: false,
+            promoted: false,
+            stopped: false,
+        }
+    }
+
+    action resolve(self, hybrid: Bool, backup: Bool) -> Search {
+        require !self.contacted;
+        let reachable = hybrid || backup;
+        Self {
+            contacted: true,
+            retried: true,
+            alternate: hybrid,
+            backup,
+            verified: reachable,
+            promoted: backup,
+            stopped: reachable,
+        }
+    }
+
+    action next(self) -> Search {
+        any hybrid: Bool,
+        backup: Bool {
+            self.resolve(hybrid, backup)
+        }
+    }
+
+    fn usable_tracker(self) -> Bool {
+        (self.alternate || self.backup) ==> (self.verified && self.stopped)
+    }
+
+    fn only_successes_promoted(self) -> Bool {
+        self.promoted ==> (self.backup && self.verified)
+    }
+}
+
+model bep_0009_budget {
+    init = Search::init;
+    next = Search::next;
+    invariants = [
+        Search::usable_tracker,
+        Search::only_successes_promoted,
+    ];
+    deadlock = false;
+}

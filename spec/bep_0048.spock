@@ -1,0 +1,159 @@
+// BEP 48 over HTTP or BEP 15 UDP. Two distinct 20-byte topics, x and y.
+// Endpoint 0 uses /announce, 1 a suffix + passkey, 2 only has announce in
+// its query, 3 already binds info_hash and 4 uses UDP. Selection 0 is
+// empty, 1 asks for x, 2 for x/y, 3 has a bad hash, 4 repeats x and uses
+// a 32-byte v2 topic for y. Unsupported requests do not hit the network.
+type Endpoint = 0..=4;
+
+type Selection = 0..=4;
+
+type Key = 0..=1;
+
+// Successful replies 0 (both), 1 (y missing), 2 (BEP 21 downloaders),
+// 8 (extra row), 12 (empty files). Other replies are failures, negative
+// counts, ambiguous keys, mismatched lengths, invalid subsets, redirects,
+// oversized bodies or missing counts. UDP uses only the full tuple.
+type Answer = 0..=12;
+
+struct Probe {
+    route: Int,
+    topics: Seq<Key>,
+    joining: Bool,
+    pending: Bool,
+    accepted: Bool,
+    x: Seq<Int>,
+    y: Seq<Int>,
+    partial: Option<Int>,
+}
+
+impl Probe {
+    action init() -> Probe {
+        Self {
+            route: 0,
+            topics: [],
+            joining: false,
+            pending: false,
+            accepted: false,
+            x: [],
+            y: [],
+            partial: None,
+        }
+    }
+
+    action ask(self, endpoint: Endpoint, selection: Selection) -> Probe {
+        require !self.pending;
+        let clear = Probe::init();
+        if endpoint in {2, 3} || selection in {0, 3} {
+            clear
+        } else {
+            Self {
+                ..clear,
+                route: if endpoint == 4 { 3 } else { endpoint + 1 },
+                topics: if selection == 1 { [0] } else { [0, 1] },
+                pending: true,
+            }
+        }
+    }
+
+    action reply(self, answer: Answer) -> Probe {
+        require self.pending && (self.route != 3 || answer == 0);
+        let accepted = answer in {0, 1, 2, 8, 12};
+        Self {
+            ..self,
+            pending: false,
+            accepted,
+            x: if accepted && answer != 12 { [11, 13772, 19] } else { [] },
+            y:
+                if accepted && answer != 1 && answer != 12 && self.topics.len() == 2 {
+                    [21, 206, 20]
+                } else {
+                    []
+                },
+            partial: if answer == 2 { Some(15) } else { None },
+        }
+    }
+
+    action next(self) -> Probe {
+        any {
+            any endpoint: Endpoint,
+            selection: Selection {
+                self.ask(endpoint, selection)
+            },
+            any answer: Answer {
+                self.reply(answer)
+            },
+        }
+    }
+
+    fn no_participation(self) -> Bool {
+        !self.joining && (self.pending ==> self.topics.len() > 0 && !self.accepted)
+    }
+
+    fn requested_counts_only(self) -> Bool {
+        (self.y.len() > 0 ==> self.topics == [0, 1])
+        && (!self.accepted ==> self.x.len() == 0 && self.y.len() == 0 && self.partial == None)
+    }
+
+    fn scoped(self, next: Probe) -> Bool {
+        self.pending ==> (!next.pending && self.route == next.route && self.topics == next.topics)
+    }
+}
+
+model bep_0048 {
+    init = Probe::init;
+    next = Probe::next;
+    invariants = [
+        Probe::no_participation,
+        Probe::requested_counts_only,
+    ];
+    step_properties = [Probe::scoped];
+}
+
+// A 404 carrying a BEP 31 permanent refusal applies to the set of
+// requested hashes. Asking in reverse order or repeating x cannot bypass it.
+// A single x lookup and the pair are distinct requests.
+type SetOrder = 0..=3;
+
+struct Retry {
+    blocked: Set<Key>,
+    asked: Bool,
+    success: Bool,
+}
+
+impl Retry {
+    action init() -> Retry {
+        Self { blocked: {}, asked: false, success: false }
+    }
+
+    action query(self, order: SetOrder, refuse: Bool) -> Retry {
+        let key = if order == 0 { 0 } else { 1 };
+        let asked = !(key in self.blocked);
+        Self {
+            blocked: if refuse && asked { self.blocked | {key} } else { self.blocked },
+            asked,
+            success: asked && !refuse,
+        }
+    }
+
+    action next(self) -> Retry {
+        any order: SetOrder,
+        refuse: Bool {
+            self.query(order, refuse)
+        }
+    }
+
+    fn sent_before_success(self) -> Bool {
+        self.success ==> self.asked
+    }
+
+    fn no_bypass(self, next: Retry) -> Bool {
+        self.blocked <= next.blocked && (self.blocked.len() == 2 ==> !next.asked)
+    }
+}
+
+model bep_0048_retry {
+    init = Retry::init;
+    next = Retry::next;
+    invariants = [Retry::sent_before_success];
+    step_properties = [Retry::no_bypass];
+}

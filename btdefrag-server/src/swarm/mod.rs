@@ -1,3 +1,4 @@
+mod accounting;
 pub mod command_loop;
 pub mod commands;
 pub mod coordinator;

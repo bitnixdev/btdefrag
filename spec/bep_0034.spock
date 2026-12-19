@@ -1,0 +1,124 @@
+// BEP 34 repairs a disallowed public URL before BEP 12 advances tiers.
+// One original HTTP port (0), one alternative TCP port (1), one UDP port
+// (2) and a second tier on a literal address (3). The listed original
+// remains valid, even if an alternative was listed before it. Private
+// trackers (BEP 27) can only contact the original URL in their metadata.
+// Records 0..8 are unrelated, bare deny, deny with unknown words, listed,
+// TCP, UDP then TCP, TCP then UDP, only UDP, and malformed options.
+// TCP failures ask BEP 31 to suppress every retry, including shutdown.
+type Record = 0..=8;
+
+type Endpoint = 0..=3;
+
+type Scope = 0..=2;
+
+struct Round {
+    calls: Seq<Endpoint>,
+    chosen: Endpoint,
+    second: Bool,
+    denied: Bool,
+    private: Bool,
+    protected: Bool,
+    deferred: Bool,
+    failed: Bool,
+    preferred: Bool,
+}
+
+impl Round {
+    action init() -> Round {
+        Self {
+            calls: [],
+            chosen: 0,
+            second: false,
+            denied: false,
+            private: false,
+            protected: false,
+            deferred: false,
+            failed: false,
+            preferred: false,
+        }
+    }
+
+    action configure(self, txt: Record, scope: Scope) -> Round {
+        let unchanged = txt in {0, 3};
+        let tcp = txt in {4, 5, 6};
+        let udp = txt in {5, 6, 7};
+        let denied = !unchanged && (scope != 0 || (!tcp && !udp));
+        let preferred = txt in {5, 7};
+        let chosen = if denied { 3 } else if unchanged { 0 } else if preferred { 2 } else { 1 };
+        Self {
+            calls: [],
+            chosen,
+            second: txt == 6 && !denied,
+            denied,
+            private: scope == 1,
+            protected: scope == 2,
+            deferred: false,
+            failed: false,
+            preferred,
+        }
+    }
+
+    action announce(self, refuse: Bool) -> Round {
+        let blocks = self.chosen == 1 && self.deferred;
+        let fails = self.chosen == 1 && refuse && !blocks;
+        let fallback = if self.second { 2 } else { 3 };
+        let calls = if blocks { [fallback] } else if fails { [1, fallback] } else { [self.chosen] };
+        Self {
+            ..self,
+            calls,
+            failed: fails,
+            deferred: self.deferred || fails,
+        }
+    }
+
+    action stop(self) -> Round {
+        require self.calls.len() > 0;
+        Self {
+            ..self,
+            calls: [self.calls[self.calls.len() - 1]],
+            failed: false,
+        }
+    }
+
+    action next(self) -> Round {
+        any {
+            any txt: Record,
+            scope: Scope {
+                self.configure(txt, scope)
+            },
+            any refuse: Bool {
+                self.announce(refuse)
+            },
+            self.stop(),
+        }
+    }
+
+    fn no_leak(self) -> Bool {
+        (self.private || self.protected)
+        ==> (self.calls.len() == 0 || self.calls == [0] || self.calls == [3])
+    }
+
+    fn obey_denial(self) -> Bool {
+        self.denied ==> (self.calls.len() == 0 || self.calls == [3])
+    }
+
+    fn obey_retry(self, next: Round) -> Bool {
+        self.deferred && next.calls.len() > 0 ==> (next.deferred && next.calls[0] != 1)
+    }
+
+    fn honor_order(self) -> Bool {
+        (self.preferred && !self.denied && self.calls.len() > 0) ==> self.calls[0] == 2
+    }
+}
+
+model bep_0034 {
+    init = Round::init;
+    next = Round::next;
+    invariants = [
+        Round::no_leak,
+        Round::obey_denial,
+        Round::honor_order,
+    ];
+    step_properties = [Round::obey_retry];
+}

@@ -1,0 +1,173 @@
+// BEP 24 packed IPv4 and IPv6. BEP 3 responses can contain no peers.
+// Width 0..18 spans empty, short, long and compact socket addresses.
+// A malformed optional field is ignored on an otherwise successful announce.
+type Width = 0..=18;
+
+struct Address {
+    accepted: Bool,
+    family: Int,
+}
+
+impl Address {
+    action init() -> Address {
+        Self { accepted: false, family: 0 }
+    }
+
+    action announce(self, width: Width, binary: Bool, success: Bool) -> Address {
+        let packed = success && binary;
+        Self {
+            accepted: success,
+            family: if packed && width == 4 { 4 } else if packed && width == 16 { 6 } else { 0 },
+        }
+    }
+
+    action next(self) -> Address {
+        any width: Width,
+        binary: Bool,
+        success: Bool {
+            self.announce(width, binary, success)
+        }
+    }
+
+    fn valid(self) -> Bool {
+        self.family in {0, 4, 6} && (!self.accepted ==> self.family == 0)
+    }
+}
+
+model bep_0024 {
+    init = Address::init;
+    next = Address::next;
+    invariants = [Address::valid];
+}
+
+// BEP 7. Each tracker connection can report a different public address.
+// Preserve all observations when the peer lists are merged.
+struct Families {
+    seen: Set<Int>,
+}
+
+impl Families {
+    action init() -> Families {
+        Self { seen: {} }
+    }
+
+    action dual(self, ipv4: Bool, ipv6: Bool) -> Families {
+        let a: Set<Int> = if ipv4 { {4} } else { {} };
+        let b: Set<Int> = if ipv6 { {6} } else { {} };
+        Self { seen: a | b }
+    }
+
+    action next(self) -> Families {
+        any ipv4: Bool,
+        ipv6: Bool {
+            self.dual(ipv4, ipv6)
+        }
+    }
+
+    fn packed_only(self) -> Bool {
+        self.seen <= {4, 6}
+    }
+}
+
+model bep_0024_dual {
+    init = Families::init;
+    next = Families::next;
+    invariants = [Families::packed_only];
+}
+
+// Local trust policy for hints from BEPs 24, 10 and 42. At most three
+// reporter networks per family, each choosing between two public addresses.
+// All hints can expire together. A majority requires independent reporters.
+type Network = 0..=2;
+
+struct Ballot {
+    votesA: Set<Network>,
+    votesB: Set<Network>,
+    confirm: Int,
+}
+
+impl Ballot {
+    fn init() -> Ballot {
+        Self { votesA: {}, votesB: {}, confirm: 0 }
+    }
+
+    fn vote(self, source: Network, second: Bool) -> Ballot {
+        let a = if second { self.votesA - {source} } else { self.votesA | {source} };
+        let b = if second { self.votesB | {source} } else { self.votesB - {source} };
+        Self {
+            votesA: a,
+            votesB: b,
+            confirm: if a.len() >= 2 { 1 } else if b.len() >= 2 { 2 } else { 0 },
+        }
+    }
+
+    fn valid(self) -> Bool {
+        (self.votesA & self.votesB).len() == 0
+        && (self.confirm == 1 ==> self.votesA.len() >= 2 && self.votesA.len() > self.votesB.len())
+        && (self.confirm == 2 ==> self.votesB.len() >= 2 && self.votesB.len() > self.votesA.len())
+    }
+}
+
+struct Consensus {
+    ipv4: Ballot,
+    ipv6: Ballot,
+}
+
+impl Consensus {
+    action init() -> Consensus {
+        Consensus::blank()
+    }
+
+    fn blank() -> Consensus {
+        Self { ipv4: Ballot::init(), ipv6: Ballot::init() }
+    }
+
+    action report(self, v6: Bool, source: Network, second: Bool) -> Consensus {
+        if v6 {
+            Self {
+                ..self,
+                ipv6: self.ipv6.vote(source, second),
+            }
+        } else {
+            Self {
+                ..self,
+                ipv4: self.ipv4.vote(source, second),
+            }
+        }
+    }
+
+    action ignore(self) -> Consensus {
+        self
+    }
+
+    action expire(self) -> Consensus {
+        Consensus::blank()
+    }
+
+    action next(self) -> Consensus {
+        any {
+            any v6: Bool,
+            source: Network,
+            second: Bool {
+                self.report(v6, source, second)
+            },
+            self.ignore(),
+            self.expire(),
+        }
+    }
+
+    fn independent(self) -> Bool {
+        self.ipv4.valid() && self.ipv6.valid()
+    }
+
+    fn one_family(self, next: Consensus) -> Bool {
+        next == Consensus::blank() || self.ipv4 == next.ipv4 || self.ipv6 == next.ipv6
+    }
+}
+
+model bep_0024_consensus {
+    init = Consensus::init;
+    next = Consensus::next;
+    invariants = [Consensus::independent];
+    step_properties = [Consensus::one_family];
+}

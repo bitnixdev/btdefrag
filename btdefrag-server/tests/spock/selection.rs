@@ -24,6 +24,7 @@ use tokio_util::codec::Framed;
 
 pub struct Catalog {
     directory: TempDir,
+    output: std::path::PathBuf,
     db: OwnDb,
     downloads: DownloadCoordinator,
     hash: [u8; 20],
@@ -61,6 +62,7 @@ impl Catalog {
         let downloads = Self::client(&db).await?;
         let peer = TcpListener::bind("127.0.0.1:0").await?;
         Ok(Self {
+            output: directory.path().join("out"),
             directory,
             db,
             downloads,
@@ -72,7 +74,10 @@ impl Catalog {
     async fn client(db: &OwnDb) -> Result<DownloadCoordinator> {
         Ok(DownloadCoordinator::new(
             db.clone(),
-            Arc::new(TrackerClient::new()),
+            Arc::new(TrackerClient::for_listener(
+                &tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+                &[],
+            )?),
             Default::default(),
             [17; 20],
             6881,
@@ -146,7 +151,7 @@ impl Catalog {
         let mut added = Vec::new();
         let mut ids_added = Vec::new();
         let mut rejected = false;
-        let output = self.directory.path().join("out");
+        let output = self.output.clone();
         let names = ["0-a", "1-b", "2-pad", "3-l"];
         let action = message["action"].as_str().unwrap_or("");
         match action {
@@ -155,6 +160,10 @@ impl Catalog {
                 self.db = OwnDb::connect(&self.directory.path().join("catalog.sqlite")).await?;
                 self.downloads = Self::client(&self.db).await?;
                 self.downloads.resume_downloads().await?;
+            }
+            "Catalog::damage" => {
+                std::fs::write(output.join(names[0]), b"x")?;
+                self.output = tempfile::tempdir_in(self.directory.path())?.keep();
             }
             "Catalog::remove" => {
                 let (index,): (usize,) = serde_json::from_value(message["args"].clone())?;
@@ -227,7 +236,7 @@ impl Catalog {
         );
         let mut published = Vec::new();
         let mut unsafe_path = false;
-        for entry in std::fs::read_dir(output)? {
+        for entry in std::fs::read_dir(&self.output)? {
             let file = entry?;
             let name = file.file_name();
             let index = names.iter().position(|&n| n == name);

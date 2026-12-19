@@ -4,9 +4,10 @@ use super::DownloadSource;
 use crate::bep::bep_0003::bitfield::Bitfield;
 use crate::bep::bep_0003::piece::{BLOCK_SIZE, PartialPiece};
 use crate::bep::bep_0009::PeerHints;
-use crate::bep::bep_0012::AnnounceList;
+use crate::bep::bep_0012::{AnnounceList, TrackerTiers};
 use crate::db::own::OwnDb;
 use crate::storage::output::OutputFile;
+use crate::swarm::accounting::Account;
 use crate::swarm::inbound::SwarmRoutes;
 use crate::swarm::leeching::{LeechingSwarm, SwarmCommand, SwarmEvent, VerifiedPieces};
 use crate::tracker::TrackerClient;
@@ -68,15 +69,19 @@ impl SwarmPool {
         self.sessions.retain(|_, s| s.strong_count() != 0);
     }
 
-    pub(super) fn open(&mut self, sources: &[Arc<DownloadSource>]) -> Transfer {
+    pub(super) fn open(&mut self, sources: &[Arc<DownloadSource>], job: i64) -> Transfer {
         let sessions: Vec<_> = sources
             .iter()
             .filter(|s| s.size > 0)
-            .map(|s| self.join(s))
+            .map(|s| Subscription {
+                session: self.join(s),
+                offset: s.file_offset,
+                job,
+            })
             .collect();
         // Live Arc allocations have a stable total order even when two
         // files list the same swarms in opposite preference order.
-        let mut slots: Vec<_> = sessions.iter().map(|s| s.slots.clone()).collect();
+        let mut slots: Vec<_> = sessions.iter().map(|s| s.session.slots.clone()).collect();
         slots.sort_unstable_by_key(Arc::as_ptr);
         slots.dedup_by(|a, b| Arc::ptr_eq(a, b));
         if slots.is_empty() {
@@ -85,24 +90,30 @@ impl SwarmPool {
         Transfer { slots, sessions }
     }
 
+    pub(in crate::swarm) fn supplement(&self, source: &DownloadSource) {
+        let network = self.routes.network(source.identity.clone());
+        self.existing(source, &network, &Scope::new(source, &network));
+    }
+
+    fn existing(
+        &self,
+        source: &DownloadSource,
+        network: &crate::swarm::network::SwarmNetwork,
+        key: &Scope,
+    ) -> Option<Arc<Session>> {
+        let session = self.sessions.get(key).and_then(Weak::upgrade)?;
+        if network.allows_exchange() {
+            session
+                .additions
+                .send_if_modified(|contacts| contacts.include(source));
+        }
+        Some(session)
+    }
+
     fn join(&mut self, source: &DownloadSource) -> Arc<Session> {
         let network = self.routes.network(source.identity.clone());
-        let key = Scope {
-            primary: source.info_hash,
-            tracker_topic: network.tracker_topic(),
-            secondary: network.wire_hashes().nth(1),
-            private_trackers: (!network.allows_exchange())
-                .then(|| source.tracker_url_tiers.clone()),
-        };
-        if let Some(session) = self.sessions.get(&key).and_then(Weak::upgrade) {
-            if let Some(peers) = source.identity.initial_peers()
-                && !session
-                    .initial
-                    .as_ref()
-                    .is_some_and(|old| Arc::ptr_eq(old, &peers))
-            {
-                let _ = session.commands.try_send(SwarmCommand::Contacts(peers));
-            }
+        let key = Scope::new(source, &network);
+        if let Some(session) = self.existing(source, &network, &key) {
             return session;
         }
         let (incoming, listener) = mpsc::channel(64);
@@ -120,7 +131,7 @@ impl SwarmPool {
             cancel.clone(),
             listener,
             source.proof.count(),
-            source.total_size as u64,
+            source.payload_size,
             events,
             stream,
             network.clone(),
@@ -128,12 +139,13 @@ impl SwarmPool {
         let verified = swarm.verified.clone();
         let routes = self.routes.clone();
         let (reports, offers) = watch::channel(Bitfield::empty(source.proof.count()));
+        let (additions, contacts) = Contacts::watch(source);
         let session = Arc::new(Session {
+            account: swarm.account.clone(),
             offers,
             verified: verified.clone(),
             requests,
-            initial: source.identity.initial_peers(),
-            commands: commands.clone(),
+            additions,
             slots: Arc::new(Semaphore::new(OPEN_OUTPUTS)),
         });
         tokio::spawn(async move {
@@ -143,32 +155,140 @@ impl SwarmPool {
         });
         tokio::spawn(async move {
             let _cancel = cancel.drop_guard();
-            Pieces::default()
-                .run(subscriptions, received, commands, verified, reports)
-                .await;
+            tokio::select! {
+                _ = Pieces::default().run(subscriptions, received, commands.clone(), verified, reports) => {},
+                _ = contacts.forward(commands) => {},
+            }
         });
         self.sessions.insert(key, Arc::downgrade(&session));
         session
     }
 }
 
+impl Scope {
+    fn new(source: &DownloadSource, network: &crate::swarm::network::SwarmNetwork) -> Self {
+        Self {
+            primary: source.info_hash,
+            tracker_topic: network.tracker_topic(),
+            secondary: network.wire_hashes().nth(1),
+            private_trackers: (!network.allows_exchange())
+                .then(|| source.tracker_url_tiers.clone()),
+        }
+    }
+}
+
+/// The watch retains the union across joins. Only previously unsent
+/// endpoints enter the bounded command channel when it has room.
+#[derive(Default)]
+struct Contacts {
+    last: Weak<Vec<Vec<String>>>,
+    hints: Weak<PeerHints>,
+    peers: Vec<(std::net::SocketAddr, [u8; 20])>,
+    tiers: TrackerTiers,
+}
+impl Contacts {
+    fn include(&mut self, source: &DownloadSource) -> bool {
+        let mut changed = false;
+        let latest = Arc::downgrade(&source.tracker_url_tiers);
+        if !self.last.ptr_eq(&latest) {
+            self.last = latest;
+            changed = self.tiers.accept(&source.tracker_url_tiers);
+        }
+        if let Some(hints) = source.identity.initial_peers()
+            && !self.hints.ptr_eq(&Arc::downgrade(&hints))
+        {
+            self.hints = Arc::downgrade(&hints);
+            for contact in hints.contacts() {
+                if self.peers.len() < 4096 && !self.peers.contains(&contact) {
+                    self.peers.push(contact);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn watch(source: &DownloadSource) -> (tokio::sync::watch::Sender<Self>, ContactUpdates) {
+        let mut initial = Self::default();
+        initial.include(source);
+        let peers = initial.peers.len();
+        let tiers = initial.tiers.depth();
+        let (tx, updates) = tokio::sync::watch::channel(initial);
+        (
+            tx,
+            ContactUpdates {
+                updates,
+                peers,
+                tiers,
+            },
+        )
+    }
+}
+
+struct ContactUpdates {
+    updates: tokio::sync::watch::Receiver<Contacts>,
+    peers: usize,
+    tiers: usize,
+}
+
+impl ContactUpdates {
+    async fn forward(mut self, commands: mpsc::Sender<SwarmCommand>) {
+        while self.updates.changed().await.is_ok() {
+            let Ok(permit) = commands.reserve().await else {
+                break;
+            };
+            let fresh = self.updates.borrow_and_update();
+            permit.send(SwarmCommand::Contacts(
+                fresh.peers[self.peers..].to_vec(),
+                fresh.tiers.since(&mut self.tiers),
+            ));
+            self.peers = fresh.peers.len();
+        }
+    }
+}
+
 /// Dropping the last session closes the subscription channel, which stops
 /// the swarm. Queued files hold a lease without opening a file or a socket.
 struct Session {
+    account: Account,
     offers: watch::Receiver<Bitfield>,
     verified: VerifiedPieces,
-    initial: Option<Arc<PeerHints>>,
+    additions: tokio::sync::watch::Sender<Contacts>,
     requests: mpsc::Sender<Interest>,
-    commands: mpsc::Sender<SwarmCommand>,
     slots: Arc<Semaphore>,
+}
+
+struct Subscription {
+    session: Arc<Session>,
+    offset: i64,
+    job: i64,
+}
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.session.account.close(self.offset, self.job);
+    }
 }
 
 pub(super) struct Transfer {
     slots: Vec<Arc<Semaphore>>,
-    sessions: Vec<Arc<Session>>,
+    sessions: Vec<Subscription>,
 }
 
 impl Transfer {
+    pub(super) fn verified(&self, origin: usize, count: u64) {
+        let file = &self.sessions[origin];
+        file.session.account.verified(file.offset, file.job, count);
+    }
+    pub(super) fn restored(&self, origin: usize, count: u64) {
+        if let Some(file) = self.sessions.get(origin) {
+            file.session.account.restored(file.offset, count);
+        }
+    }
+    pub(super) fn published(&self, origin: usize, count: u64) {
+        if let Some(file) = self.sessions.get(origin) {
+            file.session.account.published(file.offset, count);
+        }
+    }
     pub(super) async fn admit(&self) -> Result<Vec<OwnedSemaphorePermit>> {
         let mut permits = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
@@ -181,7 +301,8 @@ impl Transfer {
             .iter()
             .zip(sources)
             .enumerate()
-            .map(|(position, (session, source))| {
+            .map(|(position, (subscription, source))| {
+                let session = &subscription.session;
                 let pieces = source.map.pieces();
                 let (first, last) = pieces.into_inner();
                 // Preserve staggered starting positions across alternative versions.
@@ -541,7 +662,7 @@ async fn spock_bep_0053_windows_admission() -> Result<()> {
                 if reverse && id % 2 == 0 {
                     sources.reverse();
                 }
-                pool.open(&sources)
+                pool.open(&sources, 0)
             })
             .collect();
         let mut permits = Vec::new();
@@ -562,5 +683,58 @@ async fn spock_bep_0053_windows_admission() -> Result<()> {
         }
         crate::bep::conformance::trace_model("bep_0053_windows", 53, trace);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_swarm_receives_new_public_contacts_once_in_join_order() -> Result<()> {
+    use crate::bep::bep_0003::metainfo::FileEntry;
+    use crate::torrent::{Metainfo, Verification};
+    use futures::FutureExt;
+    let source = |port: u16| {
+        let meta = Metainfo {
+            info_hash: [42; 20],
+            name: "file".into(),
+            piece_length: 4,
+            tracker_url_tiers: vec![vec![format!("http://127.0.0.1:{port}/announce")]],
+            info_dict_bytes: b"de".to_vec(),
+            file_metas: vec![FileEntry::new(0, "file".into(), 4, Default::default())],
+            verification: Verification::V1(vec![[0; 20]]),
+        };
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        DownloadSource::select(&meta, 0)
+            .unwrap()
+            .with_direct(Some(Arc::new(PeerHints::from(([42; 20], vec![peer])))))
+    };
+    let (updates, contacts) = Contacts::watch(&source(1));
+    let (commands, mut receive) = mpsc::channel(1);
+    commands.send(SwarmCommand::Shutdown).await?;
+    let forward = contacts.forward(commands);
+    tokio::pin!(forward);
+    for (port, new) in [(2, true), (3, true), (1, false), (2, false)] {
+        let changed = updates.send_if_modified(|seen| seen.include(&source(port)));
+        assert_eq!(changed, new);
+        assert!(forward.as_mut().now_or_never().is_none());
+    }
+    assert!(matches!(receive.recv().await, Some(SwarmCommand::Shutdown)));
+    assert!(forward.as_mut().now_or_never().is_none());
+    let SwarmCommand::Contacts(peers, tiers) = receive.try_recv()? else {
+        panic!("expected a discovery update")
+    };
+    assert_eq!(
+        peers
+            .iter()
+            .map(|(addr, _)| addr.port())
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    assert_eq!(
+        tiers.into_tiers(),
+        [
+            vec!["http://127.0.0.1:2/announce"],
+            vec!["http://127.0.0.1:3/announce"]
+        ]
+    );
+    assert!(receive.try_recv().is_err());
     Ok(())
 }

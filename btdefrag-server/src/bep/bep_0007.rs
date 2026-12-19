@@ -1,9 +1,69 @@
-//! BEP 7 dual-stack tracker announces and compact IPv6 peer lists.
+//! BEP 7 tracker announces from eligible listener addresses and compact IPv6 lists.
 use crate::tracker::AnnounceResponse;
-use anyhow::{Context, Result};
-use log::warn;
+use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+/// Addresses the operator intends to publish. With a wildcard listener and no
+/// explicit selection, let the OS route one address per supported family, so
+/// a default installation never enumerates and reveals every local interface.
+#[derive(Clone, Debug)]
+pub(crate) struct AnnounceSources(Arc<[IpAddr]>);
+
+impl AnnounceSources {
+    pub(crate) fn for_listener(listener: &TcpListener, publish: &[IpAddr]) -> Result<Self> {
+        let local = listener.local_addr()?.ip().to_canonical();
+        let dual = local == Ipv6Addr::UNSPECIFIED && !socket2::SockRef::from(listener).only_v6()?;
+        Self::listening(local, dual, publish)
+    }
+
+    fn listening(local: IpAddr, dual: bool, publish: &[IpAddr]) -> Result<Self> {
+        if publish.is_empty() {
+            return Ok(if dual {
+                Self(Arc::new([IpAddr::V4(Ipv4Addr::UNSPECIFIED), local]))
+            } else {
+                Self(Arc::new([local]))
+            });
+        }
+        let mut sources = Vec::with_capacity(publish.len());
+        for address in publish {
+            let source = address.to_canonical();
+            ensure!(
+                !source.is_unspecified()
+                    && !source.is_multicast()
+                    && !matches!(source, IpAddr::V4(ip) if ip.is_broadcast())
+                    && (dual
+                        || local == source
+                        || (local.is_unspecified() && local.is_ipv4() == source.is_ipv4())),
+                "tracker source {source} is not a unicast address covered by the peer listener"
+            );
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        // Preserve configured order within each family.
+        sources.sort_by_key(IpAddr::is_ipv6);
+        Ok(Self(sources.into()))
+    }
+}
+
+#[cfg(test)]
+impl Default for AnnounceSources {
+    fn default() -> Self {
+        Self::listening(Ipv6Addr::UNSPECIFIED.into(), true, &[]).unwrap()
+    }
+}
+
+impl<'a> IntoIterator for &'a AnnounceSources {
+    type Item = IpAddr;
+    type IntoIter = std::iter::Copied<std::slice::Iter<'a, IpAddr>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().copied()
+    }
+}
 
 /// One destination per family. A successful lookup always has a destination.
 #[derive(Debug, PartialEq, Eq)]
@@ -24,52 +84,78 @@ impl TrackerAddresses {
         })
     }
 
-    pub(crate) fn http(url: &str) -> Result<Self> {
-        use std::net::ToSocketAddrs;
-        let url = reqwest::Url::parse(url).context("failed to parse tracker URL")?;
+    pub(crate) async fn http(url: &str) -> Result<Self> {
+        let url = reqwest::Url::parse(url).context("invalid tracker URL")?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https"),
+            "expected HTTP tracker"
+        );
         let host = url.host_str().context("tracker URL has no host")?;
-        let port = url.port_or_known_default().unwrap_or(80);
-        let addresses = format!("{host}:{port}")
-            .to_socket_addrs()
+        let port = url
+            .port_or_known_default()
+            .context("tracker URL has no port")?;
+        Self::resolve(host, port).await
+    }
+
+    pub(crate) async fn udp(host: &str, port: u16) -> Result<Self> {
+        Self::resolve(host, port).await
+    }
+
+    async fn resolve(host: &str, port: u16) -> Result<Self> {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        // A host/port tuple accepts raw IPv6 literals without ambiguous colons.
+        let addresses = tokio::net::lookup_host((host, port))
+            .await
             .context("DNS resolution failed for tracker")?;
         Self::first_per_family(addresses).context("tracker has no resolvable addresses")
     }
 
-    pub(crate) async fn udp(host: &str, port: u16) -> Result<Self> {
-        let addresses = tokio::net::lookup_host(format!("{host}:{port}"))
-            .await
-            .context("DNS resolution failed for UDP tracker")?;
-        Self::first_per_family(addresses).context("no addresses resolved for UDP tracker")
+    fn destination(&self, source: IpAddr) -> Option<SocketAddr> {
+        match *self {
+            Self::Single(addr) => (source.is_ipv4() == addr.is_ipv4()).then_some(addr),
+            Self::Dual { ipv4, ipv6 } => Some(if source.is_ipv4() { ipv4 } else { ipv6 }),
+        }
     }
 
-    /// Preserve IPv4-first response order. Either family may fail independently.
-    /// If both fail, return the last error.
+    /// Matching local and remote sockets for transports that only need one
+    /// successful reply, such as BEP 15 scrape.
+    pub(crate) fn routes<'a>(
+        &'a self,
+        sources: &'a AnnounceSources,
+    ) -> impl Iterator<Item = (IpAddr, SocketAddr)> + 'a {
+        sources
+            .into_iter()
+            .filter_map(|source| self.destination(source).map(|target| (source, target)))
+    }
+
+    /// Announce once per selected local address. Concurrent attempts preserve
+    /// deterministic IPv4-first merge order and tolerate per-source failures.
     pub(crate) async fn announce<F: Future<Output = Result<AnnounceResponse>>>(
         self,
-        mut send: impl FnMut(SocketAddr) -> F,
+        sources: &AnnounceSources,
+        mut send: impl FnMut(IpAddr, SocketAddr) -> F,
     ) -> Result<AnnounceResponse> {
-        match self {
-            Self::Single(addr) => send(addr).await,
-            Self::Dual { ipv4, ipv6 } => {
-                let first = send(ipv4)
-                    .await
-                    .inspect_err(|e| warn!("BEP 7: IPv4 announce failed: {e:#}"));
-                let second = send(ipv6)
-                    .await
-                    .inspect_err(|e| warn!("BEP 7: IPv6 announce failed: {e:#}"));
-                match (first, second) {
-                    (Ok(a), Ok(b)) => Ok(a.merge(b)),
-                    (Ok(a), Err(_)) => Ok(a),
-                    (Err(_), b) => b,
-                }
-            }
-        }
+        let attempts = self
+            .routes(sources)
+            .map(|(source, target)| send(source, target));
+        futures::future::join_all(attempts)
+            .await
+            .into_iter()
+            .reduce(|previous, result| match (previous, result) {
+                (Ok(a), Ok(b)) => Ok(a.merge(b)),
+                (Ok(a), Err(_)) => Ok(a),
+                (Err(_), b) => b,
+            })
+            .context("tracker address family unavailable on peer listener")?
     }
 }
 
 impl AnnounceResponse {
-    /// BEP 7: merge two responses (one per address family).
-    /// Peers are deduplicated, interval takes the minimum,
+    /// Merge successful replies from any two local addresses.
+    /// Peers are deduplicated, interval respects the longest advertised wait,
     /// and optional fields take the first non-None value.
     fn merge(self, other: Self) -> Self {
         let mut seen = HashSet::new();
@@ -80,7 +166,8 @@ impl AnnounceResponse {
             }
         }
         AnnounceResponse {
-            interval: self.interval.min(other.interval),
+            identities: self.identities.merge(other.identities),
+            interval: self.interval.max(other.interval),
             peers,
             warning_message: self.warning_message.or(other.warning_message),
             tracker_id: self.tracker_id.or(other.tracker_id),
@@ -139,7 +226,7 @@ mod tests {
                 let targets =
                     TrackerAddresses::first_per_family(addresses.iter().copied()).unwrap();
                 let result = targets
-                    .announce(|addr| async move {
+                    .announce(&AnnounceSources::default(), |_, addr| async move {
                         anyhow::ensure!(addr == reachable, "unreachable");
                         Ok(make_response(900, vec![addr]))
                     })
@@ -149,7 +236,9 @@ mod tests {
             }
             let targets = TrackerAddresses::first_per_family(addresses.iter().copied()).unwrap();
             let failure = targets
-                .announce(|addr| async move { anyhow::bail!("{addr}") })
+                .announce(&AnnounceSources::default(), |_, addr| async move {
+                    anyhow::bail!("{addr}")
+                })
                 .await
                 .unwrap_err();
             assert_eq!(failure.to_string(), addresses.last().unwrap().to_string());
@@ -164,7 +253,7 @@ mod tests {
         let targets = TrackerAddresses::first_per_family([b, other, a]).unwrap();
         let mut sent = vec![];
         let merged = targets
-            .announce(|addr| {
+            .announce(&AnnounceSources::default(), |_, addr| {
                 sent.push(addr);
                 async move {
                     let mut response =
@@ -177,22 +266,26 @@ mod tests {
             .unwrap();
         assert_eq!(sent, vec![a, b]);
         assert_eq!(merged.tracker_id, Some(a.to_string()));
-        assert_eq!(merged.interval, 900);
+        assert_eq!(merged.interval, 1800);
         assert_eq!(merged.peers, vec![a, b]);
     }
 
-    #[test]
-    fn resolve_tracker_families_localhost() {
-        let targets = TrackerAddresses::http("http://127.0.0.1:6969/announce").unwrap();
+    #[tokio::test]
+    async fn resolve_tracker_families_localhost() {
+        let targets = TrackerAddresses::http("http://127.0.0.1:6969/announce")
+            .await
+            .unwrap();
         assert_eq!(
             targets,
             TrackerAddresses::Single("127.0.0.1:6969".parse().unwrap())
         );
     }
 
-    #[test]
-    fn resolve_tracker_families_ipv6_literal() {
-        let targets = TrackerAddresses::http("http://[::1]:6969/announce").unwrap();
+    #[tokio::test]
+    async fn resolve_tracker_families_ipv6_literal() {
+        let targets = TrackerAddresses::http("http://[::1]:6969/announce")
+            .await
+            .unwrap();
         assert_eq!(
             targets,
             TrackerAddresses::Single("[::1]:6969".parse().unwrap())
@@ -277,6 +370,7 @@ mod tests {
 
     fn make_response(interval: u32, peers: Vec<SocketAddr>) -> AnnounceResponse {
         AnnounceResponse {
+            identities: Default::default(),
             interval,
             peers,
             warning_message: None,
@@ -296,16 +390,17 @@ mod tests {
     }
 
     #[test]
-    fn merge_takes_min_interval() {
+    fn merge_waits_for_the_longest_interval() {
         let a = make_response(1800, vec![]);
         let b = make_response(900, vec![]);
         let merged = a.merge(b);
-        assert_eq!(merged.interval, 900);
+        assert_eq!(merged.interval, 1800);
     }
 
     #[test]
     fn merge_preserves_first_non_none_fields() {
         let a = AnnounceResponse {
+            identities: Default::default(),
             interval: 900,
             peers: vec![],
             warning_message: Some("warn".to_string()),
@@ -313,6 +408,7 @@ mod tests {
             external_ip: None,
         };
         let b = AnnounceResponse {
+            identities: Default::default(),
             interval: 900,
             peers: vec![],
             warning_message: None,
@@ -335,5 +431,228 @@ mod tests {
         assert_eq!(merged.peers.len(), 2);
         assert!(merged.peers.contains(&v4));
         assert!(merged.peers.contains(&v6));
+    }
+    #[tokio::test]
+    async fn wildcard_uses_actual_listener_families_and_only_publishes_selected_addresses()
+    -> Result<()> {
+        let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).await?;
+        let sources = AnnounceSources::for_listener(&listener, &[])?;
+        let v6_only = socket2::SockRef::from(&listener).only_v6()?;
+        assert!(sources.into_iter().any(|ip| ip == Ipv6Addr::UNSPECIFIED));
+        assert_eq!(
+            sources.into_iter().any(|ip| ip == Ipv4Addr::UNSPECIFIED),
+            !v6_only
+        );
+        let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let selected = AnnounceSources::for_listener(&listener, &[ip, ip])?;
+        assert_eq!(selected.into_iter().collect::<Vec<_>>(), vec![ip]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reject_unlistened_sources_and_normalize_mapped_ipv4() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        for address in [
+            "127.0.0.2",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "ff02::1",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(AnnounceSources::for_listener(&listener, &[address.parse()?]).is_err());
+        }
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let sources = AnnounceSources::for_listener(&listener, &["::ffff:127.0.0.1".parse()?, ip])?;
+        assert_eq!(sources.into_iter().collect::<Vec<_>>(), vec![ip]);
+        assert!(
+            TrackerAddresses::udp("::1", 80)
+                .await?
+                .routes(&sources)
+                .next()
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// Capture the source, port and correlation key on the actual TCP request.
+    /// The tracker may observe many announces from one session.
+    struct Identity {
+        listener: SocketAddr,
+        key: Option<String>,
+    }
+
+    impl Identity {
+        fn matches(&mut self, ip: IpAddr, uri: &axum::http::Uri) -> bool {
+            if self.listener.ip() != ip {
+                return false;
+            }
+            let mut key = None;
+            let mut port = None;
+            for (name, value) in
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            {
+                match name.as_ref() {
+                    "key" if key.is_none() => key = Some(value.into_owned()),
+                    "port" if port.is_none() => port = Some(value),
+                    "key" | "port" | "ipv4" | "ipv6" => return false,
+                    _ => {}
+                }
+            }
+            let Some(key) = key else { return false };
+            port.and_then(|p| p.parse::<u16>().ok()) == Some(self.listener.port())
+                && key.len() == 8
+                && u32::from_str_radix(&key, 16).is_ok()
+                && *self.key.get_or_insert_with(|| key.clone()) == key
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0007() -> anyhow::Result<()> {
+        use crate::bep::bep_0012::AnnounceList;
+        use crate::bep::bep_0027::{Discovery, TrackerRegistry};
+        use crate::tracker::{AnnounceEvent, Announcement, TrackerClient, TrackerSession};
+        use axum::extract::ConnectInfo;
+        use axum::{Router, http::Uri, routing::get};
+        use futures::StreamExt;
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+
+        let local = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        let peers = [
+            SocketAddr::new(local[0], 6881),
+            SocketAddr::new(local[1], 6882),
+        ];
+        let observed = |received: Vec<SocketAddr>| {
+            received
+                .into_iter()
+                .map(|addr| {
+                    peers
+                        .iter()
+                        .position(|p| *p == addr)
+                        .expect("unexpected tracker endpoint")
+                })
+                .collect::<Vec<_>>()
+        };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut steps = vec![json!({"state":{"sent":calls.lock().unwrap().len()}})];
+        for source in local {
+            let listener = TcpListener::bind((source, 0)).await?;
+            let port = listener.local_addr()?.port();
+            let client = Arc::new(TrackerClient::for_listener(&listener, &[])?);
+            for target in local {
+                let tracker = TcpListener::bind((target, 0)).await?;
+                let url = format!(
+                    "http://{}/announce?passkey=secret#ignored",
+                    tracker.local_addr()?
+                );
+                let response = Arc::new(Mutex::new(Vec::new()));
+                let body = response.clone();
+                let log = calls.clone();
+                let route = get(
+                    move |ConnectInfo(addr): ConnectInfo<SocketAddr>, uri: Uri| {
+                        log.lock().unwrap().push((addr.ip(), uri));
+                        let bytes = body.lock().unwrap().clone();
+                        async move { bytes }
+                    },
+                );
+                let app = Router::new().route("/announce", route);
+                let stop = CancellationToken::new();
+                let done = stop.clone();
+                let mock = tokio::spawn(async move {
+                    axum::serve(
+                        tracker,
+                        app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(done.cancelled_owned())
+                    .await
+                });
+                let access =
+                    TrackerRegistry::default().participate([7; 20], Discovery::TrackerOnly);
+                let mut session = TrackerSession::new(
+                    client.clone(),
+                    AnnounceList::from_torrent(Some(&url), None),
+                    access,
+                    [7; 20],
+                    [4; 20],
+                    port,
+                    77,
+                );
+                let mut identity = Identity {
+                    listener: listener.local_addr()?,
+                    key: None,
+                };
+                for (reply, wire) in [
+                    ("Mixed", b"d8:intervali300e5:peers6:\x7f\0\0\x01\x1a\xe16:peers618:\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x1a\xe2e".as_slice()),
+                    ("V6", b"d8:intervali300e6:peers618:\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x1a\xe2e"),
+                    ("Expanded", b"d8:intervali300e5:peersld2:ip3:::14:porti6882eeee"),
+                    ("Failed", b"d14:failure reason4:downe"),
+                ] {
+                    *response.lock().unwrap() = wire.to_vec();
+                    let mut delay = 0; let mut accepted = false;
+                    let mut received = Vec::new();
+                    let round = session.announce(AnnounceEvent::None, 0, 0);
+                    tokio::pin!(round);
+                    while let Some(notice) = round.next().await {
+                        if let Announcement::Response {response, ..} = notice {
+                            delay = response.interval; accepted = true;
+                            received.extend(response.peers);
+                        }
+                    }
+                    let requests = std::mem::take(&mut *calls.lock().unwrap());
+                    let contacted = requests.iter().map(|(ip,_)|u8::from(ip.is_ipv6())).collect::<HashSet<_>>();
+let valid = requests.iter().all(|(ip,uri)|identity.matches(*ip,uri));
+steps.push(json!({"action":"announce","args":[u8::from(source.is_ipv6()),u8::from(target.is_ipv6()),reply],"state":{
+                        "contacted":contacted,"sent":requests.len(),"identity":valid,
+                        "accepted":accepted,"delay":delay,"peers":observed(received)
+                    }}));
+                }
+                stop.cancel();
+                mock.await??;
+            }
+        }
+        // Exercise source selection independently of the host's installed
+        // interfaces. Each source's reply contributes a different wire peer.
+        let second = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let all = [local[0], local[1], second];
+        for same in [false, true] {
+            let other = if same { second } else { local[1] };
+            let entries = AnnounceSources::listening(
+                Ipv6Addr::UNSPECIFIED.into(),
+                true,
+                &[local[0], other, local[0]],
+            )?;
+            for valid in [[true, true], [true, false], [false, true], [false, false]] {
+                let mut bound = Vec::new();
+                let targets = TrackerAddresses::first_per_family(peers.into_iter().rev()).unwrap();
+                let result = targets
+                    .announce(&entries, |source, addr| {
+                        bound.push((source, addr));
+                        async move {
+                            let index = usize::from(source == other);
+                            ensure!(valid[index], "tracker unavailable");
+                            Ok(make_response([300, 900][index], vec![peers[index]]))
+                        }
+                    })
+                    .await;
+                steps.push(json!({"action":"dual","args":[same,valid[0],valid[1]],"state":{
+                    "contacted": bound.iter().map(|(ip,_)| all.iter().position(|a| a == ip).unwrap()).collect::<HashSet<_>>(),
+                    "sent":bound.len(),
+                    "identity":bound.iter().all(|(source,addr)| source.is_ipv6()==addr.is_ipv6()),
+                    "accepted":result.is_ok(),
+                    "delay":result.as_ref().map(|r|r.interval).unwrap_or_default(),
+                    "peers":observed(result.map(|r|r.peers).unwrap_or_default())
+                }}));
+            }
+        }
+        crate::bep::conformance::trace(7, steps);
+        Ok(())
     }
 }

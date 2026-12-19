@@ -1,0 +1,222 @@
+// BEP 12 ordered failover, with two tiers of two independent endpoints.
+// Endpoint numbers label a permutation *after* the initial shuffle.
+// A step covers one complete public announce, including HTTP failures.
+// Private peers retain the additional tracker lock modeled in BEP 27.
+type Endpoint = 0..=3;
+
+struct Order {
+    priority: Seq<Endpoint>,
+    contacted: Seq<Endpoint>,
+    replied: Seq<Endpoint>,
+    available: Seq<Bool>,
+}
+
+impl Order {
+    action init() -> Order {
+        Self {
+            priority: [0, 1, 2, 3],
+            contacted: [],
+            replied: [],
+            available: [false, false, false, false],
+        }
+    }
+
+    action announce(self, a: Bool, b: Bool, c: Bool, d: Bool) -> Order {
+        let up = [a, b, c, d];
+        let x = self.priority[0];
+        let y = self.priority[1];
+        let z = self.priority[2];
+        let w = self.priority[3];
+        let calls = if up[x] {
+            [x]
+        } else if up[y] {
+            [x, y]
+        } else if up[z] {
+            [x, y, z]
+        } else {
+            self.priority
+        };
+        let last = calls[calls.len() - 1];
+        let primary = if !up[x] && up[y] { [y, x] } else { [x, y] };
+        let backup = if !up[x] && !up[y] && !up[z] && up[w] { [w, z] } else { [z, w] };
+        Self {
+            priority: primary ++ backup,
+            contacted: calls,
+            replied: if up[last] { [last] } else { [] },
+            available: up,
+        }
+    }
+
+    action next(self) -> Order {
+        any a: Bool,
+        b: Bool,
+        c: Bool,
+        d: Bool {
+            self.announce(a, b, c, d)
+        }
+    }
+
+    fn tier_local(self) -> Bool {
+        self.priority.len() == 4
+        && {self.priority[0], self.priority[1]} == {0, 1}
+        && {self.priority[2], self.priority[3]} == {2, 3}
+        && (self.replied.len() > 0 ==> self.replied[0] in {self.priority[0], self.priority[2]})
+    }
+
+    fn ordered_failover(self, next: Order) -> Bool {
+        next.contacted.len() > 0
+        && next.contacted.len() <= 4
+        && all i in 0..next.contacted.len() {
+            next.contacted[i] == self.priority[i]
+            && (i + 1 < next.contacted.len() ==> !next.available[next.contacted[i]])
+        }
+    }
+
+    fn exactly_one_success(self) -> Bool {
+        self.replied.len() <= 1
+        && (
+            self.replied.len() == 0
+            ==> !(
+                exists i: Endpoint {
+                    self.available[i]
+                }
+            )
+        )
+        && (self.replied.len() == 1 ==> self.available[self.replied[0]])
+    }
+
+    fn no_change_on_failure(self, next: Order) -> Bool {
+        next.replied.len() == 0 ==> next.priority == self.priority
+    }
+}
+
+model bep_0012 {
+    init = Order::init;
+    next = Order::next;
+    invariants = [
+        Order::tier_local,
+        Order::exactly_one_success,
+    ];
+    step_properties = [
+        Order::ordered_failover,
+        Order::no_change_on_failure,
+    ];
+}
+
+// BEPs 3 and 12. The legacy endpoint is 0. Endpoints 1 and 2 appear
+// inside the list. Empty, malformed or unavailable tiers never authorize
+// the legacy endpoint. A valid tier survives adjacent malformed entries.
+type List = 0..=4;
+
+struct Envelope {
+    legacy: Bool,
+    form: List,
+    selected: Seq<Endpoint>,
+}
+
+impl Envelope {
+    action init() -> Envelope {
+        Self { legacy: false, form: 0, selected: [] }
+    }
+
+    action parse(self, legacy: Bool, form: List) -> Envelope {
+        let selected = if form == 0 && legacy {
+            [0]
+        } else if form == 3 {
+            [1, 2]
+        } else if form == 4 {
+            [2]
+        } else {
+            []
+        };
+        Self { legacy, form, selected }
+    }
+
+    action next(self) -> Envelope {
+        any legacy: Bool,
+        form: List {
+            self.parse(legacy, form)
+        }
+    }
+
+    fn no_fallback(self) -> Bool {
+        self.form != 0
+        ==> all i in 0..self.selected.len() {
+            self.selected[i] != 0
+        }
+    }
+}
+
+model bep_0012_envelope {
+    init = Envelope::init;
+    next = Envelope::next;
+    invariants = [Envelope::no_fallback];
+}
+
+// BEPs 3, 12, 15 and 21. One second per tick. Two consecutive responses
+// suffice to detect both a fixed timer and a stale first reply. A stop
+// event can interrupt the timer or a pending request at any point.
+type Seconds = 0..=5;
+
+type Delay = 1..=5;
+
+struct Pace {
+    remaining: Seconds,
+    waiting: Bool,
+    stopped: Bool,
+    due: Bool,
+}
+
+impl Pace {
+    action init() -> Pace {
+        Self { remaining: 0, waiting: true, stopped: false, due: false }
+    }
+
+    action success(self, interval: Delay, minimum: Seconds) -> Pace {
+        require self.waiting;
+        let delay = if interval < minimum { minimum } else { interval };
+        Self { remaining: delay, waiting: false, stopped: false, due: false }
+    }
+
+    action tick(self) -> Pace {
+        require self.remaining > 0;
+        let due = self.remaining == 1;
+        Self { remaining: self.remaining - 1, waiting: due, stopped: false, due }
+    }
+
+    action stop(self) -> Pace {
+        require !self.stopped;
+        Self { remaining: 0, waiting: false, stopped: true, due: false }
+    }
+
+    action next(self) -> Pace {
+        any {
+            any interval: Delay,
+            minimum: Seconds {
+                self.success(interval, minimum)
+            },
+            self.tick(),
+            self.stop(),
+        }
+    }
+
+    fn no_early_poll(self, next: Pace) -> Bool {
+        next.due ==> self.remaining == 1 && !self.stopped && !self.waiting
+    }
+
+    fn quiescent_on_stop(self) -> Bool {
+        self.stopped ==> !self.waiting && !self.due
+    }
+
+    fn ended(self) -> Bool {
+        self.stopped
+    }
+}
+
+model bep_0012_pace {
+    init = Pace::init;
+    next = Pace::next;
+    invariants = [Pace::quiescent_on_stop];
+    step_properties = [Pace::no_early_poll];
+    terminal = Pace::ended;
+}

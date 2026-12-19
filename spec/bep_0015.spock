@@ -1,0 +1,183 @@
+// BEP 15 "Time outs" and "UDP connections". One request to a particular
+// source/destination pair. A wire action of 0 is connect, 1 announce, 2
+// scrape. 3 and 4 represent terminal success and failure. Age 60 represents
+// all expired or missing leases. Each new request samples a cached age in
+// [0,60] seconds. We stop after the eighth retransmission, but an expired
+// connection must be replaced without resetting the backoff.
+type Verb = 1..=2;
+
+type Action = 0..=3;
+
+type Age = 0..=60;
+
+struct Exchange {
+    verb: Verb,
+    stage: 0..=5,
+    age: Age,
+    delay: Int,
+}
+
+impl Exchange {
+    action init() -> Exchange {
+        Self { verb: 1, stage: 5, age: 60, delay: 0 }
+    }
+
+    action begin(self, verb: Verb, age: Age) -> Exchange {
+        require self.stage >= 3;
+        Self { verb, stage: if age < 60 { verb } else { 0 }, age, delay: 15 }
+    }
+
+    action receive(self, reply: Action, correlated: Bool) -> Exchange {
+        require self.stage < 3;
+        if !correlated || (reply != self.stage && reply != 3) {
+            self
+        } else if reply == 3 {
+            Self {
+                ..self,
+                stage: 4,
+                delay: 0,
+            }
+        } else if reply == 0 {
+            Self {
+                ..self,
+                stage: self.verb,
+                age: 0,
+            }
+        } else {
+            Self {
+                ..self,
+                stage: 3,
+                delay: 0,
+            }
+        }
+    }
+
+    action timeout(self) -> Exchange {
+        require self.stage < 3;
+        let age = if self.age + self.delay >= 60 { 60 } else { self.age + self.delay };
+        if self.delay == 3840 {
+            Self {
+                ..self,
+                age,
+                stage: 4,
+                delay: 0,
+            }
+        } else {
+            Self {
+                ..self,
+                age,
+                stage: if age == 60 { 0 } else { self.verb },
+                delay: self.delay * 2,
+            }
+        }
+    }
+
+    action next(self) -> Exchange {
+        any {
+            any verb: Verb,
+            age: Age {
+                self.begin(verb, age)
+            },
+            any reply: Action,
+            correlated: Bool {
+                self.receive(reply, correlated)
+            },
+            self.timeout(),
+        }
+    }
+
+    fn lease_precedes_request(self) -> Bool {
+        (self.stage in {1, 2}) ==> (self.age < 60 && self.verb == self.stage)
+    }
+
+    fn bounded_retransmission(self) -> Bool {
+        (self.stage < 3) == (self.delay in {15, 30, 60, 120, 240, 480, 960, 1920, 3840})
+    }
+
+    fn no_connect_success(self, next: Exchange) -> Bool {
+        (next.stage == 3) ==> (self.stage == self.verb)
+    }
+}
+
+model bep_0015 {
+    init = Exchange::init;
+    next = Exchange::next;
+    invariants = [
+        Exchange::lease_precedes_request,
+        Exchange::bounded_retransmission,
+    ];
+    step_properties = [Exchange::no_connect_success];
+}
+
+// BEPs 7, 15 and 23. Matched sockets can carry stale, unrelated, malformed
+// or extended replies. Two complete peers, two scrape records and a single
+// trailing extension byte suffice to distinguish IPv4 vs IPv6 stride,
+// minimum packet sizes and scrape result cardinality.
+type Reply =
+    | connect
+    | ipv4
+    | ipv6
+    | scrape
+    | failure
+
+struct Datagram {
+    accepted: Bool,
+    records: Int,
+    failed: Bool,
+    foreign: Bool,
+    short: Bool,
+}
+
+impl Datagram {
+    action init() -> Datagram {
+        Self { accepted: false, records: 0, failed: false, foreign: false, short: false }
+    }
+
+    action read(
+        self,
+        kind: Reply,
+        expected: 0..=2,
+        same_transaction: Bool,
+        short: Bool,
+        extended: Bool
+    ) -> Datagram {
+        let code = match kind {
+            connect => 0,
+            ipv4 => 1,
+            ipv6 => 1,
+            scrape => 2,
+            failure => 3
+        };
+        let foreign = !same_transaction || (code != expected && code != 3);
+        let accepted = !foreign && !short;
+        let records = if accepted && code in {1, 2} { 2 } else { 0 };
+        Self { accepted, records, failed: accepted && code == 3, foreign, short }
+    }
+
+    action next(self) -> Datagram {
+        any kind: Reply,
+        expected: 0..=2,
+        same_transaction: Bool,
+        short: Bool,
+        extended: Bool {
+            self.read(kind, expected, same_transaction, short, extended)
+        }
+    }
+
+    fn corresponding_response(self) -> Bool {
+        self.accepted ==> (!self.foreign && !self.short)
+    }
+
+    fn complete_records(self) -> Bool {
+        self.records != 0 ==> (self.accepted && !self.failed && self.records == 2)
+    }
+}
+
+model bep_0015_datagram {
+    init = Datagram::init;
+    next = Datagram::next;
+    invariants = [
+        Datagram::corresponding_response,
+        Datagram::complete_records,
+    ];
+}

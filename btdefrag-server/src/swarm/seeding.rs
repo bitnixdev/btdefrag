@@ -23,7 +23,7 @@ use crate::bep::{
 use crate::db::own::OwnDb;
 use crate::protocol::peer::{PeerCommand, PeerConnection, PeerEvent};
 use crate::storage::layout::TorrentLayout;
-use crate::tracker::{AnnounceEvent, Announcement, TrackerClient, TrackerSession};
+use crate::tracker::{Announcement, TrackerClient, TrackerSchedule, TrackerSession};
 
 const CHOKING_INTERVAL: Duration = Duration::from_secs(10);
 const PEER_CHANNEL_SIZE: usize = 64;
@@ -172,21 +172,20 @@ impl SeedingSwarm {
     /// Run the swarm loop. Blocks until cancelled.
     pub async fn run(mut self) {
         let mut discovered = self.network.discover(self.listen_port, self.cancel.clone());
-        // A private swarm keeps one tracker until it fails.
-        self.announce_all(AnnounceEvent::Started).await;
+        let mut schedule = TrackerSchedule::default();
 
         let mut choking_timer = interval(CHOKING_INTERVAL);
         choking_timer.tick().await; // consume immediate tick
-
-        let tracker_interval = Duration::from_secs(1800);
-        let mut announce_timer = tokio::time::interval(tracker_interval);
-        announce_timer.tick().await;
 
         let mut pex_timer = interval(Duration::from_secs(60));
         pex_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         pex_timer.tick().await;
 
         loop {
+            let (event, left) = {
+                let view = self.updates.borrow();
+                (view.status.announce(self.trackers.event()), Some(view.left))
+            };
             tokio::select! {
                 _ = self.cancel.cancelled() => {
                     info!("swarm shutting down for {}", hex::encode(self.info_hash));
@@ -203,11 +202,10 @@ impl SeedingSwarm {
                 _ = choking_timer.tick() => {
                     self.run_choking_round();
                 }
-                _ = announce_timer.tick() => {
-                    self.announce_all(AnnounceEvent::None).await;
-                }
-                _ = self.trackers.tracker_changed() => {
-                    self.announce_all(AnnounceEvent::None).await;
+                notice = schedule.next(&mut self.trackers, event, self.uploaded_total, 0, left) => {
+                    if let Some(announcement) = notice {
+                        self.handle_announcement(announcement).await;
+                    }
                 }
                 _ = pex_timer.tick(), if self.network.allows_exchange() => {
                     self.pex_state.broadcast(|id, contacts| {
@@ -220,8 +218,9 @@ impl SeedingSwarm {
             }
         }
 
-        // Send Stopped announce
-        self.announce_all(AnnounceEvent::Stopped).await;
+        drop(schedule);
+        let left = Some(self.updates.borrow().left);
+        self.trackers.stop(self.uploaded_total, 0, left).await;
 
         // Shut down all peers
         for (_pid, handle) in self.peers.drain() {
@@ -342,6 +341,9 @@ impl SeedingSwarm {
                 peer_id,
                 negotiated,
             } => {
+                if let Some(peer) = self.peers.get(&peer_id) {
+                    negotiated.observe_address(peer.addr.ip(), &self.trackers.observations());
+                }
                 if self.network.allows_exchange() && self.peers.contains_key(&peer_id) {
                     self.pex_state.negotiated(peer_id, &negotiated);
                 }
@@ -517,48 +519,41 @@ impl SeedingSwarm {
         });
     }
 
-    async fn announce_all(&mut self, event: AnnounceEvent) {
-        use futures::StreamExt;
+    async fn handle_announcement(&mut self, announcement: Announcement) {
         let view = self.updates.borrow().clone();
-        let responses = self.trackers.announce_with_left(
-            view.status.announce(event),
-            self.uploaded_total,
-            0,
-            view.left,
-        );
-        tokio::pin!(responses);
-        while let Some(announcement) = responses.next().await {
-            let Announcement::Response {
-                tier,
-                response: resp,
-            } = announcement
-            else {
-                self.peers.clear();
-                self.distribution = SuperSeed::activate(
-                    self.distribution.is_some(),
-                    view.layout.total_pieces,
-                    &view.available,
-                );
-                self.choking = UploadSlots::new(4);
-                self.pex_state = PexState::default();
-                while self.event_rx.try_recv().is_ok() {}
-                for _ in 0..self.incoming_rx.len() {
-                    let _ = self.incoming_rx.try_recv();
-                }
-                let _ = self.db.update_peer_count(&self.info_hash, 0).await;
-                continue;
-            };
-            info!(
-                "tracker tier {tier} announced: interval={}, peers={}",
-                resp.interval,
-                resp.peers.len()
+        let Announcement::Response {
+            tier,
+            response: resp,
+        } = announcement
+        else {
+            self.peers.clear();
+            self.distribution = SuperSeed::activate(
+                self.distribution.is_some(),
+                view.layout.total_pieces,
+                &view.available,
             );
+            self.choking = UploadSlots::new(4);
+            self.pex_state = PexState::default();
+            while self.event_rx.try_recv().is_ok() {}
+            for _ in 0..self.incoming_rx.len() {
+                let _ = self.incoming_rx.try_recv();
+            }
+            let _ = self.db.update_peer_count(&self.info_hash, 0).await;
+            return;
+        };
+        info!(
+            "tracker tier {tier} announced: interval={}, peers={}",
+            resp.interval,
+            resp.peers.len()
+        );
 
-            // Update announce timing in DB
-            let _ = self
-                .db
-                .update_torrent_announce(&self.info_hash, resp.interval as i32)
-                .await;
-        }
+        // Update announce timing in DB
+        let _ = self
+            .db
+            .update_torrent_announce(
+                &self.info_hash,
+                i32::try_from(resp.interval).unwrap_or(i32::MAX),
+            )
+            .await;
     }
 }

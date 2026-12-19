@@ -2,6 +2,7 @@
 //! the actions and checks each observed result against the corresponding model.
 mod distribution;
 mod peer_wire;
+mod priority;
 mod reassign;
 mod selection;
 use anyhow::{Context, Result};
@@ -71,6 +72,7 @@ async fn drive(name: &str) -> Result<()> {
                     .observe(&msg)?
             }
             "reassign" => reassign::observe(&msg).await?,
+            "priority" => priority::observe(&msg).await?,
             "peer_wire" => peer_wire::observe(&msg).await?,
             _ => anyhow::bail!("unknown test {name}"),
         };

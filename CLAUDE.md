@@ -105,8 +105,7 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 - **BEP 6** — `bep/bep_0006`
   - `Capabilities::BASE` advertises FAST. `PeerConnection` sends availability, grants the IPv4 `AllowedFastSet` and tracks replies across choke and cancel.
 - **BEP 7** — `bep/bep_0007`
-  - Types: `AnnounceRequest.key`, `CompactPeersV6`, dual-stack HTTP/UDP clients, `AnnounceResponse::merge()`, `TrackerAddresses`
-  - Fully wired
+  - `AnnounceSources` limits HTTP and UDP to addresses covered by the peer listener. Keep the same tracker key across address families.
 - **BEP 9** — `bep/bep_0009`
   - `MagnetResolver` drives `MetadataDownload` over the negotiated connection. Check every exact topic against the original dictionary. Preserve the successful wire topic across tracker requests, dials and restarts. Treat peer hints as untrusted and stop direct discovery on learning a private flag.
 - **BEP 10** — `bep/bep_0010`
@@ -114,11 +113,9 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 - **BEP 11** — `bep/bep_0011`
   - `PexState` retains referrals per source. `PexSession` computes timed changes for one connection. A referral retains its source’s wire topic. Direct discovery survives referral withdrawal.
 - **BEP 12** — `bep/bep_0012`
-  - Types: `AnnounceList` (CQRS: `apply(AnnounceOutcome)`)
-  - Fully wired
+  - `TrackerSchedule` owns announce timing. Preserve tier order across successful rounds. A new public tracker can join a live selection without resetting its active round.
 - **BEP 15** — `bep/bep_0015`
-  - Types: `UdpAnnounce` (state machine), `UdpTrackerClient`
-  - Transparent dispatch via `TrackerClient`
+  - `UdpTrackerClient` negotiates connection IDs by source and destination and validates transaction IDs on announce and scrape.
 - **BEP 16** — `bep/bep_0016`
   - `SuperSeed` tracks redistribution. `Offers` limits each recipient's visible inventory, requests and FAST grants. Skip this policy for incomplete or empty seeds.
 - **BEP 20** — `bep/bep_0020`
@@ -126,14 +123,25 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 - **BEP 21** — `bep/bep_0021`
   - `SeedStatus` distinguishes partial seeds from downloaders. It owns the `upload_only` handshake and `paused` tracker event. `IncompletePeers` validates optional scrape counts.
 - **BEP 23** — `bep/bep_0023`
-  - CompactPeersV4 handles IPv4 peer lists shared by trackers and PEX.
+  - Preserve an expanded tracker's expected peer ID through DNS and `PeerEndpoint` until handshake verification.
 - **BEP 24** — `bep/bep_0024`
-  - Types: `parse_packed_ip()`, `ExternalIpConsensus`
-  - Swarms do not yet feed BEP 10 `yourip` reports into `ExternalIpConsensus`.
+  - HTTP tracker and BEP 10 observations vote in `ExternalIpConsensus`. Require independent reporters and a majority of unexpired votes per address family.
+- **BEP 25** — `bep/bep_0025`
+  - Public cache discovery needs explicit consent and external address consensus. Keep its schedule and requests separate from ordinary trackers.
 - **BEP 27** — `bep/bep_0027`
   - `Discovery` gates public discovery. `TrackerRegistry` keeps a private swarm on one tracker. `PeerScope` ends old peer I/O at failover.
+- **BEP 31** — `bep/bep_0031`
+  - `RetryPolicy` applies per target and hash set. Persist permanent refusal keys without recording tracker URLs.
+- **BEP 34** — `bep/bep_0034`
+  - `TrackerPreferences` may repair an eligible public endpoint. Never migrate private, tokenized or authenticated requests.
+- **BEP 40** — `bep/bep_0040`
+  - `PeerPriority` uses confirmed external addresses. Keep direct retries rotating and preserve PEX referral budgets.
+- **BEP 41** — `bep/bep_0041`
+  - `AnnounceOptions` retains the UDP tracker path and query on announce.
 - **BEP 47** — `bep/bep_0047`
   - `FileProperties` parses file flags, relative symlink targets and SHA-1 hints. Padded ranges contribute known zeros to the v1 digest.
+- **BEP 48** — `bep/bep_0048`
+  - `Scrape` queries explicit hash sets without announcing. Validate optional BEP 21 counts before reporting partial seeds.
 - **BEP 52** — `bep/bep_0052`
   - Types: `MerkleVerification`, `V2TorrentInfo`, `TorrentVersion`, `VerificationPlan`, `HashRequest`/`Hashes`/`HashReject`
   - Hybrids can upgrade the handshake and verify both digests. A disagreement aborts the download. V2 requires correlated replies even without FAST. Pure v2 downloads restore verified layers and aligned piece grids. DHT lookups use 20-byte wire hashes.
@@ -226,13 +234,13 @@ Key: extension IDs are per-peer, per-direction. `PeerExtensionMap` = IDs to send
 
 ### CQRS for Stateful BEP Types
 
-Queries return state without mutation. Commands accept events and update state (`apply(Event)`). Reference: `AnnounceList` (BEP 12).
+Queries return state without mutation. Commands accept events and update state. See `MetadataDownload` in BEP 9.
 
 For multi-step protocols (iterative lookup, metadata download): split into pure state machine (`apply(Event) → Vec<Action>`) + async host that routes I/O. Reference: `IterativeLookup` + `DhtNode` (BEP 5).
 
 ### Transparent Protocol Dispatch
 
-Alternative transports (UDP vs HTTP tracker, uTP vs TCP): lazy dispatch via `OnceCell` in the existing client. Zero constructor changes at call sites. Reference: `TrackerClient` + `UdpTrackerClient` (BEP 15).
+Choose tracker transport from the endpoint scheme. Preserve listener source selection for HTTP and UDP.
 
 ### Background Task Pattern
 

@@ -20,8 +20,17 @@ impl Restore {
         }
     }
 
+    action reopen(self) -> Restore {
+        require self.files > 0;
+        Self {
+            ..self,
+            files: 0,
+            tables: 0,
+        }
+    }
+
     action next(self) -> Restore {
-        any { self.select(), Restore::init() }
+        any { self.select(), self.reopen() }
     }
 
     fn shared(self) -> Bool {

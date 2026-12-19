@@ -310,6 +310,12 @@ impl MagnetDownload {
             ));
         }
         if pending.is_empty() {
+            // Even an already-selected file can supply new public contacts.
+            if let Some(&index) = active.iter().next() {
+                coordinator
+                    .swarms
+                    .supplement(&layout.select(index)?.with_direct(self.peers));
+            }
             return Ok(Vec::new());
         }
         let mut meta = Some(self.meta);
@@ -568,27 +574,30 @@ mod tests {
         db.create_download("a", 1, &[source.registration(0, Some(meta))])
             .await?;
         drop(db);
-        let db = OwnDb::connect(&file).await?;
-        let client = DownloadCoordinator::new(
-            db,
-            Arc::new(TrackerClient::new()),
-            Default::default(),
-            [42; 20],
-            6881,
-        );
-        let mut sources = Vec::new();
-        let mut trace = vec![json!({"state":{"files":sources.len()}})];
-        let mut catalog = Resumption::default();
-        let mut tables = 0;
-        for index in 0..18 {
-            let source = catalog.source(&client.db, hash, index).await?;
-            if !sources.iter().any(|other| source.shares_table(other)) {
-                tables += 1;
+        // Drop the entire resume pass, then start with the last file. The
+        // first lookup in either order must rebuild the same checked ranges.
+        let mut trace = Vec::new();
+        for first in [0, 17] {
+            let db = OwnDb::connect(&file).await?;
+            let mut catalog = Resumption::default();
+            let mut sources = Vec::new();
+            let mut tables = 0;
+            let empty = json!({"files":sources.len(),"tables":tables});
+            trace.push(if trace.is_empty() {
+                json!({"state":empty})
+            } else {
+                json!({"action":"reopen","args":[],"state":empty})
+            });
+            for index in (first..18).chain(0..first) {
+                let source = catalog.source(&db, hash, index).await?;
+                if !sources.iter().any(|other| source.shares_table(other)) {
+                    tables += 1;
+                }
+                let correct =
+                    source.matches_layout(1, i64::from(index)) && source.verifies(0, &[5; 18]);
+                sources.push(source);
+                trace.push(json!({"action":"select","args":[],"state":{"files":sources.len(),"tables":tables,"correct":correct}}));
             }
-            let correct =
-                source.matches_layout(1, i64::from(index)) && source.verifies(0, &[5; 18]);
-            sources.push(source);
-            trace.push(json!({"action":"select","args":[],"state":{"files":sources.len(),"tables":tables,"correct":correct}}));
         }
         crate::bep::conformance::trace_model("bep_0053_resume", 53, trace);
         Ok(())
@@ -713,3 +722,6 @@ mod route;
 mod shared;
 #[cfg(test)]
 mod v2;
+
+#[cfg(test)]
+mod selection;

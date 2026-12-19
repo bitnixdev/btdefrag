@@ -1,0 +1,99 @@
+// BEPs 9, 12, 27, 31 and 53. A live, trackerless download receives
+// two public URLs on successive selections. The second selection may
+// repeat file zero. The third adds file two and repeats the first URL.
+// Resolve the first announce on either side of that last selection.
+// All actions precede any successful interval or failed retry deadline.
+type Member = 0..3;
+
+type Endpoint = 0..2;
+
+struct Selection {
+    active: Set<Member>,
+    private: Bool,
+    supplied: Bool,
+    backup: Bool,
+    settled: Bool,
+    accepted: Bool,
+    sent: Seq<Endpoint>,
+}
+
+impl Selection {
+    action init() -> Selection {
+        Self {
+            active: {},
+            private: false,
+            supplied: false,
+            backup: false,
+            settled: false,
+            accepted: false,
+            sent: [],
+        }
+    }
+
+    action start(self, private: Bool) -> Selection {
+        require self.active.len() == 0;
+        Self {
+            ..self,
+            active: {0},
+            private,
+        }
+    }
+
+    action supply(self, extend: Bool) -> Selection {
+        require self.active.len() > 0 && !self.supplied;
+        Self {
+            ..self,
+            active: if extend { {0, 1} } else { {0} },
+            supplied: true,
+            sent: if self.private { [] } else { [0] },
+        }
+    }
+
+    action append(self) -> Selection {
+        require self.supplied && !self.backup;
+        let send = !self.private && self.settled && !self.accepted;
+        Self {
+            ..self,
+            active: self.active | {2},
+            backup: true,
+            sent: if send { self.sent ++ [1] } else { self.sent },
+        }
+    }
+
+    action answer(self, ok: Bool) -> Selection {
+        require self.supplied && !self.private && !self.settled;
+        Self {
+            ..self,
+            settled: true,
+            accepted: ok,
+            sent: if self.backup && !ok { self.sent ++ [1] } else { self.sent },
+        }
+    }
+
+    action next(self) -> Selection {
+        any { any b: Bool { self.start(b), self.supply(b), self.answer(b) }, self.append(), }
+    }
+
+    fn once_per_url(self) -> Bool {
+        (self.private ==> self.sent.len() == 0)
+        && (self.supplied && !self.private ==> self.sent.len() >= 1 && self.sent[0] == 0)
+        && ((self.sent.len() == 2) == (self.backup && self.settled && !self.accepted))
+        && self.sent.len() <= 2
+    }
+
+    fn preserve_success(self, next: Selection) -> Bool {
+        (self.accepted ==> self.sent == next.sent) && self.active <= next.active
+    }
+
+    fn finished(self) -> Bool {
+        self.backup && (self.private || self.settled)
+    }
+}
+
+model bep_0012_selection {
+    init = Selection::init;
+    next = Selection::next;
+    invariants = [Selection::once_per_url];
+    step_properties = [Selection::preserve_success];
+    terminal = Selection::finished;
+}

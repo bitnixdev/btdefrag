@@ -73,6 +73,20 @@ impl Catalog {
         }
     }
 
+    // Overwrite a completed file in place with another byte. Leave the
+    // original path intact and select into a fresh directory next time.
+    action damage(self) -> Catalog {
+        require self.active == {0};
+        Self {
+            ..self,
+            active: {},
+            published: {},
+            added: {},
+            complete: {},
+            rejected: false,
+        }
+    }
+
     action restart(self) -> Catalog {
         Self {
             ..self,
@@ -94,6 +108,7 @@ impl Catalog {
             any index: Index {
                 self.remove(index)
             },
+            self.damage(),
             self.restart(),
         }
     }

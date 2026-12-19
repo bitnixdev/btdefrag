@@ -3,7 +3,7 @@
 use crate::bep::bep_0003::{bencode::Bencoded, messages::PeerMessage};
 use crate::bep::bep_0009::UtMetadataMessage;
 use crate::bep::bep_0011::PexMessage;
-use crate::bep::bep_0024::parse_packed_ip;
+use crate::bep::bep_0024::{ExternalIpConsensus, PackedIp};
 use serde_bencode::value::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -246,7 +246,9 @@ impl ExtensionHandshake {
                 }
             }
         }
-        let your_ip = fields.bytes(b"yourip")?.and_then(parse_packed_ip);
+        let your_ip = fields
+            .bytes(b"yourip")?
+            .and_then(|bytes| PackedIp(bytes).decode());
         Ok(Self {
             extensions,
             listen_port: fields
@@ -258,7 +260,9 @@ impl ExtensionHandshake {
                 .and_then(|bytes| std::str::from_utf8(bytes).ok())
                 .map(str::to_owned)
                 .or_else(|| self.client_version.clone()),
-            your_ip: your_ip.or(self.your_ip),
+            // A vote is evidence from this message. Unrelated incremental
+            // updates cannot renew an earlier address observation.
+            your_ip,
             ipv6: fields.address(b"ipv6")?.or(self.ipv6),
             ipv4: fields.address(b"ipv4")?.or(self.ipv4),
             max_requests: fields.integer(b"reqq")?.or(self.max_requests),
@@ -274,13 +278,22 @@ impl ExtensionHandshake {
 pub struct PeerExtensionMap {
     local: LocalExtensionMap,
     remote: ExtensionHandshake,
+    address_reported: bool,
 }
 
 impl PeerExtensionMap {
+    pub fn observe_address(&self, remote: IpAddr, votes: &ExternalIpConsensus) {
+        if self.address_reported
+            && let Some(address) = self.remote.your_ip
+        {
+            votes.record(remote, address);
+        }
+    }
+
     pub fn new(local: LocalExtensionMap) -> Self {
         Self {
             local,
-            remote: ExtensionHandshake::default(),
+            ..Default::default()
         }
     }
 
@@ -300,9 +313,14 @@ impl PeerExtensionMap {
     }
 
     pub fn negotiated(&self, payload: &[u8]) -> Result<Self, DecodeError> {
+        let patch = self.remote.updated(&self.local, payload)?;
         Ok(Self {
             local: self.local.clone(),
-            remote: self.remote.updated(&self.local, payload)?,
+            address_reported: patch.your_ip.is_some(),
+            remote: ExtensionHandshake {
+                your_ip: patch.your_ip.or(self.remote.your_ip),
+                ..patch
+            },
         })
     }
 
@@ -444,7 +462,10 @@ mod tests {
         assert_eq!(remote.request_window(300), 250);
         assert_eq!(remote.metadata_size(), Some(31235));
         assert!(remote.upload_only() && remote.prefers_encryption());
-        assert_eq!(remote.negotiated(b"de").unwrap(), remote);
+        let unchanged = remote.negotiated(b"de").unwrap();
+        assert_eq!(unchanged.remote, remote.remote);
+        assert!(!unchanged.address_reported);
+        assert!(remote.address_reported);
         let changed = remote
             .negotiated(b"d1:md11:ut_metadatai0e12:ut_holepunchi9ee11:upload_onlyi0ee")
             .unwrap();

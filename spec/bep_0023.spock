@@ -1,0 +1,175 @@
+// BEP 23 with BEPs 3 and 7. Exercise both compact preferences against
+// independent wire replies, each optionally accompanied by a peers6 record.
+// 0 and 1 are two IPv4 endpoints with non-symmetric network-order ports.
+// 2 is an IPv6 endpoint. 3 is the set of loopback answers for localhost.
+// Ignore unusable records without hiding valid neighbors. Reject ambiguous
+// dictionaries and malformed envelopes before using any advertised peer.
+type Reply =
+    | Packed
+    | Expanded
+    | Domain
+    | ZeroPort
+    | OutOfRange
+    | Empty
+    | Absent
+    | WrongType
+    | Duplicate
+    | Trailing
+    | Failure
+
+struct Announce {
+    sent: Int,
+    accepted: Bool,
+    peers: Set<Int>,
+}
+
+impl Announce {
+    action init() -> Announce {
+        Self { sent: -1, accepted: false, peers: {} }
+    }
+
+    action receive(self, compact: Bool, reply: Reply, ipv6: Bool) -> Announce {
+        let valid = reply != Failure
+        && reply != Duplicate
+        && reply != Trailing
+        && reply != WrongType
+        && (reply != Absent || ipv6);
+        let main: Set<Int> = match reply {
+            Packed => ({0, 1}),
+            Expanded => ({0, 1}),
+            Domain => ({3}),
+            ZeroPort => ({0}),
+            OutOfRange => ({0}),
+            _ => ({}),
+        };
+        let other: Set<Int> = if ipv6 { {2} } else { {} };
+        Self {
+            sent: if compact { 1 } else { 0 },
+            accepted: valid,
+            peers: if valid { main | other } else { {} },
+        }
+    }
+
+    action next(self) -> Announce {
+        any compact: Bool,
+        reply: Reply,
+        ipv6: Bool {
+            self.receive(compact, reply, ipv6)
+        }
+    }
+
+    fn rejected_replies_never_supply_peers(self) -> Bool {
+        !self.accepted ==> self.peers.len() == 0
+    }
+
+    fn usable_endpoints(self) -> Bool {
+        self.peers <= {0, 1, 2, 3}
+    }
+
+    fn explicit_preference(self, after: Announce) -> Bool {
+        after.sent in {0, 1}
+    }
+}
+
+model bep_0023 {
+    init = Announce::init;
+    next = Announce::next;
+    invariants = [
+        Announce::rejected_replies_never_supply_peers,
+        Announce::usable_endpoints,
+    ];
+    step_properties = [Announce::explicit_preference];
+}
+
+// One IPv4 record, all prefix lengths, and low/high octets sampled at
+// 0, 1 and 255. A truncated peer must not borrow bytes from a prior list.
+type Prefix = 0..=6;
+
+type Octet = 0..=2;
+
+struct PackedAddress {
+    complete: Bool,
+    port: Int,
+    added: Int,
+}
+
+impl PackedAddress {
+    action init() -> PackedAddress {
+        Self { complete: false, port: 0, added: 0 }
+    }
+
+    action read(self, prefix: Prefix, high: Octet, low: Octet) -> PackedAddress {
+        let hi = if high == 2 { 255 } else { high };
+        let lo = if low == 2 { 255 } else { low };
+        let port = if prefix == 6 { hi * 256 + lo } else { 0 };
+        Self { complete: prefix == 6, port, added: if port > 0 { 1 } else { 0 } }
+    }
+
+    action next(self) -> PackedAddress {
+        any prefix: Prefix,
+        high: Octet,
+        low: Octet {
+            self.read(prefix, high, low)
+        }
+    }
+
+    fn port_usable(self) -> Bool {
+        self.added == 0 || (self.complete && self.added == 1 && self.port > 0 && self.port <= 65535)
+    }
+
+    fn atomic(self) -> Bool {
+        !self.complete ==> self.added == 0
+    }
+}
+
+model bep_0023_packed {
+    init = PackedAddress::init;
+    next = PackedAddress::next;
+    invariants = [
+        PackedAddress::port_usable,
+        PackedAddress::atomic,
+    ];
+}
+
+// BEP 3 requires a match when a tracker supplied a peer ID. A compact
+// response cannot supply it, and some expanded replies omit it. Exercise
+// both file transfers and BEP 9 metadata fetches with each of two wire IDs.
+type Identity =
+    | Compact
+    | Anonymous
+    | Identified
+
+struct Admission {
+    attempted: Bool,
+    accepted: Bool,
+    conflict: Bool,
+}
+
+impl Admission {
+    action init() -> Admission {
+        Self { attempted: false, accepted: false, conflict: false }
+    }
+
+    action dial(self, metadata: Bool, format: Identity, matches: Bool) -> Admission {
+        let conflict = format == Identified && !matches;
+        Self { attempted: true, accepted: !conflict, conflict }
+    }
+
+    action next(self) -> Admission {
+        any metadata: Bool,
+        format: Identity,
+        matches: Bool {
+            self.dial(metadata, format, matches)
+        }
+    }
+
+    fn never_admit_wrong_id(self) -> Bool {
+        (self.conflict ==> !self.accepted) && (self.accepted ==> self.attempted)
+    }
+}
+
+model bep_0023_identity {
+    init = Admission::init;
+    next = Admission::next;
+    invariants = [Admission::never_admit_wrong_id];
+}

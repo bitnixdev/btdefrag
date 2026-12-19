@@ -43,6 +43,15 @@ struct Args {
     #[arg(long, default_value = "[::]:6881", env = "BTDEFRAG_BT_LISTEN")]
     bt_listen: String,
 
+    /// Local peer IP to publish to trackers. Repeat for multi-homed listeners.
+    /// By default publish one OS-routed address per listening address family.
+    #[arg(long, env = "BTDEFRAG_BT_ANNOUNCE_SOURCE", value_delimiter = ',')]
+    bt_announce_source: Vec<std::net::IpAddr>,
+
+    /// Discover ISP cache trackers and announce public torrents to them (BEP 25).
+    #[arg(long, env = "BTDEFRAG_CACHE_DISCOVERY")]
+    cache_discovery: bool,
+
     /// Use BEP 16 for initial distribution of complete seeds.
     /// Peers wait for redistribution, so this can stall a solitary downloader.
     #[arg(long, env = "BTDEFRAG_SUPER_SEED")]
@@ -125,18 +134,33 @@ async fn main() -> Result<()> {
     // Create broadcast channel for web UI event notifications
     let (event_tx, _) = tokio::sync::broadcast::channel::<web::events::StateEvent>(16);
 
-    let command_tx = if let Some(ref db) = own_db {
-        let bt_addr: std::net::SocketAddr = args
-            .bt_listen
-            .parse()
-            .context("invalid bt-listen address")?;
+    // Bind first so every swarm announces the actual port and address families.
+    let bt_addr: std::net::SocketAddr = args
+        .bt_listen
+        .parse()
+        .context("invalid bt-listen address")?;
+    let listener = tokio::net::TcpListener::bind(bt_addr)
+        .await
+        .with_context(|| format!("failed to bind BT listener on {bt_addr}"))?;
+    let bt_addr = listener.local_addr()?;
+    let tracker_client = Arc::new(
+        crate::tracker::TrackerClient::for_listener(&listener, &args.bt_announce_source)?
+            .with_retry_storage(own_db.clone())
+            .with_cache_discovery(args.cache_discovery),
+    );
 
-        let coordinator =
-            SeedingCoordinator::new(db.clone(), routes.clone(), peer_id, bt_addr.port())
-                .superseeding(args.super_seed);
+    let command_tx = if let Some(ref db) = own_db {
+        let coordinator = SeedingCoordinator::new(
+            db.clone(),
+            routes.clone(),
+            peer_id,
+            bt_addr.port(),
+            tracker_client.clone(),
+        )
+        .superseeding(args.super_seed);
 
         // Start the BT peer listener
-        let inbound = InboundPeers::new(bt_addr, peer_id, routes.clone(), cancel.clone());
+        let inbound = InboundPeers::new(listener, peer_id, routes.clone(), cancel.clone());
         tokio::spawn(async move {
             if let Err(e) = inbound.run().await {
                 log::error!("BT listener error: {e}");
@@ -174,15 +198,9 @@ async fn main() -> Result<()> {
 
     // Set up download coordinator if database is available
     let download_coordinator = if let Some(ref db) = own_db {
-        let bt_addr: std::net::SocketAddr = args
-            .bt_listen
-            .parse()
-            .context("invalid bt-listen address")?;
-
-        let tracker_client = Arc::new(crate::tracker::TrackerClient::new());
         let dl_coord = DownloadCoordinator::new(
             db.clone(),
-            tracker_client,
+            tracker_client.clone(),
             routes.clone(),
             peer_id,
             bt_addr.port(),
@@ -227,6 +245,7 @@ async fn main() -> Result<()> {
     }
 
     let state = Arc::new(RwLock::new(ServerState {
+        tracker_client,
         bitmagnet,
         own_db,
         file_store,

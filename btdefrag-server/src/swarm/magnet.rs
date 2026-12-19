@@ -1,6 +1,7 @@
 //! Resolve a user-supplied magnet. Withhold PEX and PORT until the private
 //! flag has been authenticated, then keep only eligible discovery routes.
 use super::{inbound::SwarmRoutes, network::SwarmIdentity, outbound::OutboundHandshake};
+use crate::bep::bep_0023::PeerEndpoint;
 use crate::{
     bep::{
         bep_0003::messages::{PeerCodec, PeerMessage},
@@ -73,12 +74,12 @@ struct MetadataPeer {
 impl MetadataPeer {
     async fn race(
         &self,
-        endpoints: &[SocketAddr],
+        endpoints: &[impl Copy + Into<PeerEndpoint>],
         tiers: &[Vec<String>],
         origin: Origin,
     ) -> Option<Supply> {
         let replies = stream::iter(endpoints.iter().copied().take(32))
-            .map(|addr| self.retrieve(addr, tiers, origin))
+            .map(|addr| self.retrieve(addr.into(), tiers, origin))
             .buffer_unordered(4);
         futures::pin_mut!(replies);
         while let Some(reply) = replies.next().await {
@@ -91,7 +92,7 @@ impl MetadataPeer {
 
     async fn connect(
         &self,
-        endpoint: SocketAddr,
+        endpoint: PeerEndpoint,
         proof_topic: Option<[u8; 20]>,
     ) -> Result<MetadataChannel> {
         let v2 = proof_topic.is_some()
@@ -109,7 +110,7 @@ impl MetadataPeer {
             SwarmIdentity::new(self.topic, Discovery::TrackerOnly)
         };
         let incoming = OutboundHandshake::new(self.local, swarm.on(None))
-            .connect(endpoint, Duration::from_secs(5))
+            .dial(endpoint, Duration::from_secs(5))
             .await?;
         let (stream, addr, peer_id, capabilities) = incoming
             .admit::<()>(&HashMap::new())
@@ -147,7 +148,7 @@ impl MetadataPeer {
 
     async fn retrieve(
         &self,
-        endpoint: SocketAddr,
+        endpoint: PeerEndpoint,
         tiers: &[Vec<String>],
         origin: Origin,
     ) -> Result<Supply> {
@@ -362,7 +363,8 @@ impl MagnetResolver {
     }
 
     pub(super) async fn routed(&self, magnet: &Magnet) -> Result<ResolvedMagnet> {
-        timeout(Duration::from_secs(90), self.lookup(magnet))
+        let deadline = Instant::now() + Duration::from_secs(90);
+        timeout_at(deadline, self.lookup(magnet, deadline))
             .await
             .context("magnet resolution timed out")?
     }
@@ -388,7 +390,7 @@ impl MagnetResolver {
         }
     }
 
-    async fn lookup(&self, magnet: &Magnet) -> Result<ResolvedMagnet> {
+    async fn lookup(&self, magnet: &Magnet, deadline: Instant) -> Result<ResolvedMagnet> {
         let identity = magnet.identity();
         let topics = std::iter::once(identity.wire_hash()).chain(identity.alternate());
         let mut seen = HashSet::new();
@@ -419,9 +421,18 @@ impl MagnetResolver {
         if !tiers.is_empty() {
             // Exhaust each tracker and close all of its peer sessions before
             // contacting the next. Keep both topics in the same private scope.
+            let mut turns = u32::try_from(tiers.len() * topics.clone().count())?;
             for index in 0..tiers.len() {
                 for hash in topics.clone() {
-                    if let Some(mut meta) = self.via_tracker(identity, hash, &tiers, index).await {
+                    // A silent UDP tracker can outlive the whole lookup. Share
+                    // the remaining time between still untried announces. Once
+                    // a tracker responds, peer progress has its own deadlines.
+                    let now = Instant::now();
+                    let until = now + deadline.saturating_duration_since(now) / turns;
+                    turns -= 1;
+                    if let Some(mut meta) =
+                        self.via_tracker(identity, hash, &tiers, index, until).await
+                    {
                         meta.tracker_url_tiers[..=index].rotate_right(1);
                         return Ok(ResolvedMagnet::new(meta, hash, Vec::new()));
                     }
@@ -457,6 +468,7 @@ impl MagnetResolver {
         hash: [u8; 20],
         tiers: &[Vec<String>],
         index: usize,
+        until: Instant,
     ) -> Option<Metainfo> {
         let network = self.routes.network(SwarmIdentity::new(
             identity.wire_hash(),
@@ -475,12 +487,16 @@ impl MagnetResolver {
         {
             let replies = tracker.announce(AnnounceEvent::Started, 0, 0);
             futures::pin_mut!(replies);
-            while let Some(reply) = replies.next().await {
+            while let Some(reply) = timeout_at(until, replies.next()).await.ok()? {
                 match reply {
                     Announcement::TrackerChanged => candidates.clear(),
-                    Announcement::Response { response, .. } => {
-                        candidates.extend(response.peers.into_iter().take(32))
-                    }
+                    Announcement::Response { response, .. } => candidates.extend(
+                        response
+                            .peers
+                            .into_iter()
+                            .take(32)
+                            .map(|addr| response.identities.endpoint(addr)),
+                    ),
                 }
             }
         }

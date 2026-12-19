@@ -7,6 +7,9 @@ service BtDefrag {
   // Health check
   rpc Health(HealthRequest) returns (HealthResponse);
 
+  // Query tracker swarm statistics without joining
+  rpc Scrape(ScrapeRequest) returns (ScrapeResponse);
+
   // Scan directories for files and register them (streams progress)
   rpc Scan(ScanRequest) returns (stream ScanProgress);
 
@@ -68,6 +71,29 @@ message HealthResponse {
   string status = 1;
   bool bitmagnet_connected = 2;
   bool database_connected = 3;
+}
+
+// Tracker statistics for explicitly requested swarms. No registration.
+message ScrapeRequest {
+  string tracker_url = 1;             // Announce URL, including any passkey
+  repeated string info_hashes = 2;    // Hex v1 or v2 topics
+}
+
+message ScrapeResponse {
+  repeated ScrapeRow rows = 1;        // First-request order, deduplicated on the wire
+}
+
+message ScrapeRow {
+  string info_hash = 1;               // Hex 20-byte wire topic
+  SwarmCounts counts = 2;             // Absent when the tracker omitted this topic
+}
+
+message SwarmCounts {
+  uint64 complete = 1;
+  uint64 downloaded = 2;
+  uint64 incomplete = 3;
+  optional uint64 downloaders = 4;    // BEP 21. Absent does not mean zero
+  optional uint64 partial_seeds = 5;
 }
 
 // Scan

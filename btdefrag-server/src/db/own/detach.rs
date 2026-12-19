@@ -19,7 +19,7 @@ pub(super) struct RegisteredFile<'a> {
 impl RegisteredFile<'_> {
     // A same-size overwrite keeps the inode. Verify content once when
     // selecting an alternate, before allowing peers to use the new path.
-    async fn matches(&self, expected: &[u8]) -> Result<bool> {
+    pub(super) async fn matches(&self, expected: &[u8]) -> Result<bool> {
         if !self.present().await {
             return Ok(false);
         }

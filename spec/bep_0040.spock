@@ -1,0 +1,194 @@
+// BEP 40. One local listener on each family, two candidate slots.
+// Ten remote endpoints cover the published IPv4 vectors, /16, IPv6
+// /48, /56 and /120, shared IPs and two differently addressed ties.
+// This oracle fixes the expected masked, sorted bytes by inspection,
+// then computes CRC32C one bit at a time independently of the Rust crate.
+type Host = 0..10;
+
+fn distant() -> Seq<Int> {
+    [98, 76, 20, 0, 123, 213, 0, 0]
+}
+
+fn nearby() -> Seq<Int> {
+    [123, 213, 32, 10, 123, 213, 32, 234]
+}
+
+fn shared_ports() -> Seq<Int> {
+    [26, 225, 200, 213]
+}
+
+fn input(host: Host) -> Seq<Int> {
+    let prefix = [32, 1, 13, 184, 18, 52];
+    let local_tail = [68, 85, 68, 85, 1, 69, 69, 1];
+    let other_tail = [85, 85, 85, 85, 85, 85, 85, 85];
+    let neighbor = prefix ++ [170, 187, 204, 221, 238, 255, 171, 205, 239];
+    if host == 0 || host == 9 {
+        distant()
+    } else if host == 1 {
+        nearby()
+    } else if host == 2 {
+        [123, 213, 32, 0, 123, 213, 255, 68]
+    } else if host == 3 || host == 8 {
+        shared_ports()
+    } else if host == 4 {
+        [32, 1, 13, 184, 0, 1, 85, 85] ++ other_tail ++ prefix ++ [0, 17] ++ local_tail
+    } else if host == 5 {
+        prefix ++ [127, 85] ++ other_tail ++ prefix ++ [170, 17] ++ local_tail
+    } else if host == 6 {
+        prefix ++ [170, 127] ++ other_tail ++ prefix ++ [170, 187] ++ local_tail
+    } else {
+        neighbor ++ [0] ++ neighbor ++ [1]
+    }
+}
+
+fn octet(remainder: u32, bits: Int) -> u32 {
+    if bits == 0 {
+        remainder
+    } else {
+        // Reflected Castagnoli polynomial 0x82f63b78.
+        let correction = if remainder & 1u32 == 1u32 { 2197175160u32 } else { 0u32 };
+        octet((remainder >> 1u32) ^ correction, bits - 1)
+    }
+}
+
+fn checksum(remainder: u32, bytes: Seq<Int>) -> Int {
+    if bytes.len() == 0 {
+        (remainder ^ 4294967295u32).to_int()
+    } else {
+        checksum(octet(remainder ^ bytes.head().to_u32(), 8), bytes.tail())
+    }
+}
+
+struct Choice {
+    first: Int,
+    reverse: Int,
+    second: Int,
+    keep_first: Bool,
+}
+
+impl Choice {
+    action init() -> Choice {
+        // No corroborated external IP yet. Discovery order is preserved.
+        Self { first: -1, reverse: -1, second: -1, keep_first: true }
+    }
+
+    action compare(self, left: Host, right: Host) -> Choice {
+        let a = checksum(4294967295u32, input(left));
+        let b = checksum(4294967295u32, input(right));
+        Self { first: a, reverse: a, second: b, keep_first: a >= b }
+    }
+
+    action next(self) -> Choice {
+        any a: Host,
+        b: Host {
+            self.compare(a, b)
+        }
+    }
+
+    fn agreed_preference(self) -> Bool {
+        self.first == self.reverse && self.keep_first == (self.first >= self.second)
+    }
+
+    fn published_vectors(self) -> Bool {
+        checksum(4294967295u32, distant()) == 3962401316
+        && checksum(4294967295u32, nearby()) == 2572583305
+    }
+}
+
+model bep_0040 {
+    init = Choice::init;
+    next = Choice::next;
+    invariants = [
+        Choice::agreed_preference,
+        Choice::published_vectors,
+    ];
+}
+
+// BEP 24 reporter prefixes 0, 1 or 2. Both published endpoints compete
+// for one dial slot, with the larger score attached to a v2 tracker entry.
+type Witnesses = 0..3;
+
+struct Dial {
+    picked: Int,
+    secondary: Bool,
+    identified: Bool,
+}
+
+impl Dial {
+    action init() -> Dial {
+        Self { picked: -1, secondary: false, identified: false }
+    }
+
+    action start(self, witnesses: Witnesses, high_first: Bool) -> Dial {
+        let high = checksum(4294967295u32, distant()) > checksum(4294967295u32, nearby());
+        let use_high = if witnesses >= 2 { high } else { high_first };
+        Self { picked: if use_high { 0 } else { 1 }, secondary: use_high, identified: use_high }
+    }
+
+    action refused(self) -> Dial {
+        require self.picked >= 0;
+        let next_peer = 1 - self.picked;
+        Self { picked: next_peer, secondary: next_peer == 0, identified: next_peer == 0 }
+    }
+
+    action next(self) -> Dial {
+        any {
+            any n: Witnesses,
+            first: Bool {
+                self.start(n, first)
+            },
+            self.refused(),
+        }
+    }
+
+    fn retains_tracker_identity(self) -> Bool {
+        self.secondary == (self.picked == 0) && self.identified == (self.picked == 0)
+    }
+}
+
+model bep_0040_swarm {
+    init = Dial::init;
+    next = Dial::next;
+    invariants = [Dial::retains_tracker_identity];
+}
+
+// One otherwise full swarm, one same-IP incumbent. 0 means no BEP 10
+// p, 1 means port 6882, 2 means port 51413. The ephemeral port (12345)
+// would give a different answer from the actual low-ranked listener.
+type PortHint = 0..3;
+
+struct Admission {
+    accepted: Bool,
+    retired: Bool,
+}
+
+impl Admission {
+    action init() -> Admission {
+        Self { accepted: false, retired: false }
+    }
+
+    action offer(self, confirmed: Bool, hint: PortHint, same_ip: Bool) -> Admission {
+        let incumbent = if hint == 1 { [26, 225, 26, 226] } else { shared_ports() };
+        let beats = checksum(4294967295u32, nearby()) > checksum(4294967295u32, incumbent);
+        let wins = confirmed && hint != 0 && !same_ip && beats;
+        Self { accepted: wins, retired: wins }
+    }
+
+    action next(self) -> Admission {
+        any confirmed: Bool,
+        hint: PortHint,
+        shared: Bool {
+            self.offer(confirmed, hint, shared)
+        }
+    }
+
+    fn bounded_turnover(self) -> Bool {
+        self.accepted == self.retired
+    }
+}
+
+model bep_0040_admit {
+    init = Admission::init;
+    next = Admission::next;
+    invariants = [Admission::bounded_turnover];
+}

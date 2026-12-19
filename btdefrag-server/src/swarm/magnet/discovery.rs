@@ -601,3 +601,5 @@ async fn spock_bep_0009_discovery_idle() -> Result<()> {
     Scenario::Idle.replay().await?;
     Scenario::Noise.replay().await
 }
+
+mod budget;
