@@ -23,7 +23,50 @@ use crate::swarm::seeding::{ActiveSwarm, SeedSource, SeedView, Serving};
 use crate::torrent::{Metainfo, Verification};
 use crate::tracker::TrackerClient;
 
+use merkle::PieceEvidence;
+
 mod merkle;
+
+async fn verify_v2_file<E: PieceEvidence>(
+    layout: &TorrentLayout,
+    evidence: &merkle::Reported<E>,
+    file_index: i32,
+    offset: u32,
+    count: u32,
+    total: u32,
+    have: &mut u32,
+    verified: &mut Vec<i32>,
+) {
+    for file_local_idx in 0..count {
+        let global_idx = offset + file_local_idx;
+        let data = match layout.read_piece(global_idx).await {
+            Ok(data) => data,
+            Err(e) => {
+                debug!(
+                    "piece {global_idx} (file {:?}, local {file_local_idx}) unreadable: {e}",
+                    file_index
+                );
+                evidence
+                    .report(global_idx, *have, total, &layout.info_hash)
+                    .await;
+                continue;
+            }
+        };
+
+        if evidence.matches(file_local_idx, &data) {
+            *have += 1;
+            verified.push(global_idx as i32);
+        } else {
+            warn!(
+                "piece {global_idx} (file {file_index}, local {file_local_idx}) merkle verification failed"
+            );
+        }
+
+        evidence
+            .report(global_idx, *have, total, &layout.info_hash)
+            .await;
+    }
+}
 
 pub struct SeedCatalog {
     http_seed: bool,
@@ -1057,6 +1100,11 @@ impl SeedCatalog {
         expected_hashes: &[[u8; 20]],
         progress_tx: &mpsc::Sender<AddTorrentProgress>,
     ) -> Result<u32> {
+        let evidence = merkle::Reported::new(
+            merkle::PieceHashes::new(expected_hashes),
+            progress_tx.clone(),
+            500,
+        );
         let mut have = 0u32;
         let total = expected_hashes.len() as u32;
         let mut verified_indices: Vec<i32> = Vec::new();
@@ -1070,24 +1118,14 @@ impl SeedCatalog {
                         hex::encode(layout.info_hash)
                     );
                     // Skip — mark as not-have (default)
-                    if (piece_idx + 1) % 500 == 0 || piece_idx + 1 == total {
-                        let _ = progress_tx
-                            .send(AddTorrentProgress {
-                                phase: "verifying".into(),
-                                pieces_done: piece_idx + 1,
-                                pieces_have: have,
-                                pieces_total: total,
-                                info_hash: hex::encode(layout.info_hash),
-                                name: String::new(),
-                                ..Default::default()
-                            })
-                            .await;
-                    }
+                    evidence
+                        .report(piece_idx, have, total, &layout.info_hash)
+                        .await;
                     continue;
                 }
             };
 
-            if PieceHash::from(expected_hashes[piece_idx as usize]).matches(&data) {
+            if evidence.matches(piece_idx, &data) {
                 have += 1;
                 verified_indices.push(piece_idx as i32);
             } else {
@@ -1097,20 +1135,9 @@ impl SeedCatalog {
                 );
             }
 
-            // Send progress every 500 pieces (or on the last one)
-            if (piece_idx + 1) % 500 == 0 || piece_idx + 1 == total {
-                let _ = progress_tx
-                    .send(AddTorrentProgress {
-                        phase: "verifying".into(),
-                        pieces_done: piece_idx + 1,
-                        pieces_have: have,
-                        pieces_total: total,
-                        info_hash: hex::encode(layout.info_hash),
-                        name: String::new(),
-                        ..Default::default()
-                    })
-                    .await;
-            }
+            evidence
+                .report(piece_idx, have, total, &layout.info_hash)
+                .await;
         }
 
         // Batch update all verified pieces
@@ -1146,62 +1173,41 @@ impl SeedCatalog {
                 debug!("no piece hashes for file {file_index} — skipping verification");
                 continue;
             }
-            for file_local_idx in 0..verification.num_pieces() {
-                let global_idx = global_piece_offset + file_local_idx;
-                let data = match layout.read_piece(global_idx).await {
-                    Ok(data) => data,
-                    Err(e) => {
-                        debug!(
-                            "piece {global_idx} (file {:?}, local {file_local_idx}) unreadable: {e}",
-                            file_index
-                        );
-                        if (global_idx + 1) % 500 == 0 || global_idx + 1 == total_pieces {
-                            let _ = progress_tx
-                                .send(AddTorrentProgress {
-                                    phase: "verifying".into(),
-                                    pieces_done: global_idx + 1,
-                                    pieces_have: have,
-                                    pieces_total: total_pieces,
-                                    info_hash: hex::encode(layout.info_hash),
-                                    name: String::new(),
-                                    ..Default::default()
-                                })
-                                .await;
-                        }
-                        continue;
-                    }
-                };
-
-                let valid = match hybrid {
-                    Some(hashes) => verification.verify_hybrid_piece(
-                        file_local_idx,
-                        &data,
-                        hashes[global_idx as usize],
-                    ),
-                    None => verification.verify_piece(file_local_idx, &data),
-                };
-                if valid {
-                    have += 1;
-                    verified_indices.push(global_idx as i32);
-                } else {
-                    warn!(
-                        "piece {global_idx} (file {file_index}, local {file_local_idx}) merkle verification failed"
-                    );
-                }
-
-                if (global_idx + 1) % 500 == 0 || global_idx + 1 == total_pieces {
-                    let _ = progress_tx
-                        .send(AddTorrentProgress {
-                            phase: "verifying".into(),
-                            pieces_done: global_idx + 1,
-                            pieces_have: have,
-                            pieces_total: total_pieces,
-                            info_hash: hex::encode(layout.info_hash),
-                            name: String::new(),
-                            ..Default::default()
-                        })
-                        .await;
-                }
+            let count = verification.num_pieces();
+            if let Some(hashes) = hybrid {
+                let evidence = merkle::Reported::new(
+                    merkle::HybridPieces::new(&verification, hashes, global_piece_offset),
+                    progress_tx.clone(),
+                    500,
+                );
+                verify_v2_file(
+                    layout,
+                    &evidence,
+                    file_index,
+                    global_piece_offset,
+                    count,
+                    total_pieces,
+                    &mut have,
+                    &mut verified_indices,
+                )
+                .await;
+            } else {
+                let evidence = merkle::Reported::new(
+                    merkle::V2Pieces::new(&verification),
+                    progress_tx.clone(),
+                    500,
+                );
+                verify_v2_file(
+                    layout,
+                    &evidence,
+                    file_index,
+                    global_piece_offset,
+                    count,
+                    total_pieces,
+                    &mut have,
+                    &mut verified_indices,
+                )
+                .await;
             }
         }
 
