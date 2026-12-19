@@ -26,6 +26,7 @@ impl AnnounceEvent {
 use crate::bep::bep_0024::{ExternalIpConsensus, PackedIp};
 
 pub(crate) struct HttpTrackerClient {
+    tunnel: Option<reqwest::Client>,
     observations: ExternalIpConsensus,
     sources: AnnounceSources,
     clients: std::collections::HashMap<IpAddr, reqwest::Client>,
@@ -61,6 +62,19 @@ impl HttpTrackerClient {
         })
     }
 
+    pub(crate) fn anonymous(proxy: crate::bep::bep_0037::AnonymousProxy) -> Result<Self> {
+        let client = proxy
+            .http(reqwest::Client::builder())?
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        Ok(Self {
+            tunnel: Some(client),
+            sources: AnnounceSources::none(),
+            clients: Default::default(),
+            observations: Default::default(),
+        })
+    }
+
     /// BEP 27 limits the tracker to a URL supplied by the metainfo.
     pub(crate) fn private(sources: AnnounceSources) -> Result<Self> {
         Self::with_policy(sources, reqwest::redirect::Policy::none)
@@ -81,6 +95,7 @@ impl HttpTrackerClient {
             clients.insert(source, bound);
         }
         Ok(Self {
+            tunnel: None,
             sources,
             clients,
             observations: ExternalIpConsensus::default(),
@@ -101,6 +116,9 @@ impl HttpTrackerClient {
         req: &AnnounceRequest,
         query: &TrackerQuery<'_>,
     ) -> Result<AnnounceResponse> {
+        if let Some(client) = &self.tunnel {
+            return query.observe(self.announce_with(req, client)).await;
+        }
         TrackerAddresses::http(&req.tracker_url)
             .await?
             .announce(&self.sources, |source, _| {
@@ -112,6 +130,15 @@ impl HttpTrackerClient {
     /// One response is sufficient for a read-only operation. Try another
     /// local address only when no HTTP reply was received.
     pub(crate) async fn scrape(&self, url: &url::Url) -> Result<Vec<u8>> {
+        if let Some(client) = &self.tunnel {
+            return client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?
+                .tracker_body()
+                .await;
+        }
         let destinations = TrackerAddresses::http(url.as_str()).await?;
         let mut error = anyhow::anyhow!("tracker address family unavailable on peer listener");
         for (source, _) in destinations.routes(&self.sources) {
@@ -140,6 +167,11 @@ impl HttpTrackerClient {
         // Observe each successful connection before BEP 7 merges the peer lists.
         let remote = response.remote_addr();
         let body = response.tracker_body().await?;
+        if self.tunnel.is_some() {
+            // The remote socket and external IP describe the proxy, not a
+            // source of independent BEP 24 observations about local routes.
+            return AnnounceResponse::decode(&body, true).await;
+        }
         let reply = AnnounceResponse::from_http(&body).await?;
         if let (Some(source), Some(seen)) = (remote, reply.external_ip) {
             self.observations.record(source.ip(), seen);
@@ -292,6 +324,10 @@ pub(crate) fn url_encode_bytes(bytes: &[u8]) -> String {
 
 impl AnnounceResponse {
     async fn from_http(data: &[u8]) -> Result<Self> {
+        Self::decode(data, false).await
+    }
+
+    async fn decode(data: &[u8], remote_dns: bool) -> Result<Self> {
         Bencoded::new(data).validate()?;
         use serde::Deserialize;
 
@@ -332,9 +368,12 @@ impl AnnounceResponse {
         )
         .context("tracker interval out of range")?;
 
-        let (peers, identities) = TrackerPeers::try_from((resp.peers, resp.peers6))?
-            .resolve()
-            .await;
+        let peers = TrackerPeers::try_from((resp.peers, resp.peers6))?;
+        let (peers, identities) = if remote_dns {
+            peers.unresolved()
+        } else {
+            peers.resolve().await
+        };
 
         if resp.warning_message.is_some() {
             warn!("tracker returned an announce warning");

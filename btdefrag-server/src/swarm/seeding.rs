@@ -108,6 +108,7 @@ pub struct SeedingSwarm {
     info_metadata: crate::bep::bep_0009::MetadataSource,
     hashes: HashSource,
     /// BEP 11: PEX state machine for generating peer exchange messages.
+    rendezvous: super::rendezvous::Rendezvous,
     pex_state: PexState,
 }
 
@@ -131,6 +132,11 @@ impl SeedingSwarm {
         Self {
             info_hash,
             updates,
+            rendezvous: super::rendezvous::Rendezvous::new(
+                peer_id,
+                &network,
+                tracker_client.observations(),
+            ),
             trackers: TrackerSession::new(
                 tracker_client,
                 announce_list,
@@ -193,8 +199,13 @@ impl SeedingSwarm {
                 }
                 // A passive seed only needs to publish its address.
                 Some(_) = discovered.recv() => {}
+                Some((_addr, attempt)) = self.rendezvous.next() => {
+                    if let Some(peer) = attempt {
+                        self.handle_peer(peer, Direction::Outbound).await;
+                    }
+                }
                 Some(incoming) = self.incoming_rx.recv() => {
-                    self.handle_incoming_peer(incoming).await;
+                    self.handle_peer(incoming, Direction::Inbound).await;
                 }
                 Some(event) = self.event_rx.recv() => {
                     self.handle_peer_event(event).await;
@@ -231,10 +242,19 @@ impl SeedingSwarm {
         // as the coordinator may have already restarted a new swarm.
     }
 
-    async fn handle_incoming_peer(&mut self, incoming: IncomingPeer) {
+    async fn handle_peer(&mut self, incoming: IncomingPeer, direction: Direction) {
         let mut updates = self.updates.clone();
         let view = updates.borrow_and_update().clone();
         let grants = incoming.fast_grants(view.layout.total_pieces);
+        let Some(incoming) =
+            self.rendezvous
+                .candidate(incoming, direction, &self.pex_state, |id| {
+                    self.peers.get(&id).map(|p| &p.cmd_tx)
+                })
+        else {
+            return;
+        };
+        let utp = incoming.is_utp();
         let Some((stream, addr, remote_peer_id, negotiated)) = incoming.admit(&self.peers) else {
             return;
         };
@@ -279,8 +299,15 @@ impl SeedingSwarm {
         );
 
         if self.network.allows_exchange() {
-            self.pex_state
-                .connected(remote_peer_id, addr, Direction::Inbound);
+            self.pex_state.connected_via(
+                remote_peer_id,
+                addr,
+                direction,
+                self.network.referral_topic(negotiated),
+            );
+            if utp {
+                self.pex_state.observed_utp(remote_peer_id);
+            }
         }
 
         // Spawn the peer connection task
@@ -318,6 +345,9 @@ impl SeedingSwarm {
                         seed.leave(peer_id);
                     }
                 }
+                if let Some((replacement, direction)) = self.rendezvous.released(peer_id) {
+                    self.handle_peer(replacement, direction).await;
+                }
             }
             PeerEvent::BlockUploaded {
                 peer_id,
@@ -336,6 +366,15 @@ impl SeedingSwarm {
                     .db
                     .update_torrent_uploaded(&self.info_hash, self.uploaded_total)
                     .await;
+            }
+            PeerEvent::Holepunch { peer_id, message } => {
+                let _ = self.rendezvous.receive(
+                    &self.pex_state,
+                    peer_id,
+                    message,
+                    |id| self.peers.get(&id).map(|p| &p.cmd_tx),
+                    |addr| Some(addr.into()),
+                );
             }
             PeerEvent::ExtensionHandshake {
                 peer_id,

@@ -1,0 +1,128 @@
+// Public v1 or v2, hybrid, private, legacy or unresolved. One lease,
+// a dual-stack listener, and one source per family. Repeated notices are
+// duplicates within this round. A hybrid may use either wire identity.
+type Trust = 0..5; // unknown, private, legacy, public, hybrid
+
+type Topic = 0..3; // primary, secondary, unrelated
+
+type Notice = 0..6; // foreign, echoed cookie, self, wrong host, bad port, invalid hash
+
+struct Neighbors {
+    allowed: Set<Topic>,
+    announced: Set<Topic>,
+    seen: Set<Topic>,
+    delivered: Set<Topic>,
+    source: Bool,
+    stopped: Bool,
+}
+
+impl Neighbors {
+    action init() -> Neighbors {
+        Self { allowed: {}, announced: {}, seen: {}, delivered: {}, source: false, stopped: false }
+    }
+
+    action join(self, enabled: Bool, trust: Trust) -> Neighbors {
+        let empty = Neighbors::init();
+        Self {
+            ..empty,
+            allowed: if !enabled || trust < 3 { {} } else if trust == 3 { {0} } else { {0, 1} },
+        }
+    }
+
+    action publish(self) -> Neighbors {
+        Self {
+            ..self,
+            announced: self.allowed,
+        }
+    }
+
+    action receive(self, topic: Topic, notice: Notice) -> Neighbors {
+        let fresh = topic in self.allowed && notice == 0 && !(topic in self.seen);
+        let delivered = if fresh { {topic} } else { {} };
+        Self {
+            ..self,
+            delivered,
+            seen: self.seen | delivered,
+            source: fresh,
+        }
+    }
+
+    action cancel(self) -> Neighbors {
+        let empty = Neighbors::init();
+        Self {
+            ..empty,
+            stopped: true,
+        }
+    }
+
+    action next(self) -> Neighbors {
+        any {
+            any enabled: Bool,
+            trust: Trust {
+                self.join(enabled, trust)
+            },
+            any topic: Topic,
+            notice: Notice {
+                self.receive(topic, notice)
+            },
+            self.publish(),
+            self.cancel(),
+        }
+    }
+
+    fn scoped(self) -> Bool {
+        self.announced <= self.allowed
+        && self.delivered <= self.seen
+        && self.seen <= self.allowed
+        && !(2 in self.allowed)
+        && (self.stopped ==> self.allowed.len() == 0)
+        && self.source == (self.delivered.len() > 0)
+    }
+}
+
+model bep_0014 {
+    init = Neighbors::init;
+    next = Neighbors::next;
+    invariants = [Neighbors::scoped];
+}
+
+// One identity, two interfaces. The first announce is due immediately.
+// Waiting is measured in seconds with saturation at one refresh interval.
+struct Cadence {
+    age: Nat,
+    sent: Bool,
+    v4: Bool,
+    v6: Bool,
+}
+
+impl Cadence {
+    action init() -> Cadence {
+        Self { age: 300, sent: false, v4: false, v6: false }
+    }
+
+    action poll(self, seconds: Nat) -> Cadence {
+        let ready = self.age + seconds >= 300;
+        Self { age: if ready { 0 } else { self.age + seconds }, sent: ready, v4: ready, v6: ready }
+    }
+
+    action next(self) -> Cadence {
+        any {
+            self.poll(0),
+            self.poll(1),
+            self.poll(59),
+            self.poll(60),
+            self.poll(299),
+            self.poll(300),
+        }
+    }
+
+    fn each_family(self) -> Bool {
+        self.age < 301 && self.sent == self.v4 && self.sent == self.v6
+    }
+}
+
+model bep_0014_cadence {
+    init = Cadence::init;
+    next = Cadence::next;
+    invariants = [Cadence::each_family];
+}

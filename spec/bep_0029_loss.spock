@@ -1,0 +1,72 @@
+// Four 600-byte flights with the first at 65534. The unacknowledged
+// hole is packet 65534. Fast retransmission follows three duplicate
+// cumulative ACKs or three SACKs past the hole. No delay feedback here.
+struct Flights {
+    duplicates: Int,
+    acknowledged: Int,
+    retried: Bool,
+    timed_out: Bool,
+    window: Int,
+    outstanding: Int,
+}
+
+impl Flights {
+    action init() -> Flights {
+        Self {
+            duplicates: 0,
+            acknowledged: 0,
+            retried: false,
+            timed_out: false,
+            window: 2400,
+            outstanding: 2400,
+        }
+    }
+
+    action report(self, later: Int) -> Flights {
+        require !self.retried && later >= self.acknowledged;
+        let loss = self.duplicates == 2 || later == 3;
+        Self {
+            ..self,
+            duplicates: self.duplicates + 1,
+            acknowledged: later,
+            retried: loss,
+            window: if loss { 1200 } else { 2400 },
+            outstanding: 2400 - 600 * later,
+        }
+    }
+
+    action timeout(self) -> Flights {
+        require !self.retried;
+        Self {
+            ..self,
+            timed_out: true,
+            retried: true,
+            window: 150,
+        }
+    }
+
+    action next(self) -> Flights {
+        any { self.report(0), self.report(1), self.report(2), self.report(3), self.timeout() }
+    }
+
+    fn due(self) -> Bool {
+        self.retried == (self.duplicates >= 3 || self.acknowledged == 3 || self.timed_out)
+    }
+
+    fn loss(self, after: Flights) -> Bool {
+        after.outstanding <= self.outstanding
+        && (after.retried && !after.timed_out ==> 2 * after.window == self.window)
+    }
+
+    fn done(self) -> Bool {
+        self.retried
+    }
+}
+
+model bep_0029_loss {
+    init = Flights::init;
+    next = Flights::next;
+    invariants = [Flights::due];
+    step_properties = [Flights::loss];
+    terminal = Flights::done;
+}

@@ -180,7 +180,7 @@ struct Connection {
     complete: bool,
     enabled: bool,
     received: Option<Instant>,
-    offered: BTreeMap<IpAddr, SocketAddr>,
+    offered: BTreeMap<IpAddr, (SocketAddr, PeerFlags)>,
 }
 
 impl Connection {
@@ -199,8 +199,18 @@ impl Connection {
             .with(PeerFlags::HOLEPUNCH, extensions.advertises_holepunch());
     }
 
+    // A peer behind NAT may announce a different TCP listener in BEP 10.
+    // For uTP introductions use the UDP endpoint we actually observed.
+    fn contact(&self) -> Option<SocketAddr> {
+        if self.flags.carries(PeerFlags::UTP) && self.flags.carries(PeerFlags::HOLEPUNCH) {
+            Some(self.socket)
+        } else {
+            self.listening
+        }
+    }
+
     fn advertisement(&self) -> Option<(SocketAddr, PeerFlags)> {
-        let addr = self.listening?;
+        let addr = self.contact()?;
         PeerEndpoint(addr).shareable().then_some((
             addr,
             self.flags.with(
@@ -222,7 +232,11 @@ impl Connection {
         // Each sender may withdraw only its own exact referral. Other peers,
         // the tracker and the DHT may still have a reason to dial that address.
         for addr in message.dropped {
-            if self.offered.get(&addr.ip()) == Some(&addr) {
+            if self
+                .offered
+                .get(&addr.ip())
+                .is_some_and(|(offered, _)| *offered == addr)
+            {
                 self.offered.remove(&addr.ip());
             }
         }
@@ -234,12 +248,12 @@ impl Connection {
             return;
         }
         self.received = Some(now);
-        for addr in message.added.into_keys() {
+        for (addr, flags) in message.added {
             if self.offered.len() == PER_SOURCE {
                 break;
             }
             if PeerEndpoint(addr).shareable() && self.socket.ip().to_canonical() != addr.ip() {
-                self.offered.entry(addr.ip()).or_insert(addr);
+                self.offered.entry(addr.ip()).or_insert((addr, flags));
             }
         }
     }
@@ -279,6 +293,48 @@ impl PexState {
         );
     }
 
+    /// Only a consenting connection which currently advertises this
+    /// precise contact with the holepunch bit may serve as its relay.
+    pub(crate) fn relay_for(&self, peer: SocketAddr) -> Option<PeerId> {
+        self.0.iter().find_map(|(&id, source)| {
+            let &(address, flags) = source.offered.get(&peer.ip())?;
+            (peer == address
+                && flags.carries(PeerFlags::HOLEPUNCH)
+                && source.flags.carries(PeerFlags::HOLEPUNCH))
+            .then_some(id)
+        })
+    }
+
+    pub(crate) fn connected_to(&self, address: SocketAddr) -> Option<PeerId> {
+        self.0.iter().find_map(|(&id, peer)| {
+            (peer.socket == address || peer.listening == Some(address)).then_some(id)
+        })
+    }
+
+    pub(crate) fn punch_peer(&self, id: PeerId) -> Option<crate::bep::bep_0055::Participant> {
+        let peer = self.0.get(&id)?;
+        peer.flags
+            .carries(PeerFlags::HOLEPUNCH)
+            .then_some(crate::bep::bep_0055::Participant::new(
+                peer.contact(),
+                peer.secondary,
+            ))
+    }
+
+    pub(crate) fn opposite_utp(&self, id: PeerId, addr: SocketAddr, incoming: Direction) -> bool {
+        self.0.get(&id).is_some_and(|peer| {
+            peer.socket == addr
+                && peer.flags.carries(PeerFlags::UTP)
+                && peer.flags.carries(PeerFlags::OUTGOING) != (incoming == Direction::Outbound)
+        })
+    }
+
+    pub(crate) fn observed_utp(&mut self, peer_id: PeerId) {
+        if let Some(peer) = self.0.get_mut(&peer_id) {
+            peer.flags = peer.flags.with(PeerFlags::UTP, true);
+        }
+    }
+
     pub fn disconnected(&mut self, peer_id: PeerId) {
         self.0.remove(&peer_id);
     }
@@ -316,7 +372,7 @@ impl PexState {
             .0
             .values()
             .filter(|p| !p.offered.is_empty() && providers.insert(p.socket.ip()))
-            .map(|p| (p.offered.values(), p.secondary))
+            .map(|p| (p.offered.values().map(|(addr, _)| addr), p.secondary))
             .collect();
         if sources.is_empty() {
             return Vec::new();

@@ -1,0 +1,116 @@
+// One local BEP 3 handshake over uTP. Connection IDs are observed as
+// offsets from the first random SYN ID, modulo 2^16. Lose either the
+// SYN or DATA, allow one timeout on each. A retry keeps packet identity.
+struct Opening {
+    phase: Int,
+    kind: Int,
+    offset: Int,
+    seq: Int,
+    payload: Bool,
+    repeated: Bool,
+    routed: Bool,
+}
+
+impl Opening {
+    action init() -> Opening {
+        Self {
+            phase: 0,
+            kind: 0,
+            offset: 0,
+            seq: 0,
+            payload: false,
+            repeated: false,
+            routed: false,
+        }
+    }
+
+    action syn(self) -> Opening {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            kind: 4,
+            seq: 1,
+        }
+    }
+
+    action timeout(self) -> Opening {
+        require (self.phase == 1 || self.phase == 2) && !self.repeated;
+        Self {
+            ..self,
+            repeated: true,
+        }
+    }
+
+    action state(self) -> Opening {
+        require self.phase == 1;
+        Self {
+            ..self,
+            phase: 2,
+            kind: 0,
+            offset: 1,
+            seq: 2,
+            payload: true,
+            repeated: false,
+        }
+    }
+
+    action handshake(self, accepted: Bool) -> Opening {
+        require self.phase == 2;
+        Self {
+            ..self,
+            phase: 3,
+            routed: accepted,
+        }
+    }
+
+    // Revoking an unfinished private handshake must retire its send
+    // queue before the next tracker receives our announce.
+    action revoke(self) -> Opening {
+        require self.phase == 2;
+        Self {
+            ..self,
+            phase: 3,
+            kind: 3,
+            payload: false,
+            repeated: false,
+        }
+    }
+
+    action next(self) -> Opening {
+        any {
+            self.syn(),
+            self.timeout(),
+            self.state(),
+            self.revoke(),
+            any ok: Bool {
+                self.handshake(ok)
+            },
+        }
+    }
+
+    fn identity(self) -> Bool {
+        (self.phase == 1 ==> self.seq == 1 && self.offset == 0 && !self.payload)
+        && (self.routed ==> self.phase == 3 && self.payload && self.offset == 1)
+    }
+
+    fn retry(self, after: Opening) -> Bool {
+        (after.repeated && !self.repeated)
+        ==> after.seq == self.seq
+        && after.kind == self.kind
+        && after.offset == self.offset
+        && after.payload == self.payload
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 3
+    }
+}
+
+model bep_0029_open {
+    init = Opening::init;
+    next = Opening::next;
+    invariants = [Opening::identity];
+    step_properties = [Opening::retry];
+    terminal = Opening::done;
+}

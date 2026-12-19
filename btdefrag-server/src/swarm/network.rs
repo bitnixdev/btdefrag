@@ -1,10 +1,12 @@
 //! Per-swarm scope for discovery and peer negotiation. Private swarms never
 //! receive a DHT handle, even when another swarm in this process uses one.
+use super::transport::Transport;
 use crate::bep::bep_0003::handshake::Handshake;
 use crate::bep::bep_0003::messages::PeerMessage;
 use crate::bep::bep_0004::{Capabilities, PeerProtocol};
 use crate::bep::bep_0005::node::DhtHandle;
 use crate::bep::bep_0009::PeerHints;
+use crate::bep::bep_0014::LocalDiscovery;
 use crate::bep::bep_0027::{Discovery, TrackerAccess, TrackerRegistry};
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 use anyhow::Result;
@@ -20,6 +22,7 @@ pub struct SwarmIdentity {
     hash: [u8; 20],
     hybrid: Option<[u8; 20]>,
     direct_v2: bool,
+    authenticated: bool,
     discovery: Discovery,
     direct: Option<Arc<PeerHints>>,
 }
@@ -32,6 +35,7 @@ impl SwarmIdentity {
             hybrid: None,
             direct: None,
             direct_v2: false,
+            authenticated: false,
         }
     }
 
@@ -51,6 +55,7 @@ impl SwarmIdentity {
             hash,
             hybrid,
             direct_v2: version == TorrentVersion::V2Only,
+            authenticated: info.is_some(),
             direct: None,
             discovery,
         })
@@ -71,6 +76,8 @@ impl SwarmIdentity {
         SwarmNetwork {
             dht: dht.filter(|_| self.discovery.allows_exchange()),
             identity: self,
+            local_discovery: None,
+            transport: Transport::default(),
             private_trackers: TrackerRegistry::default(),
         }
     }
@@ -78,12 +85,34 @@ impl SwarmIdentity {
 
 #[derive(Clone)]
 pub struct SwarmNetwork {
+    pub(super) transport: Transport,
+    local_discovery: Option<LocalDiscovery>,
     identity: SwarmIdentity,
     dht: Option<DhtHandle>,
     private_trackers: TrackerRegistry,
 }
 
 impl SwarmNetwork {
+    pub(super) fn over(self, transport: Transport) -> Self {
+        Self { transport, ..self }
+    }
+    pub fn utp_addr(&self) -> Option<SocketAddr> {
+        self.transport.utp_addr()
+    }
+    pub fn supports_utp(&self) -> bool {
+        self.transport.supports_utp()
+    }
+
+    pub(super) fn with_local_discovery(self, local: Option<LocalDiscovery>) -> Self {
+        // An unresolved trackerless magnet may query DHT but must never
+        // announce itself on local networks before authenticating its flags.
+        let local_discovery =
+            local.filter(|_| self.identity.authenticated && self.allows_exchange());
+        Self {
+            local_discovery,
+            ..self
+        }
+    }
     pub(super) fn sharing(self, trackers: &TrackerRegistry) -> Self {
         Self {
             private_trackers: trackers.clone(),
@@ -120,8 +149,24 @@ impl SwarmNetwork {
         self.identity.hybrid.filter(|_| protocol.uses_v2())
     }
 
-    pub fn allows_exchange(&self) -> bool {
+    pub(super) fn allows_additional_trackers(&self) -> bool {
         self.identity.discovery.allows_exchange()
+    }
+
+    pub fn allows_exchange(&self) -> bool {
+        self.allows_additional_trackers() && !self.transport.anonymous_mode()
+    }
+
+    pub(crate) fn extensions(
+        &self,
+        local: crate::bep::bep_0010::LocalExtensionMap,
+    ) -> crate::bep::bep_0010::PeerExtensionMap {
+        use crate::bep::bep_0010::PeerExtensionMap;
+        if self.transport.anonymous_mode() {
+            PeerExtensionMap::anonymous(local)
+        } else {
+            PeerExtensionMap::new(local)
+        }
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -139,7 +184,12 @@ impl SwarmNetwork {
         } else {
             capabilities
         };
-        Handshake::new(self.identity.hash, peer_id).advertising(advertised)
+        let local = if self.transport.anonymous_mode() {
+            rand::random()
+        } else {
+            peer_id
+        };
+        Handshake::new(self.identity.hash, local).advertising(advertised)
     }
 
     /// A peer discovered under the alternate v2 identity may not recognize
@@ -218,6 +268,15 @@ impl SwarmNetwork {
         cancel: CancellationToken,
     ) -> mpsc::Receiver<(SocketAddr, [u8; 20])> {
         let (tx, rx) = mpsc::channel(128);
+        // Persisted direct hints from an earlier session cannot authorize a dial.
+        if self.transport.anonymous_mode() {
+            return rx;
+        }
+        if let Some(local) = &self.local_discovery
+            && port != 0
+        {
+            local.participate(self.wire_hashes(), &tx, &cancel);
+        }
         for contact in self
             .identity
             .direct

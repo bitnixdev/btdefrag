@@ -1,11 +1,15 @@
 //! Dispatch each peer only after negotiating with the selected swarm's policy.
+use super::transport::{Listener, PeerStream, Transport};
+use crate::bep::bep_0029::UtpPort;
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::TcpStream;
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -13,12 +17,28 @@ use tokio_util::sync::CancellationToken;
 use crate::bep::bep_0003::handshake::Handshake;
 use crate::bep::bep_0004::PeerProtocol;
 use crate::bep::bep_0005::{BootstrapNodes, node::DhtHandle};
+use crate::bep::bep_0014::LocalDiscovery;
 use crate::bep::bep_0027::{Discovery, PeerScope, TrackerAccess, TrackerRegistry};
 use crate::swarm::network::{SwarmIdentity, SwarmNetwork};
 
 #[derive(Debug)]
+enum QueuedStream {
+    Ready(PeerStream),
+    PrivateTcp(Arc<crate::bep::bep_0027::QueuedTcp>),
+}
+
+impl QueuedStream {
+    fn release(self) -> Option<PeerStream> {
+        match self {
+            Self::Ready(stream) => Some(stream),
+            Self::PrivateTcp(peer) => peer.release().map(PeerStream::Left),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct IncomingPeer {
-    stream: TcpStream,
+    stream: QueuedStream,
     addr: SocketAddr,
     id: [u8; 20],
     negotiated: PeerProtocol,
@@ -28,20 +48,63 @@ pub struct IncomingPeer {
 
 impl IncomingPeer {
     pub(super) fn new(
-        stream: TcpStream,
+        stream: PeerStream,
         addr: SocketAddr,
         id: [u8; 20],
         negotiated: PeerProtocol,
         response: Handshake,
     ) -> Self {
         Self {
-            stream,
+            stream: QueuedStream::Ready(stream),
             addr,
             id,
             negotiated,
             response,
             scope: None,
         }
+    }
+
+    pub(super) fn in_scope(self, scope: Option<PeerScope>) -> Self {
+        let stream = match (self.stream, &scope) {
+            (QueuedStream::Ready(PeerStream::Left(tcp)), Some(active)) => {
+                QueuedStream::PrivateTcp(active.queue(tcp))
+            }
+            (stream, _) => stream,
+        };
+        Self {
+            stream,
+            scope,
+            ..self
+        }
+    }
+
+    pub(super) fn is_utp(&self) -> bool {
+        matches!(self.stream, QueuedStream::Ready(PeerStream::Right(_)))
+    }
+
+    /// A SOCKS5 destination has its own identity, independent of the proxy.
+    pub(super) fn matches_referral(
+        &self,
+        named: Option<&crate::bep::bep_0023::NamedPeer>,
+        target: impl FnOnce(SocketAddr) -> crate::bep::bep_0023::PeerEndpoint,
+    ) -> bool {
+        match named {
+            Some(name) => name.accepts(self.id),
+            None => target(self.addr).verify(self.id).is_ok(),
+        }
+    }
+
+    pub(super) fn preferred_over(
+        &self,
+        local: [u8; 20],
+        direction: crate::bep::bep_0011::Direction,
+        peers: &crate::bep::bep_0011::PexState,
+    ) -> Option<[u8; 20]> {
+        use crate::bep::bep_0011::Direction;
+        (self.is_utp()
+            && (local < self.id) == (direction == Direction::Outbound)
+            && peers.opposite_utp(self.id, self.addr, direction))
+        .then_some(self.id)
     }
 
     pub(super) fn fast_grants(&self, pieces: u32) -> crate::bep::bep_0006::AllowedFastSet {
@@ -55,13 +118,13 @@ impl IncomingPeer {
     pub(super) fn admit<P>(
         self,
         active: &HashMap<[u8; 20], P>,
-    ) -> Option<(TcpStream, SocketAddr, [u8; 20], PeerProtocol)> {
+    ) -> Option<(PeerStream, SocketAddr, [u8; 20], PeerProtocol)> {
         // A completed send can sit in the swarm queue across a tracker change.
         if self.scope.as_ref().is_some_and(PeerScope::expired) {
             return None;
         }
         (!active.contains_key(&self.id)).then_some((
-            self.stream,
+            self.stream.release()?,
             self.addr,
             self.id,
             self.negotiated,
@@ -79,7 +142,7 @@ struct Route {
 impl Route {
     async fn accept(
         &self,
-        mut stream: TcpStream,
+        mut stream: PeerStream,
         addr: SocketAddr,
         peer_id: [u8; 20],
         request: Handshake,
@@ -87,16 +150,15 @@ impl Route {
         let scope = self.trackers.bind_inbound();
         let handoff = async {
             let (response, id, negotiated) = self.network.answer(&request, peer_id)?;
+            if let (PeerStream::Right(utp), Some(active)) = (&mut stream, &scope) {
+                utp.bind(active)?;
+            }
             response.write(&mut stream).await?;
             self.sender
-                .send(IncomingPeer {
-                    stream,
-                    addr,
-                    id,
-                    negotiated,
-                    response,
-                    scope: scope.clone(),
-                })
+                .send(
+                    IncomingPeer::new(stream, addr, id, negotiated, response)
+                        .in_scope(scope.clone()),
+                )
                 .await
                 .context("swarm channel closed")
         };
@@ -109,12 +171,31 @@ impl Route {
 
 #[derive(Clone, Default)]
 pub struct SwarmRoutes {
+    transport: Transport,
     active: Arc<RwLock<HashMap<[u8; 20], Vec<Route>>>>,
+    local_discovery: Option<LocalDiscovery>,
     dht: Option<DhtHandle>,
     private_trackers: TrackerRegistry,
 }
 
 impl SwarmRoutes {
+    pub fn anonymous(proxy: crate::bep::bep_0037::AnonymousProxy) -> Self {
+        Self {
+            transport: Transport::Anonymous(proxy),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn anonymous_mode(&self) -> bool {
+        self.transport.anonymous_mode()
+    }
+
+    pub fn with_local_discovery(self, local_discovery: Option<LocalDiscovery>) -> Self {
+        Self {
+            local_discovery,
+            ..self
+        }
+    }
     pub fn new(dht: Option<DhtHandle>) -> Self {
         Self {
             dht,
@@ -122,10 +203,22 @@ impl SwarmRoutes {
         }
     }
 
+    pub fn with_utp(self, utp: Option<&UtpPort>) -> Self {
+        if self.anonymous_mode() {
+            return self;
+        }
+        Self {
+            transport: Transport::new(utp),
+            ..self
+        }
+    }
+
     pub fn network(&self, identity: SwarmIdentity) -> SwarmNetwork {
         identity
             .on(self.dht.clone())
+            .over(self.transport.clone())
             .sharing(&self.private_trackers)
+            .with_local_discovery(self.local_discovery.clone())
     }
 
     /// Prefer the seeding route when simultaneously serving and downloading.
@@ -182,10 +275,13 @@ impl SwarmRoutes {
 
     async fn incoming(
         &self,
-        mut stream: TcpStream,
+        mut stream: PeerStream,
         addr: SocketAddr,
         peer_id: [u8; 20],
     ) -> Result<()> {
+        if self.anonymous_mode() {
+            return Ok(());
+        }
         let request = Handshake::read(&mut stream).await?;
         let route = request
             .route(&*self.active.read().await)
@@ -199,7 +295,7 @@ impl SwarmRoutes {
 }
 
 pub struct InboundPeers {
-    listener: TcpListener,
+    listener: Listener,
     our_peer_id: [u8; 20],
     routes: SwarmRoutes,
     cancel: CancellationToken,
@@ -213,16 +309,29 @@ impl InboundPeers {
         cancel: CancellationToken,
     ) -> Self {
         Self {
-            listener,
+            listener: Listener {
+                tcp: listener,
+                utp: None,
+            },
             our_peer_id,
             routes,
             cancel,
         }
     }
 
+    pub fn with_utp(self, utp: Option<UtpPort>) -> Self {
+        Self {
+            listener: Listener {
+                utp,
+                ..self.listener
+            },
+            ..self
+        }
+    }
+
     pub async fn run(self) -> Result<()> {
-        let listener = self.listener;
-        info!("BitTorrent peer listener on {}", listener.local_addr()?);
+        let mut listener = self.listener;
+        info!("BitTorrent peer listener on {}", listener.tcp.local_addr()?);
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => return Ok(()),
@@ -269,7 +378,11 @@ mod tests {
                 let (local, addr) = listener.accept().await?;
                 Handshake::new(hash, [id; 20]).write(&mut peer).await?;
                 let routes = routes.clone();
-                let task = tokio::spawn(async move { routes.incoming(local, addr, [3; 20]).await });
+                let task = tokio::spawn(async move {
+                    routes
+                        .incoming(PeerStream::Left(local), addr, [3; 20])
+                        .await
+                });
                 Handshake::read(&mut peer).await?;
                 Ok((peer, task))
             };
@@ -310,7 +423,9 @@ mod tests {
             let mut peer = TcpStream::connect(listener.local_addr()?).await?;
             let (local, addr) = listener.accept().await?;
             Handshake::new(hash, [2; 20]).write(&mut peer).await?;
-            routes.incoming(local, addr, [3; 20]).await?;
+            routes
+                .incoming(PeerStream::Left(local), addr, [3; 20])
+                .await?;
             assert!(seeder.try_recv().is_ok());
             assert!(leecher.try_recv().is_err());
         }
@@ -319,7 +434,9 @@ mod tests {
             let mut peer = TcpStream::connect(listener.local_addr()?).await?;
             let (local, addr) = listener.accept().await?;
             Handshake::new(hash, [2; 20]).write(&mut peer).await?;
-            routes.incoming(local, addr, [3; 20]).await?;
+            routes
+                .incoming(PeerStream::Left(local), addr, [3; 20])
+                .await?;
             assert!(leecher.try_recv().is_ok());
         }
         routes.unregister(&download).await;
@@ -327,3 +444,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod handoff;

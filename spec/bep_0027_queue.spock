@@ -1,0 +1,84 @@
+// A completed TCP handshake waits for swarm admission. A blocked recipient
+// must not delay disconnection on private tracker failover. Both directions,
+// same-tracker retries and public torrents are included as controls.
+struct Queue {
+    pending: Bool,
+    private: Bool,
+    incoming: Bool,
+    decided: Bool,
+    changed: Bool,
+    closed: Bool,
+    admitted: Bool,
+}
+
+impl Queue {
+    action init() -> Queue {
+        Self {
+            pending: false,
+            private: false,
+            incoming: false,
+            decided: false,
+            changed: false,
+            closed: false,
+            admitted: false,
+        }
+    }
+
+    action enqueue(self, private: Bool, incoming: Bool) -> Queue {
+        require !self.pending && !self.decided;
+        Self {
+            ..self,
+            pending: true,
+            private,
+            incoming,
+        }
+    }
+
+    action select(self, changed: Bool) -> Queue {
+        require self.pending && !self.decided;
+        Self {
+            ..self,
+            decided: true,
+            changed,
+            closed: self.private && changed,
+        }
+    }
+
+    action admit(self) -> Queue {
+        require self.pending && self.decided;
+        Self {
+            ..self,
+            pending: false,
+            admitted: !self.closed,
+        }
+    }
+
+    action next(self) -> Queue {
+        any {
+            any private: Bool,
+            incoming: Bool {
+                self.enqueue(private, incoming)
+            },
+            any changed: Bool {
+                self.select(changed)
+            },
+            self.admit(),
+        }
+    }
+
+    fn exclusive(self) -> Bool {
+        ((self.changed && self.private) ==> (self.closed && !self.admitted))
+        && (self.admitted ==> !self.closed)
+    }
+
+    fn done(self) -> Bool {
+        self.decided && !self.pending
+    }
+}
+
+model bep_0027_queue {
+    init = Queue::init;
+    next = Queue::next;
+    invariants = [Queue::exclusive];
+    terminal = Queue::done;
+}

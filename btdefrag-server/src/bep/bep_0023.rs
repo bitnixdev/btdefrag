@@ -80,20 +80,85 @@ impl PeerEndpoint {
     }
 }
 
+/// A SOCKS5 CONNECT can carry a name but returns no resolved peer IP.
+/// Preserve the tracker identity separately from the tunnel address.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NamedPeer {
+    authority: hyper::http::uri::Authority,
+    expected: Option<[u8; 20]>,
+}
+
+impl NamedPeer {
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        self.authority == other.authority
+    }
+
+    pub(crate) fn refreshed(&self, next: Self) -> Self {
+        Self {
+            expected: next.expected.or(self.expected),
+            ..next
+        }
+    }
+
+    pub(crate) fn accepts(&self, id: [u8; 20]) -> bool {
+        self.expected.is_none_or(|expected| expected == id)
+    }
+
+    pub(crate) fn through(self, proxy: SocketAddr) -> (PeerEndpoint, hyper::http::uri::Authority) {
+        (
+            PeerEndpoint {
+                address: proxy,
+                expected: self.expected,
+            },
+            self.authority,
+        )
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum PeerTarget {
+    Socket(PeerEndpoint),
+    Named(NamedPeer),
+}
+
+impl From<SocketAddr> for PeerTarget {
+    fn from(addr: SocketAddr) -> Self {
+        Self::Socket(addr.into())
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct PeerIdentities(std::collections::HashMap<SocketAddr, [u8; 20]>);
+pub struct PeerIdentities {
+    ids: std::collections::HashMap<SocketAddr, [u8; 20]>,
+    names: Vec<NamedPeer>,
+}
 
 impl PeerIdentities {
     pub(crate) fn endpoint(&self, address: SocketAddr) -> PeerEndpoint {
         let address = PeerEndpoint::from(address).address;
         PeerEndpoint {
             address,
-            expected: self.0.get(&address).copied(),
+            expected: self.ids.get(&address).copied(),
         }
     }
+    pub(crate) fn named(&self) -> impl Iterator<Item = NamedPeer> + '_ {
+        self.names.iter().cloned()
+    }
+
+    pub(crate) fn targets(
+        &self,
+        sockets: Vec<SocketAddr>,
+    ) -> impl Iterator<Item = PeerTarget> + '_ {
+        sockets
+            .into_iter()
+            .map(|addr| PeerTarget::Socket(self.endpoint(addr)))
+            .chain(self.named().map(PeerTarget::Named))
+    }
+
     pub(crate) fn merge(mut self, other: Self) -> Self {
-        for (address, id) in other.0 {
-            self.0.entry(address).or_insert(id);
+        self.names.extend(other.names);
+        for (address, id) in other.ids {
+            self.ids.entry(address).or_insert(id);
         }
         self
     }
@@ -196,12 +261,29 @@ impl TrackerPeers {
             })
             .await;
         }
+        Self {
+            addresses,
+            names: Vec::new(),
+        }
+        .unresolved()
+    }
+
+    pub(crate) fn unresolved(self) -> (Vec<SocketAddr>, PeerIdentities) {
         let mut identities = PeerIdentities::default();
-        let peers = addresses
+        for (host, port, expected) in self.names {
+            if let Ok(authority) = format!("{host}:{port}").parse() {
+                identities.names.push(NamedPeer {
+                    authority,
+                    expected,
+                });
+            }
+        }
+        let peers = self
+            .addresses
             .into_iter()
             .map(|endpoint| {
                 if let Some(id) = endpoint.expected {
-                    identities.0.entry(endpoint.address).or_insert(id);
+                    identities.ids.entry(endpoint.address).or_insert(id);
                 }
                 endpoint.address
             })

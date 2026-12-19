@@ -27,6 +27,7 @@ use crate::bep::bep_0016::Offers;
 use crate::bep::bep_0021::SeedStatus;
 use crate::bep::bep_0052::hashes::{HashRequest, HashResponse};
 use crate::bep::bep_0054::DontHave;
+use crate::bep::bep_0055::{Holepunch, UT_HOLEPUNCH_ID};
 use crate::storage::layout::TorrentLayout;
 use crate::swarm::network::SwarmNetwork;
 use crate::swarm::seeding::SeedView;
@@ -83,6 +84,10 @@ pub enum PeerEvent {
     ExtensionHandshake {
         peer_id: [u8; 20],
         negotiated: Arc<PeerExtensionMap>,
+    },
+    Holepunch {
+        peer_id: [u8; 20],
+        message: Holepunch,
     },
     // BEP 9 ut_metadata events
     MetadataRequest {
@@ -162,6 +167,7 @@ pub enum PeerCommand {
     // BEP 9 ut_metadata commands
     SendMetadataRequest { piece: u32 },
     SendMetadataReject { piece: u32 },
+    SendHolepunch(Holepunch),
     // BEP 11 PEX commands
     SendPex { contacts: Arc<PexContacts> },
     // BEP 52 v2 hash commands
@@ -246,11 +252,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             dht_port: network.port_message(negotiated),
             peer_extensions: negotiated.extensions().then(|| {
                 let local = LocalExtensionMap::default();
-                Arc::new(PeerExtensionMap::new(if network.allows_exchange() {
-                    local
-                } else {
+                let local = if !network.allows_exchange() {
                     local.tracker_only()
-                }))
+                } else if network.supports_utp() {
+                    local
+                        .with::<Holepunch>(UT_HOLEPUNCH_ID)
+                        .expect("distinct holepunch ID")
+                } else {
+                    local
+                };
+                Arc::new(network.extensions(local))
             }),
             fast: negotiated.into(),
             listen_port,
@@ -556,6 +567,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                                 break;
                             }
                         }
+                        Some(PeerCommand::SendHolepunch(message)) => {
+                            if self.send_extension(&message).await.is_err() {
+                                break;
+                            }
+                        }
                         // BEP 11 PEX
                         Some(PeerCommand::SendPex { contacts }) => {
                             if self.peer_extensions.as_ref().is_some_and(|m| m.supports::<PexMessage>())
@@ -585,6 +601,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                             // A final detach publishes its empty view before stopping.
                             let latest=self.seed_updates.as_ref().map(|rx|rx.borrow().clone());
                             if let Some(view)=latest {let _ = view.apply(&mut self).await;}
+                            let _ = self.framed.close().await;
                             debug!("shutting down peer {}", self.addr);
                             break;
                         }
@@ -917,6 +934,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 }
                 Some(UtMetadataMessage::NAME) if extensions.supports::<UtMetadataMessage>() => {
                     self.handle_ut_metadata(payload).await?;
+                }
+                Some(Holepunch::NAME) if extensions.supports::<Holepunch>() => {
+                    if let Some(message) = Holepunch::decode(payload) {
+                        self.event_tx
+                            .send(PeerEvent::Holepunch {
+                                peer_id: self.peer_id,
+                                message,
+                            })
+                            .await?;
+                    }
                 }
                 Some(PexMessage::NAME) if extensions.supports::<PexMessage>() => {
                     self.handle_ut_pex(payload).await?;

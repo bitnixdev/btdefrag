@@ -1,0 +1,71 @@
+// Two hostname endpoints on one SOCKS5 gateway. Repeated announcements may arrive
+// before or after either peer connects. A changed tracker ID for the first
+// endpoint invalidates that endpoint's in-flight handshake.
+struct ProxyPeers {
+    pending: Nat,
+    admitted: Nat,
+    literal: Nat,
+    changed: Bool,
+}
+
+impl ProxyPeers {
+    action init() -> ProxyPeers {
+        Self { pending: 0, admitted: 0, literal: 0, changed: false }
+    }
+
+    action announce(self, changed: Bool) -> ProxyPeers {
+        require !changed || self.admitted == 0 && self.pending == 2;
+        Self {
+            ..self,
+            pending: 2 - self.admitted,
+            changed,
+        }
+    }
+
+    action finish(self) -> ProxyPeers {
+        require self.pending > 0;
+        Self {
+            ..self,
+            pending: 0,
+            admitted: if self.changed { 1 } else { 2 },
+            changed: false,
+        }
+    }
+
+    action release(self) -> ProxyPeers {
+        require self.admitted == 2;
+        Self {
+            ..self,
+            admitted: 1,
+        }
+    }
+
+    action switch(self) -> ProxyPeers {
+        Self { pending: 0, admitted: 0, literal: 0, changed: false }
+    }
+
+    action next(self) -> ProxyPeers {
+        any {
+            self.announce(true),
+            self.announce(false),
+            self.finish(),
+            self.release(),
+            self.switch(),
+        }
+    }
+
+    fn distinct(self) -> Bool {
+        self.literal == 0 && self.pending + self.admitted <= 2
+    }
+
+    fn repeat(self, next: ProxyPeers) -> Bool {
+        self.pending == 0 && self.admitted == 2 ==> next.pending == 0
+    }
+}
+
+model bep_0037_targets {
+    init = ProxyPeers::init;
+    next = ProxyPeers::next;
+    invariants = [ProxyPeers::distinct];
+    step_properties = [ProxyPeers::repeat];
+}

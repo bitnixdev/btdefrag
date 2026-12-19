@@ -1,0 +1,130 @@
+// BEPs 9, 27, 29, 37 and 52. One uTP-only seed holds a hybrid dictionary
+// and two file layers. Routes 0..3 are TCP only, enabled uTP direct,
+// enabled uTP through a tracker, and an anonymous session ignoring x.pe.
+// A separate path holds an open dictionary or proof channel at failover.
+type Route = 0..=3;
+
+struct Magnet {
+    phase: Nat,
+    route: Route,
+    private: Bool,
+    tracker: Bool,
+    metadata: Bool,
+    alternate: Bool,
+    proofs: Nat,
+    dht: Bool,
+    pex: Bool,
+    punch: Bool,
+    retained: Bool,
+    resolved: Bool,
+    closed: Bool,
+}
+
+impl Magnet {
+    action init() -> Magnet {
+        Self {
+            phase: 0,
+            route: 0,
+            private: false,
+            tracker: false,
+            metadata: false,
+            alternate: false,
+            proofs: 0,
+            dht: false,
+            pex: false,
+            punch: false,
+            retained: false,
+            resolved: false,
+            closed: false,
+        }
+    }
+
+    action request(self, route: Route, private: Bool) -> Magnet {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            route,
+            private,
+            tracker: route == 2,
+            metadata: route == 1 || route == 2,
+        }
+    }
+
+    action layers(self) -> Magnet {
+        require self.phase == 1;
+        let allowed = self.metadata && (!self.private || self.tracker);
+        Self {
+            ..self,
+            phase: 2,
+            alternate: allowed,
+            proofs: if allowed { 2 } else { 0 },
+        }
+    }
+
+    action finish(self) -> Magnet {
+        require self.phase == 2;
+        Self {
+            ..self,
+            phase: 3,
+            resolved: self.proofs == 2,
+            retained: self.proofs == 2 && self.route == 1,
+        }
+    }
+
+    action hold(self, proof: Bool) -> Magnet {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 4,
+            route: 2,
+            private: true,
+            alternate: proof,
+        }
+    }
+
+    action switch(self) -> Magnet {
+        require self.phase == 4;
+        Self {
+            ..self,
+            phase: 5,
+            closed: true,
+        }
+    }
+
+    action next(self) -> Magnet {
+        any {
+            any route: Route,
+            private: Bool {
+                self.request(route, private)
+            },
+            self.layers(),
+            self.finish(),
+            any proof: Bool {
+                self.hold(proof)
+            },
+            self.switch(),
+        }
+    }
+
+    fn policy(self) -> Bool {
+        !self.dht
+        && !self.pex
+        && !self.punch
+        && (self.resolved ==> self.alternate && self.proofs == 2)
+        && (self.private ==> !self.retained && (self.proofs > 0 ==> self.tracker))
+        && (self.route == 3 ==> !self.metadata && !self.alternate)
+        && (self.phase == 5 ==> self.closed)
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 3 || self.phase == 5
+    }
+}
+
+model bep_0029_magnet {
+    init = Magnet::init;
+    next = Magnet::next;
+    terminal = Magnet::done;
+    invariants = [Magnet::policy];
+}

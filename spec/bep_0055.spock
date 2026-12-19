@@ -1,0 +1,233 @@
+// BEP 55 with BEP 10. One relay, one sender and a target.
+// Targets 0..4 denote valid, invalid, absent, unsupported, and the relay.
+// Scope is a public authenticated swarm with opted-in uTP or either gate closed.
+type Target = 0..=4;
+
+struct Relay {
+    offered: Bool,
+    enabled: Bool,
+    origin: Bool,
+    target: Bool,
+    error: Nat,
+    echoed: Bool,
+}
+
+impl Relay {
+    action init() -> Relay {
+        Self {
+            offered: false,
+            enabled: false,
+            origin: false,
+            target: false,
+            error: 0,
+            echoed: false,
+        }
+    }
+
+    action join(self, public: Bool, utp: Bool) -> Relay {
+        let initial = Relay::init();
+        Self {
+            ..initial,
+            offered: public && utp,
+        }
+    }
+
+    action negotiate(self, enabled: Bool) -> Relay {
+        Self {
+            ..self,
+            enabled: self.offered && enabled,
+            origin: false,
+            target: false,
+            error: 0,
+            echoed: false,
+        }
+    }
+
+    action request(self, kind: Target) -> Relay {
+        let accept = self.enabled && kind == 0;
+        Self {
+            ..self,
+            origin: accept,
+            target: accept,
+            error: if self.enabled { kind } else { 0 },
+            echoed: self.enabled && kind != 0,
+        }
+    }
+
+    action next(self) -> Relay {
+        any {
+            any public: Bool,
+            utp: Bool {
+                self.join(public, utp)
+            },
+            any enabled: Bool {
+                self.negotiate(enabled)
+            },
+            any kind: Target {
+                self.request(kind)
+            },
+        }
+    }
+
+    fn paired_or_error(self) -> Bool {
+        self.origin == self.target
+        && (self.echoed == (self.error != 0))
+        && !(self.origin && self.echoed)
+        && ((self.origin || self.echoed) ==> self.enabled && self.offered)
+    }
+}
+
+model bep_0055 {
+    init = Relay::init;
+    next = Relay::next;
+    invariants = [Relay::paired_or_error];
+}
+
+// One BEP 11 candidate under a v1 or v2 topic. Only a failed direct dial
+// to a holepunch-capable referral justifies a rendezvous. A target can
+// independently accept an introduction even without its own PEX referral.
+// One retry window, no time progression. Duplicate connects stay silent.
+struct Transfer {
+    v2: Bool,
+    referral: Bool,
+    requested: Bool,
+    connected: Bool,
+    dialed: Bool,
+    alternate: Bool,
+    answered: Bool,
+}
+
+impl Transfer {
+    action init() -> Transfer {
+        Self {
+            v2: false,
+            referral: false,
+            requested: false,
+            connected: false,
+            dialed: false,
+            alternate: false,
+            answered: false,
+        }
+    }
+
+    action join(self, v2: Bool, referred: Bool) -> Transfer {
+        let initial = Transfer::init();
+        Self {
+            ..initial,
+            v2,
+            referral: referred,
+        }
+    }
+
+    action direct(self, success: Bool) -> Transfer {
+        require !self.connected && !self.dialed && !self.requested;
+        Self {
+            ..self,
+            connected: success,
+            requested: !success && self.referral,
+        }
+    }
+
+    action withdraw(self) -> Transfer {
+        Self {
+            ..self,
+            referral: false,
+        }
+    }
+
+    action connect(self, valid: Bool, willing: Bool) -> Transfer {
+        let can_dial = valid && willing && !self.connected;
+        Self {
+            ..self,
+            dialed: self.dialed || can_dial,
+            alternate: self.alternate || (can_dial && self.v2),
+        }
+    }
+
+    action next(self) -> Transfer {
+        any {
+            any use_v2: Bool,
+            flag: Bool {
+                self.join(use_v2, flag)
+            },
+            any success: Bool {
+                self.direct(success)
+            },
+            self.withdraw(),
+            any valid: Bool,
+            willing: Bool {
+                self.connect(valid, willing)
+            },
+        }
+    }
+
+    fn no_replies_to_connect(self) -> Bool {
+        !self.answered
+        && !(self.dialed && self.connected)
+        && (self.alternate == (self.dialed && self.v2))
+    }
+}
+
+model bep_0055_connect {
+    init = Transfer::init;
+    next = Transfer::next;
+    invariants = [Transfer::no_replies_to_connect];
+}
+
+// The two simultaneous uTP opens can complete in either order. Both
+// clients must end up retaining the same stream after disconnect cleanup.
+struct Pair {
+    joined: Bool,
+    chosen: Bool,
+    low_out: Bool,
+    high_out: Bool,
+    replaced: Nat,
+}
+
+impl Pair {
+    action init() -> Pair {
+        Self { joined: false, chosen: false, low_out: false, high_out: false, replaced: 0 }
+    }
+
+    action first(self, low_out: Bool, high_out: Bool) -> Pair {
+        Self { joined: true, chosen: false, low_out, high_out, replaced: 0 }
+    }
+
+    action second(self) -> Pair {
+        require self.joined && !self.chosen;
+        let low_switch = if self.low_out { 0 } else { 1 };
+        let high_switch = if self.high_out { 1 } else { 0 };
+        Self {
+            ..self,
+            chosen: true,
+            low_out: true,
+            high_out: false,
+            replaced: low_switch + high_switch,
+        }
+    }
+
+    action next(self) -> Pair {
+        any {
+            any low: Bool,
+            high: Bool {
+                self.first(low, high)
+            },
+            self.second(),
+        }
+    }
+
+    fn converge(self) -> Bool {
+        self.chosen ==> self.low_out != self.high_out
+    }
+
+    fn needed(self, next: Pair) -> Bool {
+        next.chosen ==> ((next.replaced == 0) == (self.low_out && !self.high_out))
+    }
+}
+
+model bep_0055_cross {
+    init = Pair::init;
+    next = Pair::next;
+    invariants = [Pair::converge];
+    step_properties = [Pair::needed];
+}

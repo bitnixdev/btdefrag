@@ -19,6 +19,8 @@ pub mod bep_0010;
 pub mod bep_0011;
 /// Multitracker tiers.
 pub mod bep_0012;
+/// Local Service Discovery.
+pub mod bep_0014;
 /// UDP tracker protocol.
 pub mod bep_0015;
 /// Initial distribution for full seeds.
@@ -35,10 +37,14 @@ pub mod bep_0024;
 pub mod bep_0025;
 /// Private tracker isolation.
 pub mod bep_0027;
+/// UDP peer transport with delay-based congestion control.
+pub mod bep_0029;
 /// Failure retry intervals for tracker queries.
 pub mod bep_0031;
 /// DNS tracker preferences.
 pub mod bep_0034;
+/// Anonymous BitTorrent over SOCKS5.
+pub mod bep_0037;
 /// Canonical peer priority.
 pub mod bep_0040;
 /// UDP tracker URL options.
@@ -54,6 +60,8 @@ pub mod bep_0052;
 pub mod bep_0053;
 /// Withdrawing unavailable pieces.
 pub mod bep_0054;
+/// Peer rendezvous over uTP.
+pub mod bep_0055;
 
 #[cfg(test)]
 pub(crate) mod conformance;

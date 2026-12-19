@@ -39,6 +39,17 @@ struct Args {
     #[arg(long, env = "BITMAGNET_DB")]
     bitmagnet_db: Option<String>,
 
+    /// Route outgoing BitTorrent peers and HTTP(S) trackers through SOCKS5 (BEP 37).
+    /// Requires a literal proxy IP and port, without proxy authentication.
+    /// Disables incoming peer connections and UDP. The web UI, gRPC and
+    /// Bitmagnet PostgreSQL connection use their own configured addresses.
+    #[arg(long, env = "BTDEFRAG_ANONYMOUS_PROXY", value_name = "IP:PORT", conflicts_with_all = ["utp", "bt_listen", "bt_announce_source", "dht_listen", "cache_discovery", "local_discovery", "super_seed"])]
+    anonymous_proxy: Option<bep::bep_0037::AnonymousProxy>,
+
+    /// Enable BEP 29 on the peer listener's UDP port and prefer uTP on dials.
+    #[arg(long, env = "BTDEFRAG_UTP")]
+    utp: bool,
+
     /// BitTorrent peer listen address
     #[arg(long, default_value = "[::]:6881", env = "BTDEFRAG_BT_LISTEN")]
     bt_listen: String,
@@ -51,6 +62,10 @@ struct Args {
     /// Discover ISP cache trackers and announce public torrents to them (BEP 25).
     #[arg(long, env = "BTDEFRAG_CACHE_DISCOVERY")]
     cache_discovery: bool,
+
+    /// Announce authenticated public torrents on local multicast interfaces (BEP 14).
+    #[arg(long, env = "BTDEFRAG_LOCAL_DISCOVERY")]
+    local_discovery: bool,
 
     /// Use BEP 16 for initial distribution of complete seeds.
     /// Peers wait for redistribution, so this can stall a solitary downloader.
@@ -68,6 +83,37 @@ struct Args {
     /// Default download directory for new file downloads
     #[arg(long, env = "BTDEFRAG_DOWNLOAD_DIR")]
     default_download_dir: Option<String>,
+}
+
+#[cfg(test)]
+mod bep_0037_cli {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn proxy_defaults_to_outbound_and_refuses_direct_capabilities() {
+        let routed = ["btdefrag-server", "--anonymous-proxy", "127.0.0.1:9050"];
+        let args = Args::try_parse_from(routed).unwrap();
+        assert!(args.anonymous_proxy.is_some());
+        for forbidden in [
+            "--utp",
+            "--cache-discovery",
+            "--dht-listen=127.0.0.1:6881",
+            "--bt-listen=127.0.0.1:6881",
+            "--bt-announce-source=127.0.0.1",
+            "--local-discovery",
+            "--super-seed",
+        ] {
+            let invalid = Args::try_parse_from(routed.into_iter().chain([forbidden])).unwrap_err();
+            assert_eq!(invalid.kind(), ErrorKind::ArgumentConflict, "{forbidden}");
+        }
+        assert_eq!(
+            Args::try_parse_from(["btdefrag-server", "--anonymous-proxy=localhost:9050"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ValueValidation
+        );
+    }
 }
 
 #[tokio::main]
@@ -110,62 +156,85 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Swarms share a local peer identity and an inbound route table.
-    let peer_id: [u8; 20] = rand::random::<PeerId>().into();
-    let cancel = CancellationToken::new();
-    let dht = match args.dht_listen {
-        Some(addr) => Some(crate::bep::bep_0005::node::DhtNode::start(addr, cancel.clone()).await?),
-        None => None,
-    };
-    if let (Some(node), Some(db)) = (dht.clone(), own_db.clone()) {
-        let stop = cancel.clone();
-        let contacts = swarm::dht::RoutingContacts::new(&db);
-        if let Err(error) = contacts.restore(&node).await {
-            log::warn!("cannot restore DHT contacts: {error}");
-        }
-        tokio::spawn(async move {
-            swarm::dht::RoutingContacts::new(&db)
-                .remember(&node, stop)
-                .await;
-        });
-    }
-    let routes = SwarmRoutes::new(dht);
-
-    // Create broadcast channel for web UI event notifications
     let (event_tx, _) = tokio::sync::broadcast::channel::<web::events::StateEvent>(16);
-
-    // Bind first so every swarm announces the actual port and address families.
-    let bt_addr: std::net::SocketAddr = args
-        .bt_listen
-        .parse()
-        .context("invalid bt-listen address")?;
-    let listener = tokio::net::TcpListener::bind(bt_addr)
+    let peer_id: [u8; 20] = rand::random::<PeerId>().into();
+    // Choose routing before binding any BitTorrent TCP, UDP or multicast socket.
+    let (routes, trackers, listen_port) = if let Some(proxy) = args.anonymous_proxy {
+        (
+            SwarmRoutes::anonymous(proxy),
+            tracker::TrackerClient::anonymous(proxy)?,
+            0,
+        )
+    } else {
+        let cancel = CancellationToken::new();
+        // A dynamic TCP port must be known before binding its UDP companion.
+        let bt_addr: std::net::SocketAddr = args
+            .bt_listen
+            .parse()
+            .context("invalid bt-listen address")?;
+        let listener = tokio::net::TcpListener::bind(bt_addr)
+            .await
+            .with_context(|| format!("failed to bind BT listener on {bt_addr}"))?;
+        let bt_addr = listener.local_addr()?;
+        let (utp, dht_socket) = crate::bep::bep_0029::UtpPort::bind(
+            args.utp.then_some(bt_addr),
+            args.dht_listen.map(Into::into),
+            cancel.clone(),
+        )
         .await
-        .with_context(|| format!("failed to bind BT listener on {bt_addr}"))?;
-    let bt_addr = listener.local_addr()?;
-    let tracker_client = Arc::new(
-        crate::tracker::TrackerClient::for_listener(&listener, &args.bt_announce_source)?
-            .with_retry_storage(own_db.clone())
-            .with_cache_discovery(args.cache_discovery),
-    );
+        .context("bind uTP or DHT listener")?;
+        let dht = match dht_socket {
+            Some(socket) => Some(
+                crate::bep::bep_0005::node::DhtNode::start_with_socket(socket, cancel.clone())
+                    .await?
+                    .0,
+            ),
+            None => None,
+        };
+        if let (Some(node), Some(db)) = (dht.clone(), own_db.clone()) {
+            let stop = cancel.clone();
+            let contacts = swarm::dht::RoutingContacts::new(&db);
+            if let Err(error) = contacts.restore(&node).await {
+                log::warn!("cannot restore DHT contacts: {error}");
+            }
+            tokio::spawn(async move {
+                swarm::dht::RoutingContacts::new(&db)
+                    .remember(&node, stop)
+                    .await;
+            });
+        }
+        let routes = SwarmRoutes::new(dht).with_utp(utp.as_ref());
+
+        let routes = routes.with_local_discovery(
+            args.local_discovery
+                .then(|| crate::bep::bep_0014::LocalDiscovery::start(&listener, cancel.clone()))
+                .transpose()?,
+        );
+        let trackers = tracker::TrackerClient::for_listener(&listener, &args.bt_announce_source)?
+            .with_cache_discovery(args.cache_discovery);
+
+        // Start the BT peer listener
+        let inbound =
+            InboundPeers::new(listener, peer_id, routes.clone(), cancel.clone()).with_utp(utp);
+        tokio::spawn(async move {
+            if let Err(e) = inbound.run().await {
+                log::error!("BT listener error: {e}");
+            }
+        });
+
+        (routes, trackers, bt_addr.port())
+    };
+    let tracker_client = Arc::new(trackers.with_retry_storage(own_db.clone()));
 
     let command_tx = if let Some(ref db) = own_db {
         let coordinator = SeedingCoordinator::new(
             db.clone(),
             routes.clone(),
             peer_id,
-            bt_addr.port(),
+            listen_port,
             tracker_client.clone(),
         )
         .superseeding(args.super_seed);
-
-        // Start the BT peer listener
-        let inbound = InboundPeers::new(listener, peer_id, routes.clone(), cancel.clone());
-        tokio::spawn(async move {
-            if let Err(e) = inbound.run().await {
-                log::error!("BT listener error: {e}");
-            }
-        });
 
         // Create command channel (buffer 64 for natural backpressure)
         let (tx, rx) = tokio::sync::mpsc::channel::<Command>(64);
@@ -203,7 +272,7 @@ async fn main() -> Result<()> {
             tracker_client.clone(),
             routes.clone(),
             peer_id,
-            bt_addr.port(),
+            listen_port,
         );
         let dl_coord = Arc::new(tokio::sync::Mutex::new(dl_coord));
 

@@ -1,0 +1,78 @@
+// BEP 3, 23, 55. An incumbent and a crossed uTP candidate share one
+// endpoint and peer ID. The arriving stream wins the tie by peer ID.
+// A compact referral carries no identity. A later dictionary can name
+// this peer (1) or a different peer (2) before either admission pass.
+type Report = 0..=2;
+
+struct Crossed {
+    phase: Nat,
+    outbound: Bool,
+    incumbent: Bool,
+    current: Bool,
+    shutdown: Bool,
+    admitted: Bool,
+}
+
+impl Crossed {
+    action init() -> Crossed {
+        Self {
+            phase: 0,
+            outbound: false,
+            incumbent: true,
+            current: true,
+            shutdown: false,
+            admitted: false,
+        }
+    }
+
+    action offer(self, outbound: Bool, report: Report) -> Crossed {
+        require self.phase == 0;
+        let current = report != 2;
+        Self {
+            ..self,
+            phase: 1,
+            outbound,
+            current,
+            shutdown: !outbound || current,
+        }
+    }
+
+    action release(self, matches: Bool) -> Crossed {
+        require self.phase == 1;
+        Self {
+            ..self,
+            phase: 2,
+            incumbent: false,
+            current: matches,
+            admitted: self.shutdown && (!self.outbound || matches),
+        }
+    }
+
+    action next(self) -> Crossed {
+        any {
+            any outbound: Bool,
+            report: Report {
+                self.offer(outbound, report)
+            },
+            any matches: Bool {
+                self.release(matches)
+            },
+        }
+    }
+
+    fn authenticated(self) -> Bool {
+        (self.phase == 1 ==> self.incumbent && (!self.shutdown || !self.outbound || self.current))
+        && (self.admitted ==> self.shutdown && !self.incumbent && (!self.outbound || self.current))
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 2
+    }
+}
+
+model bep_0055_identity {
+    init = Crossed::init;
+    next = Crossed::next;
+    terminal = Crossed::done;
+    invariants = [Crossed::authenticated];
+}

@@ -1,0 +1,109 @@
+// Two authenticated swarms share one opt-in local discovery service and
+// a uTP/KRPC socket. Five distinct relays each try CONNECT twice. The cap
+// of four outstanding attempts is local policy. The fifth and all duplicate
+// CONNECTs stay silent. Closing one swarm must not stop the shared socket.
+struct Shared {
+    live: Bool,
+    private: Bool,
+    enabled: Bool,
+    published: Bool,
+    learned: Bool,
+    other: Bool,
+    count: Nat,
+    pending: Nat,
+    dialed: Bool,
+    answered: Bool,
+    dht: Bool,
+    stopped: Bool,
+    resets: Nat,
+    repeats: Nat,
+    shared: Bool,
+}
+
+impl Shared {
+    action init() -> Shared {
+        Self {
+            live: false,
+            private: false,
+            enabled: false,
+            published: false,
+            learned: false,
+            other: false,
+            count: 0,
+            pending: 0,
+            dialed: false,
+            answered: false,
+            dht: false,
+            stopped: false,
+            resets: 0,
+            repeats: 0,
+            shared: false,
+        }
+    }
+
+    action discover(self, private: Bool, enabled: Bool) -> Shared {
+        require !self.live;
+        Self {
+            ..self,
+            private,
+            enabled,
+            live: true,
+            published: !private,
+            learned: !private,
+            other: private,
+        }
+    }
+
+    action connect(self) -> Shared {
+        require self.live && self.count < 5;
+        let permitted = !self.private && self.enabled && self.pending < 4;
+        Self {
+            ..self,
+            count: self.count + 1,
+            pending: self.pending + if permitted { 1 } else { 0 },
+            dialed: permitted,
+            dht: permitted,
+        }
+    }
+
+    action close(self) -> Shared {
+        require self.count == 5 && !self.stopped;
+        Self {
+            ..self,
+            stopped: true,
+            resets: self.pending,
+            shared: true,
+        }
+    }
+
+    action next(self) -> Shared {
+        any {
+            any private: Bool,
+            enabled: Bool {
+                self.discover(private, enabled)
+            },
+            self.connect(),
+            self.close(),
+        }
+    }
+
+    fn guards(self) -> Bool {
+        (self.private ==> !self.published && !self.learned && !self.dht && self.pending == 0)
+        && (self.live ==> self.other != self.published)
+        && (!self.enabled ==> !self.dialed)
+        && !self.answered
+        && self.pending <= 4
+        && (self.stopped ==> self.shared && self.repeats == 0 && self.resets == self.pending)
+    }
+
+    fn closed(self) -> Bool {
+        self.stopped
+    }
+}
+
+model bep_0055_shared {
+    init = Shared::init;
+    next = Shared::next;
+    invariants = [Shared::guards];
+    terminal = Shared::closed;
+}

@@ -12,6 +12,7 @@ use crate::bep::bep_0005::rpc::{
     CompactPeerInfo, ERR_METHOD_UNKNOWN, ERR_PROTOCOL, KrpcMessage, QueryKind, ResponseKind,
     TransactionId,
 };
+use crate::protocol::datagram::Datagrams;
 use anyhow::Result;
 use log::{debug, info, warn};
 use sha1::{Digest, Sha1};
@@ -333,7 +334,7 @@ pub struct DhtNode {
     pending_queries: HashMap<TransactionId, PendingQuery>,
     next_lookup_id: u64,
     active_lookups: HashMap<LookupId, ActiveLookup>,
-    socket: UdpSocket,
+    socket: Datagrams,
     command_rx: mpsc::Receiver<DhtCommand>,
     cancel: CancellationToken,
 }
@@ -346,8 +347,8 @@ impl DhtNode {
         Ok(handle)
     }
 
-    async fn start_with_socket(
-        socket: UdpSocket,
+    pub async fn start_with_socket(
+        socket: impl TryInto<Datagrams, Error: Into<anyhow::Error>>,
         cancel: CancellationToken,
     ) -> Result<(DhtHandle, NodeId)> {
         let (node, handle) = Self::with_socket(socket, cancel)?;
@@ -356,10 +357,14 @@ impl DhtNode {
         Ok((handle, own_id))
     }
 
-    fn with_socket(socket: UdpSocket, cancel: CancellationToken) -> Result<(Self, DhtHandle)> {
+    fn with_socket(
+        socket: impl TryInto<Datagrams, Error: Into<anyhow::Error>>,
+        cancel: CancellationToken,
+    ) -> Result<(Self, DhtHandle)> {
         let own_id = NodeId::generate();
         let (tx, rx) = mpsc::channel(256);
-        let port = socket.local_addr()?.port();
+        let socket = socket.try_into().map_err(Into::into)?;
+        let port = socket.port();
         let node = Self {
             own_id,
             routing_table: RoutingTable::new(own_id),
@@ -482,6 +487,7 @@ impl DhtNode {
                             }
                         }
                         Err(e) => {
+                            if e.kind()==std::io::ErrorKind::BrokenPipe {break}
                             warn!("DHT recv error: {}", e);
                         }
                     }

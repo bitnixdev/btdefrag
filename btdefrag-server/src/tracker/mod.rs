@@ -6,6 +6,7 @@ use crate::bep::bep_0015::UdpTrackerClient;
 use crate::bep::bep_0025::CacheLookup;
 use crate::bep::bep_0027::{PeerScope, TrackerAccess};
 use crate::bep::bep_0031::{RetryAt, RetryPolicy, TrackerQuery};
+use crate::bep::bep_0037::AnonymousProxy;
 use crate::bep::bep_0048::{Scrape, ScrapeReport};
 use anyhow::Result;
 use std::net::{IpAddr, SocketAddr};
@@ -94,6 +95,13 @@ impl TrackerSession {
         left: u64,
     ) -> Self {
         Self {
+            // Keep one opaque ID through this tracker session, including stop.
+            peer_id: if client.anonymous_mode() {
+                rand::random()
+            } else {
+                peer_id
+            },
+            port: if client.anonymous_mode() { 0 } else { port },
             client,
             list,
             active: None,
@@ -101,8 +109,6 @@ impl TrackerSession {
             peers: access.bind_inbound().unwrap_or_default(),
             access,
             info_hash,
-            peer_id,
-            port,
             left,
             key: rand::random(),
         }
@@ -116,6 +122,11 @@ impl TrackerSession {
 
     pub fn url_count(&self) -> usize {
         self.list.url_count()
+    }
+
+    /// Bind a queued dial to the tracker that supplied its peer address.
+    pub(crate) fn bind_outbound(&self) -> Option<PeerScope> {
+        (!self.access.allows_public_sources()).then(|| self.peers.clone())
     }
 
     pub fn peer_task<F: Future>(
@@ -514,6 +525,7 @@ impl Schedule {
 }
 
 pub struct TrackerClient {
+    proxy: Option<AnonymousProxy>,
     caches: Option<Arc<dyn CacheLookup>>,
     dns: Option<hickory_resolver::TokioResolver>,
     #[cfg(test)]
@@ -526,6 +538,25 @@ pub struct TrackerClient {
 }
 
 impl TrackerClient {
+    pub fn anonymous(proxy: AnonymousProxy) -> Result<Self> {
+        Self::routed(AnnounceSources::none(), Some(proxy))
+    }
+
+    pub fn anonymous_mode(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    /// All additional BitTorrent HTTP consumers must share this policy.
+    pub fn route_http(
+        &self,
+        builder: reqwest::ClientBuilder,
+    ) -> reqwest::Result<reqwest::ClientBuilder> {
+        match self.proxy {
+            Some(proxy) => proxy.http(builder),
+            None => Ok(builder),
+        }
+    }
+
     /// BEP 25 reveals public info hashes to another tracker. Explicit opt-in.
     pub fn with_cache_discovery(self, enabled: bool) -> Self {
         let caches = self
@@ -570,6 +601,14 @@ impl TrackerClient {
         if !matches!(url.scheme(), "http" | "https" | "udp") || !url.has_host() {
             return Vec::new();
         }
+        // Never perform BEP 34 TXT queries or protocol migration over SOCKS5.
+        if let Some(proxy) = self.proxy {
+            return proxy
+                .permits(&url)
+                .then(|| original.to_owned())
+                .into_iter()
+                .collect();
+        }
         #[cfg(test)]
         if url.host_str() == Some("localhost")
             && let Some(txt) = &self.loopback_txt
@@ -606,11 +645,23 @@ impl TrackerClient {
     }
 
     pub(crate) fn from_sources(sources: AnnounceSources) -> Result<Self> {
+        Self::routed(sources, None)
+    }
+
+    fn routed(sources: AnnounceSources, proxy: Option<AnonymousProxy>) -> Result<Self> {
         Ok(Self {
-            http: HttpTrackerClient::new(sources.clone())?,
-            dns: hickory_resolver::TokioResolver::builder_tokio()
-                .ok()
-                .map(|builder| builder.build()),
+            proxy,
+            http: match proxy {
+                Some(proxy) => HttpTrackerClient::anonymous(proxy)?,
+                None => HttpTrackerClient::new(sources.clone())?,
+            },
+            dns: if proxy.is_some() {
+                None
+            } else {
+                hickory_resolver::TokioResolver::builder_tokio()
+                    .ok()
+                    .map(|builder| builder.build())
+            },
             #[cfg(test)]
             loopback_txt: None,
             retries: RetryPolicy::default(),
@@ -622,6 +673,7 @@ impl TrackerClient {
     }
 
     async fn udp(&self) -> Result<&UdpTrackerClient> {
+        anyhow::ensure!(!self.anonymous_mode(), "UDP tracker unavailable via proxy");
         self.udp_client
             .get_or_try_init(|| async { UdpTrackerClient::from_sources(self.sources.clone()) })
             .await
@@ -644,6 +696,9 @@ impl TrackerClient {
     }
 
     async fn non_redirecting(&self) -> Result<&HttpTrackerClient> {
+        if self.anonymous_mode() {
+            return Ok(&self.http);
+        }
         self.private_http
             .get_or_try_init(|| async {
                 HttpTrackerClient::private(self.sources.clone())

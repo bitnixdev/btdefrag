@@ -114,6 +114,8 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - `PexState` retains referrals per source. `PexSession` computes timed changes for one connection. A referral retains its source’s wire topic. Direct discovery survives referral withdrawal.
 - **BEP 12** — `bep/bep_0012`
   - `TrackerSchedule` owns announce timing. Preserve tier order across successful rounds. A new public tracker can join a live selection without resetting its active round.
+- **BEP 14** — `bep/bep_0014`
+  - Keep `LocalDiscovery` limited to authenticated public identities on active listener interfaces. Rate-limit each interface and address family independently.
 - **BEP 15** — `bep/bep_0015`
   - `UdpTrackerClient` negotiates connection IDs by source and destination and validates transaction IDs on announce and scrape.
 - **BEP 16** — `bep/bep_0016`
@@ -130,10 +132,14 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - Public cache discovery needs explicit consent and external address consensus. Keep its schedule and requests separate from ordinary trackers.
 - **BEP 27** — `bep/bep_0027`
   - `Discovery` gates public discovery. `TrackerRegistry` keeps a private swarm on one tracker. `PeerScope` ends old peer I/O at failover.
+- **BEP 29** — `bep/bep_0029`
+  - `UtpPort` owns the shared UDP listener. Each session routes by source endpoint and receive ID, with a separate LEDBAT window. Swarm handshakes run once over the winning `PeerStream`. Graceful shutdown drains data. Cancellation drops the send queue so a revoked private handshake cannot retry.
 - **BEP 31** — `bep/bep_0031`
   - `RetryPolicy` applies per target and hash set. Persist permanent refusal keys without recording tracker URLs.
 - **BEP 34** — `bep/bep_0034`
   - `TrackerPreferences` may repair an eligible public endpoint. Never migrate private, tokenized or authenticated requests.
+- **BEP 37** — `bep/bep_0037`
+  - Route peer, metadata and HTTP(S) tracker traffic through `AnonymousProxy`. Keep UDP, listening sockets for peers and discovery services off. Control services are independently configured.
 - **BEP 40** — `bep/bep_0040`
   - `PeerPriority` uses confirmed external addresses. Keep direct retries rotating and preserve PEX referral budgets.
 - **BEP 41** — `bep/bep_0041`
@@ -151,6 +157,8 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 
 - **BEP 54** — `bep/bep_0054`
   - Each connection watches the current `SeedView`. On detach, revoke availability or retire the connection. Reject reads crossing revisions before returning data from an old path.
+- **BEP 55** — `bep/bep_0055`
+  - Introduce only public endpoints in the same swarm. Use the observed uTP endpoint for referrals and keep simultaneous dials deterministic.
 
 Use `FileProperties` with the original bencoded fields for both v1 and v2 files. Preserve raw info bytes for identity. Treat attributes as metadata and use piece verification for integrity.
 
@@ -208,7 +216,7 @@ Nullable columns: use `COALESCE(EXCLUDED.col, torrents.col)` in ON CONFLICT (see
 
 ### Adding Fields to PeerConnection
 
-1. Struct + both TcpStream constructors (`new`, `new_leeching`)
+1. Struct + both peer stream constructors (`new`, `new_leeching`)
 2. All `#[cfg(test)]` constructors (sensible defaults)
 3. Both swarms' `handle_incoming_peer` + `connect_to_new_peers`
 4. If from handshake: update `IncomingPeer`, `inbound.rs`, `outbound.rs`

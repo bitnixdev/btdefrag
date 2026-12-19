@@ -1,0 +1,111 @@
+// BEPs 4, 10, 11, 27, 54 and 55. One LTEP connection, four names,
+// one case-mismatched unknown name, single-entry patches. IDs 20 and 255
+// exercise the outer LTEP opcode as a legal inner ID and the last wire byte.
+// Local choices are independent of the peer's assignments. A TCP-only peer
+// can report a remote's holepunch flag in PEX without joining introductions.
+type Link =
+    | Private
+    | Tcp
+    | Utp
+
+type Name =
+    | ut_metadata
+    | ut_pex
+    | lt_donthave
+    | ut_holepunch
+
+type Id = 0..=255;
+
+struct Extensions {
+    offered: Set<Name>,
+    remote: Map<Name, Id>,
+    sent: Map<Name, Id>,
+    flag: Bool,
+    accepted: Bool,
+}
+
+impl Extensions {
+    action init() -> Extensions {
+        let empty = {n -> 0 for n: Name};
+        Self {
+            offered: {ut_metadata, lt_donthave},
+            remote: empty,
+            sent: empty,
+            flag: false,
+            accepted: true,
+        }
+    }
+
+    action open(self, link: Link) -> Extensions {
+        let initial = Extensions::init();
+        let discovery = match link {
+            Private => ({}),
+            Tcp => ({ut_pex}),
+            Utp => ({ut_pex, ut_holepunch}),
+        };
+        Self {
+            ..initial,
+            offered: initial.offered | discovery,
+        }
+    }
+
+    action change(self, name: Name, id: Id) -> Extensions {
+        let reported = name == ut_holepunch && ut_pex in self.offered;
+        let known = reported || name in self.offered;
+        let conflict = exists other: Name {
+            other != name && self.remote[other] == id
+        };
+        let accepted = !(known && id != 0 && conflict);
+        let applied = accepted && known;
+        let remote = if applied { self.remote.update(name, id) } else { self.remote };
+        Self {
+            ..self,
+            remote,
+            accepted,
+            sent: {n -> if n in self.offered { remote[n] } else { 0 } for n: Name},
+            flag: remote[ut_holepunch] != 0,
+        }
+    }
+
+    action next(self) -> Extensions {
+        any {
+            any link: Link {
+                self.open(link)
+            },
+            any name: Name,
+            id in {0, 20, 255} {
+                self.change(name, id)
+            },
+        }
+    }
+
+    fn isolated(self) -> Bool {
+        all a: Name {
+            self.sent[a] != 0
+            ==> a in self.offered
+            && all b: Name {
+                b == a || self.sent[a] != self.sent[b]
+            }
+        }
+    }
+
+    fn no_exchange(self) -> Bool {
+        !(ut_pex in self.offered)
+        ==> !self.flag && self.sent[ut_holepunch] == 0 && self.sent[ut_pex] == 0
+    }
+
+    fn atomic(self, next: Extensions) -> Bool {
+        next.accepted
+        || (self.remote == next.remote && self.sent == next.sent && self.flag == next.flag)
+    }
+}
+
+model bep_0010_allocations {
+    init = Extensions::init;
+    next = Extensions::next;
+    invariants = [
+        Extensions::isolated,
+        Extensions::no_exchange,
+    ];
+    step_properties = [Extensions::atomic];
+}

@@ -117,11 +117,8 @@ impl Refresh {
             let reply = Handshake::new(hash, id);
             reply.accept(&offer, None)?;
             reply.write(&mut socket).await?;
-            let (_, dial) = swarm.connections.join_next().await.unwrap()?;
-            swarm.connected_addrs.remove(&peer.local_addr()?);
-            if let Ok(peer) = dial {
-                swarm.handle_peer(peer, Direction::Outbound).await;
-            }
+            let (target, dial) = swarm.connections.join_next().await.unwrap()?;
+            swarm.finish_dial(target, dial).await;
         }
         trace.push(json!({"action":"answer","args":[self.matches],"state":observe(&swarm)}));
         Self::announce(&mut swarm, AnnounceEvent::None).await;

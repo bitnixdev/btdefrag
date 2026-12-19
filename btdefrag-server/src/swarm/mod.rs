@@ -10,4 +10,6 @@ mod magnet;
 pub mod multi_source;
 pub mod network;
 pub mod outbound;
+mod rendezvous;
 pub mod seeding;
+mod transport;

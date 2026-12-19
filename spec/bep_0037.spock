@@ -1,0 +1,94 @@
+// BEP 37 outbound-only SOCKS5 profile. One transfer at a time across any
+// number of swarms. A success means first application bytes, even if the
+// remote HTTP server returns an error later. A fresh reference run without
+// the option checks that suppressing identities is specific to this mode.
+// 0 announce, 1 scrape, 2 peer, 3 metadata, 4 UDP tracker,
+// 5 untrusted x.pe discovery, 6 URL carrying an address or identity hint.
+// The proxy may be absent (0), refuse CONNECT (1), or accept (2).
+type Operation = 0..=6;
+
+type Reply = 0..=2;
+
+struct Traffic {
+    anonymous: Bool,
+    proxy: Bool,
+    hostname: Bool,
+    payload: Bool,
+    direct: Bool,
+    address: Bool,
+    fingerprint: Bool,
+    reused: Bool,
+    discovery: Bool,
+}
+
+impl Traffic {
+    action init() -> Traffic {
+        Self {
+            anonymous: true,
+            proxy: false,
+            hostname: false,
+            payload: false,
+            direct: false,
+            address: false,
+            fingerprint: false,
+            reused: false,
+            discovery: false,
+        }
+    }
+
+    action reference_peer(self) -> Traffic {
+        Self {
+            anonymous: false,
+            proxy: false,
+            hostname: false,
+            payload: true,
+            direct: true,
+            address: true,
+            fingerprint: true,
+            reused: !self.anonymous,
+            discovery: true,
+        }
+    }
+
+    action attempt(self, op: Operation, reply: Reply, named: Bool) -> Traffic {
+        let quiet = Traffic::init();
+        let allowed = op < 4;
+        let proxy = allowed && reply != 0;
+        let sent = allowed && reply == 2;
+        Self {
+            ..quiet,
+            proxy,
+            hostname: named && proxy,
+            payload: sent,
+        }
+    }
+
+    action next(self) -> Traffic {
+        any {
+            self.reference_peer(),
+            any op: Operation,
+            reply: Reply,
+            named: Bool {
+                self.attempt(op, reply, named)
+            },
+        }
+    }
+
+    fn fail_closed(self) -> Bool {
+        self.anonymous
+        ==> (!self.direct && !self.discovery && ((self.payload || self.hostname) ==> self.proxy))
+    }
+
+    fn opaque(self) -> Bool {
+        self.anonymous ==> (!self.address && !self.fingerprint && !self.reused)
+    }
+}
+
+model bep_0037 {
+    init = Traffic::init;
+    next = Traffic::next;
+    invariants = [
+        Traffic::fail_closed,
+        Traffic::opaque,
+    ];
+}

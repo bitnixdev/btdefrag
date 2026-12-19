@@ -1754,7 +1754,7 @@ mod tests {
             let remote = TcpStream::connect(listener.local_addr()?).await?;
             let (socket, addr) = listener.accept().await?;
             let incoming = IncomingPeer::new(
-                socket,
+                crate::swarm::transport::PeerStream::Left(socket),
                 addr,
                 [7; 20],
                 crate::bep::bep_0004::PeerProtocol::negotiated(Capabilities::BASE, false),

@@ -13,6 +13,11 @@ use tokio::net::TcpListener;
 pub(crate) struct AnnounceSources(Arc<[IpAddr]>);
 
 impl AnnounceSources {
+    /// No local tracker routes when a proxy owns the connection.
+    pub(crate) fn none() -> Self {
+        Self(Arc::new([]))
+    }
+
     pub(crate) fn for_listener(listener: &TcpListener, publish: &[IpAddr]) -> Result<Self> {
         let local = listener.local_addr()?.ip().to_canonical();
         let dual = local == Ipv6Addr::UNSPECIFIED && !socket2::SockRef::from(listener).only_v6()?;

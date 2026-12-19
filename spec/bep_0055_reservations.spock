@@ -1,0 +1,68 @@
+// BEP 55 allows two successful opens. One outbound dial races a connection
+// from the same peer. The inbound stream either uses the dialed socket or
+// a TCP source port with the target advertised via BEP 10. The direct dial
+// queue must never lose the first socket or retain a departed listener.
+struct Reservation {
+    phase: Nat,
+    active: Bool,
+    pending: Bool,
+    retry: Bool,
+}
+
+impl Reservation {
+    action init() -> Reservation {
+        Self { phase: 0, active: false, pending: true, retry: false }
+    }
+
+    action inbound(self) -> Reservation {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            active: true,
+        }
+    }
+
+    action disconnect(self) -> Reservation {
+        require self.active;
+        Self {
+            ..self,
+            active: false,
+            retry: !self.pending,
+        }
+    }
+
+    // Both the ordinary and the holepunch completion paths release only
+    // the pending attempt, independent of whether the other stream won.
+    action finish(self, traversal: Bool, success: Bool) -> Reservation {
+        require self.phase == 1;
+        let active = self.active || success;
+        Self { phase: if traversal { 3 } else { 2 }, active, pending: false, retry: !active }
+    }
+
+    action next(self) -> Reservation {
+        any {
+            self.inbound(),
+            self.disconnect(),
+            any traversal: Bool,
+            success: Bool {
+                self.finish(traversal, success)
+            },
+        }
+    }
+
+    fn available(self) -> Bool {
+        self.retry == (!self.active && !self.pending)
+    }
+
+    fn released(self) -> Bool {
+        self.phase >= 2 && !self.active
+    }
+}
+
+model bep_0055_reservations {
+    init = Reservation::init;
+    next = Reservation::next;
+    terminal = Reservation::released;
+    invariants = [Reservation::available];
+}

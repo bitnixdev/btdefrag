@@ -1,7 +1,7 @@
 //! Resolve a user-supplied magnet. Withhold PEX and PORT until the private
 //! flag has been authenticated, then keep only eligible discovery routes.
 use super::{inbound::SwarmRoutes, network::SwarmIdentity, outbound::OutboundHandshake};
-use crate::bep::bep_0023::PeerEndpoint;
+use crate::bep::bep_0023::PeerTarget;
 use crate::{
     bep::{
         bep_0003::messages::{PeerCodec, PeerMessage},
@@ -28,10 +28,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    net::TcpStream,
-    time::{Instant, timeout, timeout_at},
-};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::codec::Framed;
 
 /// Keep authenticated bytes and the route which supplied them together.
@@ -59,12 +56,13 @@ enum Supply {
 }
 
 #[derive(Clone, Copy)]
-enum Origin {
+enum Origin<'a> {
     Untrusted,
-    Tracker,
+    Tracker(&'a TrackerSession),
 }
 
 struct MetadataPeer {
+    routes: SwarmRoutes,
     local: [u8; 20],
     topic: [u8; 20],
     expected: MetadataIdentity,
@@ -74,11 +72,11 @@ struct MetadataPeer {
 impl MetadataPeer {
     async fn race(
         &self,
-        endpoints: &[impl Copy + Into<PeerEndpoint>],
+        endpoints: &[impl Clone + Into<PeerTarget>],
         tiers: &[Vec<String>],
-        origin: Origin,
+        origin: Origin<'_>,
     ) -> Option<Supply> {
-        let replies = stream::iter(endpoints.iter().copied().take(32))
+        let replies = stream::iter(endpoints.iter().take(32).cloned())
             .map(|addr| self.retrieve(addr.into(), tiers, origin))
             .buffer_unordered(4);
         futures::pin_mut!(replies);
@@ -92,8 +90,9 @@ impl MetadataPeer {
 
     async fn connect(
         &self,
-        endpoint: PeerEndpoint,
+        endpoint: PeerTarget,
         proof_topic: Option<[u8; 20]>,
+        origin: Origin<'_>,
     ) -> Result<MetadataChannel> {
         let v2 = proof_topic.is_some()
             || matches!(self.expected, MetadataIdentity::V2(_))
@@ -109,9 +108,15 @@ impl MetadataPeer {
         } else {
             SwarmIdentity::new(self.topic, Discovery::TrackerOnly)
         };
-        let incoming = OutboundHandshake::new(self.local, swarm.on(None))
-            .dial(endpoint, Duration::from_secs(5))
-            .await?;
+        // Both metadata and proof sockets use the configured transport. The
+        // unauthenticated identity still withholds DHT and local discovery.
+        let network = self.routes.network(swarm);
+        let handshake = OutboundHandshake::new(self.local, network.clone());
+        let handshake = match origin {
+            Origin::Tracker(session) => handshake.for_tracker(session),
+            Origin::Untrusted => handshake,
+        };
+        let incoming = handshake.dial(endpoint, Duration::from_secs(5)).await?;
         let (stream, addr, peer_id, capabilities) = incoming
             .admit::<()>(&HashMap::new())
             .context("duplicate metadata peer")?;
@@ -125,7 +130,7 @@ impl MetadataPeer {
             wire.send(PeerMessage::HaveNone).await?;
         }
         let extensions = if capabilities.extensions() {
-            let map = PeerExtensionMap::new(LocalExtensionMap::default().tracker_only());
+            let map = network.extensions(LocalExtensionMap::default().tracker_only());
             wire.send(map.offer(
                 addr.ip(),
                 (self.port != 0).then_some(self.port),
@@ -148,11 +153,11 @@ impl MetadataPeer {
 
     async fn retrieve(
         &self,
-        endpoint: PeerEndpoint,
+        endpoint: PeerTarget,
         tiers: &[Vec<String>],
-        origin: Origin,
+        origin: Origin<'_>,
     ) -> Result<Supply> {
-        let mut channel = self.connect(endpoint, None).await?;
+        let mut channel = self.connect(endpoint.clone(), None, origin).await?;
         let info = channel.dictionary(self.expected).await?;
         let discovery = Discovery::try_from(info.as_slice());
         if matches!(origin, Origin::Untrusted) && !matches!(discovery, Ok(Discovery::Public)) {
@@ -166,7 +171,7 @@ impl MetadataPeer {
             use sha2::{Digest, Sha256};
             let v2 = MetadataIdentity::V2(Sha256::digest(&info).into());
             drop(channel);
-            channel = self.connect(endpoint, Some(v2.wire_hash())).await?;
+            channel = self.connect(endpoint, Some(v2.wire_hash()), origin).await?;
         }
         let mut layers = Vec::new();
         for plan in plans {
@@ -193,7 +198,7 @@ enum Reception {
 
 /// One connection and one extension namespace for both acquisition phases.
 struct MetadataChannel {
-    wire: Framed<TcpStream, PeerCodec>,
+    wire: Framed<super::transport::PeerStream, PeerCodec>,
     extensions: Option<PeerExtensionMap>,
     v2: bool,
     peer_id: [u8; 20],
@@ -371,6 +376,9 @@ impl MagnetResolver {
 
     pub(super) async fn direct(&self, magnet: &Magnet) -> Vec<SocketAddr> {
         let mut endpoints = Vec::new();
+        if self.routes.anonymous_mode() {
+            return endpoints;
+        }
         for direct in magnet.peers().take(32) {
             if let Ok(Ok(resolved)) =
                 timeout(Duration::from_secs(2), tokio::net::lookup_host(direct)).await
@@ -383,6 +391,7 @@ impl MagnetResolver {
 
     fn peer(&self, expected: MetadataIdentity, hash: [u8; 20]) -> MetadataPeer {
         MetadataPeer {
+            routes: self.routes.clone(),
             local: self.peer_id,
             topic: hash,
             expected,
@@ -490,19 +499,15 @@ impl MagnetResolver {
             while let Some(reply) = timeout_at(until, replies.next()).await.ok()? {
                 match reply {
                     Announcement::TrackerChanged => candidates.clear(),
-                    Announcement::Response { response, .. } => candidates.extend(
-                        response
-                            .peers
-                            .into_iter()
-                            .take(32)
-                            .map(|addr| response.identities.endpoint(addr)),
-                    ),
+                    Announcement::Response { response, .. } => {
+                        candidates.extend(response.identities.targets(response.peers).take(32))
+                    }
                 }
             }
         }
         let peer = self.peer(identity, hash);
         let result = tracker
-            .peer_task(peer.race(&candidates, tiers, Origin::Tracker))
+            .peer_task(peer.race(&candidates, tiers, Origin::Tracker(&tracker)))
             .await;
         let _ = timeout(
             Duration::from_secs(3),

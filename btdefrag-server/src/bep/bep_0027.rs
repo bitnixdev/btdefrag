@@ -100,11 +100,7 @@ impl PrivateTracker {
 
 impl Drop for PrivateTracker {
     fn drop(&mut self) {
-        self.peers
-            .get_mut()
-            .expect("peer scope poisoned")
-            .end
-            .cancel();
+        self.peers.get_mut().expect("peer scope poisoned").revoke();
     }
 }
 
@@ -171,9 +167,47 @@ impl TrackerRound<'_> {
 pub struct PeerScope {
     end: CancellationToken,
     active: Arc<RwLock<()>>,
+    waiting: Arc<SyncMutex<Vec<Weak<QueuedTcp>>>>,
+}
+
+/// A completed TCP handshake can sit in a channel after its task has
+/// finished. Either the swarm or tracker failover takes the socket once.
+#[derive(Debug)]
+pub(crate) struct QueuedTcp(SyncMutex<Option<tokio::net::TcpStream>>);
+
+impl QueuedTcp {
+    pub(crate) fn release(&self) -> Option<tokio::net::TcpStream> {
+        self.0.lock().expect("queued socket poisoned").take()
+    }
+}
+
+/// A protocol actor may outlive a peer task because a completed handshake
+/// is waiting in a channel. Keep tracker failover waiting for that actor.
+#[derive(Debug)]
+pub(crate) struct TransportLease {
+    _active: tokio::sync::OwnedRwLockReadGuard<()>,
+    end: CancellationToken,
+}
+
+impl TransportLease {
+    pub(crate) async fn revoked(self) {
+        self.end.cancelled().await;
+    }
 }
 
 impl PeerScope {
+    pub(crate) fn transport(&self) -> Result<TransportLease> {
+        // Already inside run(). Never queue a nested reader behind failover.
+        let active = self.active.clone().try_read_owned()?;
+        if self.expired() {
+            bail!("private tracker changed");
+        }
+        Ok(TransportLease {
+            _active: active,
+            end: self.end.clone(),
+        })
+    }
+
     pub async fn run<F: Future>(&self, task: F) -> Option<F::Output> {
         let _active = self.active.read().await;
         self.end.run_until_cancelled(task).await
@@ -187,8 +221,27 @@ impl PeerScope {
         self.end.is_cancelled()
     }
 
-    async fn disconnect(&self) {
+    pub(crate) fn queue(&self, stream: tokio::net::TcpStream) -> Arc<QueuedTcp> {
+        let mut waiting = self.waiting.lock().expect("peer queue poisoned");
+        let peer = Arc::new(QueuedTcp(SyncMutex::new(
+            (!self.expired()).then_some(stream),
+        )));
+        // Only the in-flight handoffs own sockets. Never retain old peers.
+        waiting.retain(|peer| peer.strong_count() != 0);
+        waiting.push(Arc::downgrade(&peer));
+        peer
+    }
+
+    fn revoke(&self) {
         self.end.cancel();
+        let mut waiting = self.waiting.lock().expect("peer queue poisoned");
+        for peer in waiting.drain(..).filter_map(|entry| entry.upgrade()) {
+            drop(peer.release());
+        }
+    }
+
+    async fn disconnect(&self) {
+        self.revoke();
         drop(self.active.write().await);
     }
 }

@@ -1,0 +1,94 @@
+// One incoming connection with receive ID 0 (SYN ID 65535). Data A
+// and B are packets 65535 and 0. Their FIN is packet 1. Allow loss,
+// duplicates, arbitrary order, and ignore a foreign connection.
+struct Receive {
+    open: Bool,
+    first: Bool,
+    second: Bool,
+    final: Bool,
+    ack: Int,
+    sack: Int,
+    width: Int,
+    delivered: Int,
+    eof: Bool,
+    return_id: Int,
+}
+
+impl Receive {
+    action init() -> Receive {
+        Self {
+            open: false,
+            first: false,
+            second: false,
+            final: false,
+            ack: 0,
+            sack: 0,
+            width: 0,
+            delivered: 0,
+            eof: false,
+            return_id: 0,
+        }
+    }
+
+    action syn(self) -> Receive {
+        require !self.open;
+        Self {
+            ..self,
+            open: true,
+            ack: 65534,
+            return_id: 65535,
+        }
+    }
+
+    action foreign(self) -> Receive {
+        self
+    }
+
+    action payload(self, sequence: Int) -> Receive {
+        require self.open && !self.eof;
+        let a = self.first || sequence == 65535;
+        let b = self.second || sequence == 0;
+        let end = self.final || sequence == 1;
+        let gap = !a && b;
+        Self {
+            ..self,
+            first: a,
+            second: b,
+            final: end,
+            ack: if !a { 65534 } else if !b { 65535 } else if end { 1 } else { 0 },
+            sack: if gap { 1 } else { 0 },
+            width: if gap { 4 } else { 0 },
+            delivered: if !a { 0 } else if !b { 1 } else { 2 },
+            eof: a && b && end,
+        }
+    }
+
+    action next(self) -> Receive {
+        any { self.foreign(), self.syn(), self.payload(65535), self.payload(0), self.payload(1) }
+    }
+
+    fn prefix(self) -> Bool {
+        (self.delivered > 0 ==> self.first)
+        && (self.delivered == 2 ==> self.second)
+        && (self.eof ==> self.final && self.delivered == 2)
+    }
+
+    fn selective(self) -> Bool {
+        self.width % 4 == 0
+        && (self.sack != 0 ==> self.width >= 4 && !self.first && self.second && self.ack == 65534)
+    }
+
+    fn ordered(self, after: Receive) -> Bool {
+        after.delivered >= self.delivered && (self.open ==> after.return_id == self.return_id)
+    }
+}
+
+model bep_0029 {
+    init = Receive::init;
+    next = Receive::next;
+    invariants = [
+        Receive::prefix,
+        Receive::selective,
+    ];
+    step_properties = [Receive::ordered];
+}

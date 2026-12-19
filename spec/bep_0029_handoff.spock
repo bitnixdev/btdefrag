@@ -1,0 +1,98 @@
+// One BEP 3 handshake successfully queued for admission. Its DATA packet
+// remains unacknowledged. A private tracker change must retire the uTP
+// connection while leaving KRPC on the shared socket usable. Merely
+// changing a public tracker or retrying the same one authorizes a retry.
+struct Handoff {
+    phase: Nat,
+    restricted: Bool,
+    incoming: Bool,
+    shared: Bool,
+    queued: Bool,
+    reset: Bool,
+    repeated: Bool,
+    admitted: Bool,
+    changed: Bool,
+    dht: Bool,
+}
+
+impl Handoff {
+    action init() -> Handoff {
+        Self {
+            phase: 0,
+            restricted: false,
+            incoming: false,
+            shared: false,
+            queued: false,
+            reset: false,
+            repeated: false,
+            admitted: false,
+            changed: false,
+            dht: false,
+        }
+    }
+
+    action queue(self, restricted: Bool, incoming: Bool) -> Handoff {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            restricted,
+            incoming,
+            queued: true,
+            dht: !restricted,
+        }
+    }
+
+    action select(self, changed: Bool) -> Handoff {
+        require self.phase == 1;
+        let retired = self.restricted && changed;
+        Self {
+            ..self,
+            phase: 2,
+            changed,
+            reset: retired,
+            repeated: !retired,
+            shared: true,
+        }
+    }
+
+    action admit(self) -> Handoff {
+        require self.phase == 2;
+        Self {
+            ..self,
+            phase: 3,
+            queued: false,
+            admitted: !self.reset,
+        }
+    }
+
+    action next(self) -> Handoff {
+        any {
+            any restricted: Bool,
+            incoming: Bool {
+                self.queue(restricted, incoming)
+            },
+            any changed: Bool {
+                self.select(changed)
+            },
+            self.admit(),
+        }
+    }
+
+    fn retired(self) -> Bool {
+        (self.restricted ==> !self.dht)
+        && ((self.restricted && self.changed) ==> (self.reset && !self.repeated && !self.admitted))
+        && (self.phase >= 2 ==> (self.shared && self.repeated != self.reset))
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 3
+    }
+}
+
+model bep_0029_handoff {
+    init = Handoff::init;
+    next = Handoff::next;
+    terminal = Handoff::done;
+    invariants = [Handoff::retired];
+}

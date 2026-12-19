@@ -118,6 +118,26 @@ btdefrag torrents
 btdefrag files
 ```
 
+### Peer connections over UDP
+
+Use `--utp` or `BTDEFRAG_UTP=true` to accept uTP peers on the UDP port matching `--bt-listen`. TCP remains available. Outgoing connections try uTP first, then also try TCP after 350 ms if needed. Only the first working transport sends the BitTorrent handshake.
+
+A DHT listener on the same address and port shares the UDP socket. For example, use `--bt-listen 0.0.0.0:6881 --utp --dht-listen 0.0.0.0:6881`. Without `--dht-listen`, uTP does not enable DHT discovery.
+
+Peers in public swarms can use uTP holepunching when both sides negotiate it. A connected peer can introduce two public endpoints in the same swarm. Announcing an endpoint to the other peer reveals its address. Success depends on both networks.
+
+### Local peer discovery
+
+Use `--local-discovery` or `BTDEFRAG_LOCAL_DISCOVERY=true` to share authenticated public torrent hashes with nearby peers on multicast UDP port 6771. Hybrid torrents announce both hashes. Private torrents and unresolved magnets stay off multicast. A specific `--bt-listen` address limits discovery to its interface. Wildcard listeners use active interfaces except loopback and point-to-point adapters. Restart after changing interfaces.
+
+Each interface and address family sends up to 24 hashes once per minute with a two-hop limit. Each hash comes due every five minutes. Earlier deadlines take priority when more than 120 hashes compete for space.
+
+### Proxying BitTorrent traffic
+
+Use `btdefrag-server --anonymous-proxy 127.0.0.1:9050` or set `BTDEFRAG_ANONYMOUS_PROXY` to a trusted SOCKS5 proxy's numeric IP and port. The server uses unauthenticated outbound CONNECT for peers, metadata and HTTP(S) trackers, including scrape requests. The proxy resolves names. No direct fallback is available. Incoming peer connections, UDP trackers, uTP, DHT, multicast, peer exchange, direct magnet peer hints and cache discovery are disabled. The server announces port zero, which some trackers reject. It cannot accept incoming seeding connections in this mode.
+
+A proxy can see destinations. Tracker passkeys and application content can still identify you. Configure PostgreSQL, Bitmagnet, the web UI and gRPC separately. This option does not proxy those services.
+
 ### Tracker discovery and statistics
 
 The server announces through local addresses covered by `--bt-listen`. To choose specific addresses, repeat `--bt-announce-source` or set `BTDEFRAG_BT_ANNOUNCE_SOURCE` to a comma-separated list. Port zero uses the port assigned by the OS. A second public magnet selection can add trackers to a running swarm. Successful announcements keep their existing interval. Temporary refusals expire in memory and permanent refusals survive restart.
@@ -201,6 +221,7 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [10](btdefrag-server/src/bep/bep_0010.rs)     | Extension Protocol      | Directional IDs, additive updates, request limits                              |
 | [11](btdefrag-server/src/bep/bep_0011.rs)     | Peer Exchange (PEX)     | Batched differences, per-source limits and peer withdrawal                          |
 | [12](btdefrag-server/src/bep/bep_0012.rs)     | Multitracker            | Tiered announce, shuffle, success-to-front                                   |
+| [14](btdefrag-server/src/bep/bep_0014.rs) | Local service discovery | Opt-in public swarm announcements over IPv4 and IPv6 multicast |
 | [15](btdefrag-server/src/bep/bep_0015.rs)     | UDP Tracker             | Binary connect-announce, transparent dispatch                                |
 | [16](btdefrag-server/src/bep/bep_0016.rs) | Super-seeding | Selective announcements for initial distribution |
 | [20](btdefrag-server/src/bep/bep_0020.rs)     | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification                              |
@@ -209,8 +230,10 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [24](btdefrag-server/src/bep/bep_0024.rs) | External address | Tracker and peer consensus per address family |
 | [25](btdefrag-server/src/bep/bep_0025.rs) | Cache discovery | Optional ISP tracker for confirmed public swarms |
 | [27](btdefrag-server/src/bep/bep_0027.rs) | Private torrents | Tracker-only discovery, per-swarm tracker selection and peer revocation |
+| [29](btdefrag-server/src/bep/bep_0029/mod.rs) | uTP | Optional UDP transport, delay-based congestion control and TCP fallback |
 | [31](btdefrag-server/src/bep/bep_0031.rs) | Failure retry | Timed backoff and persisted tracker refusals |
 | [34](btdefrag-server/src/bep/bep_0034.rs) | DNS tracker preferences | TXT endpoint selection for eligible public trackers |
+| [37](btdefrag-server/src/bep/bep_0037/mod.rs) | Anonymous BitTorrent | Outbound SOCKS5, proxy-side DNS and restricted discovery |
 | [40](btdefrag-server/src/bep/bep_0040.rs) | Canonical peer priority | Address consensus, dial order and peer replacement |
 | [41](btdefrag-server/src/bep/bep_0041.rs) | UDP tracker options | Announce URL path and query |
 | [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
@@ -218,6 +241,7 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade |
 | [53](btdefrag-server/src/bep/bep_0053.rs) | Magnet file selection | Combined ranges, zero-length files and repeated links |
 | [54](btdefrag-server/src/bep/bep_0054.rs) | Piece withdrawal | Negotiated lt_donthave, FAST rejection and live detach |
+| [55](btdefrag-server/src/bep/bep_0055.rs) | Holepunch | Negotiated uTP introductions between public peers |
 
 ### Phase 5: Secure discovery
 
@@ -225,14 +249,6 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | --- | -------------------------------------------------------- |
 | 42  | DHT Security Extension — node ID restrictions            |
 | 43  | Read-only DHT Nodes                                      |
-
-### Phase 6: Transport & Connectivity
-
-| BEP | Description             | Depends on      |
-| --- | ----------------------- | --------------- |
-| 29  | uTP/LEDBAT              | Independent     |
-| 14  | Local Service Discovery | Independent     |
-| 55  | Holepunch               | BEP 10 + BEP 29 |
 
 ### Phase 7: Content Discovery
 
@@ -265,6 +281,5 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | 30  | Merkle Hash Torrents           | Superseded by BEP 52                  |
 | 35  | Torrent Signing                | No ecosystem adoption                 |
 | 36  | Torrent RSS Feeds              | Application-layer concern             |
-| 37  | Anonymous BitTorrent           | Informational only                    |
 | 39  | Updating Torrents via Feed URL | Depends on BEP 35 + 38                |
 | 49  | Distributed Torrent Feeds      | Niche, minimal client support         |

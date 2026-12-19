@@ -4,6 +4,7 @@ use crate::bep::bep_0003::{bencode::Bencoded, messages::PeerMessage};
 use crate::bep::bep_0009::UtMetadataMessage;
 use crate::bep::bep_0011::PexMessage;
 use crate::bep::bep_0024::{ExternalIpConsensus, PackedIp};
+use crate::bep::bep_0055::Holepunch;
 use serde_bencode::value::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -33,7 +34,7 @@ impl Default for LocalExtensionMap {
 impl LocalExtensionMap {
     pub fn tracker_only(mut self) -> Self {
         self.0
-            .retain(|&(_, name)| !matches!(name, PexMessage::NAME | "ut_holepunch"));
+            .retain(|&(_, name)| !matches!(name, PexMessage::NAME | Holepunch::NAME));
         self
     }
 
@@ -48,14 +49,17 @@ impl LocalExtensionMap {
         Ok(self)
     }
 
+    fn offers<M: ExtensionMessage>(&self) -> bool {
+        self.0.iter().any(|&(_, name)| name == M::NAME)
+    }
+
     fn understood_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         // Public PEX may report holepunch capability even without local support.
-        let report_holepunch = self.0.iter().any(|&(_, name)| name == PexMessage::NAME)
-            && !self.0.iter().any(|&(_, name)| name == "ut_holepunch");
+        let report_holepunch = self.offers::<PexMessage>() && !self.offers::<Holepunch>();
         self.0
             .iter()
             .map(|&(_, name)| name)
-            .chain(report_holepunch.then_some("ut_holepunch"))
+            .chain(report_holepunch.then_some(Holepunch::NAME))
     }
 
     fn name_for(&self, id: u8) -> Option<&'static str> {
@@ -276,6 +280,7 @@ impl ExtensionHandshake {
 /// Independent incoming and outgoing namespaces for one connection.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PeerExtensionMap {
+    anonymous: bool,
     local: LocalExtensionMap,
     remote: ExtensionHandshake,
     address_reported: bool,
@@ -283,7 +288,8 @@ pub struct PeerExtensionMap {
 
 impl PeerExtensionMap {
     pub fn observe_address(&self, remote: IpAddr, votes: &ExternalIpConsensus) {
-        if self.address_reported
+        if !self.anonymous
+            && self.address_reported
             && let Some(address) = self.remote.your_ip
         {
             votes.record(remote, address);
@@ -297,6 +303,13 @@ impl PeerExtensionMap {
         }
     }
 
+    pub(crate) fn anonymous(local: LocalExtensionMap) -> Self {
+        Self {
+            anonymous: true,
+            ..Self::new(local.tracker_only())
+        }
+    }
+
     pub fn offer(
         &self,
         observed: IpAddr,
@@ -304,8 +317,17 @@ impl PeerExtensionMap {
         size: Option<u64>,
         upload_only: bool,
     ) -> PeerMessage {
-        let handshake =
-            ExtensionHandshake::ours(port, &self.local, size, upload_only).observing(observed);
+        let ours = ExtensionHandshake::ours(port, &self.local, size, upload_only);
+        let handshake = if self.anonymous {
+            ExtensionHandshake {
+                extensions: ours.extensions,
+                metadata_size: ours.metadata_size,
+                upload_only: ours.upload_only,
+                ..ExtensionHandshake::default()
+            }
+        } else {
+            ours.observing(observed)
+        };
         PeerMessage::Extended {
             ext_id: 0,
             payload: handshake.encode(),
@@ -315,6 +337,7 @@ impl PeerExtensionMap {
     pub fn negotiated(&self, payload: &[u8]) -> Result<Self, DecodeError> {
         let patch = self.remote.updated(&self.local, payload)?;
         Ok(Self {
+            anonymous: self.anonymous,
             local: self.local.clone(),
             address_reported: patch.your_ip.is_some(),
             remote: ExtensionHandshake {
@@ -324,10 +347,16 @@ impl PeerExtensionMap {
         })
     }
 
+    /// A peer's holepunch flag can be reported over PEX even when the
+    /// local transport cannot participate in an introduction.
+    fn outgoing_id<M: ExtensionMessage>(&self) -> Option<u8> {
+        let &id = self.remote.extensions.get(M::NAME)?;
+        self.local.offers::<M>().then_some(id)
+    }
+
     pub fn frame<M: ExtensionMessage>(&self, message: &M) -> Option<PeerMessage> {
-        let &ext_id = self.remote.extensions.get(M::NAME)?;
         Some(PeerMessage::Extended {
-            ext_id,
+            ext_id: self.outgoing_id::<M>()?,
             payload: message.encode(),
         })
     }
@@ -337,7 +366,7 @@ impl PeerExtensionMap {
     }
 
     pub fn supports<M: ExtensionMessage>(&self) -> bool {
-        self.remote.extensions.contains_key(M::NAME)
+        self.outgoing_id::<M>().is_some()
     }
 
     pub fn request_window(&self, limit: usize) -> usize {
@@ -367,7 +396,7 @@ impl PeerExtensionMap {
     }
 
     pub fn advertises_holepunch(&self) -> bool {
-        self.remote.extensions.contains_key("ut_holepunch")
+        self.remote.extensions.contains_key(Holepunch::NAME)
     }
 }
 
@@ -474,6 +503,23 @@ mod tests {
         assert_eq!(changed.metadata_size(), None);
         assert_eq!(changed.request_window(300), 250);
         assert_eq!(changed.listening_at(addr), remote.listening_at(addr));
+    }
+
+    #[test]
+    fn reporting_holepunch_to_pex_does_not_enable_introductions() {
+        let local = PeerExtensionMap::default();
+        let introduction = Holepunch::Rendezvous("11.22.33.44:5000".parse().unwrap());
+        for id in 1..=u8::MAX {
+            let patch = format!("d1:md12:ut_holepunchi{id}eee");
+            let peer = local.negotiated(patch.as_bytes()).unwrap();
+            assert!(peer.advertises_holepunch());
+            assert!(!peer.supports::<Holepunch>());
+            assert!(peer.frame(&introduction).is_none());
+            let reuse = format!("d1:md12:ut_holepunchi0e6:ut_pexi{id}eee");
+            let peer = peer.negotiated(reuse.as_bytes()).unwrap();
+            assert!(!peer.advertises_holepunch());
+            assert!(peer.supports::<PexMessage>());
+        }
     }
 
     #[test]
@@ -596,3 +642,6 @@ mod tests {
         crate::bep::conformance::trace(10, run);
     }
 }
+
+#[cfg(test)]
+mod allocations;

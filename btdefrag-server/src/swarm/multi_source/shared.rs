@@ -102,7 +102,7 @@ impl SwarmPool {
         key: &Scope,
     ) -> Option<Arc<Session>> {
         let session = self.sessions.get(key).and_then(Weak::upgrade)?;
-        if network.allows_exchange() {
+        if network.allows_additional_trackers() {
             session
                 .additions
                 .send_if_modified(|contacts| contacts.include(source));
@@ -171,7 +171,7 @@ impl Scope {
             primary: source.info_hash,
             tracker_topic: network.tracker_topic(),
             secondary: network.wire_hashes().nth(1),
-            private_trackers: (!network.allows_exchange())
+            private_trackers: (!network.allows_additional_trackers())
                 .then(|| source.tracker_url_tiers.clone()),
         }
     }
