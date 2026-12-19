@@ -9,8 +9,24 @@ async fn spock_bep_0039_admission() -> Result<()> {
     let server = Publisher::listen().await?;
     let owner = SigningIdentity::fixture("org.example.publisher")?;
     let source = server.signed(0, &owner)?;
-    let next = server.signed(3, &owner)?;
-    for existing in [false, true] {
+    // A trusted edition without a continuation and an edition with a
+    // permanently forbidden endpoint both retire the old URL. The latter
+    // has a usable ordinary URL too, so a rejected signed override must
+    // never silently fall back to the ordinary URL.
+    for (existing, endpoint) in [
+        (false, None),
+        (true, None),
+        (false, Some("https://localhost/next")),
+        (true, Some("https://10.1.2.3/next")),
+    ] {
+        let next = match endpoint {
+            None => server.signed(3, &owner)?,
+            Some(url) => {
+                let info = format!("d10:update-url{}:{url}e", url.len());
+                let torrent = server.edition(2, Some(&owner.certificate_der()?), false)?;
+                owner.sign(&torrent, Some(info.as_bytes()), true)?
+            }
+        };
         let dir = tempfile::tempdir()?;
         let runtime = Runtime::local(dir.path()).await?;
         let db = &runtime.db;

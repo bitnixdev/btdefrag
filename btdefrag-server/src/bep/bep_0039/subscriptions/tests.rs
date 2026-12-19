@@ -385,7 +385,18 @@ async fn an_unsigned_envelope_cannot_add_new_trackers_or_rotate_the_pin() -> Res
     .concat();
     let received = Publication::try_from(edited)?;
     assert_eq!(received.meta.tracker_url_tiers, vec![vec![extra]]);
-    let (edition, cursor) = feed.successor(received)?.context("missing edition")?;
+    let client = crate::bep::bep_0036::FeedClient::new(&TrackerClient::new())?;
+    // Production rejects an ordinary loopback continuation even though
+    // this test publisher's fixture client can follow it.
+    let ordinary = Publication::try_from(server.signed(2, &owner)?)?;
+    let (_, blocked) = feed
+        .successor(ordinary, &client)?
+        .context("missing edition")?;
+    assert!(blocked.request.is_none());
+    let client = client.loopback();
+    let (edition, cursor) = feed
+        .successor(received, &client)?
+        .context("missing edition")?;
     assert!(edition.tracker_url_tiers.is_empty());
     assert!(cursor.request.is_some());
 
@@ -394,7 +405,7 @@ async fn an_unsigned_envelope_cannot_add_new_trackers_or_rotate_the_pin() -> Res
     let changed = server.edition(2, Some(&other.certificate_der()?), false)?;
     let signed = owner.sign(&changed, None, true)?;
     let (_, cursor) = feed
-        .successor(Publication::try_from(signed)?)?
+        .successor(Publication::try_from(signed)?, &client)?
         .context("missing edition")?;
     assert!(cursor.request.is_none());
     Ok(())

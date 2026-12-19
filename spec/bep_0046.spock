@@ -113,17 +113,28 @@ model bep_0046_source {
     invariants = [Source::known];
 }
 
-// One hour has four 15-minute poll intervals. A consumer fetches
-// immediately, then at each poll, with a BEP 44 refresh every hour.
-// A publisher issues a put immediately and refreshes hourly. Extra pushes
-// and duplicates never accelerate a poll. An idle consumer has no item.
+// One hour has four 15-minute poll intervals. A declined BEP 50
+// subscription leaves the ordinary BEP 44 GET responsible for activation.
+// GET 0 no new item, 1 signed sequence zero, 2 signed sequence one,
+// 3 transport failure. Only public selectable revisions are in this model.
+// Renewal 0 stored one copy, 1 no new copy required, 2 storage failed.
+// Missing sequences and absent renewal reports are represented by -1.
+type Fetch = 0..=3;
+
+type Renewal = 0..=2;
+
 struct Clock {
     quarter: Int,
     publisher: Bool,
-    active: Bool,
+    head: Int,
+    since: Int,
     get: Bool,
     put: Bool,
     refresh: Bool,
+    renewed: Int,
+    copies: Int,
+    warnings: Int,
+    selected: Bool,
 }
 
 impl Clock {
@@ -131,22 +142,35 @@ impl Clock {
         Self {
             quarter: -1,
             publisher: false,
-            active: false,
+            head: -1,
+            since: -1,
             get: false,
             put: false,
             refresh: false,
+            renewed: -1,
+            copies: -1,
+            warnings: 0,
+            selected: false,
         }
     }
 
-    action start(self, publisher: Bool) -> Clock {
-        require self.quarter < 0;
+    fn received(self, reply: Fetch) -> Int {
+        let candidate = if reply == 3 { -1 } else { reply - 1 };
+        if candidate > self.head { candidate } else { self.head }
+    }
+
+    action start(self, publisher: Bool, reply: Fetch) -> Clock {
+        require self.quarter < 0 && (!publisher || reply == 0);
+        let head = if publisher { 0 } else { self.received(reply) };
         Self {
+            ..self,
             quarter: 0,
             publisher,
-            active: publisher,
+            head,
             get: !publisher,
             put: publisher,
-            refresh: false,
+            warnings: if head < 0 { 1 } else { 0 },
+            selected: !publisher && head >= 0,
         }
     }
 
@@ -154,33 +178,57 @@ impl Clock {
         require self.quarter >= 0 && !self.publisher;
         Self {
             ..self,
-            active: true,
+            head: self.received(1),
+            since: -1,
             get: false,
             put: false,
             refresh: false,
+            renewed: -1,
+            copies: -1,
+            warnings: 0,
+            selected: self.head < 0,
         }
     }
 
-    action tick(self) -> Clock {
-        require self.quarter >= 0;
+    action tick(self, reply: Fetch, renewal: Renewal) -> Clock {
+        require self.quarter >= 0 && (!self.publisher || reply == 0);
+        let head = self.received(reply);
         let due = self.quarter == 3;
+        let refresh = due && head >= 0;
+        require refresh || renewal == 0;
+        let unavailable = reply == 3 || head < 0;
         Self {
             ..self,
             quarter: if due { 0 } else { self.quarter + 1 },
+            head,
+            since: if self.publisher { -1 } else { self.head },
             get: !self.publisher,
             put: false,
-            refresh: due && self.active,
+            refresh,
+            renewed: if refresh { head } else { -1 },
+            copies: if refresh && renewal < 2 { 1 - renewal } else { -1 },
+            warnings: (if unavailable { 1 } else { 0 }) + (if renewal == 2 { 1 } else { 0 }),
+            selected: head > self.head,
         }
     }
 
     action next(self) -> Clock {
-        any { self.start(true), self.start(false), self.tick(), self.push() }
+        any reply: Fetch,
+        renewal: Renewal {
+            self.start(true, reply),
+            self.start(false, reply),
+            self.tick(reply, renewal),
+            self.push(),
+        }
     }
 
     fn backs_off(self, next: Clock) -> Bool {
-        (next.refresh ==> (self.active && self.quarter == 3 && next.quarter == 0))
+        (next.refresh == (self.quarter == 3 && next.quarter == 0 && next.head >= 0))
         && (next.put ==> (self.quarter < 0 && next.publisher))
         && (next.publisher ==> !next.get)
+        && (next.get ==> next.since == self.head)
+        && (next.head >= self.head)
+        && (next.selected ==> next.head > self.head)
     }
 }
 

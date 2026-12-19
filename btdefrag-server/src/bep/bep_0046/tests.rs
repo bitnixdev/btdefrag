@@ -1,4 +1,6 @@
+mod polling;
 mod publication;
+mod topic;
 use super::*;
 use crate::{
     bep::{bep_0052::metainfo::TorrentVersion, conformance},
@@ -298,7 +300,13 @@ impl UpdateNetwork for Store {
         salt: &[u8],
     ) -> Result<watch::Receiver<Option<MutableItem>>> {
         assert_eq!(key, sample(0, [0; 20])?.public_key());
-        assert_eq!(salt, b"salt");
+        let latest = self.push.borrow();
+        assert_eq!(
+            salt,
+            latest
+                .as_ref()
+                .map_or(b"salt".as_slice(), MutableItem::salt)
+        );
         Ok(self.push.subscribe())
     }
     async fn announce(&self, item: &MutableItem) -> Result<usize> {
@@ -434,7 +442,7 @@ async fn spock_bep_0046_clock() -> Result<()> {
         };
         let first = stream.next().await.unwrap()?;
         assert_eq!(first.warning.is_empty(), publisher);
-        run.push(json!({"action":"start","args":[publisher],"state":store.observations()}));
+        run.push(json!({"action":"start","args":[publisher,0],"state":store.observations()}));
         for tick in 1..=8 {
             if !publisher && tick == 2 {
                 store.push.send_replace(Some(item.clone()));
@@ -460,7 +468,7 @@ async fn spock_bep_0046_clock() -> Result<()> {
                     assert_eq!((publisher, tick), (false, 1));
                 }
             }
-            run.push(json!({"action":"tick","args":[],"state":store.observations()}));
+            run.push(json!({"action":"tick","args":[0,0],"state":store.observations()}));
         }
         drop(stream);
         advance(60).await;

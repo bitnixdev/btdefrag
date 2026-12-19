@@ -121,7 +121,7 @@ impl Runtime {
             return Ok(());
         };
         let received = Publication::try_from(self.updates.0.get(&endpoint.parse()?).await?)?;
-        let Some((meta, next)) = feed.successor(received)? else {
+        let Some((meta, next)) = feed.successor(received, &self.updates.0)? else {
             return Ok(());
         };
         let admission = crate::db::own::Admission::Retire {

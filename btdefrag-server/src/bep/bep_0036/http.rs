@@ -118,12 +118,17 @@ impl FeedClient {
         self.contacts.permits_tracker(address)
     }
 
-    pub(super) async fn read(&self, url: &Url, limit: usize) -> Result<Vec<u8>> {
+    /// Check the endpoint without DNS. Only an actual request resolves names.
+    pub(crate) fn check_endpoint(&self, url: &Url) -> Result<()> {
         ensure!(
             matches!(url.scheme(), "http" | "https"),
             "expected HTTP(S) feed"
         );
-        self.contacts.check_host(url)?;
+        self.contacts.check_host(url)
+    }
+
+    pub(super) async fn read(&self, url: &Url, limit: usize) -> Result<Vec<u8>> {
+        self.check_endpoint(url)?;
         let mut response = self
             .http
             .get(url.clone())

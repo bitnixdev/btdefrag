@@ -109,7 +109,7 @@ async fn inspect() -> Result<()> {
         49,
         [
             json!({"state":{"active":[],"displayed":[]}}),
-            json!({"action":"select","args":[true,false,0,false],"state":{"active":active,"displayed":displayed,"added":observed.download_ids.len(),"rejected":false}}),
+            json!({"action":"select","args":[[0],[],false],"state":{"active":active,"displayed":displayed,"added":observed.download_ids.len(),"rejected":false}}),
         ],
     );
     Ok(())

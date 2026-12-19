@@ -1,0 +1,68 @@
+// BEP 50 publishers should stay subscribed. A confirmed BEP 46
+// publication can run with no local follower. BEP 43 read-only sockets
+// cannot join an overlay, but can still publish to ordinary BEP 44.
+// One stream, revision zero, before and after the local 30 minute
+// retention window for a single publication, in both cancellation orders.
+struct Publication {
+    confirmed: Bool,
+    running: Bool,
+    serving: Bool,
+    elapsed: Bool,
+    retained: Bool,
+}
+
+impl Publication {
+    action init() -> Publication {
+        Self { confirmed: false, running: false, serving: false, elapsed: false, retained: false }
+    }
+
+    action publish(self, serving: Bool) -> Publication {
+        require !self.confirmed;
+        Self { confirmed: true, running: true, serving: serving, elapsed: false, retained: serving }
+    }
+
+    action wait(self) -> Publication {
+        require self.confirmed && !self.elapsed;
+        Self {
+            ..self,
+            elapsed: true,
+            retained: self.serving && self.running,
+        }
+    }
+
+    action cancel(self) -> Publication {
+        require self.running;
+        Self {
+            ..self,
+            running: false,
+            retained: self.serving && !self.elapsed,
+        }
+    }
+
+    action next(self) -> Publication {
+        any {
+            any serving: Bool {
+                self.publish(serving)
+            },
+            self.wait(),
+            self.cancel(),
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.elapsed && !self.running
+    }
+
+    fn subscribed(self) -> Bool {
+        (self.running && self.serving ==> self.retained)
+        && (self.done() ==> !self.retained)
+        && (!self.serving ==> !self.retained)
+    }
+}
+
+model bep_0050_publication {
+    init = Publication::init;
+    next = Publication::next;
+    terminal = Publication::done;
+    invariants = [Publication::subscribed];
+}

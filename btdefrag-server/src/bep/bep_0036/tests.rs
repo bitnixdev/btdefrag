@@ -77,7 +77,7 @@ fn metadata_in_the_spec_examples_has_two_distinct_sizes() -> Result<()> {
         r#"<ttl>75</ttl><item>
         <title>WillisEarlBeal-BitTorrent</title>
         <description>One &amp; two</description>
-        <m:content url="https://example.com/fallback" fileSize="12216320"/>
+        <m:content url="http://featuredcontent.utorrent.com/torrents/WillisEarlBeal-BitTorrent.torrent" fileSize="12216320"/>
         <enclosure type="application/x-bittorrent" length="12216" url="http://featuredcontent.utorrent.com/torrents/WillisEarlBeal-BitTorrent.torrent"/>
         </item>"#,
     )?;
@@ -545,5 +545,6 @@ async fn anonymous_feed_and_enclosure_require_socks_name_resolution() -> Result<
     Ok(())
 }
 
+mod media;
 mod refresh;
 mod trackers;

@@ -4,7 +4,10 @@
 mod subscriptions;
 pub use subscriptions::Updates;
 
-use super::{bep_0003::bencode::Bencoded, bep_0027::Discovery, bep_0035::PinnedOriginator};
+use super::{
+    bep_0003::bencode::Bencoded, bep_0027::Discovery, bep_0035::PinnedOriginator,
+    bep_0036::FeedClient,
+};
 use crate::torrent::{Metainfo, Verification};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -191,7 +194,11 @@ impl Subscription {
 
     /// The local pin signs this result. A different originator declaration
     /// cannot transfer future download authority without a new opt-in.
-    fn successor(&self, received: Publication) -> Result<Option<(Metainfo, Cursor)>> {
+    fn successor(
+        &self,
+        received: Publication,
+        client: &FeedClient,
+    ) -> Result<Option<(Metainfo, Cursor)>> {
         let topic = received.topic();
         if self.cursor.visited.contains(&topic) {
             return Ok(None);
@@ -212,7 +219,11 @@ impl Subscription {
         } else {
             None
         };
-        let cursor = self.cursor.advance(topic, next);
+        // Keep a valid signed edition even when the client would always
+        // reject its continuation. Transient DNS and HTTP failures can retry.
+        let cursor = self
+            .cursor
+            .advance(topic, next.filter(|url| client.check_endpoint(url).is_ok()));
         Ok(Some((received.download(&self.trackers)?, cursor)))
     }
 }

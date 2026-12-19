@@ -200,6 +200,9 @@ impl<N: UpdateNetwork> Updates<N> {
         source.require_publishable(&self.db, &revision).await?;
         Ok(async_stream::try_stream! {
             let published = self.announce(&source, &revision).await?;
+            // Keep the BEP 50 topic joined for this stream's lifetime.
+            // Read-only DHT nodes can still maintain the BEP 44 publication.
+            let _topic = self.node.listen(source.key, &source.salt).await.ok();
             let mut renewals = interval_at(Instant::now() + HOUR, HOUR);
             renewals.set_missed_tick_behavior(MissedTickBehavior::Skip);
             yield published;

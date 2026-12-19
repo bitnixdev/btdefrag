@@ -253,6 +253,32 @@ async fn bep_0049_local_inspection_does_not_admit_files() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires spock"]
 async fn spock_bep_0049_transfer() -> Result<()> {
+    // A mixed request must leave both empty and existing registrations alone.
+    transfer(&[
+        (&[], &[], false),
+        (&[0], &[], false),
+        (&[], &[1], true),
+        (&[0], &[2], true),
+        (&[0], &[0, 2], true),
+        (&[], &[2], true),
+        (&[], &[2], true),
+        (&[0], &[0, 2], true),
+        (&[0], &[], true),
+        (&[], &[], true),
+    ])
+    .await?;
+    // Both original indices are eligible under the repeated so parameters.
+    transfer(&[
+        (&[0, 2], &[], false),
+        (&[0, 2], &[2], false),
+        (&[0, 1, 2], &[0, 1], true),
+        (&[0, 2], &[2, 0], true),
+        (&[0, 2], &[0, 2], true),
+    ])
+    .await
+}
+
+async fn transfer(requests: &[(&[i32], &[i32], bool)]) -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let hash = store(&db, HashMap::new()).await?;
     let mut coordinator = downloads(&db);
@@ -268,25 +294,15 @@ async fn spock_bep_0049_transfer() -> Result<()> {
     ];
     // Delay the peer's replies until all requests have been admitted. A
     // repeated request must add no downloads and every item keeps its index.
-    for (restrict, explicit, index, download) in [
-        (false, false, 0, false),
-        (true, false, 0, false),
-        (false, true, 1, true),
-        (true, true, 2, true),
-        (false, true, 2, true),
-        (false, true, 2, true),
-        (true, false, 0, true),
-        (false, false, 0, true),
-    ] {
-        let link = if restrict {
-            format!("{uri}&so=0")
-        } else {
-            uri.clone()
-        };
+    for &(selected, requested, download) in requests {
+        let mut link = uri.clone();
+        for index in selected {
+            link.push_str(&format!("&so={index}"));
+        }
         let request = DistributedFeedRequest {
             reference: Some(Reference::Magnet(link)),
             output_directory: download.then(|| dir.path().to_string_lossy().into_owned()),
-            file_indices: if explicit { vec![index] } else { vec![] },
+            file_indices: requested.to_vec(),
             ..Default::default()
         };
         let result = match coordinator
@@ -305,7 +321,7 @@ async fn spock_bep_0049_transfer() -> Result<()> {
             .map(|item| item.file_index)
             .collect::<Vec<_>>();
         events.push(
-            json!({"action":"select","args":[restrict,explicit,index,download],"state":{
+            json!({"action":"select","args":[selected,requested,download],"state":{
                 "active":db.selected_files(&hash).await?,
                 "added":observed.download_ids.len(),"displayed":displayed,"rejected":rejected
             }}),

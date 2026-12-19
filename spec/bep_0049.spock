@@ -125,8 +125,8 @@ model bep_0049_items {
 }
 
 // Two root entries share a basename. Index 1 is nested feed metadata.
-// A URI may constrain selection to the first or last item via BEP 53.
-// An invalid or excluded explicit index may never start another download.
+// An empty set means the corresponding so or --item option was omitted.
+// One excluded index rejects the whole request, including eligible indices.
 type Entry = 0..3;
 
 struct Subscriber {
@@ -141,16 +141,16 @@ impl Subscriber {
         Self { active: {}, added: 0, displayed: {}, rejected: false }
     }
 
-    action select(
-        self,
-        restrict_first: Bool,
-        explicit: Bool,
-        requested: Entry,
-        download: Bool
-    ) -> Subscriber {
-        let reject = explicit && (requested == 1 || (restrict_first && requested == 2));
-        let eligible = if restrict_first { {0} } else { {0, 2} };
-        let displayed = if reject { {} } else if explicit { {requested} } else { eligible };
+    action select(self, selected: Set<Entry>, requested: Set<Entry>, download: Bool) -> Subscriber {
+        let eligible = if selected.len() == 0 { {0, 2} } else { selected & {0, 2} };
+        let reject = !(requested <= eligible);
+        let displayed = if reject {
+            {}
+        } else if requested.len() == 0 {
+            eligible
+        } else {
+            requested
+        };
         let start = if download { displayed } else { {} };
         Self {
             active: self.active | start,
@@ -161,11 +161,10 @@ impl Subscriber {
     }
 
     action next(self) -> Subscriber {
-        any restrict_first: Bool,
-        explicit: Bool,
-        requested: Entry,
+        any selected in (0..3).subsets(),
+        requested in (0..3).subsets(),
         download: Bool {
-            self.select(restrict_first, explicit, requested, download)
+            self.select(selected, requested, download)
         }
     }
 

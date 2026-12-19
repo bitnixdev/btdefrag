@@ -119,6 +119,32 @@ impl<'a, 'xml> Article<'a, 'xml> {
             .filter(move |n| n.has_tag_name((MEDIA, name)))
     }
 
+    fn torrent_media(&self) -> impl Iterator<Item = Node<'a, 'xml>> {
+        self.media("content").filter(|n| {
+            n.attribute("type")
+                .is_none_or(|v| v.trim().eq_ignore_ascii_case(MIME))
+        })
+    }
+
+    fn content_bytes(&self, selected: &Link) -> Option<u64> {
+        self.extra("contentlength")
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                self.torrent_media().find_map(|media| {
+                    let target = Url::parse(media.attribute("url")?.trim()).ok()?;
+                    if target != selected.0 {
+                        return None;
+                    }
+                    media
+                        .attribute("fileSize")
+                        .or_else(|| media.attribute("filesize"))?
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+            })
+    }
+
     fn enclosure(&self) -> Option<(Link, Option<u64>)> {
         let atom = self.0.has_tag_name((ATOM, "entry"));
         let (tag, source) = if atom {
@@ -194,11 +220,7 @@ impl<'a, 'xml> Article<'a, 'xml> {
         self.extra("magneturi")
             .and_then(Link::parse)
             .or_else(|| {
-                self.media("content")
-                    .filter(|n| {
-                        n.attribute("type")
-                            .is_none_or(|v| v.trim().eq_ignore_ascii_case(MIME))
-                    })
+                self.torrent_media()
                     .find_map(|n| Link::parse(n.attribute("url")?))
             })
             .or_else(|| self.simple("link").and_then(Link::parse))
@@ -210,20 +232,11 @@ impl<'a, 'xml> Article<'a, 'xml> {
         let (link, torrent_bytes) = self
             .enclosure()
             .or_else(|| self.fallback().map(|url| (url, None)))?;
+        // Match the advertised resource before adding supplemental trackers.
+        let content_bytes = self.content_bytes(&link);
         let link = self.with_trackers(link)?;
         let guid = self.simple("guid").or_else(|| self.simple("id"));
         let id = link.delivery_id(guid)?;
-        let content_bytes = self
-            .extra("contentlength")
-            .and_then(|s| s.parse().ok())
-            .or_else(|| {
-                self.media("content").find_map(|n| {
-                    n.attribute("fileSize")
-                        .or_else(|| n.attribute("filesize"))?
-                        .parse()
-                        .ok()
-                })
-            });
         Some(Entry {
             id,
             title: self

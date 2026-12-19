@@ -1,0 +1,60 @@
+// BEP 36 lines 92–116 and 194–198. URL 1 is the optional RSS enclosure.
+// A matching Media RSS element may supply the content size. Enclosure
+// length is the size of the .torrent file. Sources can occur in either
+// order. A different eligible resource can win only without an enclosure.
+// Other = none, image, second torrent, missing URL, image at URL 1.
+type Other = 0..=4;
+
+struct Media {
+    path: Nat,
+    length: Nat,
+    content: Nat,
+    ttl: Nat,
+}
+
+impl Media {
+    action init() -> Media {
+        Self { path: 0, length: 0, content: 0, ttl: 1800 }
+    }
+
+    action read(
+        self,
+        matched: Bool,
+        enclosed: Bool,
+        other: Other,
+        first: Bool,
+        delay: Bool
+    ) -> Media {
+        let alternate = other == 2 && !enclosed && (first || !matched);
+        Self {
+            path: if alternate { 2 } else if matched || enclosed { 1 } else { 0 },
+            length: if enclosed { 12216 } else { 0 },
+            content: if alternate { 777 } else if matched { 12216320 } else { 0 },
+            ttl: if delay { 17 } else { 1800 },
+        }
+    }
+
+    action next(self) -> Media {
+        any matched: Bool,
+        enclosed: Bool,
+        other: Other,
+        first: Bool,
+        delay: Bool {
+            self.read(matched, enclosed, other, first, delay)
+        }
+    }
+
+    fn scoped(self) -> Bool {
+        (self.path == 0 ==> self.content == 0)
+        && (self.path == 1 ==> self.content in {0, 12216320})
+        && (self.path == 2 ==> self.content == 777)
+        && (self.length == 12216 ==> self.path == 1)
+        && self.ttl in {17, 1800}
+    }
+}
+
+model bep_0036_media {
+    init = Media::init;
+    next = Media::next;
+    invariants = [Media::scoped];
+}
