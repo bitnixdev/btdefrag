@@ -23,8 +23,8 @@ impl Handshake {
         reserved[7] |= 0x01;
         // BEP 10 extension protocol support bit
         reserved[5] |= 0x10;
-        // BEP 6 fast extension bit
-        reserved[7] |= 0x04;
+        // Neither live peer constructor negotiates BEP 6. Advertising it
+        // makes complete seeds send HaveAll, which our connection rejects.
         Self {
             reserved,
             info_hash,
@@ -140,6 +140,7 @@ mod tests {
         assert_eq!(buf.len(), 68);
         assert_eq!(buf[0], 19);
         assert_eq!(&buf[1..20], b"BitTorrent protocol");
+        assert_eq!(buf[27] & 0x04, 0, "must not solicit FAST messages");
         assert_eq!(&buf[28..48], &info_hash);
         assert_eq!(&buf[48..68], &peer_id);
     }
@@ -152,9 +153,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handshake_bep6_fast_extension_bit() {
-        let hs = Handshake::new([0; 20], [0; 20]);
-        assert!(hs.reserved[7] & 0x04 != 0);
+    async fn handshake_recognizes_remote_fast_extension_bit() {
+        let mut hs = Handshake::new([0; 20], [0; 20]);
+        hs.reserved[7] |= 0x04;
         assert!(hs.supports_fast_extension());
     }
 
@@ -259,9 +260,9 @@ mod tests {
     async fn handshake_v2_upgrade_does_not_interfere_with_other_bits() {
         let mut hs = Handshake::new([0; 20], [0; 20]);
         hs.set_v2_upgrade();
-        // Other bits should still be set
+        // Upgrading must preserve the other capability bits.
         assert!(hs.supports_extensions());
-        assert!(hs.supports_fast_extension());
+        assert!(!hs.supports_fast_extension());
         assert!(hs.supports_dht());
     }
 }

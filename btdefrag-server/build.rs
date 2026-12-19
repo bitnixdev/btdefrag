@@ -17,8 +17,12 @@ struct File {
     ext: String,
 }
 
+const DATASTAR_URL: &str =
+    "https://cdn.jsdelivr.net/gh/starfederation/datastar@v1.0.0-RC.8/bundles/datastar.js";
+
 fn main() {
     println!("cargo:rerun-if-changed=src/web/");
+    println!("cargo:rerun-if-env-changed=DATASTAR_JS");
 
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
     let assets_dir = Path::new(&out_dir).join("assets");
@@ -54,10 +58,14 @@ fn main() {
 
     let mut files = vec![File {
         name: "datastar".to_string(),
-        source: AssetSource::Url(
-            "https://cdn.jsdelivr.net/gh/starfederation/datastar@v1.0.0-RC.8/bundles/datastar.js"
-                .to_string(),
-        ),
+        source: match std::env::var_os("DATASTAR_JS") {
+            Some(path) => {
+                let path = Path::new(&path);
+                println!("cargo:rerun-if-changed={}", path.display());
+                AssetSource::Bytes(fs::read(path).expect("Failed to read DATASTAR_JS"))
+            }
+            None => AssetSource::Url(DATASTAR_URL.to_string()),
+        },
         ext: "js".to_string(),
     }];
     files.push(css_file);
