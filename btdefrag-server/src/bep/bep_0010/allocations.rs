@@ -1,11 +1,17 @@
 use super::*;
 use crate::bep::{
-    bep_0003::messages::wire_test, bep_0054::DontHave, bep_0055::UT_HOLEPUNCH_ID,
-    conformance::trace_model,
+    bep_0003::messages::wire_test, bep_0030::MerkleTorrent, bep_0054::DontHave,
+    bep_0055::UT_HOLEPUNCH_ID, conformance::trace_model,
 };
 use serde_json::json;
 
-const NAMES: [&str; 4] = ["ut_metadata", "ut_pex", "lt_donthave", "ut_holepunch"];
+const NAMES: [&str; 5] = [
+    "ut_metadata",
+    "ut_pex",
+    "lt_donthave",
+    "ut_holepunch",
+    "Tr_hashpiece",
+];
 
 fn wire_id(message: Option<PeerMessage>) -> u8 {
     let Some(message) = message else { return 0 };
@@ -15,7 +21,7 @@ fn wire_id(message: Option<PeerMessage>) -> u8 {
     wire[5]
 }
 
-fn observe(peer: &PeerExtensionMap) -> serde_json::Value {
+fn observe(peer: &PeerExtensionMap, tree: &MerkleTorrent) -> serde_json::Value {
     let PeerMessage::Extended { ext_id: 0, payload } =
         peer.offer("127.0.0.1".parse().unwrap(), None, None, false)
     else {
@@ -38,6 +44,7 @@ fn observe(peer: &PeerExtensionMap) -> serde_json::Value {
         peer.frame(&pex),
         peer.frame(&DontHave::from(7)),
         peer.frame(&punch),
+        tree.frame(peer, 0, 0, vec![0x37]).ok(),
     ];
     let sent: Vec<_> = NAMES.into_iter().zip(frames.map(wire_id)).collect();
     json!({
@@ -51,6 +58,7 @@ fn observe(peer: &PeerExtensionMap) -> serde_json::Value {
 #[test]
 #[ignore = "requires spock"]
 fn spock_bep_0010_allocations() -> anyhow::Result<()> {
+    let tree = MerkleTorrent::new(&[0x73; 20], 16_384, 1)?;
     let tcp = LocalExtensionMap::default();
     let utp = tcp.clone().with::<Holepunch>(UT_HOLEPUNCH_ID)?;
     let private = PeerExtensionMap::new(utp.clone().tracker_only());
@@ -59,29 +67,37 @@ fn spock_bep_0010_allocations() -> anyhow::Result<()> {
         ("Utp", utp),
         ("Private", private.local.clone()),
     ] {
-        let mut peer = PeerExtensionMap::new(local);
-        let mut run = vec![
-            json!({"state":observe(&private)}),
-            json!({"action":"open","args":[link],"state":observe(&peer)}),
-        ];
-        // Every ordered pair. Collide, remap, disable and reuse a slot.
-        // Uppercase UT_PEX is an unrelated extension under BEP 10.
-        for a in NAMES {
-            for b in NAMES {
-                for (name, id) in [(a, 20), (b, 20), (b, 255), (a, 0), (a, 255), (b, 0), (a, 0)] {
-                    let patch = format!("d1:md{}:{name}i{id}e6:UT_PEXi99eee", name.len());
-                    let result = peer.negotiated(patch.as_bytes());
-                    let accepted = result.is_ok();
-                    if let Ok(next) = result {
-                        peer = next;
+        for merkle in [false, true] {
+            let mut peer = PeerExtensionMap::new(if merkle {
+                tree.offer(local.clone())
+            } else {
+                local.clone()
+            });
+            let mut run = vec![
+                json!({"state":observe(&private, &tree)}),
+                json!({"action":"open","args":[link,merkle],"state":observe(&peer,&tree)}),
+            ];
+            // Every ordered pair. Collide, remap, disable and reuse a slot.
+            // Lowercase tr_hashpiece is an unrelated extension under BEP 10.
+            for a in NAMES {
+                for b in NAMES {
+                    for (name, id) in [(a, 20), (b, 20), (b, 255), (a, 0), (a, 255), (b, 0), (a, 0)]
+                    {
+                        let patch =
+                            format!("d1:md{}:{name}i{id}e12:tr_hashpiecei99eee", name.len());
+                        let result = peer.negotiated(patch.as_bytes());
+                        let accepted = result.is_ok();
+                        if let Ok(next) = result {
+                            peer = next;
+                        }
+                        let mut state = observe(&peer, &tree);
+                        state["accepted"] = json!(accepted);
+                        run.push(json!({"action":"change","args":[name,id],"state":state}));
                     }
-                    let mut state = observe(&peer);
-                    state["accepted"] = json!(accepted);
-                    run.push(json!({"action":"change","args":[name,id],"state":state}));
                 }
             }
+            trace_model("bep_0010_allocations", 10, run);
         }
-        trace_model("bep_0010_allocations", 10, run);
     }
     Ok(())
 }

@@ -1,0 +1,49 @@
+// BEPs 3, 6, 30, 47 and 52. A real FAST peer requests four ranges
+// from piece 0. The underlying regular file has seven bytes. Only the
+// v1 topic of a hybrid also has BEP 47 explicit zero padding here.
+// Protocols 0 v1, 1 BEP 30, 2 v2, 3 hybrid v1, 4 hybrid v2.
+// Source 0 authentic, 1 same-length overwrite, 2 missing, 3 restored.
+// Range 0 data, 1 padding, 2 straddling, 3 beyond piece boundary.
+type Protocol = 0..5;
+
+type Source = 0..4;
+
+type Range = 0..4;
+
+struct Upload {
+    sent: Bool,
+    merkle: Bool,
+    correct: Bool,
+    rejected: Bool,
+}
+
+impl Upload {
+    action init() -> Upload {
+        Self { sent: false, merkle: false, correct: false, rejected: false }
+    }
+
+    action request(self, protocol: Protocol, source: Source, range: Range) -> Upload {
+        let readable = source in {0, 3};
+        let valid = range == 0 || (protocol == 3 && range in {1, 2});
+        let sent = readable && valid;
+        Self { sent, merkle: sent && protocol == 1, correct: sent, rejected: !sent }
+    }
+
+    action next(self) -> Upload {
+        any p: Protocol,
+        s: Source,
+        r: Range {
+            self.request(p, s, r)
+        }
+    }
+
+    fn authentic(self) -> Bool {
+        self.sent == self.correct && !(self.sent && self.rejected) && (self.merkle ==> self.sent)
+    }
+}
+
+model bep_0003_upload {
+    init = Upload::init;
+    next = Upload::next;
+    invariants = [Upload::authentic];
+}

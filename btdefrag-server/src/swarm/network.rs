@@ -80,6 +80,8 @@ impl SwarmIdentity {
             local_discovery: None,
             transport: Transport::default(),
             private_trackers: TrackerRegistry::default(),
+            merkle: None,
+            uploads: None,
         }
     }
 }
@@ -92,9 +94,67 @@ pub struct SwarmNetwork {
     dht: Option<DhtHandle>,
     dht_source: Option<IpAddr>,
     private_trackers: TrackerRegistry,
+    merkle: Option<crate::bep::bep_0030::MerkleTorrent>,
+    uploads: Option<Arc<crate::storage::layout::upload::SeedPieces>>,
 }
 
 impl SwarmNetwork {
+    /// A standalone v1 seed has the original BEP 3 piece table.
+    pub fn for_v1_seed(self, hashes: Vec<[u8; 20]>) -> Result<Self> {
+        anyhow::ensure!(
+            !self.identity.direct_v2 && self.identity.hybrid.is_none(),
+            "expected a v1 topic"
+        );
+        let checks = crate::storage::verification::PieceChecks::legacy(hashes, self.identity.hash);
+        self.for_seed(Some(Arc::new(checks)))
+    }
+
+    pub(crate) fn for_seed(
+        self,
+        checks: Option<Arc<crate::storage::verification::PieceChecks>>,
+    ) -> Result<Self> {
+        let uploads = crate::storage::layout::upload::SeedPieces::new(
+            self.identity.hash,
+            checks,
+            self.piece_protocol(),
+        )?;
+        Ok(Self {
+            uploads: Some(uploads),
+            ..self
+        })
+    }
+
+    pub(crate) fn upload_for(
+        &self,
+        protocol: PeerProtocol,
+    ) -> Option<crate::storage::layout::upload::Upload> {
+        let topic = self.referral_topic(protocol).unwrap_or(self.identity.hash);
+        self.uploads.as_ref().map(|pieces| pieces.on(topic))
+    }
+
+    pub(crate) fn with_merkle(self, merkle: Option<crate::bep::bep_0030::MerkleTorrent>) -> Self {
+        Self { merkle, ..self }
+    }
+
+    pub(crate) fn piece_protocol(&self) -> Option<crate::bep::bep_0030::MerkleTorrent> {
+        self.merkle.clone()
+    }
+
+    /// Never issue an ordinary piece request to a Merkle peer until
+    /// its own assignment has established bidirectional support.
+    pub(super) fn request_window(
+        &self,
+        negotiated: Option<&crate::bep::bep_0010::PeerExtensionMap>,
+        maximum: usize,
+    ) -> usize {
+        if self.merkle.is_some()
+            && !negotiated.is_some_and(|m| m.supports::<crate::bep::bep_0030::HashPiece>())
+        {
+            return 0;
+        }
+        negotiated.map_or(maximum, |p| p.request_window(maximum))
+    }
+
     pub(super) fn over(self, transport: Transport) -> Self {
         Self { transport, ..self }
     }

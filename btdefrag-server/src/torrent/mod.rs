@@ -2,12 +2,13 @@
 pub mod metadata;
 
 use crate::bep::{
-    bep_0003::metainfo::{FileEntry, V1Metainfo},
+    bep_0003::metainfo::{FileEntry, V1Hashes, V1Metainfo},
     bep_0052::metainfo::{TorrentVersion, V2TorrentInfo},
 };
 use anyhow::{Context, Result};
 
 pub enum Verification {
+    Merkle(crate::bep::bep_0030::MerkleTorrent),
     V1(Vec<[u8; 20]>),
     V2(Box<V2TorrentInfo>),
     Hybrid {
@@ -39,7 +40,7 @@ impl Metainfo {
 
     fn envelope(bytes: &[u8]) -> Result<Self> {
         let version = TorrentVersion::detect(bytes).context("failed to detect torrent version")?;
-        if version == TorrentVersion::V1Only {
+        if matches!(version, TorrentVersion::V1Only | TorrentVersion::Merkle) {
             return Self::v1(bytes, None);
         }
         let v2 = Box::new(V2TorrentInfo::parse(bytes).context("failed to parse v2 torrent")?);
@@ -84,9 +85,15 @@ impl Metainfo {
         let v1 = V1Metainfo::parse(bytes)?;
         let info_hash = v1.info_hash();
         let (file_metas, meta) = v1.into_parts();
-        if let Some(info) = &v2 {
-            info.validate_hybrid(&file_metas, info_hash, &meta.hashes)?;
-        }
+        let verification = match (meta.hashes, v2) {
+            (V1Hashes::Pieces(hashes), Some(v2)) => {
+                v2.validate_hybrid(&file_metas, info_hash, &hashes)?;
+                Verification::Hybrid { hashes, v2 }
+            }
+            (V1Hashes::Pieces(hashes), None) => Verification::V1(hashes),
+            (V1Hashes::Merkle(tree), None) => Verification::Merkle(tree),
+            (V1Hashes::Merkle(_), Some(_)) => anyhow::bail!("invalid hybrid Merkle torrent"),
+        };
         Ok(Self {
             info_hash,
             file_metas,
@@ -95,13 +102,7 @@ impl Metainfo {
             tracker_url_tiers: meta.tracker_tiers.into_tiers(),
             info_dict_bytes: meta.info_dict,
             web_seeds: Default::default(),
-            verification: match v2 {
-                Some(v2) => Verification::Hybrid {
-                    hashes: meta.hashes,
-                    v2,
-                },
-                None => Verification::V1(meta.hashes),
-            },
+            verification,
         })
     }
 
@@ -117,6 +118,7 @@ impl Metainfo {
         match &self.verification {
             Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => hashes.len() as u32,
             Verification::V2(v2) => v2.piece_count(),
+            Verification::Merkle(tree) => tree.piece_count(),
         }
     }
 
@@ -126,13 +128,14 @@ impl Metainfo {
     pub fn version(&self) -> TorrentVersion {
         match &self.verification {
             Verification::V1(_) => TorrentVersion::V1Only,
+            Verification::Merkle(_) => TorrentVersion::Merkle,
             Verification::V2(_) => TorrentVersion::V2Only,
             Verification::Hybrid { .. } => TorrentVersion::Hybrid,
         }
     }
     pub fn v2(&self) -> Option<&V2TorrentInfo> {
         match &self.verification {
-            Verification::V1(_) => None,
+            Verification::V1(_) | Verification::Merkle(_) => None,
             Verification::V2(info) | Verification::Hybrid { v2: info, .. } => Some(info),
         }
     }

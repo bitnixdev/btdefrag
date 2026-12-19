@@ -1,0 +1,91 @@
+// GET /seed after SQLite registration with a BEP 38 donor. Two pieces.
+// 0 BEP 30, 1 v2, 2 hybrid, 3 v1. Hybrid and v1 piece zero includes
+// explicit BEP 47 padding only on the SHA-1 topic. A v2 topic ends at EOF.
+// No BEP 30 torrent may upload via an HTTP seed, even with complete proofs.
+type Kind = 0..=3;
+
+// 0 intact, 1 bad bytes at registration, 2 detach, 3 offline overwrite,
+// 4 live overwrite, 5 live loss, 6 valid alternate on detach, 7 stale
+// alternate on detach. A partial response must authenticate the whole
+// piece even when the requested subrange still contains the correct bytes.
+type Event = 0..=7;
+
+struct Publication {
+    kind: Kind,
+    event: Event,
+    first: Int,
+    first_v2: Int,
+    partial: Bool,
+    partial_v2: Bool,
+    padding: Bool,
+    padding_v2: Bool,
+    second: Bool,
+    second_v2: Bool,
+}
+
+impl Publication {
+    action init() -> Publication {
+        Self {
+            kind: 0,
+            event: 0,
+            first: 0,
+            first_v2: 0,
+            partial: false,
+            partial_v2: false,
+            padding: false,
+            padding_v2: false,
+            second: false,
+            second_v2: false,
+        }
+    }
+
+    action inspect(self, kind: Kind, event: Event) -> Publication {
+        let intact = event == 0 || event == 6;
+        let v1 = kind >= 2;
+        let v2 = kind == 1 || kind == 2;
+        Self {
+            kind,
+            event,
+            first: if v1 && intact { 2 } else { 0 },
+            first_v2: if v2 && intact { 1 } else { 0 },
+            partial: v1 && intact,
+            partial_v2: v2 && intact,
+            padding: v1 && intact,
+            padding_v2: false,
+            second: v1,
+            second_v2: v2,
+        }
+    }
+
+    action next(self) -> Publication {
+        any kind: Kind,
+        event: Event {
+            self.inspect(kind, event)
+        }
+    }
+
+    fn incompatible(self) -> Bool {
+        self.kind == 0
+        ==> (self.first == 0 && self.first_v2 == 0 && !self.second && !self.second_v2)
+    }
+
+    fn aligned(self) -> Bool {
+        self.first_v2 <= 1 && !self.padding_v2 && (self.padding ==> self.first == 2)
+    }
+
+    fn authorized(self) -> Bool {
+        (self.partial ==> self.first > 0)
+        && (self.partial_v2 ==> self.first_v2 > 0)
+        && ((self.first > 0 || self.first_v2 > 0) ==> (self.event == 0 || self.event == 6))
+    }
+}
+
+model bep_0017_publication {
+    init = Publication::init;
+    next = Publication::next;
+    invariants = [
+        Publication::incompatible,
+        Publication::aligned,
+        Publication::authorized,
+    ];
+}

@@ -1,4 +1,4 @@
-// BEPs 4, 10, 11, 27, 54 and 55. One LTEP connection, four names,
+// BEPs 4, 10, 11, 27, 30, 54 and 55. One LTEP connection, five names,
 // one case-mismatched unknown name, single-entry patches. IDs 20 and 255
 // exercise the outer LTEP opcode as a legal inner ID and the last wire byte.
 // Local choices are independent of the peer's assignments. A TCP-only peer
@@ -13,6 +13,7 @@ type Name =
     | ut_pex
     | lt_donthave
     | ut_holepunch
+    | Tr_hashpiece
 
 type Id = 0..=255;
 
@@ -36,16 +37,17 @@ impl Extensions {
         }
     }
 
-    action open(self, link: Link) -> Extensions {
+    action open(self, link: Link, merkle: Bool) -> Extensions {
         let initial = Extensions::init();
         let discovery = match link {
             Private => ({}),
             Tcp => ({ut_pex}),
             Utp => ({ut_pex, ut_holepunch}),
         };
+        let pieces: Set<Name> = if merkle { {Tr_hashpiece} } else { {} };
         Self {
             ..initial,
-            offered: initial.offered | discovery,
+            offered: initial.offered | discovery | pieces,
         }
     }
 
@@ -69,8 +71,9 @@ impl Extensions {
 
     action next(self) -> Extensions {
         any {
-            any link: Link {
-                self.open(link)
+            any link: Link,
+            merkle: Bool {
+                self.open(link, merkle)
             },
             any name: Name,
             id in {0, 20, 255} {

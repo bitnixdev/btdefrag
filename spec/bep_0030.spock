@@ -1,0 +1,280 @@
+// BEP 30 with BEPs 3, 6 and 10. Three real pieces and one filler.
+// Hash equality is abstract. The replay uses actual SHA-1, offsets,
+// bencoding and bytes. A correct path authenticates the advertised hash
+// even when the subsequently assembled piece doesn't match it.
+type Index = 0..3;
+
+type Input = 0..=10;
+
+// Input 0 valid, 1 wrong body, 2 wrong leaf, 3 wrong sibling, 4 wrong
+// root, 5 missing root, 6 repeated offset, 7 impossible offset, 8 short
+// envelope, 9 missing proof for the first block, 10 valid reordered proof.
+struct Receiver {
+    known: Set<Index>,
+    accepted: Bool,
+    valid: Bool,
+    can_relay: Bool,
+}
+
+impl Receiver {
+    action init() -> Receiver {
+        Self { known: {}, accepted: false, valid: false, can_relay: false }
+    }
+
+    action receive(self, piece: Index, input: Input) -> Receiver {
+        let authenticated = input in {0, 1, 10};
+        let learned = if piece == 2 { {2} } else { {0, 1} };
+        let known = if authenticated { self.known | learned } else { self.known };
+        Self {
+            known,
+            accepted: authenticated,
+            valid: authenticated && input != 1,
+            can_relay: piece in known,
+        }
+    }
+
+    action next(self) -> Receiver {
+        any i: Index,
+        input: Input {
+            self.receive(i, input)
+        }
+    }
+
+    fn safe(self) -> Bool {
+        (self.valid ==> self.accepted)
+        && (self.accepted ==> self.can_relay)
+        && ((0 in self.known) == (1 in self.known))
+    }
+
+    fn monotonic(self, next: Receiver) -> Bool {
+        self.known <= next.known && (!next.accepted ==> next.known == self.known)
+    }
+}
+
+model bep_0030 {
+    init = Receiver::init;
+    next = Receiver::next;
+    invariants = [Receiver::safe];
+    step_properties = [Receiver::monotonic];
+}
+
+// Root-only, conventional, missing, both, short root, integer root,
+// v2 with conflicting root, zero piece size, duplicate root, and extra
+// private flags. An unambiguous unsorted outer dictionary is accepted.
+type Envelope = 0..=10;
+
+struct Metadata {
+    parsed: Bool,
+    original: Bool,
+    regular: Bool,
+    merkle: Bool,
+}
+
+impl Metadata {
+    action init() -> Metadata {
+        Self { parsed: false, original: false, regular: false, merkle: false }
+    }
+
+    action read(self, form: Envelope) -> Metadata {
+        let ok = form in {0, 1, 10};
+        Self { parsed: ok, original: ok, regular: form == 1, merkle: form in {0, 10} }
+    }
+
+    action next(self) -> Metadata {
+        any n: Envelope {
+            self.read(n)
+        }
+    }
+
+    fn unique(self) -> Bool {
+        self.parsed == (self.merkle != self.regular) && self.parsed == self.original
+    }
+}
+
+model bep_0030_meta {
+    init = Metadata::init;
+    next = Metadata::next;
+    invariants = [Metadata::unique];
+}
+
+// One complete piece split in two. A remote peer gets to choose an ID
+// and remap or withdraw it. Offer 0 no support, 1 ID 71, 2 ID 91.
+// The peer may use FAST, but a naked PIECE is never a valid fallback.
+type Offer = 0..3;
+
+struct Wire {
+    merkle: Bool,
+    fast: Bool,
+    remote: Offer,
+    wire_id: Int,
+    proof: Bool,
+    rejected: Bool,
+    delivered: Bool,
+    closed: Bool,
+}
+
+impl Wire {
+    action init() -> Wire {
+        Self {
+            merkle: false,
+            fast: false,
+            remote: 0,
+            wire_id: -1,
+            proof: false,
+            rejected: false,
+            delivered: false,
+            closed: false,
+        }
+    }
+
+    action upload(self, merkle: Bool, fast: Bool, remote: Offer, first: Bool) -> Wire {
+        let missing = merkle && remote == 0;
+        let id = if missing { -1 } else if !merkle { 0 } else if remote == 1 { 71 } else { 91 };
+        Self {
+            merkle,
+            fast,
+            remote,
+            wire_id: id,
+            proof: merkle && !missing && first,
+            rejected: missing && fast,
+            delivered: !missing,
+            closed: missing && !fast,
+        }
+    }
+
+    action next(self) -> Wire {
+        any m: Bool,
+        f: Bool,
+        r: Offer,
+        first: Bool {
+            self.upload(m, f, r, first)
+        }
+    }
+
+    fn extension(self) -> Bool {
+        (self.merkle ==> self.wire_id != 0)
+        && (self.proof ==> self.merkle && self.delivered)
+        && (self.rejected ==> self.fast && !self.delivered)
+        && (self.closed ==> !self.delivered)
+    }
+}
+
+model bep_0030_wire {
+    init = Wire::init;
+    next = Wire::next;
+    invariants = [Wire::extension];
+}
+
+// Three one-byte pieces on disk. 0 empty, 1 truncated after the first
+// piece, 2 complete, 3 corrupt middle byte. A verified proof for piece
+// zero also identifies its sibling. A complete seed rebuilds all nodes.
+type Disk = 0..4;
+
+struct Catalog {
+    known: Set<Index>,
+    have: Set<Index>,
+    count: Int,
+}
+
+impl Catalog {
+    action init() -> Catalog {
+        Self { known: {}, have: {}, count: 0 }
+    }
+
+    action restart(self, disk: Disk, proof: Bool) -> Catalog {
+        let bytes = if disk == 0 {
+            {}
+        } else if disk == 1 {
+            {0}
+        } else if disk == 2 {
+            {0, 1, 2}
+        } else {
+            {0, 2}
+        };
+        let recovered = if disk == 2 { {0, 1, 2} } else if proof { {0, 1} } else { {} };
+        let known = self.known | recovered;
+        let have = known & bytes;
+        Self { known, have, count: have.len() }
+    }
+
+    action next(self) -> Catalog {
+        any d: Disk,
+        p: Bool {
+            self.restart(d, p)
+        }
+    }
+
+    fn seed(self) -> Bool {
+        self.have <= self.known && self.count == self.have.len()
+    }
+}
+
+model bep_0030_storage {
+    init = Catalog::init;
+    next = Catalog::next;
+    invariants = [Catalog::seed];
+}
+
+// Loopback magnet (BEP 9 + BEP 53) selects the last one-byte file of
+// three. One proof-authenticated bad body can precede a valid retry.
+struct Fetch {
+    requested: Int,
+    attempts: Int,
+    published: Bool,
+    retained: Bool,
+    serving: Set<Index>,
+}
+
+impl Fetch {
+    action init() -> Fetch {
+        Self { requested: -1, attempts: 0, published: false, retained: false, serving: {} }
+    }
+
+    action select(self) -> Fetch {
+        require self.attempts == 0;
+        Self {
+            ..self,
+            requested: 2,
+            attempts: 1,
+        }
+    }
+
+    action retry(self) -> Fetch {
+        require self.attempts == 1 && !self.published;
+        Self {
+            ..self,
+            attempts: 2,
+        }
+    }
+
+    action finish(self) -> Fetch {
+        require self.attempts > 0 && !self.published;
+        Self {
+            ..self,
+            published: true,
+            retained: true,
+            serving: {2},
+        }
+    }
+
+    action next(self) -> Fetch {
+        any { self.select(), self.retry(), self.finish() }
+    }
+
+    fn complete(self) -> Bool {
+        self.published
+    }
+
+    fn verified(self) -> Bool {
+        self.published == self.retained
+        && self.serving <= {2}
+        && (self.serving.len() > 0 ==> self.published)
+    }
+}
+
+model bep_0030_fetch {
+    init = Fetch::init;
+    next = Fetch::next;
+    terminal = Fetch::complete;
+    invariants = [Fetch::verified];
+}

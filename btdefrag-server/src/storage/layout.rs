@@ -1,5 +1,7 @@
 //! Reads across torrent file boundaries, including explicit padding and implicit alignment gaps.
 
+pub(crate) mod upload;
+
 use crate::bep::{bep_0003::bitfield::Bitfield, bep_0052::metainfo::TorrentVersion};
 use anyhow::{Context, Result, bail};
 use std::{ops::Range, path::PathBuf, sync::Arc};

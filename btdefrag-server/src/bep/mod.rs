@@ -43,6 +43,8 @@ pub mod bep_0025;
 pub mod bep_0027;
 /// UDP peer transport with delay-based congestion control.
 pub mod bep_0029;
+/// SHA-1 Merkle torrent authentication and extension frames.
+pub mod bep_0030;
 /// Failure retry intervals for tracker queries.
 pub mod bep_0031;
 /// IPv6 DHT extensions.

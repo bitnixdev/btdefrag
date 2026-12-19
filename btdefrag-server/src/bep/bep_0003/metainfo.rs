@@ -33,7 +33,7 @@ pub struct V1Metainfo {
     piece_length: i64,
     files: Vec<FileEntry>,
     trackers: TrackerTiers,
-    hashes: PieceHashes,
+    hashes: V1Hashes,
     raw_info: InfoDictionary,
 }
 
@@ -120,8 +120,25 @@ impl V1Metainfo {
             .iter()
             .try_fold(0_i64, |offset, file| offset.checked_add(file.size))
             .context("torrent size overflow")?;
-        let hashes = PieceHashes::read(info)?;
-        PieceHashes::validate_layout(hashes.0.len(), piece_length, total)?;
+        let hashes = match info.get(b"root hash".as_slice()) {
+            Some(Value::Bytes(root))
+                if !info.contains_key(b"pieces".as_slice())
+                    && !info.contains_key(b"meta version".as_slice())
+                    && !info.contains_key(b"file tree".as_slice()) =>
+            {
+                V1Hashes::Merkle(crate::bep::bep_0030::MerkleTorrent::new(
+                    root,
+                    piece_length,
+                    total,
+                )?)
+            }
+            Some(_) => bail!("invalid Merkle torrent"),
+            None => {
+                let hashes = PieceHashes::read(info)?;
+                PieceHashes::validate_layout(hashes.0.len(), piece_length, total)?;
+                V1Hashes::Pieces(hashes.into_hashes())
+            }
+        };
         Ok(Self {
             name,
             piece_length,
@@ -144,7 +161,7 @@ impl V1Metainfo {
                 piece_length: self.piece_length,
                 tracker_tiers: self.trackers,
                 info_dict: self.raw_info.into_bytes(),
-                hashes: self.hashes.into_hashes(),
+                hashes: self.hashes,
             },
         )
     }
@@ -155,7 +172,12 @@ pub struct V1Metadata {
     pub piece_length: i64,
     pub tracker_tiers: TrackerTiers,
     pub info_dict: Vec<u8>,
-    pub hashes: Vec<[u8; 20]>,
+    pub hashes: V1Hashes,
+}
+
+pub enum V1Hashes {
+    Pieces(Vec<[u8; 20]>),
+    Merkle(crate::bep::bep_0030::MerkleTorrent),
 }
 
 pub struct PieceHashes(Vec<[u8; 20]>);

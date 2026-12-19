@@ -1,5 +1,6 @@
 mod detach;
 pub(crate) mod hints;
+mod merkle;
 use anyhow::{Context, Result};
 use sqlx::QueryBuilder;
 use sqlx::sqlite::SqlitePool;
@@ -1218,7 +1219,7 @@ impl OwnDb {
                         Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
                             Self::insert_piece_batches(&mut tx, hash, hashes).await?
                         }
-                        Verification::V2(_) => {
+                        Verification::V2(_) | Verification::Merkle(_) => {
                             // Availability rows use the same numbering as the seed path.
                             // No SHA-1 placeholder is ever used to verify a v2 file.
                             Self::insert_piece_batches(
@@ -1334,7 +1335,7 @@ impl OwnDb {
                    AND p.info_hash = ds.info_hash
                    AND p.piece_index * t.piece_length >= ds.file_offset_in_torrent
                    AND (t.meta_version = 2
-                     OR (t.meta_version IN (1,3)
+                     OR (t.meta_version IN (1,3,4)
                          AND MIN((p.piece_index + 1) * t.piece_length, t.total_size)
                             <= ds.file_offset_in_torrent + d.target_size + COALESCE(pad.size,0)))",
             )
@@ -1664,6 +1665,10 @@ impl OwnDb {
         info: Option<&[u8]>,
     ) -> Result<crate::bep::bep_0003::metainfo::PieceHashes> {
         use crate::bep::bep_0003::metainfo::PieceHashes;
+        anyhow::ensure!(
+            version != TorrentVersion::Merkle,
+            "BEP 30 requires authenticated proofs"
+        );
         if version == TorrentVersion::Hybrid {
             return PieceHashes::from_info(
                 info.context("missing hybrid info dictionary")?.to_vec(),

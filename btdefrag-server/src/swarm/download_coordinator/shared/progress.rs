@@ -7,6 +7,8 @@ use tokio::sync::mpsc;
 
 mod web;
 
+mod local;
+
 struct Recorder {
     endpoint: String,
     requests: mpsc::UnboundedReceiver<Uri>,

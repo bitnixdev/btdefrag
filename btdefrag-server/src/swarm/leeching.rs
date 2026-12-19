@@ -702,7 +702,7 @@ impl LeechingSwarm {
                     .tracks_replies()
                     .then(|| Bitfield::empty(self.piece_count)),
                 suggested: None,
-                request_window: MAX_INFLIGHT_PER_PEER,
+                request_window: self.network.request_window(None, MAX_INFLIGHT_PER_PEER),
                 inflight: Vec::new(),
             },
         );
@@ -917,7 +917,9 @@ impl LeechingSwarm {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
                     handle.listener = handle.listener.negotiated(handle.addr, &negotiated);
                     let previous = handle.request_window;
-                    handle.request_window = negotiated.request_window(MAX_INFLIGHT_PER_PEER);
+                    handle.request_window = self
+                        .network
+                        .request_window(Some(&negotiated), MAX_INFLIGHT_PER_PEER);
                     if self.network.allows_exchange() {
                         self.pex_state.negotiated(peer_id, &negotiated);
                     }

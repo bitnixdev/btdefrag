@@ -78,9 +78,14 @@ impl SwarmPool {
         self.sessions.retain(|_, s| s.strong_count() != 0);
     }
 
-    pub(super) fn open(&mut self, sources: &[Arc<DownloadSource>], job: i64) -> Transfer {
+    pub(super) fn open(
+        &mut self,
+        sources: &[impl std::borrow::Borrow<DownloadSource>],
+        job: i64,
+    ) -> Transfer {
         let sessions: Vec<_> = sources
             .iter()
+            .map(|source| source.borrow())
             .filter(|s| s.size > 0)
             .map(|s| Subscription {
                 session: self.join(s),
@@ -120,7 +125,14 @@ impl SwarmPool {
     }
 
     fn join(&mut self, source: &DownloadSource) -> Arc<Session> {
-        let network = self.routes.network(source.identity.clone());
+        let merkle = match &source.proof {
+            super::PieceProof::Merkle(tree) => Some(tree.clone()),
+            _ => None,
+        };
+        let network = self
+            .routes
+            .network(source.identity.clone())
+            .with_merkle(merkle.clone());
         let key = Scope::new(source, &network);
         if let Some(session) = self.existing(source, &network, &key) {
             return session;
@@ -150,6 +162,7 @@ impl SwarmPool {
         let (reports, offers) = watch::channel(Bitfield::empty(source.proof.count()));
         let (additions, contacts) = Contacts::watch(source);
         let session = Arc::new(Session {
+            merkle,
             web: self.web.as_ref().map(|access| Arc::new(access.for_swarm())),
             account: swarm.account.clone(),
             offers,
@@ -260,6 +273,7 @@ impl ContactUpdates {
 /// Dropping the last session closes the subscription channel, which stops
 /// the swarm. Queued files hold a lease without opening a file or a socket.
 struct Session {
+    merkle: Option<crate::bep::bep_0030::MerkleTorrent>,
     web: Option<Arc<crate::bep::bep_0019::WebAccess>>,
     account: Account,
     offers: watch::Receiver<Bitfield>,
@@ -286,6 +300,26 @@ pub(super) struct Transfer {
 }
 
 impl Transfer {
+    /// A new selection can join a previously opened topic. Use the same
+    /// proof cache that its already connected peers populate.
+    pub(super) fn bind(&self, sources: Vec<DownloadSource>) -> Vec<Arc<DownloadSource>> {
+        let mut sessions = self.sessions.iter();
+        sources
+            .into_iter()
+            .map(|source| {
+                let session = (source.size > 0)
+                    .then(|| sessions.next().expect("every nonempty source has a lease"));
+                match session.and_then(|s| s.session.merkle.as_ref()) {
+                    Some(tree) => Arc::new(DownloadSource {
+                        proof: super::PieceProof::Merkle(tree.clone()),
+                        ..source
+                    }),
+                    None => Arc::new(source),
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn web_downloads(&self) -> super::web::WebDownloads {
         super::web::WebDownloads::new(
             self.sessions

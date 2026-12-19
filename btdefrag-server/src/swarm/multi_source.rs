@@ -50,6 +50,7 @@ pub struct DownloadSource {
 
 enum PieceProof {
     Empty,
+    Merkle(crate::bep::bep_0030::MerkleTorrent),
     V1(Arc<[[u8; 20]]>),
     V2 {
         count: u32,
@@ -67,12 +68,14 @@ impl PieceProof {
             Self::V1(hashes) | Self::Hybrid { hashes, .. } => hashes.len() as u32,
             Self::V2 { count, .. } => *count,
             Self::Empty => 0,
+            Self::Merkle(tree) => tree.piece_count(),
         }
     }
 
     fn v1_hash(&self, piece: u32) -> Option<[u8; 20]> {
         match self {
             Self::V1(hashes) | Self::Hybrid { hashes, .. } => hashes.get(piece as usize).copied(),
+            Self::Merkle(tree) => tree.authenticated_leaf(piece),
             Self::V2 { .. } | Self::Empty => None,
         }
     }
@@ -137,7 +140,7 @@ impl<M: std::borrow::Borrow<Metainfo>> SourceLayout<M> {
             Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
                 Some(Arc::from(hashes.as_slice()))
             }
-            Verification::V2(_) => None,
+            Verification::V2(_) | Verification::Merkle(_) => None,
         };
         Ok(Self {
             web: meta.web_seeds.bind(meta, &positions)?,
@@ -204,7 +207,10 @@ impl<M: std::borrow::Borrow<Metainfo>> SourceLayout<M> {
                 hashes: hashes.clone(),
                 file: v2.verification_for(position, file.size)?,
             },
-            (_, None, None) => anyhow::bail!("missing piece hashes"),
+            (_, None, None) => match &meta.verification {
+                Verification::Merkle(tree) => PieceProof::Merkle(tree.clone()),
+                _ => anyhow::bail!("missing piece hashes"),
+            },
         };
         let map = PieceMap::new(length, wire_end, file_offset, file.size);
         ensure!(
@@ -318,6 +324,9 @@ impl DownloadSource {
         Ok(match &self.proof {
             PieceProof::Empty => false,
             PieceProof::V1(_) => v1(),
+            PieceProof::Merkle(tree) => {
+                tree.verifies(index, bytes, self.map.piece_size_in(index, self.total_size))
+            }
             PieceProof::V2 { file, .. } => file.verify_piece(relative, bytes),
             PieceProof::Hybrid { file, .. } => {
                 let matches_v1 = v1();
@@ -344,11 +353,16 @@ impl DownloadSource {
             return Ok(true);
         }
         let (range, begin) = self.map.file_slice(piece);
-        Ok(matches!(self.proof, PieceProof::V1(_))
-            && bytes.len() < self.map.piece_size(piece) as usize
-            && donor.map.file_slice(donor_piece) == (range, begin)
-            && self.map.piece_size(piece) == donor.map.piece_size(donor_piece)
-            && self.proof.v1_hash(piece) == donor.proof.v1_hash(donor_piece))
+        Ok(
+            matches!(self.proof, PieceProof::V1(_) | PieceProof::Merkle(_))
+                && bytes.len() < self.map.piece_size(piece) as usize
+                && donor.map.file_slice(donor_piece) == (range, begin)
+                && self.map.piece_size(piece) == donor.map.piece_size(donor_piece)
+                && self
+                    .proof
+                    .v1_hash(piece)
+                    .is_some_and(|hash| donor.proof.v1_hash(donor_piece) == Some(hash)),
+        )
     }
 
     async fn write_piece(&self, index: u32, data: &[u8], output: &mut OutputFile) -> Result<()> {
@@ -373,8 +387,8 @@ impl MultiSourceDownload {
         sources: Vec<DownloadSource>,
         swarms: &mut SwarmPool,
     ) -> Self {
-        let sources: Vec<_> = sources.into_iter().map(Arc::new).collect();
         let transfer = swarms.open(&sources, download_id);
+        let sources = transfer.bind(sources);
         Self {
             download_id,
             target_path,
@@ -570,6 +584,11 @@ impl MultiSourceDownload {
             if outputs.file_ids[i].is_some() || output.bytes_verified != self.target_size as u64 {
                 continue;
             }
+            if let PieceProof::Merkle(tree) = &source.proof {
+                self.db
+                    .save_merkle_proofs(&source.info_hash, tree, source.map.pieces())
+                    .await?;
+            }
             let digest = output.digest().await?;
             let existing = outputs.versions.get(&digest);
             let (path, file_id) = if i != 0
@@ -727,6 +746,43 @@ mod tests {
             }}));
         }
         crate::bep::conformance::trace_model("bep_0052_hybrid", 52, run);
+        Ok(())
+    }
+
+    #[test]
+    fn merkle_fragments_require_two_authenticated_matching_boundaries() -> Result<()> {
+        let member = |index, known, first: &[u8]| -> Result<DownloadSource> {
+            let leaves: [[u8; 20]; 2] = [Sha1::digest(first).into(), Sha1::digest(b"tail").into()];
+            let mut info=b"d5:filesld6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:beed6:lengthi6e4:pathl1:ceee4:name3:set12:piece lengthi4e9:root hash20:".to_vec();
+            info.extend(Sha1::digest(leaves.concat()));
+            info.push(b'e');
+            let meta = Metainfo::restore(&info, vec![], vec![])?;
+            if known {
+                let Verification::Merkle(tree) = &meta.verification else {
+                    anyhow::bail!("missing Merkle tree")
+                };
+                assert!(tree.install(&leaves));
+            }
+            DownloadSource::select(&meta, index)
+        };
+        for recipient in [false, true] {
+            let target = member(0, recipient, b"aabc")?;
+            for sender in [false, true] {
+                for same in [false, true] {
+                    for aligned in [false, true] {
+                        let donor = member(
+                            i32::from(!aligned),
+                            sender,
+                            if same { b"aabc" } else { b"aaxy" },
+                        )?;
+                        assert_eq!(
+                            target.accepts_range(0, b"a", &donor, 0)?,
+                            recipient && sender && same && aligned
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

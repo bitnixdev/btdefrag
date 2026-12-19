@@ -176,7 +176,21 @@ impl OwnDb {
         }
         let layout = TorrentLayout::from_resolved(topic, row.piece_length, row.meta_version, files);
         let mut v1 = HashMap::new();
-        if row.meta_version != TorrentVersion::V2Only {
+        if row.meta_version == TorrentVersion::Merkle {
+            // Selected files persist BEP 30 paths. Only authenticated
+            // leaves can suggest a matching boundary to another torrent.
+            let Ok(tree) = self
+                .merkle_tree(&layout, row.info_dict.as_deref(), row.piece_length)
+                .await
+            else {
+                return Ok(None);
+            };
+            for index in 0..tree.piece_count() {
+                if let Some(hash) = tree.authenticated_leaf(index) {
+                    v1.entry(hash).or_insert_with(Vec::new).push(index);
+                }
+            }
+        } else if row.meta_version != TorrentVersion::V2Only {
             for (index, hash) in self.get_piece_hashes(&topic).await? {
                 if hash != [0; 20]
                     && let Ok(index) = u32::try_from(index)

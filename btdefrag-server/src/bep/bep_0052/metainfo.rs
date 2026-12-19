@@ -20,6 +20,8 @@ use crate::bep::bep_0047::FileProperties;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TorrentVersion {
     V1Only,
+    /// BEP 30 uses the v1 layout and topic, with a single SHA-1 root.
+    Merkle,
     V2Only,
     Hybrid,
 }
@@ -31,6 +33,15 @@ impl TorrentVersion {
             .dictionary_value(b"info")?
             .context("missing info dict")?;
         let info = Bencoded::new(raw);
+        if info.dictionary_value(b"root hash")?.is_some() {
+            ensure!(
+                info.dictionary_value(b"pieces")?.is_none()
+                    && info.dictionary_value(b"file tree")?.is_none()
+                    && info.dictionary_value(b"meta version")?.is_none(),
+                "ambiguous Merkle torrent"
+            );
+            return Ok(Self::Merkle);
+        }
         match info.dictionary_value(b"meta version")? {
             Some(b"i2e") if info.dictionary_value(b"pieces")?.is_some() => Ok(Self::Hybrid),
             Some(b"i2e") => Ok(Self::V2Only),
@@ -54,6 +65,7 @@ impl TorrentVersion {
             TorrentVersion::V1Only => 1,
             TorrentVersion::V2Only => 2,
             TorrentVersion::Hybrid => 3,
+            TorrentVersion::Merkle => 4,
         }
     }
 
@@ -61,6 +73,7 @@ impl TorrentVersion {
         match val {
             2 => TorrentVersion::V2Only,
             3 => TorrentVersion::Hybrid,
+            4 => TorrentVersion::Merkle,
             _ => TorrentVersion::V1Only,
         }
     }
@@ -70,7 +83,10 @@ impl TorrentVersion {
     }
 
     pub fn has_v1(self) -> bool {
-        matches!(self, TorrentVersion::V1Only | TorrentVersion::Hybrid)
+        matches!(
+            self,
+            TorrentVersion::V1Only | TorrentVersion::Hybrid | TorrentVersion::Merkle
+        )
     }
 }
 

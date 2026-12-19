@@ -64,7 +64,7 @@ impl Metainfo {
     pub fn comparable_files(&self) -> Option<Vec<FilePieceInfo<'_>>> {
         let hashes = match &self.verification {
             Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => hashes.as_slice(),
-            Verification::V2(_) => &[],
+            Verification::V2(_) | Verification::Merkle(_) => &[],
         };
         let files = &self.file_metas;
         let ranges = if hashes.is_empty() {

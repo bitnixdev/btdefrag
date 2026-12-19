@@ -214,6 +214,12 @@ The server checks the original metadata against every supplied digest before acc
 
 Files selected from the same swarm share peers and piece requests. Each swarm processes up to 16 outputs at a time. Empty files complete without peer requests once their metadata is authenticated.
 
+### Legacy Merkle torrents
+
+BEP 30 torrents carry a SHA-1 tree root in place of a flat piece list. A compatible peer supplies proofs in the negotiated `Tr_hashpiece` extension. The server checks each proof against the root and retains authenticated leaves for restart. BEP 30 uses its own wire format, separate from BEP 52’s SHA-256 tree.
+
+The server accepts up to 1,048,576 pieces, 64 MiB per piece, 1 KiB per proof and 16 KiB per block. The HTTP seed endpoint does not serve BEP 30 data. For supported versions the HTTP budget charges the larger of verified piece bytes and transmitted bytes, up to 64 MiB per request. Peer uploads reject changed content. The catalog refreshes stored availability during verification.
+
 ### Download from multiple swarms
 
 Pair each `--source` with a `--torrent` in the same order. Use a 40-digit wire hash or a full 64-digit v2 hash in hexadecimal and a zero-based file index. Each `--torrent` accepts a path or a magnet URI. Use one source per torrent. All selected files must have the same byte size and can contain different versions. Replace the example hashes and paths below.
@@ -271,6 +277,7 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [25](btdefrag-server/src/bep/bep_0025.rs) | Cache discovery | Optional ISP tracker for confirmed public swarms |
 | [27](btdefrag-server/src/bep/bep_0027.rs) | Private torrents | Tracker-only discovery, per-swarm tracker selection and peer revocation |
 | [29](btdefrag-server/src/bep/bep_0029/mod.rs) | uTP | Optional UDP transport, delay-based congestion control and TCP fallback |
+| [30](btdefrag-server/src/bep/bep_0030.rs) | Merkle hash torrents | Root-only v1 metadata, hashpiece exchange and proof persistence |
 | [31](btdefrag-server/src/bep/bep_0031.rs) | Failure retry | Timed backoff and persisted tracker refusals |
 | [32](btdefrag-server/src/bep/bep_0032.rs) | IPv6 DHT | Separate tables, dual-family bootstrap, compact contacts and address-specific PORT |
 | [33](btdefrag-server/src/bep/bep_0033.rs) | DHT scrape | Estimate public swarm sizes when tracker data is unavailable |
@@ -307,7 +314,6 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | 22  | Local Tracker Discovery        | Deferred in spec                      |
 | 26  | Zeroconf Peer Advertising      | Deferred in spec                      |
 | 28  | Tracker Exchange               | Deferred in spec                      |
-| 30  | Merkle Hash Torrents           | Superseded by BEP 52                  |
 | 35  | Torrent Signing                | No ecosystem adoption                 |
 | 36  | Torrent RSS Feeds              | Application-layer concern             |
 | 39  | Updating Torrents via Feed URL | Depends on BEP 35 + 38                |

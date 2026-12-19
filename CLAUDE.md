@@ -138,6 +138,8 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - `Discovery` gates public discovery. `TrackerRegistry` keeps a private swarm on one tracker. `PeerScope` ends old peer I/O at failover.
 - **BEP 29** — `bep/bep_0029`
   - `UtpPort` owns the shared UDP listener. Each session routes by source endpoint and receive ID, with a separate LEDBAT window. Swarm handshakes run once over the winning `PeerStream`. Graceful shutdown drains data. Cancellation drops the send queue so a revoked private handshake cannot retry.
+- **BEP 30** — `bep/bep_0030`
+  - Negotiate `Tr_hashpiece` independently of BEP 52. Check the root before retaining a leaf. Persist validated proofs for local reuse and resumed transfers.
 - **BEP 31** — `bep/bep_0031`
   - `RetryPolicy` applies per target and hash set. Persist permanent refusal keys without recording tracker URLs.
 - **BEP 32** — `bep/bep_0032`

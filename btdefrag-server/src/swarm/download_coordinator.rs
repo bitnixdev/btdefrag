@@ -164,6 +164,9 @@ impl SourceResolver {
                     && meta.v2().map(|v| v.identity_bytes()) == row.info_hash_v2.as_deref(),
                 "cached info does not match stored torrent identity"
             );
+            if let crate::torrent::Verification::Merkle(tree) = &meta.verification {
+                self.db.load_merkle_proofs(&meta.info_hash, tree).await?;
+            }
             let peers = if public {
                 self.magnets.direct(magnet).await
             } else {
@@ -205,6 +208,9 @@ impl SourceResolver {
                     .with_context(|| format!("read {torrent_path}"))?;
                 let meta = Metainfo::parse(&bytes)?;
                 ensure!(expected.authenticates(&meta), "info hash mismatch");
+                if let crate::torrent::Verification::Merkle(tree) = &meta.verification {
+                    self.db.load_merkle_proofs(&meta.info_hash, tree).await?;
+                }
                 let discovery = Discovery::try_from(meta.info_dict_bytes.as_slice())?;
                 self.routes.bootstrap(&bytes, discovery).await?;
                 (meta, None, Some(bytes))

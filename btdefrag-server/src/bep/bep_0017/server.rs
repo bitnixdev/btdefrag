@@ -3,6 +3,7 @@
 use super::{ByteRanges, MAX_RANGES, MAX_URL, SeedQuery};
 use crate::{
     bep::{bep_0003::bencode::Bencoded, bep_0009::MetadataSource},
+    storage::verification::PieceChecks,
     swarm::{inbound::SwarmRoutes, network::SwarmNetwork, seeding::SeedView},
 };
 use anyhow::{Context, Result, ensure};
@@ -28,12 +29,14 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct Publication {
     view: watch::Receiver<Arc<SeedView>>,
     stop: CancellationToken,
+    checks: Arc<PieceChecks>,
 }
 
 impl Publication {
     pub(crate) fn for_swarm(
         network: &SwarmNetwork,
         info: Option<&Arc<Vec<u8>>>,
+        checks: Option<Arc<PieceChecks>>,
         selective: bool,
         contents: &watch::Sender<Arc<SeedView>>,
         stop: &CancellationToken,
@@ -51,6 +54,7 @@ impl Publication {
         }
         MetadataSource::verified(network.wire_hashes().next()?, Some(info.clone())).size()?;
         Some(Self {
+            checks: checks?,
             view: contents.subscribe(),
             stop: stop.clone(),
         })
@@ -203,9 +207,13 @@ impl HttpService {
             return Err(Rejection::Missing);
         }
         let layout = view.source_for(query.piece).ok_or(Rejection::Missing)?;
-        let length = layout
+        let full = layout
             .piece_size(query.piece)
             .map_err(|_| Rejection::Missing)?;
+        let length = source
+            .checks
+            .size(query.hash, query.piece, full)
+            .ok_or(Rejection::Missing)?;
         let ranges = query.ranges.unwrap_or_else(|| ByteRanges(vec![0..length]));
         let requested = ranges.size().map_err(|_| Rejection::Malformed)?;
         if ranges.0.iter().any(|r| r.end > length) {
@@ -220,28 +228,36 @@ impl HttpService {
         if *permit > now {
             return Err(Rejection::Busy((*permit - now).as_secs_f64().ceil() as u64));
         }
-        // A request can burst up to one piece. Reserve the byte cost
-        // before opening any file, including failed reads.
-        let nanos =
-            (u64::from(requested) * 1_000_000_000).div_ceil(u64::from(self.bytes_per_second.get()));
+        // A partial request still reads and verifies a full piece. Charge
+        // the larger of disk and wire bytes, including failed reads.
+        let nanos = (u64::from(requested.max(full)) * 1_000_000_000)
+            .div_ceil(u64::from(self.bytes_per_second.get()));
         *permit = now + Duration::from_nanos(nanos);
-        let mut contents = Vec::new();
-        for span in ranges.0 {
-            let block = layout
-                .read_block(query.piece, span.start, span.end - span.start)
-                .await
-                .map_err(|_| Rejection::Busy(1))?;
-            if !source.current(&view) {
+        let piece = layout
+            .read_piece(query.piece)
+            .await
+            .map_err(|_| Rejection::Busy(1))?;
+        let checks = source.checks.clone();
+        let contents = tokio::task::spawn_blocking(move || {
+            if !checks.verify(query.piece, &piece) {
                 return Err(Rejection::Missing);
             }
-            if contents.is_empty() {
-                contents = block;
-                contents
-                    .try_reserve_exact(requested as usize - contents.len())
-                    .map_err(|_| Rejection::Busy(1))?;
-            } else {
-                contents.extend_from_slice(&block);
+            if ranges.0.as_slice() == [0..full] {
+                return Ok(piece);
             }
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(requested as usize)
+                .map_err(|_| Rejection::Busy(1))?;
+            for span in ranges.0 {
+                bytes.extend_from_slice(&piece[span.start as usize..span.end as usize]);
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| Rejection::Busy(1))??;
+        if !source.current(&view) {
+            return Err(Rejection::Missing);
         }
         Ok(Upload {
             contents,

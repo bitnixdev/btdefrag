@@ -25,6 +25,8 @@ use crate::swarm::seeding::{SeedView, SeedingSwarm};
 use crate::torrent::{Metainfo, Verification};
 use crate::tracker::TrackerClient;
 
+mod merkle;
+
 struct ActiveSwarm {
     contents: tokio::sync::watch::Sender<Arc<SeedView>>,
     cancel: CancellationToken,
@@ -109,6 +111,28 @@ impl SeedingCoordinator {
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
 
+            if t.meta_version == TorrentVersion::Merkle {
+                let layout = self
+                    .db
+                    .get_torrent_layout(&info_hash, t.meta_version, t.piece_length)
+                    .await?;
+                match self
+                    .verify_merkle(&layout, t.info_dict.as_deref(), t.piece_length)
+                    .await
+                {
+                    Ok(0) => {
+                        self.db
+                            .update_torrent_state(&info_hash, "registered")
+                            .await?;
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!("cannot authenticate restored Merkle seed: {error}");
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+            }
             let version = if t.meta_version == TorrentVersion::Hybrid {
                 match self
                     .resume_hybrid(
@@ -293,7 +317,7 @@ impl SeedingCoordinator {
         for u in &unresolved {
             // Pure v2 and legacy hybrid rows may contain placeholder SHA-1 hashes.
             // These files will be verified during the full piece verification pass instead.
-            if u.meta_version.has_v2() {
+            if u.meta_version.has_v2() || u.meta_version == TorrentVersion::Merkle {
                 continue;
             }
 
@@ -460,7 +484,10 @@ impl SeedingCoordinator {
             .update_torrent_state(&info_hash, "verifying")
             .await?;
 
-        let pieces_have = if meta_version == TorrentVersion::V2Only {
+        let pieces_have = if meta_version == TorrentVersion::Merkle {
+            self.verify_merkle(&layout, info_dict.as_deref(), piece_length)
+                .await?
+        } else if meta_version == TorrentVersion::V2Only {
             let v2_info = self.load_v2_verify_info(&info_hash, piece_length).await?;
             self.verify_pieces_v2(&layout, &v2_info, None, &progress_tx)
                 .await
@@ -582,6 +609,16 @@ impl SeedingCoordinator {
 
         let (pieces_have, total_pieces) = if files_resolved == 0 {
             (0u32, 0u32)
+        } else if torrent_info.meta_version == TorrentVersion::Merkle {
+            (
+                self.verify_merkle(
+                    &layout,
+                    torrent_info.info_dict.as_deref(),
+                    torrent_info.piece_length,
+                )
+                .await?,
+                layout.total_pieces,
+            )
         } else if torrent_info.meta_version == TorrentVersion::V2Only {
             let v2_info = self
                 .load_v2_verify_info(info_hash, torrent_info.piece_length)
@@ -892,7 +929,7 @@ impl SeedingCoordinator {
             }
         }
         match &meta.verification {
-            Verification::V2(_) => {
+            Verification::V2(_) | Verification::Merkle(_) => {
                 // Insert placeholder piece records so the have-bitfield works.
                 // V2 pieces don't use SHA-1, but we need piece records for have tracking.
                 let placeholder_hashes: Vec<[u8; 20]> =
@@ -965,6 +1002,10 @@ impl SeedingCoordinator {
                     )
                     .await
                     .context("hybrid piece verification failed")?,
+                Verification::Merkle(_) => {
+                    self.verify_merkle(&layout, Some(&meta.info_dict_bytes), meta.piece_length)
+                        .await?
+                }
                 Verification::V1(v1_pieces) => self
                     .verify_pieces(&layout, v1_pieces, &progress_tx)
                     .await
@@ -1293,11 +1334,32 @@ impl SeedingCoordinator {
             &layout,
             roots,
         );
+        let version = hashes.seeding_version(meta_version);
+        let checks = crate::storage::verification::PieceChecks::for_seed(
+            &self.db,
+            info_hash,
+            version,
+            info_dict.as_deref(),
+        )
+        .await?;
         let network = self.routes.network(SwarmIdentity::from_info(
             info_hash,
-            hashes.seeding_version(meta_version),
+            version,
             info_dict.as_deref(),
         )?);
+        let network = if meta_version == TorrentVersion::Merkle {
+            let tree = self
+                .db
+                .merkle_tree(&layout, info_dict.as_deref(), piece_length)
+                .await?;
+            anyhow::ensure!(
+                have_indices.iter().all(|&i| tree.knows(i as u32)),
+                "Merkle availability without proofs"
+            );
+            network.with_merkle(Some(tree))
+        } else {
+            network
+        };
         let info_metadata = info_dict.map(Arc::new);
 
         let (contents, updates) =
@@ -1306,6 +1368,7 @@ impl SeedingCoordinator {
             crate::bep::bep_0017::Publication::for_swarm(
                 &network,
                 info_metadata.as_ref(),
+                checks.clone(),
                 self.super_seed,
                 &contents,
                 &cancel,
@@ -1313,6 +1376,7 @@ impl SeedingCoordinator {
         } else {
             None
         };
+        let network = network.for_seed(checks)?;
         let swarm = SeedingSwarm::new(
             info_hash,
             self.peer_id,
@@ -1478,16 +1542,7 @@ impl SeedingCoordinator {
         let first_piece = (file_abs_start / piece_length) as u32;
         let last_piece = (((file_abs_end - 1).max(0)) / piece_length) as u32;
 
-        // Get piece hashes
-        let expected_hashes = self
-            .db
-            .wire_hashes(
-                source_info_hash,
-                torrent_info.meta_version,
-                torrent_info.info_dict.as_deref(),
-            )
-            .await?
-            .into_hashes();
+        let evidence = self.fill_evidence(&source_layout, &torrent_info).await?;
 
         // Check how much existing target data matches the source.
         let mut pieces_nonzero = 0u32;
@@ -1510,7 +1565,7 @@ impl SeedingCoordinator {
             }
 
             // SHA-1 verify
-            if PieceHash::from(expected_hashes[piece_idx as usize]).matches(&data) {
+            if evidence.matches(piece_idx, &data) {
                 pieces_verified += 1;
             } else {
                 failed_pieces.push(piece_idx);
@@ -1549,7 +1604,7 @@ impl SeedingCoordinator {
             };
 
             // Verify source piece hash
-            if !PieceHash::from(expected_hashes[piece_idx as usize]).matches(&source_data) {
+            if !evidence.matches(piece_idx, &source_data) {
                 warn!("fill: source piece {} hash mismatch, skipping", piece_idx);
                 pieces_failed += 1;
                 continue;
@@ -1589,7 +1644,7 @@ impl SeedingCoordinator {
                 }
             };
 
-            if !PieceHash::from(expected_hashes[piece_idx as usize]).matches(&data) {
+            if !evidence.matches(piece_idx, &data) {
                 warn!("fill: re-verify piece {} hash mismatch", piece_idx);
                 all_verified = false;
             }
@@ -1708,6 +1763,7 @@ fn write_piece_to_file(
 
 #[cfg(test)]
 mod tests {
+    mod upload;
     use super::*;
     use sha1::{Digest, Sha1};
     use std::io::Write;

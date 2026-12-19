@@ -74,7 +74,14 @@ async fn exchange(
             is_padding: false,
         }],
     );
-    let network = SwarmIdentity::new(a, Discovery::Public).on(None);
+    use sha1::{Digest, Sha1};
+    let hashes = b"abcd"
+        .iter()
+        .map(|byte| Sha1::digest([*byte]).into())
+        .collect();
+    let network = SwarmIdentity::new(a, Discovery::Public)
+        .on(None)
+        .for_v1_seed(hashes)?;
     let (local, remote) = duplex(4096);
     let (events, mut reports) = mpsc::channel(32);
     let (commands, queue) = mpsc::channel(8);

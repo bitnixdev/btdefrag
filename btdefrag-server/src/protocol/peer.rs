@@ -25,6 +25,7 @@ use crate::bep::bep_0010::{ExtensionMessage, LocalExtensionMap, PeerExtensionMap
 use crate::bep::bep_0011::{PexContacts, PexMessage, PexSession};
 use crate::bep::bep_0016::Offers;
 use crate::bep::bep_0021::SeedStatus;
+use crate::bep::bep_0030::{HashPiece, MerkleTorrent};
 use crate::bep::bep_0052::hashes::{HashRequest, HashResponse};
 use crate::bep::bep_0054::DontHave;
 use crate::bep::bep_0055::{Holepunch, UT_HOLEPUNCH_ID};
@@ -192,6 +193,8 @@ pub struct PeerConnection<S = TcpStream> {
     cmd_rx: mpsc::Receiver<PeerCommand>,
     dht_port: Option<PeerMessage>,
     peer_extensions: Option<Arc<PeerExtensionMap>>,
+    merkle: Option<MerkleTorrent>,
+    upload: Option<crate::storage::layout::upload::Upload>,
     pex: PexSession,
     listen_port: Option<u16>,
     // BEP 6 Fast Extension
@@ -220,6 +223,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         let piece_count = layout.total_pieces;
         Self {
             layout: Some(layout),
+            upload: network.upload_for(negotiated),
             have_bitfield,
             info_metadata,
             status,
@@ -252,6 +256,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             dht_port: network.port_message(negotiated, addr),
             peer_extensions: negotiated.extensions().then(|| {
                 let local = LocalExtensionMap::default();
+                let local = if let Some(tree) = network.piece_protocol() {
+                    tree.offer(local)
+                } else {
+                    local
+                };
                 let local = if !network.allows_exchange() {
                     local.tracker_only()
                 } else if network.supports_utp() {
@@ -263,6 +272,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 };
                 Arc::new(network.extensions(local))
             }),
+            merkle: network.piece_protocol(),
             fast: negotiated.into(),
             listen_port,
             ..Self::connected(peer_id, addr, stream, event_tx, cmd_rx, piece_count)
@@ -295,6 +305,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             cmd_rx,
             dht_port: None,
             peer_extensions: None,
+            merkle: None,
+            upload: None,
             pex: PexSession::default(),
             listen_port: None,
             fast: FastExtension::default(),
@@ -667,7 +679,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             let Some(layout) = &self.layout else {
                 break Ok(());
             };
-            let read = layout.read_block(index, begin, length).await;
+            if self.merkle.is_some()
+                && !self
+                    .peer_extensions
+                    .as_ref()
+                    .is_some_and(|peer| peer.supports::<HashPiece>())
+            {
+                if rejection.is_some() {
+                    break Ok(());
+                }
+                break Err(anyhow::anyhow!("peer has not negotiated Tr_hashpiece"));
+            }
+            let read = match &self.upload {
+                Some(upload) => upload.read(layout, index, begin, length).await,
+                None => Err(anyhow::anyhow!("missing seed authentication")),
+            };
             // Check both successes and failures. A replacement can restore an
             // unreadable path. A change to another block needs no extra read.
             if let Some(rx) = &self.seed_updates
@@ -688,9 +714,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                     break Ok(());
                 }
             };
-            self.framed
-                .send(PeerMessage::Piece { index, begin, data })
-                .await?;
+            let message = match (&self.merkle, &self.peer_extensions) {
+                (None, _) => PeerMessage::Piece { index, begin, data },
+                (Some(tree), Some(map)) => match tree.frame(map, index, begin, data) {
+                    Ok(frame) => frame,
+                    Err(error) => break Err(error),
+                },
+                (Some(_), None) => break Err(anyhow::anyhow!("Tr_hashpiece requires BEP 10")),
+            };
+            self.framed.send(message).await?;
             let _ = self
                 .event_tx
                 .send(PeerEvent::BlockUploaded {
@@ -708,6 +740,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
     }
 
     async fn handle_message(&mut self, msg: PeerMessage) -> Result<()> {
+        // Validate the Merkle envelope before FAST retires a request. The
+        // ordinary piece event below is internal and never crosses the wire.
+        let msg = match (&self.merkle, msg) {
+            (Some(_), PeerMessage::Piece { .. }) => anyhow::bail!("plain piece in a Merkle swarm"),
+            (Some(tree), PeerMessage::Extended { ext_id, payload })
+                if self
+                    .peer_extensions
+                    .as_ref()
+                    .is_some_and(|map| map.receiving(ext_id) == Some(HashPiece::NAME)) =>
+            {
+                anyhow::ensure!(
+                    self.peer_extensions
+                        .as_ref()
+                        .is_some_and(|map| map.supports::<HashPiece>()),
+                    "unnegotiated Tr_hashpiece"
+                );
+                tree.receive(&payload)?
+            }
+            (_, message) => message,
+        };
         self.fast = std::mem::take(&mut self.fast).received(&msg)?;
         match msg {
             PeerMessage::Interested => {
@@ -1111,6 +1163,7 @@ mod tests {
                 peer.handle_extended(0, payload).await?;
             }
             let mut wire = Framed::new(remote, PeerCodec::default());
+            peer.upload = fixture_proofs(layout.info_hash, &[0; 16]);
             let refresh = peer
                 .refresh_seed(layout.clone(), &partial, SeedStatus::Partial)
                 .await;
@@ -1243,6 +1296,7 @@ mod tests {
                 } else {
                     make_seeding_peer(bits)
                 };
+                peer.upload = fixture_proofs(layout.info_hash, b"piece-01piece-02");
                 peer.layout = Some(layout.clone());
                 let peer = peer.distributing(
                     seed.join(test_peer_id()),
@@ -2293,6 +2347,13 @@ mod tests {
         if let Some(seed) = &mut seed {
             peer = peer.distributing(seed.join(test_peer_id()), AllowedFastSet::default());
         }
+        // The reroute's authorized bytes are fixed before either read.
+        let expected = if revision == 1 {
+            b"replaced"
+        } else {
+            b"original"
+        };
+        peer.upload = fixture_proofs([0xaa; 20], expected);
         original.apply(&mut peer).await?;
         peer.am_choking = false;
         let mut run = Box::pin(peer.watching(watch).run());
@@ -2400,6 +2461,25 @@ mod tests {
         Ok(trace)
     }
 
+    fn fixture_proofs(
+        topic: [u8; 20],
+        data: &[u8],
+    ) -> Option<crate::storage::layout::upload::Upload> {
+        use sha1::{Digest, Sha1};
+        let hashes = data
+            .chunks(8)
+            .map(|bytes| Sha1::digest(bytes).into())
+            .collect();
+        crate::swarm::network::SwarmIdentity::new(
+            topic,
+            crate::bep::bep_0027::Discovery::TrackerOnly,
+        )
+        .on(None)
+        .for_v1_seed(hashes)
+        .unwrap()
+        .upload_for(Capabilities::BASE.into())
+    }
+
     fn fast_upload_fixture(data: &[u8]) -> (tempfile::NamedTempFile, TorrentLayout) {
         use crate::bep::bep_0052::metainfo::TorrentVersion;
         use crate::storage::layout::TorrentFile;
@@ -2431,6 +2511,7 @@ mod tests {
             Bitfield::from_indices(4, &[0, 1]),
             Some(AllowedFastSet::from_pieces(vec![0, 2])),
         );
+        peer.upload = fixture_proofs(layout.info_hash, data);
         peer.layout = Some(Arc::new(layout));
         let initially_choked = peer.am_choking;
         let mut wire = Framed::new(remote, PeerCodec::default());
@@ -2503,6 +2584,7 @@ mod tests {
             Bitfield::from_indices(2, &[0]),
             Some(AllowedFastSet::from_pieces(vec![0, 1])),
         );
+        peer.upload = fixture_proofs(layout.info_hash, data);
         peer.layout = Some(Arc::new(layout));
         let mut wire = Framed::new(remote, PeerCodec::default());
         let run = tokio::spawn(peer.run());

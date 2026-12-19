@@ -68,7 +68,15 @@ impl Source {
         };
         let (current, _watch) = watch::channel(Arc::new(SeedView::new(layout, available)?));
         let cancel = CancellationToken::new();
-        let http = Publication::for_swarm(&network, info.as_ref(), kind == 4, &current, &cancel);
+        let checks = PieceChecks::legacy(vec![Sha1::digest(b"abcdefgh").into()], hash);
+        let http = Publication::for_swarm(
+            &network,
+            info.as_ref(),
+            Some(Arc::new(checks)),
+            kind == 4,
+            &current,
+            &cancel,
+        );
         let (sender, mut receiver) = mpsc::channel(1);
         routes.register_route(&network, &sender, true, http).await;
         if kind == 14 {
@@ -328,3 +336,5 @@ async fn spock_bep_0017_registry() -> Result<()> {
     }
     Ok(())
 }
+
+mod publication;

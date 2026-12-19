@@ -51,6 +51,9 @@ impl StoredLayout {
                     .eq(files),
                 "persisted torrent layout mismatch"
             );
+            if let crate::torrent::Verification::Merkle(tree) = &meta.verification {
+                db.load_merkle_proofs(&hash, tree).await?;
+            }
             return Ok(Self::Authenticated(SourceLayout::index(meta)?));
         }
         // Some older catalogs lack raw v1 info. Legacy hybrids may contain a

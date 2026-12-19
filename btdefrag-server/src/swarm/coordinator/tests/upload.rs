@@ -1,0 +1,197 @@
+//! FAST requests on a live seed before and after replacing its source.
+use super::*;
+use crate::{
+    bep::{
+        bep_0003::{
+            handshake::Handshake,
+            messages::{PeerCodec, PeerMessage},
+        },
+        bep_0004::{Capabilities, PeerProtocol},
+        conformance::trace_model,
+    },
+    swarm::transport::PeerStream,
+};
+use futures::{SinkExt, StreamExt};
+use serde_bencode::value::Value::{self, Bytes, Dict, Int, List};
+use serde_json::json;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::{Duration, timeout},
+};
+use tokio_util::codec::Framed;
+
+const DATA: &[u8] = b"payload";
+
+fn file(name: &[u8], size: usize, pad: bool) -> Value {
+    let mut fields = HashMap::from([
+        (b"path".to_vec(), List(vec![Bytes(name.to_vec())])),
+        (b"length".to_vec(), Int(size as i64)),
+    ]);
+    if pad {
+        fields.insert(b"attr".to_vec(), Bytes(vec![b'p']));
+    }
+    Dict(fields)
+}
+
+fn metainfo(protocol: u8) -> Result<Vec<u8>> {
+    let mut info = HashMap::from([
+        (b"name".to_vec(), Bytes(b"a".to_vec())),
+        (b"piece length".to_vec(), Int(16384)),
+    ]);
+    if protocol < 2 {
+        info.insert(b"length".to_vec(), Int(DATA.len() as i64));
+        let key = if protocol == 0 {
+            b"pieces".as_slice()
+        } else {
+            b"root hash"
+        };
+        info.insert(key.to_vec(), Bytes(sha1_hash(DATA).to_vec()));
+    } else {
+        info.insert(b"name".to_vec(), Bytes(b"set".to_vec()));
+        info.insert(b"meta version".to_vec(), Int(2));
+        let mut tree = HashMap::from([(vec![b'a'], v2_leaf(DATA))]);
+        if protocol >= 3 {
+            tree.insert(vec![b'b'], v2_leaf(b"end"));
+            let mut padded = DATA.to_vec();
+            padded.resize(16384, 0);
+            info.insert(
+                b"files".to_vec(),
+                List(vec![
+                    file(b"a", DATA.len(), false),
+                    file(b"pad", 16384 - DATA.len(), true),
+                    file(b"b", 3, false),
+                ]),
+            );
+            info.insert(
+                b"pieces".to_vec(),
+                Bytes([sha1_hash(&padded), sha1_hash(b"end")].concat()),
+            );
+        }
+        info.insert(b"file tree".to_vec(), Dict(tree));
+    }
+    Ok(serde_bencode::to_bytes(&Dict(
+        [
+            (b"info".to_vec(), Dict(info)),
+            (b"piece layers".to_vec(), Dict(HashMap::new())),
+        ]
+        .into(),
+    ))?)
+}
+
+async fn probe(protocol: u8, events: &mut Vec<serde_json::Value>) -> Result<()> {
+    let dir = TempDir::new()?;
+    let path = |name: &str| dir.path().join(name);
+    let raw = metainfo(protocol)?;
+    let meta = Metainfo::parse(&raw)?;
+    let hash = meta.info_hash;
+    let wire_hash = if protocol == 4 {
+        meta.v2().unwrap().identity_bytes()[..20].try_into()?
+    } else {
+        hash
+    };
+    std::fs::write(path("fixture.torrent"), raw)?;
+    std::fs::write(path("a"), DATA)?;
+    std::fs::write(path("b"), b"end")?;
+    let mut coord = test_coordinator().await;
+    let (tx, _rx) = mpsc::channel(32);
+    let added = coord
+        .add_torrent(
+            path("fixture.torrent").to_str().unwrap(),
+            dir.path().to_str().unwrap(),
+            tx,
+        )
+        .await?;
+    assert_eq!(added.pieces_have, meta.piece_count());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let stream = TcpStream::connect(listener.local_addr()?).await?;
+    let (socket, addr) = listener.accept().await?;
+    let peer = IncomingPeer::new(
+        PeerStream::Left(socket),
+        addr,
+        [7; 20],
+        PeerProtocol::negotiated(Capabilities::BASE, matches!(protocol, 2 | 4)),
+        Handshake::new(wire_hash, [8; 20]),
+    );
+    coord.active_swarms[&hash].incoming_tx.send(peer).await?;
+    let mut wire = Framed::new(stream, PeerCodec::default());
+    assert_eq!(wire.next().await.unwrap()?, PeerMessage::HaveAll);
+    assert!(matches!(
+        wire.next().await.unwrap()?,
+        PeerMessage::Extended { ext_id: 0, .. }
+    ));
+    wire.send(PeerMessage::HaveNone).await?;
+    wire.send(PeerMessage::Extended {
+        ext_id: 0,
+        payload: b"d1:md12:Tr_hashpiecei71eee".to_vec(),
+    })
+    .await?;
+    for _ in 0..meta.piece_count() {
+        assert!(matches!(
+            wire.next().await.unwrap()?,
+            PeerMessage::AllowedFast { .. }
+        ));
+    }
+    for source in 0..4 {
+        match source {
+            1 => std::fs::write(path("a"), b"altered")?,
+            2 => std::fs::rename(path("a"), path("absent"))?,
+            3 => std::fs::write(path("a"), DATA)?,
+            _ => {}
+        }
+        for (range, (begin, length)) in [(0, 3), (7, 2), (6, 2), (16383, 2)].into_iter().enumerate()
+        {
+            wire.send(PeerMessage::Request {
+                index: 0,
+                begin,
+                length,
+            })
+            .await?;
+            let message = wire.next().await.context("lost FAST peer")??;
+            let (reply, merkle) = match (&meta.verification, message) {
+                (
+                    Verification::Merkle(tree),
+                    PeerMessage::Extended {
+                        ext_id: 71,
+                        payload,
+                    },
+                ) => (tree.receive(&payload)?, true),
+                (_, other) => (other, false),
+            };
+            let (sent, correct, rejected) = match reply {
+                PeerMessage::Piece {
+                    index: 0,
+                    begin: offset,
+                    data,
+                } => {
+                    let expected = match range {
+                        0 => b"pay".as_slice(),
+                        1 => &[0, 0],
+                        2 => &[b'd', 0],
+                        _ => &[],
+                    };
+                    (true, offset == begin && data == expected, false)
+                }
+                PeerMessage::RejectRequest {
+                    index: 0,
+                    begin: offset,
+                    length: len,
+                } => (false, false, begin == offset && len == length),
+                other => bail!("unexpected upload {other:?}"),
+            };
+            events.push(json!({"action":"request","args":[protocol,source,range],"state":{"sent":sent,"merkle":merkle,"correct":correct,"rejected":rejected}}));
+        }
+    }
+    coord.stop_torrent(&hash).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires spock"]
+async fn spock_bep_0003_upload() -> Result<()> {
+    let mut events = vec![json!({"state":{"sent":false}})];
+    for protocol in 0..5 {
+        timeout(Duration::from_secs(4), probe(protocol, &mut events)).await??;
+    }
+    trace_model("bep_0003_upload", 3, events);
+    Ok(())
+}
