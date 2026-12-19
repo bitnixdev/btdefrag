@@ -1,0 +1,135 @@
+// BEP 35 with the BEP 3 identity and BEP 39 update rules.
+// Certificate 0 is the pin, 1 its child, 2 its grandchild, 3 a different
+// key claiming the pin's name. Only the pin is installed locally.
+// Edits 0..2 are intact, signed URL, and outer tracker change respectively.
+// 3..7 change torrent info, add signature info, change a signed URL, rename
+// the signer or corrupt the signature. 8 is a duplicate key, 9 is a missing
+// signature field. 10 strips all signatures and leaves an ordinary torrent.
+type Certificate = 0..=3;
+
+type Edit = 0..=10;
+
+struct Decision {
+    cert: Certificate,
+    embedded: Bool,
+    edit: Edit,
+    imported: Bool,
+    trusted: Bool,
+    originator: Bool,
+    override_url: Bool,
+}
+
+impl Decision {
+    action init() -> Decision {
+        Self {
+            cert: 0,
+            embedded: false,
+            edit: 10,
+            imported: true,
+            trusted: false,
+            originator: false,
+            override_url: false,
+        }
+    }
+
+    action inspect(self, cert: Certificate, embedded: Bool, edit: Edit) -> Decision {
+        let authentic = edit < 3;
+        let originator = cert == 0 && authentic;
+        Self {
+            cert,
+            embedded,
+            edit,
+            imported: edit != 8,
+            trusted: originator || (cert == 1 && embedded && authentic),
+            originator,
+            override_url: originator && edit == 1,
+        }
+    }
+
+    action next(self) -> Decision {
+        any cert: Certificate,
+        embedded: Bool,
+        edit: Edit {
+            self.inspect(cert, embedded, edit)
+        }
+    }
+
+    fn signed_bytes(self) -> Bool {
+        self.trusted ==> (self.imported && self.edit in {0, 1, 2})
+    }
+
+    fn one_hop(self) -> Bool {
+        self.trusted ==> self.cert <= 1 && (self.embedded || self.cert == 0)
+    }
+
+    fn pinned_update(self) -> Bool {
+        (self.originator ==> (self.trusted && self.cert == 0))
+        && (self.override_url ==> (self.originator && self.edit == 1))
+    }
+
+    fn unsigned_compatibility(self) -> Bool {
+        self.edit == 10 ==> (self.imported && !self.trusted)
+    }
+}
+
+model bep_0035 {
+    init = Decision::init;
+    next = Decision::next;
+    invariants = [
+        Decision::signed_bytes,
+        Decision::one_hop,
+        Decision::pinned_update,
+        Decision::unsigned_compatibility,
+    ];
+}
+
+// Two independent signers. The other publisher's endorsement survives
+// adding, replacing and damaging this publisher's entry.
+type Publisher = 0..2;
+
+struct Endorsed {
+    present: Set<Publisher>,
+    authentic: Set<Publisher>,
+    same_topic: Bool,
+}
+
+impl Endorsed {
+    action init() -> Endorsed {
+        Self { present: {}, authentic: {}, same_topic: true }
+    }
+
+    action sign(self, publisher: Publisher) -> Endorsed {
+        Self {
+            ..self,
+            present: self.present | {publisher},
+            authentic: self.authentic | {publisher},
+        }
+    }
+
+    action tamper(self, publisher: Publisher) -> Endorsed {
+        require publisher in self.present;
+        Self {
+            ..self,
+            authentic: self.authentic - {publisher},
+        }
+    }
+
+    action next(self) -> Endorsed {
+        any publisher: Publisher { self.sign(publisher), self.tamper(publisher) }
+    }
+
+    fn identity(self) -> Bool {
+        self.same_topic && self.authentic <= self.present
+    }
+
+    fn independent(self, next: Endorsed) -> Bool {
+        self.present <= next.present && ((self.authentic - next.authentic).len() <= 1)
+    }
+}
+
+model bep_0035_multiple {
+    init = Endorsed::init;
+    next = Endorsed::next;
+    invariants = [Endorsed::identity];
+    step_properties = [Endorsed::independent];
+}

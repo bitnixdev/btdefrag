@@ -1,5 +1,6 @@
 //! Terminate SOCKS5 locally. Separate loopback sockets catch a direct
 //! connection, including a retry after CONNECT fails.
+mod web;
 use super::AnonymousProxy;
 use crate::{
     bep::{

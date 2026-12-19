@@ -7,6 +7,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+zeroize = "1"
 ring = "0.17"
 if-addrs = "0.16"
 httparse = "1"

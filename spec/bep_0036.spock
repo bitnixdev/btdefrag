@@ -1,0 +1,117 @@
+// BEP 36. Each item has one of four enclosures and a fallback.
+// 0 absent, 1 wrong MIME, 2 torrent URL, 3 magnet. Fallbacks are
+// absent, link, Media RSS, ezRSS, hash only, and GUID. TTL is seconds.
+// A syntactically valid enclosure wins regardless of document order.
+type Enclosure = 0..=3;
+
+type Fallback = 0..=5;
+
+struct Item {
+    primary: Enclosure,
+    alternate: Fallback,
+    selected: Nat,
+    ttl: Nat,
+    named: Bool,
+}
+
+impl Item {
+    action init() -> Item {
+        Self { primary: 0, alternate: 0, selected: 0, ttl: 0, named: false }
+    }
+
+    action read(self, primary: Enclosure, alternate: Fallback, title: Bool, delay: Bool) -> Item {
+        let selection = if primary == 2 { 6 } else if primary == 3 { 7 } else { alternate };
+        Self {
+            primary,
+            alternate,
+            selected: selection,
+            ttl: if delay { 17 } else { 1800 },
+            named: title && selection > 0,
+        }
+    }
+
+    action next(self) -> Item {
+        any e: Enclosure,
+        f: Fallback,
+        title: Bool,
+        delay: Bool {
+            self.read(e, f, title, delay)
+        }
+    }
+
+    fn preferred(self) -> Bool {
+        (self.primary == 2 ==> self.selected == 6)
+        && (self.primary == 3 ==> self.selected == 7)
+        && (self.primary < 2 ==> self.selected == self.alternate)
+    }
+
+    fn seconds(self, next: Item) -> Bool {
+        next.ttl in {17, 1800}
+    }
+}
+
+model bep_0036 {
+    init = Item::init;
+    next = Item::next;
+    invariants = [Item::preferred];
+    step_properties = [Item::seconds];
+}
+
+// A subscription to a trusted RSS feed. One item recurs under new URLs.
+// The item has a stable opaque GUID. Failures retry,
+// completed downloads are identified by GUID across changes of the URL.
+// The HTTP feed returns ttl=2. A poll before its deadline makes no request.
+type Elapsed = 0..=3;
+
+struct Reader {
+    wait: Nat,
+    checked: Bool,
+    done: Bool,
+    attempted: Bool,
+    started: Bool,
+}
+
+impl Reader {
+    action init() -> Reader {
+        Self { wait: 0, checked: false, done: false, attempted: false, started: false }
+    }
+
+    action poll(self, elapsed: Elapsed, valid: Bool) -> Reader {
+        if elapsed < self.wait {
+            Self {
+                ..self,
+                wait: self.wait - elapsed,
+                checked: false,
+                attempted: false,
+                started: false,
+            }
+        } else {
+            Self {
+                wait: 2,
+                checked: true,
+                done: self.done || valid,
+                attempted: !self.done,
+                started: !self.done && valid,
+            }
+        }
+    }
+
+    action next(self) -> Reader {
+        any elapsed: Elapsed,
+        valid: Bool {
+            self.poll(elapsed, valid)
+        }
+    }
+
+    fn stable(self, next: Reader) -> Bool {
+        (self.done ==> (next.done && !next.attempted))
+        && (next.started ==> (next.attempted && next.done))
+        && (next.attempted ==> next.checked)
+    }
+}
+
+model bep_0036_poll {
+    init = Reader::init;
+    next = Reader::next;
+    step_properties = [Reader::stable];
+}

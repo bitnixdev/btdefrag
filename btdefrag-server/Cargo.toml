@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+roxmltree = "0.21"
+zeroize.workspace = true
 crc = "3"
 hickory-resolver.workspace = true
 socket2 = { workspace = true, features = ["all"] }

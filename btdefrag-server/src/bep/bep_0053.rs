@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use std::{collections::HashSet, ops::RangeInclusive};
 
 /// Missing `so` leaves selection unrestricted. An empty `so` is invalid.
+#[derive(Default)]
 pub struct FileSelection(Vec<RangeInclusive<i32>>);
 
 impl TryFrom<&Magnet> for FileSelection {

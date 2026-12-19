@@ -23,10 +23,22 @@ use crate::swarm::coordinator::SeedingCoordinator;
 use crate::swarm::download_coordinator::DownloadCoordinator;
 use crate::swarm::inbound::{InboundPeers, SwarmRoutes};
 
+/// Local operations that require no database, daemon or network access.
+#[derive(Debug, clap::Subcommand)]
+enum Offline {
+    /// Sign a .torrent with a local RSA key and X.509 certificate.
+    Sign(crate::bep::bep_0035::Sign),
+    /// Check BEP 35 signatures against explicitly trusted certificates.
+    Verify(crate::bep::bep_0035::Verify),
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "btdefrag-server")]
 #[command(about = "Multi-source BitTorrent server daemon")]
 struct Args {
+    #[command(subcommand)]
+    offline: Option<Offline>,
+
     /// gRPC listen address
     #[arg(long, default_value = "[::1]:50051", env = "BTDEFRAG_LISTEN")]
     listen: String,
@@ -93,6 +105,19 @@ struct Args {
     #[arg(long, env = "BTDEFRAG_HTTP_SEED_RATE", default_value = "4194304")]
     http_seed_rate: std::num::NonZeroU32,
 
+    /// Follow signed BEP 39 updates from a trusted local torrent. Repeat for multiple subscriptions.
+    #[arg(
+        long,
+        value_name = "TORRENT",
+        env = "BTDEFRAG_FOLLOW_UPDATES",
+        value_delimiter = ','
+    )]
+    follow_updates: Vec<PathBuf>,
+
+    /// Fetch one BEP 39 successor for inspection only. Never starts peers or overwrites OUTPUT.
+    #[arg(long, value_names = ["TORRENT", "OUTPUT"], num_args = 2, action = clap::ArgAction::Set, conflicts_with = "follow_updates")]
+    fetch_update: Vec<PathBuf>,
+
     /// Web UI listen address (empty string to disable)
     #[arg(long, default_value = "[::1]:3000", env = "BTDEFRAG_WEB_LISTEN")]
     web_listen: String,
@@ -112,6 +137,8 @@ mod bep_0037_cli {
         let routed = ["btdefrag-server", "--anonymous-proxy", "127.0.0.1:9050"];
         let args = Args::try_parse_from(routed).unwrap();
         assert!(args.anonymous_proxy.is_some());
+        let enabled = Args::try_parse_from(routed.into_iter().chain(["--webseeds"])).unwrap();
+        assert!(enabled.anonymous_proxy.is_some() && enabled.webseeds);
         for forbidden in [
             "--utp",
             "--cache-discovery",
@@ -205,10 +232,50 @@ fn bep_0019_webseeds_require_opt_in_and_accept_anonymous_routing() {
     );
 }
 
+#[test]
+fn bep_0039_manual_fetch_and_subscriptions_are_distinct() {
+    use clap::Parser;
+    let manual = ["--fetch-update", "current.torrent", "next.torrent"];
+    let args = Args::try_parse_from(["server"].into_iter().chain(manual)).unwrap();
+    assert_eq!(
+        args.fetch_update,
+        [
+            PathBuf::from("current.torrent"),
+            PathBuf::from("next.torrent")
+        ]
+    );
+    assert!(args.follow_updates.is_empty());
+    let follow = ["--follow-updates", "a", "--follow-updates", "b"];
+    let args = Args::try_parse_from(["server"].into_iter().chain(follow)).unwrap();
+    assert_eq!(
+        args.follow_updates,
+        [PathBuf::from("a"), PathBuf::from("b")]
+    );
+    assert!(args.fetch_update.is_empty());
+    assert!(Args::try_parse_from(["server", "--fetch-update", "missing-output"]).is_err());
+    assert!(Args::try_parse_from(["server"].into_iter().chain(manual).chain(manual)).is_err());
+    assert!(Args::try_parse_from(["server"].into_iter().chain(manual).chain(follow)).is_err());
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse();
+    if let [source, output] = args.fetch_update.as_slice() {
+        anyhow::ensure!(
+            args.offline.is_none(),
+            "cannot fetch an update during an offline operation"
+        );
+        return bep::bep_0039::Updates::try_from(args.anonymous_proxy)?
+            .fetch(source, output)
+            .await;
+    }
+    if let Some(command) = args.offline {
+        return match command {
+            Offline::Sign(sign) => sign.execute(),
+            Offline::Verify(verify) => verify.execute(),
+        };
+    }
 
     // Resolve database path: explicit --db / BTDEFRAG_DB, or platform default
     let db_path = match args.db {
@@ -389,6 +456,19 @@ async fn main() -> Result<()> {
                 log::error!("HTTP seed failed: {e}");
             }
         });
+    }
+
+    if !args.follow_updates.is_empty() {
+        bep::bep_0039::Updates::try_from(tracker_client.as_ref())?
+            .follow(
+                args.follow_updates,
+                PathBuf::from(&download_dir),
+                own_db.clone().context("update feeds need a database")?,
+                download_coordinator
+                    .clone()
+                    .context("update feeds need downloads")?,
+            )
+            .await?;
     }
 
     // Spawn web UI if configured

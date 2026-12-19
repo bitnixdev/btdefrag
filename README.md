@@ -194,11 +194,47 @@ Start the daemon with `--http-seed-listen 127.0.0.1:8080` to serve BEP 17 reques
 
 The socket serves active, verified public pieces. Private torrents, BEP 30 Merkle torrents and unknown metadata stay unavailable. The listener conflicts with `--anonymous-proxy` and `--super-seed`. The default average upload budget is 4 MiB/s, with a burst of one request. Set `--http-seed-rate` in bytes per second to change it. A request may include up to 256 ranges totaling at most 64 MiB. A busy server sends HTTP 503 with a retry delay in seconds.
 
+### Sign or verify a torrent offline
+
+```bash
+btdefrag-server sign source.torrent published.torrent \
+  --certificate publisher.pem --key private.pem --passphrase-file secret.txt
+btdefrag-server verify published.torrent --trust publisher.pem --by org.example
+```
+
+Use a local RSA key and an X.509 certificate with your reverse-DNS name as its common name. The key stays on the signing machine. Omit `--passphrase-file` for an unencrypted PEM key. Signing preserves other publishers' signatures and writes to a new file. Supply a canonical bencoded dictionary with `--signature-info FILE` to sign extra fields. Use `--exclude-cert` when recipients already have the signing certificate.
+
+Each `--trust` takes one PEM or DER certificate that you obtained independently. Repeat it to trust more publishers or their direct issuers. Verification checks certificate dates offline, without revocation checks. It succeeds for any trusted signature unless `--by` selects a specific common name. Ordinary torrent imports still allow unsigned files.
+
+[BEP 35](https://www.bittorrent.org/beps/bep_0035.html) authenticates the original torrent `info` and any signature `info`. Trackers and other outer fields remain unauthenticated. Compatibility with [ut-signing-tool](https://github.com/bittorrent/ut-signing-tool/blob/master/src/main.cpp) requires legacy RSA PKCS#1 v1.5 with SHA-1. [NIST deprecated SHA-1 for new signatures](https://csrc.nist.gov/news/2022/nist-transitioning-away-from-sha-1-for-all-apps) because of collision weaknesses. Use an independent modern integrity check for sensitive publications.
+
 ### Initial distribution
 
 When seeding a new torrent to several peers, start the server with `--super-seed` or `BTDEFRAG_SUPER_SEED=true`. A complete seed reveals pieces individually. It waits for evidence that other peers received each piece before offering more to the recipient. A lone downloader can stall, so this mode defaults off. Partial seeds continue to advertise only the pieces they hold.
 
 If a file is detached during seeding, the server switches to another registered location when available. Peers that negotiated `lt_donthave` receive withdrawals for lost pieces. Other peers reconnect to refresh their inventory.
+
+### Preview or subscribe to a torrent RSS feed
+
+Preview the feed on the server. By default, the command lists entry IDs, titles, descriptions and sizes without following links.
+
+```sh
+btdefrag rss 'https://news.example/feed.xml'
+btdefrag rss 'https://news.example/feed.xml' --only ENTRY_ID --output /data/downloads
+btdefrag rss 'https://news.example/feed.xml' --watch --output /data/downloads
+```
+
+Use `--output` only when you trust the feed, its links and their trackers. Replace `ENTRY_ID` with an ID from the preview. Without `--only`, all matching entries are eligible. Use an existing output directory accessible to the server. The server places regular files under each torrent digest, honors magnet file selection and skips private torrents. As with any magnet, metadata discovery can reveal a requested hash before its private flag is known.
+
+With `--watch`, keep the command connected to refresh at the feed’s positive `ttl` in seconds. Missing or unusable values default to 30 minutes. A watch remembers up to 8192 recent successful GUIDs or links and retries failed entries on the next refresh. Disconnecting stops refreshes and leaves scheduled files in the normal download queue. Feed and enclosure requests require public HTTP(S) endpoints without redirects or embedded credentials. Anonymous sessions delegate DNS to the SOCKS proxy.
+
+### Follow updates from a trusted torrent
+
+Use `btdefrag-server --fetch-update current.torrent next.torrent` to save a public successor for inspection. This accepts unsigned torrents. It never overwrites a file or starts peers.
+
+Run `btdefrag-server --follow-updates current.torrent` to trust the local torrent’s BEP 35 originator certificate. Repeat the flag or set `BTDEFRAG_FOLLOW_UPDATES` to a comma-separated list of up to 64 files. Each subscription checks on startup and hourly. Only signed public successors enter the regular download queue, in a hash directory under the configured download directory. Only trackers also listed by the trusted local torrent carry over.
+
+A successful registration retires the old URL. SQLite stores the next URL, including its query, and visited hashes across restarts. A missing or invalid continuation, a changed originator or 4,096 visited hashes ends the chain. Remove the flag or environment entry to stop polling. HTTP(S) requests follow the configured anonymous proxy when enabled and reject redirects. Prefer HTTPS to protect the feed query.
 
 ### Download selected files from a magnet
 
@@ -282,8 +318,11 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [32](btdefrag-server/src/bep/bep_0032.rs) | IPv6 DHT | Separate tables, dual-family bootstrap, compact contacts and address-specific PORT |
 | [33](btdefrag-server/src/bep/bep_0033.rs) | DHT scrape | Estimate public swarm sizes when tracker data is unavailable |
 | [34](btdefrag-server/src/bep/bep_0034.rs) | DNS tracker preferences | TXT endpoint selection for eligible public trackers |
+| [36](btdefrag-server/src/bep/bep_0036/mod.rs) | Torrent RSS feeds | Preview, selected downloads and subscription refresh |
 | [37](btdefrag-server/src/bep/bep_0037/mod.rs) | Anonymous BitTorrent | Outbound SOCKS5, proxy-side DNS and restricted discovery |
 | [38](btdefrag-server/src/bep/bep_0038.rs) | Local data hints | Find verified copies in the local file catalog |
+| [35](btdefrag-server/src/bep/bep_0035.rs) | Torrent signing | Offline RSA signing, multiple publishers and explicit X.509 trust |
+| [39](btdefrag-server/src/bep/bep_0039/mod.rs) | Torrent updates | Manual fetch and automatic subscriptions pinned to a BEP 35 publisher |
 | [40](btdefrag-server/src/bep/bep_0040.rs) | Canonical peer priority | Address consensus, dial order and peer replacement |
 | [41](btdefrag-server/src/bep/bep_0041.rs) | UDP tracker options | Announce URL path and query |
 | [42](btdefrag-server/src/bep/bep_0042/mod.rs) | DHT security extension | Address-bound node IDs and storage token checks |
@@ -315,6 +354,4 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | 26  | Zeroconf Peer Advertising      | Deferred in spec                      |
 | 28  | Tracker Exchange               | Deferred in spec                      |
 | 35  | Torrent Signing                | No ecosystem adoption                 |
-| 36  | Torrent RSS Feeds              | Application-layer concern             |
-| 39  | Updating Torrents via Feed URL | Depends on BEP 35 + 38                |
 | 49  | Distributed Torrent Feeds      | Niche, minimal client support         |

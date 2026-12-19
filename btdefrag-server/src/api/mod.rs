@@ -689,6 +689,22 @@ impl BtDefrag for BtDefragService {
         }
     }
 
+    type ReadRssStream =
+        std::pin::Pin<Box<dyn futures::Stream<Item = Result<RssEntry, Status>> + Send>>;
+    async fn read_rss(
+        &self,
+        request: Request<ReadRssRequest>,
+    ) -> Result<Response<Self::ReadRssStream>, Status> {
+        let state = self.state.read().await;
+        let feed = crate::bep::bep_0036::Subscription::new(
+            request.into_inner(),
+            &state.tracker_client,
+            state.download_coordinator.clone(),
+        )
+        .map_err(|_| Status::invalid_argument("invalid RSS request or downloads unavailable"))?;
+        Ok(Response::new(Box::pin(feed.updates())))
+    }
+
     async fn download_magnet(
         &self,
         request: Request<DownloadMagnetRequest>,

@@ -53,10 +53,16 @@ pub mod bep_0032;
 pub mod bep_0033;
 /// DNS tracker preferences.
 pub mod bep_0034;
+/// Torrent signatures and explicit publisher trust.
+pub mod bep_0035;
+/// Torrent RSS feeds.
+pub mod bep_0036;
 /// Anonymous BitTorrent over SOCKS5.
 pub mod bep_0037;
 /// Local file reuse via similar and collections hints.
 pub mod bep_0038;
+/// Signed torrent updates via feed URL.
+pub mod bep_0039;
 /// Canonical peer priority.
 pub mod bep_0040;
 /// UDP tracker URL options.

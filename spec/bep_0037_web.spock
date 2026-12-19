@@ -1,0 +1,84 @@
+// A BEP 36 feed -> public enclosure -> one file with a BEP 19 mirror
+// and two BEP 17 scripts. At most five distinct SOCKS connections.
+// Reply 0 refuses CONNECT, 1 returns a redirect to a loopback trap,
+// 2 returns the authentic resource. Final script succeeds in this bound.
+type Reply = 0..=2;
+
+struct Fetch {
+    step: Nat,
+    source: Nat,
+    requested: Bool,
+    script: Bool,
+    leak: Bool,
+    saved: Bool,
+}
+
+impl Fetch {
+    action init() -> Fetch {
+        Self { step: 0, source: 0, requested: false, script: false, leak: false, saved: false }
+    }
+
+    action tunnel(self, reply: Reply) -> Fetch {
+        require self.step < 5 && (self.step < 4 || reply == 2);
+        let script = self.step >= 3;
+        let accepted = reply != 0;
+        let supplied = reply == 2;
+        let next = if self.step < 2 {
+            if supplied { self.step + 1 } else { 6 }
+        } else {
+            if supplied { 5 } else { self.step + 1 }
+        };
+        Self {
+            ..self,
+            source: self.step + 1,
+            step: next,
+            requested: accepted,
+            script: script && accepted,
+        }
+    }
+
+    action close(self) -> Fetch {
+        require self.step == 5 || self.step == 6;
+        Self {
+            ..self,
+            step: 7,
+            saved: self.step == 5,
+        }
+    }
+
+    action next(self) -> Fetch {
+        any {
+            any answer: Reply {
+                self.tunnel(answer)
+            },
+            self.close(),
+        }
+    }
+
+    fn private(self) -> Bool {
+        !self.leak && (self.script ==> self.requested && self.source >= 4)
+    }
+
+    fn verified(self) -> Bool {
+        self.saved ==> self.requested && self.source >= 3
+    }
+
+    fn closed(self) -> Bool {
+        self.step == 7
+    }
+
+    fn ordered(self, next: Fetch) -> Bool {
+        next.step != 7 ==> next.source == self.source + 1
+    }
+}
+
+model bep_0037_web {
+    init = Fetch::init;
+    next = Fetch::next;
+    terminal = Fetch::closed;
+    invariants = [
+        Fetch::private,
+        Fetch::verified,
+    ];
+    step_properties = [Fetch::ordered];
+}

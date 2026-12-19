@@ -22,6 +22,7 @@ use crate::swarm::multi_source::{DownloadOutcome, DownloadSource, MultiSourceDow
 use crate::torrent::Metainfo;
 use crate::tracker::TrackerClient;
 
+mod feed;
 mod stored;
 #[cfg(test)]
 mod webseed;

@@ -148,10 +148,16 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - Verify public metainfo before sending a DHT scrape. Merge filters for estimates and distinguish seed announcements from leechers.
 - **BEP 34** — `bep/bep_0034`
   - `TrackerPreferences` may repair an eligible public endpoint. Never migrate private, tokenized or authenticated requests.
+- **BEP 36** — `bep/bep_0036`
+  - `Subscription` previews a feed or queues public files with explicit output. Keep refresh ownership in the RPC stream. `FeedClient` shares the tracker’s SOCKS policy.
 - **BEP 37** — `bep/bep_0037`
   - Route peer, metadata and HTTP(S) tracker traffic through `AnonymousProxy`. Keep UDP, listening sockets for peers and discovery services off. Control services are independently configured.
 - **BEP 38** — `bep/bep_0038`
   - Treat `similar` and `collections` as candidate hints. Verify the bytes in the requested layout before linking or copying. Never fetch a hinted swarm merely because it is referenced.
+- **BEP 35** — `bep/bep_0035`
+  - Offline `Sign` and `Verify` preserve the raw torrent and signature info. `Trust` allows configured certificates and their direct children. `PinnedOriginator` requires the exact prior certificate before exposing signed update fields. Regular imports still accept unsigned torrents.
+- **BEP 39** — `bep/bep_0039`
+  - `Updates` checks explicit local subscriptions through BEP 36 HTTP. Keep the original BEP 35 pin across revisions and persist retirement only after file registration. Reject private torrents before contacting a feed or adding downloads. Keep untrusted outer tracker and web seed URLs out of the queue.
 - **BEP 40** — `bep/bep_0040`
   - `PeerPriority` uses confirmed external addresses. Keep direct retries rotating and preserve PEX referral budgets.
 - **BEP 41** — `bep/bep_0041`

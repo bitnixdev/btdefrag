@@ -41,6 +41,9 @@ service BtDefrag {
   // Remove a file — stop seeding and delete all associated torrent data
   rpc RemoveFile(RemoveFileRequest) returns (RemoveFileResponse);
 
+  // List torrent feed entries or explicitly subscribe to downloads.
+  rpc ReadRss(ReadRssRequest) returns (stream RssEntry);
+
   // Start downloading a file from multiple torrent sources
   rpc DownloadMagnet(DownloadMagnetRequest) returns (DownloadMagnetResponse);
   rpc DownloadFile(DownloadFileRequest) returns (DownloadFileResponse);
@@ -285,6 +288,24 @@ message RemoveFileRequest {
 message RemoveFileResponse {
   repeated string removed_info_hashes = 1;
   string error = 2;
+}
+
+message ReadRssRequest {
+  string url = 1;
+  optional string output_directory = 2; // Absent means preview, without following item links.
+  bool watch = 3;
+  optional string only = 4; // Opaque ID from a preview.
+}
+
+message RssEntry {
+  string id = 1;
+  string title = 2;
+  string description = 3;
+  uint32 refresh_seconds = 4;
+  optional uint64 torrent_bytes = 5;
+  optional uint64 content_bytes = 6;
+  repeated int64 download_ids = 7;
+  bool failed = 8;
 }
 
 // Resolve metadata and download missing selected files.

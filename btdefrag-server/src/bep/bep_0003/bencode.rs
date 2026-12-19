@@ -48,18 +48,31 @@ impl<'a> Bencoded<'a> {
 
     /// Extract an unambiguous original value without a decode/encode roundtrip.
     pub fn dictionary_value(self, wanted: &[u8]) -> Result<Option<&'a [u8]>> {
-        let mut entries = Self(self.0.strip_prefix(b"d").context("expected dictionary")?);
         let mut result = None;
+        self.dictionary_entries(|key, value| {
+            if key == wanted {
+                ensure!(result.is_none(), "duplicate bencode key");
+                result = Some(value);
+            }
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    /// Visit a dictionary without re-encoding its values. Call validate()
+    /// first when all keys must be unique, as required for metainfo.
+    pub(crate) fn dictionary_entries(
+        self,
+        mut visit: impl FnMut(&'a [u8], &'a [u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut entries = Self(self.0.strip_prefix(b"d").context("expected dictionary")?);
         while !entries.0.starts_with(b"e") {
             let (key, value) = entries.split_string()?;
             entries = value.after_value(1, false)?;
-            if key == wanted {
-                ensure!(result.is_none(), "duplicate bencode key");
-                result = Some(&value.0[..value.0.len() - entries.0.len()]);
-            }
+            visit(key, &value.0[..value.0.len() - entries.0.len()])?;
         }
         ensure!(entries.0 == b"e", "trailing bencode data");
-        Ok(result)
+        Ok(())
     }
 
     /// Require a single, minimally encoded integer in the supported range.

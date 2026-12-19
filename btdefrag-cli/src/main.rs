@@ -157,6 +157,21 @@ enum Commands {
         paths: Vec<String>,
     },
 
+    /// Preview a torrent RSS feed. Item links are followed only with --output.
+    Rss {
+        /// Public HTTP(S) feed URL
+        url: String,
+        /// Trust this feed's links and trackers. Add public downloads under this directory.
+        #[arg(long)]
+        output: Option<String>,
+        /// Refresh until disconnected, respecting BEP 36 ttl in seconds
+        #[arg(long)]
+        watch: bool,
+        /// Only consider the ID printed by a previous preview
+        #[arg(long)]
+        only: Option<String>,
+    },
+
     /// Fetch magnet metadata and add the selected files (BEP 53 so= ranges).
     Magnet {
         uri: String,
@@ -811,6 +826,49 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::Rss {
+            url,
+            output,
+            watch,
+            only,
+        } => {
+            let output_directory = output
+                .map(|path| -> Result<String> {
+                    let dir = std::fs::canonicalize(path).context("RSS output directory")?;
+                    ensure!(dir.is_dir(), "expected a directory for --output");
+                    dir.into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("invalid output path"))
+                })
+                .transpose()?;
+            let mut entries = client
+                .read_rss(ReadRssRequest {
+                    url,
+                    output_directory,
+                    watch,
+                    only,
+                })
+                .await?
+                .into_inner();
+            while let Some(entry) = entries.message().await? {
+                println!(
+                    "{} {:?} {:?}  refresh={}s",
+                    entry.id, entry.title, entry.description, entry.refresh_seconds
+                );
+                if let Some(bytes) = entry.torrent_bytes {
+                    println!("  metainfo bytes={bytes}");
+                }
+                if let Some(bytes) = entry.content_bytes {
+                    println!("  content bytes={bytes}");
+                }
+                for id in entry.download_ids {
+                    println!("  download id={id}");
+                }
+                if entry.failed {
+                    eprintln!("  download unavailable, private or invalid");
+                }
+            }
+        }
         Commands::Magnet { uri, output } => {
             let directory = std::fs::canonicalize(output).context("magnet output directory")?;
             ensure!(directory.is_dir(), "expected a directory for --output");
@@ -977,6 +1035,35 @@ mod tests {
         };
         assert_eq!(node.port(), 6881);
         assert_eq!(target, Some("ab".repeat(20)));
+    }
+
+    #[test]
+    fn rss_preview_and_subscription_are_distinct() {
+        let url = "https://news.example/latest.xml";
+        let preview = Cli::try_parse_from(["btdefrag", "rss", url]).unwrap();
+        assert!(matches!(
+            preview.command,
+            Commands::Rss {
+                output: None,
+                watch: false,
+                only: None,
+                ..
+            }
+        ));
+        let item = "fe".repeat(32);
+        let active = Cli::try_parse_from([
+            "btdefrag", "rss", url, "--watch", "--output", "/tmp", "--only", &item,
+        ])
+        .unwrap();
+        assert!(matches!(
+            active.command,
+            Commands::Rss {
+                output: Some(p),
+                watch: true,
+                only: Some(id),
+                ..
+            } if id == item && p == "/tmp"
+        ));
     }
 
     #[test]
