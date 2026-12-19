@@ -14,7 +14,7 @@ impl Participant {
     fn following(salt: &[u8]) -> Result<Self> {
         let sample = MutableItem::sign(&[3; 32], salt, 0, DICT)?;
         let mut topic = Topic::new(
-            MutableTarget::new(sample.public_key(), salt)?,
+            MutableTarget::salted(sample.public_key(), salt)?,
             "127.0.0.1:7000".parse()?,
             [0; 20].into(),
         );

@@ -48,7 +48,7 @@ async fn upload(merkle: bool, fast: bool, remote: u8, first: bool) -> Result<ser
             is_padding: false,
         }],
     ));
-    let tree = MerkleTorrent::new(&h(b"abcd"), 4, 4)?;
+    let tree = MerkleTorrent::from_layout(&h(b"abcd"), 4, 4)?;
     let net = SwarmIdentity::new(topic, Discovery::TrackerOnly)
         .on(None)
         .with_merkle(merkle.then_some(tree.clone()));
@@ -163,7 +163,7 @@ async fn accepts_only_negotiated_hashpieces_and_correlates_fast_requests() -> Re
     for scenario in 0..4 {
         timeout(Duration::from_secs(3),async {
             let root=reference(vec![h(b"a"),h(b"b"),h(b"c")]);
-            let tree=MerkleTorrent::new(&root,1,3)?;
+            let tree=MerkleTorrent::from_layout(&root,1,3)?;
             let net=SwarmIdentity::new([2;20],Discovery::Public).on(None).with_merkle(Some(tree.clone()));
             let (local,stream)=tokio::io::duplex(4096);
             let (events,mut rx)=mpsc::channel(32);
@@ -174,7 +174,7 @@ async fn accepts_only_negotiated_hashpieces_and_correlates_fast_requests() -> Re
             assert_eq!(wire.next().await.unwrap()?,PeerMessage::HaveNone);
             let PeerMessage::Extended{ext_id:0,payload}=wire.next().await.unwrap()? else {anyhow::bail!("no extension handshake")};
             let offered=PeerExtensionMap::new(tree.offer(LocalExtensionMap::default())).negotiated(&payload)?;
-            let PeerMessage::Extended{ext_id,..}=MerkleTorrent::new(&h(b"c"),1,1)?.frame(&offered,0,0,vec![b'c'])? else {anyhow::bail!("missing Tr_hashpiece")};
+            let PeerMessage::Extended{ext_id,..}=MerkleTorrent::from_layout(&h(b"c"),1,1)?.frame(&offered,0,0,vec![b'c'])? else {anyhow::bail!("missing Tr_hashpiece")};
             wire.send(PeerMessage::HaveAll).await?;
             if scenario!=3 {wire.send(offer(71)).await?;}
             wire.send(PeerMessage::Unchoke).await?;
@@ -274,7 +274,7 @@ async fn fetch(corrupt: bool) -> Result<Vec<serde_json::Value>> {
     while let Some(message) = wire.next().await {
         match message? {
             PeerMessage::Extended { ext_id: 0, payload } => {
-                let tree = MerkleTorrent::new(&h(b"a"), 1, 1)?;
+                let tree = MerkleTorrent::from_layout(&h(b"a"), 1, 1)?;
                 let map = PeerExtensionMap::new(tree.offer(LocalExtensionMap::default()))
                     .negotiated(&payload)?;
                 let PeerMessage::Extended { ext_id, .. } = tree.frame(&map, 0, 0, vec![b'a'])?
@@ -291,7 +291,7 @@ async fn fetch(corrupt: bool) -> Result<Vec<serde_json::Value>> {
             } => {
                 assert_eq!((begin, length), (0, 1));
                 attempts += 1;
-                let cached = MerkleTorrent::new(&root, 1, 3)?;
+                let cached = MerkleTorrent::from_layout(&root, 1, 3)?;
                 db.load_merkle_proofs(&topic, &cached).await?;
                 events.push(json!({"action":if attempts==1 {"select"} else {"retry"},"args":[],"state":{
                     "attempts":attempts,"requested":index,"published":path.exists(),
@@ -322,7 +322,7 @@ async fn fetch(corrupt: bool) -> Result<Vec<serde_json::Value>> {
         ensure!(row.state != "failed", "download failed");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let cached = MerkleTorrent::new(&root, 1, 3)?;
+    let cached = MerkleTorrent::from_layout(&root, 1, 3)?;
     db.load_merkle_proofs(&topic, &cached).await?;
     events.push(json!({"action":"finish","args":[],"state":{
         "attempts":attempts,

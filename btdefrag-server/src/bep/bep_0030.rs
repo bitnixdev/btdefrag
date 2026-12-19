@@ -62,9 +62,20 @@ impl std::fmt::Debug for MerkleTorrent {
 }
 
 impl MerkleTorrent {
+    fn new(root: Node, count: u32, first: u32, length: u32, total: u64) -> Self {
+        Self {
+            root,
+            count,
+            first,
+            length,
+            total,
+            nodes: Arc::new(RwLock::new(Nodes::Sparse(BTreeMap::from([(0, root)])))),
+        }
+    }
+
     /// A tiny dictionary can otherwise reserve gigabytes of peer bitfields,
     /// catalog rows or piece buffers. Bound a dense tree to 40 MiB.
-    pub fn new(root: &[u8], piece_length: i64, total: i64) -> Result<Self> {
+    pub fn from_layout(root: &[u8], piece_length: i64, total: i64) -> Result<Self> {
         let length = u32::try_from(piece_length)?;
         let total = u64::try_from(total)?;
         ensure!(
@@ -75,15 +86,7 @@ impl MerkleTorrent {
         ensure!(count <= 1 << 20, "Merkle tree too large");
         let root = Node(root.try_into().context("expected 20-byte root hash")?);
         let first = count.next_power_of_two() - 1;
-        let nodes = Arc::new(RwLock::new(Nodes::Sparse(BTreeMap::from([(0, root)]))));
-        Ok(Self {
-            root,
-            count,
-            first,
-            length,
-            total,
-            nodes,
-        })
+        Ok(Self::new(root, count, first, length, total))
     }
 
     pub fn piece_count(&self) -> u32 {

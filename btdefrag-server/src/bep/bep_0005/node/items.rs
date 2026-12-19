@@ -221,7 +221,7 @@ impl DhtHandle {
         since: Option<i64>,
     ) -> Result<Option<MutableItem>> {
         ensure!(since.is_none_or(|n| n >= 0), Rejection::Invalid);
-        let target = MutableTarget::new(key, salt)?;
+        let target = MutableTarget::salted(key, salt)?;
         Ok(
             match self.read_latest(Request::Mutable(target, since)).await? {
                 Some(Item::Mutable(item)) => Some(item),

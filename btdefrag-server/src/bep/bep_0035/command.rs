@@ -89,7 +89,7 @@ impl Sign {
             Ok(pass.len())
         })
         .context("reading RSA key, specify --passphrase-file for an encrypted key")?;
-        SigningIdentity::new(CertificateFile(&self.certificate).read()?, private)
+        SigningIdentity::checked(CertificateFile(&self.certificate).read()?, private)
     }
 
     pub fn execute(self) -> Result<()> {
@@ -130,7 +130,7 @@ impl Verify {
             .into_iter()
             .map(|path| CertificateFile(&path).read())
             .collect::<Result<Vec<_>>>()?;
-        let trust = Trust::new(certs)?;
+        let trust = Trust::from_certificates(certs)?;
         let bytes = fs::read(self.input).context("reading torrent")?;
         crate::torrent::Metainfo::parse(&bytes)?;
         let by = self

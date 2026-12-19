@@ -244,7 +244,7 @@ impl Publisher {
             watch: output.is_some(),
             only,
         };
-        let sub = Subscription::new(request, &TrackerClient::new(), downloads)?;
+        let sub = Subscription::from_request(request, &TrackerClient::new(), downloads)?;
         Ok(sub.loopback())
     }
 }
@@ -342,7 +342,7 @@ async fn preview_never_follows_items_and_http_rejects_unsafe_origins() -> Result
     assert!(origin.reader(None, None, Some("bad".to_string())).is_err());
     assert_eq!(origin.feeds.load(SeqCst), 3);
     assert_eq!(origin.torrents.load(SeqCst), 0);
-    let client = FeedClient::new(&TrackerClient::new())?;
+    let client = FeedClient::for_tracker(&TrackerClient::new())?;
     for url in [
         &origin.base,
         "http://localhost/",
@@ -411,7 +411,7 @@ async fn a_magnet_item_preserves_file_selection_and_skips_private_cached_topics(
         folder: folder.path().to_owned(),
         downloads: Arc::new(Mutex::new(coordinator(db.clone()))),
     };
-    let client = FeedClient::new(&TrackerClient::new())?;
+    let client = FeedClient::for_tracker(&TrackerClient::new())?;
     for private in [false, true] {
         let mut info=b"d5:filesld6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:beee4:name3:set12:piece lengthi4e6:pieces20:".to_vec();
         info.extend(Sha1::digest(b"ab"));
@@ -480,7 +480,7 @@ async fn anonymous_feed_and_enclosure_require_socks_name_resolution() -> Result<
         watch: false,
         only: None,
     };
-    let reader = Subscription::new(request, &tracker, Some(downloads.clone()))?;
+    let reader = Subscription::from_request(request, &tracker, Some(downloads.clone()))?;
     let proxy = async {
         let rss=br#"<rss><channel><item><enclosure type="application/x-bittorrent" url="http://files.invalid/file"/></item></channel></rss>"#.to_vec();
         for (name, path, body) in [

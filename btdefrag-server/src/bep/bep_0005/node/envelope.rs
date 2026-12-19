@@ -152,7 +152,7 @@ impl Expected<'_> {
             Self::Omitted => value.is_none(),
             Self::Plain(item) => value == Some(item.as_ref()),
             Self::Signed(item) => {
-                let owner = MutableTarget::new(item.public_key(), item.salt())?;
+                let owner = MutableTarget::salted(item.public_key(), item.salt())?;
                 body.is_some_and(
                     |wire| matches!(owner.from_reply(wire), Ok(Some(found)) if &found == item),
                 )

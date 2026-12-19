@@ -2271,8 +2271,8 @@ mod tests {
         } else {
             owned.clone()
         };
-        let latest = Arc::new(SeedView::new(second, next)?);
-        let original = Arc::new(SeedView::new(first, owned.clone())?);
+        let latest = Arc::new(SeedView::measured(second, next)?);
+        let original = Arc::new(SeedView::measured(first, owned.clone())?);
         let (updates, watch) = tokio::sync::watch::channel(original.clone());
         let mut seed = SuperSeed::activate(selective, 2, &owned);
         let (mut peer, remote, mut events, _commands) =

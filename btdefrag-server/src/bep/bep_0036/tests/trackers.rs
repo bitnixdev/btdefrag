@@ -4,7 +4,7 @@ use crate::bep::bep_0053::FileSelection;
 #[tokio::test]
 #[ignore = "requires spock"]
 async fn spock_bep_0036_trackers() -> Result<()> {
-    let client = FeedClient::new(&TrackerClient::new())?;
+    let client = FeedClient::for_tracker(&TrackerClient::new())?;
     let empty = channel("")?;
     let mut run = vec![json!({"state":{"topic":empty.entries.len()}})];
     let sources = [
@@ -132,7 +132,7 @@ async fn enclosure_with_only_supplemental_tracker_announces_selected_file() -> R
         output_directory: Some(output.path().to_string_lossy().into_owned()),
         ..Default::default()
     };
-    let entries = Subscription::new(request, &TrackerClient::new(), Some(queue.clone()))?
+    let entries = Subscription::from_request(request, &TrackerClient::new(), Some(queue.clone()))?
         .loopback()
         .updates()
         .try_collect::<Vec<_>>()

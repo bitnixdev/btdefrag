@@ -19,8 +19,8 @@ async fn spock_bep_0050_scope() -> Result<()> {
         vec![json!({"state":{"reply":if client.try_recv(&mut [0;1024]).is_err(){-1}else{0}}})];
     let targets = [
         [0; 20],
-        MutableTarget::new([8; 32], b"a")?.target(),
-        MutableTarget::new([8; 32], b"b")?.target(),
+        MutableTarget::salted([8; 32], b"a")?.target(),
+        MutableTarget::salted([8; 32], b"b")?.target(),
         [3; 20],
         [4; 20],
         [5; 20],

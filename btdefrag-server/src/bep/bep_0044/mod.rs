@@ -76,12 +76,13 @@ pub struct MutableTarget {
 }
 
 impl MutableTarget {
-    pub fn new(key: [u8; 32], salt: &[u8]) -> Result<Self> {
+    fn new(key: [u8; 32], salt: Arc<[u8]>) -> Self {
+        Self { key, salt }
+    }
+
+    pub fn salted(key: [u8; 32], salt: &[u8]) -> Result<Self> {
         ensure!(salt.len() <= 64, Rejection::Salt);
-        Ok(Self {
-            key,
-            salt: salt.into(),
-        })
+        Ok(Self::new(key, Arc::from(salt)))
     }
 
     pub fn target(&self) -> [u8; 20] {
@@ -94,7 +95,7 @@ impl MutableTarget {
 
     /// The reply omits the salt. Only the caller's subscription identifies it.
     pub fn from_reply(&self, body: &[u8]) -> Result<Option<MutableItem>> {
-        let fields = RawFields::new(body)?;
+        let fields = RawFields::try_from(body)?;
         if fields.value()?.is_none() {
             ensure!(
                 fields.bytes(b"k")?.is_none() && fields.bytes(b"sig")?.is_none(),
@@ -125,9 +126,9 @@ impl MutableItem {
         signature: [u8; 64],
         value: &[u8],
     ) -> Result<Self> {
-        let owner = MutableTarget::new(key, salt)?;
+        let owner = MutableTarget::salted(key, salt)?;
         let value = ImmutableItem::try_from(value)?;
-        Signable::new(salt, seq, value.as_ref())?
+        Signable::encode(salt, seq, value.as_ref())?
             .verify(&key, &signature)
             .map_err(|_| Rejection::Signature)?;
         Ok(Self {
@@ -140,9 +141,9 @@ impl MutableItem {
 
     pub fn sign(seed: &[u8; 32], salt: &[u8], seq: i64, value: &[u8]) -> Result<Self> {
         let value = ImmutableItem::try_from(value)?;
-        let (key, signature) = Signable::new(salt, seq, value.as_ref())?.sign(seed)?;
+        let (key, signature) = Signable::encode(salt, seq, value.as_ref())?.sign(seed)?;
         Ok(Self {
-            owner: MutableTarget::new(key, salt)?,
+            owner: MutableTarget::salted(key, salt)?,
             seq,
             signature,
             value,
@@ -168,7 +169,7 @@ impl MutableItem {
     /// Parse a BEP 44 or BEP 50 put argument dictionary. The overlay
     /// validates its own token, CAS and topic before applying the item.
     pub fn from_put(args: &[u8]) -> Result<Self> {
-        let fields = RawFields::new(args)?;
+        let fields = RawFields::try_from(args)?;
         fields.signed(fields.bytes(b"salt")?.unwrap_or_default())
     }
 

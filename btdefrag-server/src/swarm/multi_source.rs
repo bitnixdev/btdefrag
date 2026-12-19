@@ -374,7 +374,30 @@ impl DownloadSource {
 }
 
 impl MultiSourceDownload {
-    pub(super) fn new(
+    fn new(
+        download_id: i64,
+        target_path: PathBuf,
+        target_size: i64,
+        db: OwnDb,
+        cancel: CancellationToken,
+        sources: Vec<Arc<DownloadSource>>,
+        web: web::WebDownloads,
+        transfer: Transfer,
+    ) -> Self {
+        Self {
+            download_id,
+            target_path,
+            target_size,
+            db,
+            cancel,
+            sources,
+            web,
+            transfer,
+            bytes_downloaded: 0,
+        }
+    }
+
+    pub(super) fn joined(
         download_id: i64,
         target_path: PathBuf,
         target_size: i64,
@@ -385,17 +408,17 @@ impl MultiSourceDownload {
     ) -> Self {
         let transfer = swarms.open(&sources, download_id);
         let sources = transfer.bind(sources);
-        Self {
+        let web = transfer.web_downloads();
+        Self::new(
             download_id,
             target_path,
             target_size,
             db,
             cancel,
             sources,
-            web: transfer.web_downloads(),
+            web,
             transfer,
-            bytes_downloaded: 0,
-        }
+        )
     }
 
     pub async fn run(mut self) -> Result<DownloadOutcome> {
@@ -721,7 +744,7 @@ mod tests {
             let source = DownloadSource::select(&meta, 0)?;
             let db = OwnDb::connect_in_memory().await?;
             let stop = CancellationToken::new();
-            let mut download = MultiSourceDownload::new(
+            let mut download = MultiSourceDownload::joined(
                 1,
                 path.clone(),
                 1,
@@ -813,7 +836,7 @@ mod tests {
         ];
         let cancel = CancellationToken::new();
         let db = OwnDb::connect_in_memory().await?;
-        let mut download = MultiSourceDownload::new(
+        let mut download = MultiSourceDownload::joined(
             1,
             path.clone(),
             8,

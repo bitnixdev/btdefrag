@@ -259,7 +259,7 @@ async fn exercise(pad: bool, private: bool, corrupt: bool, resume: bool) -> Resu
         }
         let mut trace = vec![tracker.idle()];
         let source = Resumption::default().source(&db, hash, 0).await?;
-        let queued = MultiSourceDownload::new(
+        let queued = MultiSourceDownload::joined(
             ids[0],
             path,
             first.len() as i64,

@@ -55,7 +55,15 @@ pub(crate) struct SeedPieces {
 }
 
 impl SeedPieces {
-    pub(crate) fn new(
+    pub(crate) fn new(primary: Topic, evidence: Evidence) -> Self {
+        Self {
+            primary,
+            evidence,
+            recent: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn authenticated(
         primary: Topic,
         checks: Option<Arc<PieceChecks>>,
         merkle: Option<MerkleTorrent>,
@@ -65,11 +73,7 @@ impl SeedPieces {
             (None, Some(tree)) => Evidence::Merkle(tree),
             _ => bail!("seed needs one source of authenticated piece hashes"),
         };
-        Ok(Arc::new(Self {
-            primary,
-            evidence,
-            recent: Mutex::default(),
-        }))
+        Ok(Arc::new(Self::new(primary, evidence)))
     }
 
     pub(crate) fn on(self: &Arc<Self>, topic: Topic) -> Upload {
@@ -197,7 +201,7 @@ mod tests {
             .map(|bytes| Sha1::digest(bytes).into())
             .collect();
         let checks = PieceChecks::legacy(hashes, topic);
-        let pieces = SeedPieces::new(topic, Some(Arc::new(checks)), None)?;
+        let pieces = SeedPieces::authenticated(topic, Some(Arc::new(checks)), None)?;
         Ok((file, layout, pieces.on(topic)))
     }
 

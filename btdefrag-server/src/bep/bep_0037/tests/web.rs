@@ -176,7 +176,7 @@ impl Publisher {
             .path()
             .join(hex::encode(Metainfo::parse(&meta)?.info_hash))
             .join("0-x");
-        let subscription = Subscription::new(
+        let subscription = Subscription::from_request(
             ReadRssRequest {
                 url: "http://news.invalid/rss".to_owned(),
                 output_directory: Some(directory.path().to_string_lossy().into_owned()),
@@ -249,7 +249,7 @@ async fn bep_0037_web_refused_connect_never_retries_directly() -> Result<()> {
         let origin = publisher.trap.local_addr()?;
         let proxy = Arc::new(TrackerClient::anonymous(publisher.route()?)?);
         let access = WebAccess::loopback(proxy.clone());
-        let feed = FeedClient::new(&proxy)?.loopback();
+        let feed = FeedClient::for_tracker(&proxy)?.loopback();
         let url = format!("http://{origin}/first");
         let backup = format!("http://{origin}/backup");
         let mut scripts = vec![backup.as_str()];

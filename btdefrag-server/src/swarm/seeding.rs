@@ -47,13 +47,19 @@ pub(crate) struct SeedView {
 }
 
 impl SeedView {
-    pub(crate) fn new(layout: TorrentLayout, available: Bitfield) -> anyhow::Result<Self> {
-        Ok(Self {
-            left: layout.bytes_left(&available)?,
-            status: SeedStatus::from_bitfield(&available),
-            layout: Arc::new(layout),
+    fn new(layout: Arc<TorrentLayout>, available: Bitfield, left: u64, status: SeedStatus) -> Self {
+        Self {
+            layout,
             available,
-        })
+            left,
+            status,
+        }
+    }
+
+    pub(crate) fn measured(layout: TorrentLayout, available: Bitfield) -> anyhow::Result<Self> {
+        let left = layout.bytes_left(&available)?;
+        let status = SeedStatus::from_bitfield(&available);
+        Ok(Self::new(Arc::new(layout), available, left, status))
     }
 
     #[cfg(test)]

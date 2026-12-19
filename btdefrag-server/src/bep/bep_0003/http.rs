@@ -43,7 +43,7 @@ impl HttpTrackerClient {
         }
     }
 
-    pub(crate) fn new(sources: AnnounceSources) -> Result<Self> {
+    pub(crate) fn public(sources: AnnounceSources) -> Result<Self> {
         // Never follow a redirect to an origin outside BEP 34's checked
         // authority. This also prevents HTTPS downgrades and port changes.
         Self::with_policy(sources, || {

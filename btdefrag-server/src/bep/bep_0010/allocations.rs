@@ -58,7 +58,7 @@ fn observe(peer: &PeerExtensionMap, tree: &MerkleTorrent) -> serde_json::Value {
 #[test]
 #[ignore = "requires spock"]
 fn spock_bep_0010_allocations() -> anyhow::Result<()> {
-    let tree = MerkleTorrent::new(&[0x73; 20], 16_384, 1)?;
+    let tree = MerkleTorrent::from_layout(&[0x73; 20], 16_384, 1)?;
     let tcp = LocalExtensionMap::default();
     let utp = tcp.clone().with::<Holepunch>(UT_HOLEPUNCH_ID)?;
     let private = PeerExtensionMap::new(utp.clone().tracker_only());

@@ -106,7 +106,11 @@ pub(super) struct Trust {
 }
 
 impl Trust {
-    pub(super) fn new(local: Vec<X509>) -> Result<Self> {
+    fn new(local: Vec<X509>, store: X509Store) -> Self {
+        Self { local, store }
+    }
+
+    pub(super) fn from_certificates(local: Vec<X509>) -> Result<Self> {
         let mut store = X509StoreBuilder::new()?;
         let mut policy = X509VerifyParam::new()?;
         policy.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
@@ -115,10 +119,7 @@ impl Trust {
         for cert in &local {
             store.add_cert(cert.clone())?;
         }
-        Ok(Self {
-            local,
-            store: store.build(),
-        })
+        Ok(Self::new(local, store.build()))
     }
 
     fn accepts(&self, cert: &X509) -> Result<bool> {

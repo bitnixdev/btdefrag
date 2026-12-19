@@ -84,7 +84,11 @@ pub(crate) struct FeedClient {
 }
 
 impl FeedClient {
-    pub(crate) fn new(tracker: &TrackerClient) -> Result<Self> {
+    fn new(http: Client, contacts: FeedContacts) -> Self {
+        Self { http, contacts }
+    }
+
+    pub(crate) fn for_tracker(tracker: &TrackerClient) -> Result<Self> {
         let builder = Client::builder()
             .no_proxy()
             .referer(false)
@@ -96,10 +100,10 @@ impl FeedClient {
         } else {
             builder.dns_resolver(Arc::new(PublicNames))
         };
-        Ok(Self {
-            http: tracker.route_http(builder)?.build()?,
-            contacts: FeedContacts::TrustedNames,
-        })
+        Ok(Self::new(
+            tracker.route_http(builder)?.build()?,
+            FeedContacts::TrustedNames,
+        ))
     }
 
     #[cfg(test)]

@@ -649,7 +649,7 @@ impl SeedCatalog {
                 let pieces_total = layout.total_pieces;
                 let available = Bitfield::from_indices(pieces_total, &indices);
                 let pieces_have = available.count_ones();
-                let view = Arc::new(SeedView::new(layout, available)?);
+                let view = Arc::new(SeedView::measured(layout, available)?);
                 Ok((
                     view,
                     DetachResult {

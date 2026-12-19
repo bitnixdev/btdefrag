@@ -130,7 +130,7 @@ impl Relay {
     }
 
     async fn overlay(&mut self) -> Result<()> {
-        let owner = MutableTarget::new([8; 32], b"mode")?;
+        let owner = MutableTarget::salted([8; 32], b"mode")?;
         let target = Value::Bytes(owner.target().to_vec());
         let (updates, _watch) = watch::channel(None);
         self.serving

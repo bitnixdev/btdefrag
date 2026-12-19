@@ -137,7 +137,7 @@ mod tests {
         let pair = |a: &[u8], b: &[u8]| Sha1::digest([a, b].concat());
         let [a, b, c] = b"abc".map(|value| Sha1::digest([value]));
         let root = pair(&pair(&a, &b), &pair(&c, &[0; 20]));
-        let tree = || MerkleTorrent::new(&root, 1, 3);
+        let tree = || MerkleTorrent::from_layout(&root, 1, 3);
         let seed = tree()?;
         assert!(seed.install(&[a.into(), b.into(), c.into()]));
         db.upsert_torrent(

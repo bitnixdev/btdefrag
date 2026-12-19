@@ -106,7 +106,7 @@ impl Runtime {
         let app = Router::new()
             .route("/channel", get(move || async move { xml }))
             .route("/item", get(move || async move { bytes }));
-        let source = bep_0036::Subscription::new(
+        let source = bep_0036::Subscription::from_request(
             ReadRssRequest {
                 url: format!("{base}/channel"),
                 output_directory: Some(self.directory.to_str().unwrap().to_owned()),

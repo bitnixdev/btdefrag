@@ -115,7 +115,7 @@ impl SeedSource {
             routes,
             info: self.info,
             announces: self.trackers,
-            view: SeedView::new(layout, available)?,
+            view: SeedView::measured(layout, available)?,
             network: network.for_seed(checks.clone())?,
             hashes,
             checks,

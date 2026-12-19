@@ -53,6 +53,6 @@ impl SigningIdentity {
             issuer.map_or(&key, |parent| &parent.key),
             MessageDigest::sha256(),
         )?;
-        Self::new(cert.build(), key)
+        Self::checked(cert.build(), key)
     }
 }

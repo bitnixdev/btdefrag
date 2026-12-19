@@ -72,7 +72,7 @@ async fn selected(db: &OwnDb, path: &Path, raw: &[u8], index: i32) -> Result<Mul
         [18; 20],
         6881,
     );
-    Ok(MultiSourceDownload::new(
+    Ok(MultiSourceDownload::joined(
         id,
         path.to_owned(),
         source.size,

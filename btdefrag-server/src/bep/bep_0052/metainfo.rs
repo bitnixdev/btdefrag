@@ -274,7 +274,7 @@ impl V2TorrentInfo {
             _ => bail!("missing or invalid name"),
         };
 
-        PathComponent::new(&name)?;
+        PathComponent::try_from(name.as_str())?;
         // Piece length
         let piece_length = match info.get(&b"piece length"[..].to_vec()) {
             Some(serde_bencode::value::Value::Int(n))
@@ -545,7 +545,7 @@ impl FileTree<'_> {
         let mut names = std::collections::HashSet::new();
         for (key, value) in entries {
             let name = String::from_utf8_lossy(key).into_owned();
-            PathComponent::new(&name)?;
+            PathComponent::try_from(name.as_str())?;
             ensure!(names.insert(name.clone()), "ambiguous sanitized path");
 
             match value {

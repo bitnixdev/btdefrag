@@ -49,7 +49,7 @@ async fn spock_bep_0050_port() -> Result<()> {
                 id: router.own_id,
                 addr: via,
             });
-            let owner = MutableTarget::new([5; 32], b"ports")?;
+            let owner = MutableTarget::salted([5; 32], b"ports")?;
             let info_hash = owner.target();
             if observations.is_empty() {
                 observations

@@ -25,7 +25,7 @@ pub struct Updates(FeedClient);
 impl TryFrom<&TrackerClient> for Updates {
     type Error = anyhow::Error;
     fn try_from(tracker: &TrackerClient) -> Result<Self> {
-        Ok(Self(FeedClient::new(tracker)?))
+        Ok(Self(FeedClient::for_tracker(tracker)?))
     }
 }
 
@@ -160,7 +160,9 @@ impl Runtime {
 #[cfg(test)]
 impl Updates {
     fn loopback() -> Result<Self> {
-        Ok(Self(FeedClient::new(&TrackerClient::new())?.loopback()))
+        Ok(Self(
+            FeedClient::for_tracker(&TrackerClient::new())?.loopback(),
+        ))
     }
 }
 

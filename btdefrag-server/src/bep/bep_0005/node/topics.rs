@@ -15,7 +15,7 @@ impl DhtHandle {
         key: [u8; 32],
         salt: &[u8],
     ) -> Result<watch::Receiver<Option<MutableItem>>> {
-        let owner = MutableTarget::new(key, salt)?;
+        let owner = MutableTarget::salted(key, salt)?;
         let (updates, watch) = watch::channel(None);
         self.subscribe_to(Subscription::Follow { owner, updates })
             .await?;

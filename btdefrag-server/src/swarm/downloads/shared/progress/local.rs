@@ -56,7 +56,7 @@ async fn donor(db: &OwnDb, root: &Path, catalog: Catalog, intact: bool) -> Resul
         .await?;
     db.set_download_output(row, &hash, path, id).await?;
     if matches!(catalog, Catalog::Proven) {
-        let tree = MerkleTorrent::new(&Sha1::digest(leaves.concat()), 4, 8)?;
+        let tree = MerkleTorrent::from_layout(&Sha1::digest(leaves.concat()), 4, 8)?;
         assert!(tree.install(&leaves));
         db.save_merkle_proofs(&hash, &tree, 0..=0).await?;
     }
@@ -173,7 +173,7 @@ async fn exercise(catalog: Catalog, proof: Proof, intact: bool) -> Result<()> {
         } else {
             b"xxxxNEW\0"
         });
-        let tree = MerkleTorrent::new(&Sha1::digest(leaves.concat()), 4, 8)?;
+        let tree = MerkleTorrent::from_layout(&Sha1::digest(leaves.concat()), 4, 8)?;
         assert!(tree.install(&leaves));
         // A proof of the second leaf also authenticates its sibling.
         db.save_merkle_proofs(&topic, &tree, 1..=1).await?;
@@ -209,7 +209,7 @@ async fn exercise(catalog: Catalog, proof: Proof, intact: bool) -> Result<()> {
         let id = db
             .create_download(output.to_str().unwrap(), size, &job.inputs)
             .await?;
-        let task = MultiSourceDownload::new(
+        let task = MultiSourceDownload::joined(
             id,
             output.clone(),
             size,

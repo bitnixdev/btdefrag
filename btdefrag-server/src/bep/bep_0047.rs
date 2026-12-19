@@ -77,7 +77,7 @@ impl FileProperties {
                 bail!("invalid path component")
             };
             let name = std::str::from_utf8(bytes)?;
-            PathComponent::new(name)?;
+            PathComponent::try_from(name)?;
             path.push(name);
         }
         path.into_os_string()

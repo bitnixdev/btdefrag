@@ -66,7 +66,7 @@ impl Source {
         } else {
             Bitfield::complete(1)
         };
-        let (current, _watch) = watch::channel(Arc::new(SeedView::new(layout, available)?));
+        let (current, _watch) = watch::channel(Arc::new(SeedView::measured(layout, available)?));
         let cancel = CancellationToken::new();
         let checks = PieceChecks::legacy(vec![Sha1::digest(b"abcdefgh").into()], hash);
         let http = Publication::for_swarm(
@@ -191,7 +191,7 @@ fn block_a_pending_read_when_the_source_is_revoked() -> Result<()> {
             } else {
                 let updates = source.current.as_ref().unwrap();
                 let layout = updates.borrow().source_for(0).unwrap();
-                updates.send_replace(Arc::new(SeedView::new(
+                updates.send_replace(Arc::new(SeedView::measured(
                     (*layout).clone(),
                     Bitfield::empty(1),
                 )?));

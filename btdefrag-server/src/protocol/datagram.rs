@@ -11,12 +11,8 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
-    pub fn new(socket: UdpSocket) -> io::Result<Self> {
-        let local = socket.local_addr()?;
-        Ok(Self {
-            socket: Arc::new(socket),
-            local,
-        })
+    pub(crate) fn new(socket: Arc<UdpSocket>, local: SocketAddr) -> Self {
+        Self { socket, local }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -57,12 +53,21 @@ pub struct Datagrams {
     incoming: Option<mpsc::Receiver<(Bytes, SocketAddr)>>,
 }
 
+impl TryFrom<UdpSocket> for Endpoint {
+    type Error = io::Error;
+    fn try_from(socket: UdpSocket) -> io::Result<Self> {
+        let local = socket.local_addr()?;
+        Ok(Self::new(Arc::new(socket), local))
+    }
+}
+
 impl TryFrom<UdpSocket> for Datagrams {
     type Error = io::Error;
     fn try_from(socket: UdpSocket) -> io::Result<Self> {
+        let endpoint = Endpoint::try_from(socket)?;
         Ok(Self {
-            local: socket.local_addr()?,
-            endpoint: Endpoint::new(socket)?,
+            local: endpoint.local_addr(),
+            endpoint,
             incoming: None,
         })
     }

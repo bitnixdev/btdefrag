@@ -113,7 +113,7 @@ impl SwarmNetwork {
         self,
         checks: Option<Arc<crate::storage::verification::PieceChecks>>,
     ) -> Result<Self> {
-        let uploads = crate::storage::layout::upload::SeedPieces::new(
+        let uploads = crate::storage::layout::upload::SeedPieces::authenticated(
             self.identity.hash,
             checks,
             self.piece_protocol(),

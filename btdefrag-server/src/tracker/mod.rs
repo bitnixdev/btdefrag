@@ -777,7 +777,7 @@ impl TrackerClient {
             proxy,
             http: match proxy {
                 Some(proxy) => HttpTrackerClient::anonymous(proxy)?,
-                None => HttpTrackerClient::new(sources.clone())?,
+                None => HttpTrackerClient::public(sources.clone())?,
             },
             dns: if proxy.is_some() {
                 None

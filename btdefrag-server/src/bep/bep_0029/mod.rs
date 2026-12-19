@@ -70,7 +70,7 @@ impl UtpPort {
         cancel: CancellationToken,
     ) -> io::Result<(Option<Self>, Vec<Datagrams>)> {
         let endpoint = match utp {
-            Some(addr) => Some(Endpoint::new(UdpSocket::bind(addr).await?)?),
+            Some(addr) => Some(Endpoint::try_from(UdpSocket::bind(addr).await?)?),
             None => None,
         };
         let mut krpc = [None, None];

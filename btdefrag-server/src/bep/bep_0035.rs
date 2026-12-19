@@ -77,7 +77,15 @@ pub struct SigningIdentity {
 }
 
 impl SigningIdentity {
-    fn new(certificate: X509, key: PKey<Private>) -> Result<Self> {
+    fn new(certificate: X509, key: PKey<Private>, publisher: Identity) -> Self {
+        Self {
+            certificate,
+            key,
+            publisher,
+        }
+    }
+
+    fn checked(certificate: X509, key: PKey<Private>) -> Result<Self> {
         let publisher = Identity::for_certificate(&certificate)?;
         let public = certificate.public_key()?;
         ensure!(
@@ -85,11 +93,7 @@ impl SigningIdentity {
             "expected RSA key matching signer certificate"
         );
         ensure!(key.rsa()?.check_key()?, "invalid RSA private key");
-        Ok(Self {
-            certificate,
-            key,
-            publisher,
-        })
+        Ok(Self::new(certificate, key, publisher))
     }
 
     pub fn certificate_der(&self) -> Result<Vec<u8>> {

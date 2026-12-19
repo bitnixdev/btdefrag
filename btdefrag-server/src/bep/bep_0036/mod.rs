@@ -96,7 +96,25 @@ pub(crate) struct Subscription {
 }
 
 impl Subscription {
-    pub(crate) fn new(
+    fn new(
+        url: Url,
+        client: FeedClient,
+        destination: Option<Destination>,
+        watch: bool,
+        only: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            url,
+            client,
+            destination,
+            watch,
+            only,
+            seen: Seen::default(),
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn from_request(
         request: ReadRssRequest,
         tracker: &TrackerClient,
         downloads: Option<Arc<Mutex<Downloads>>>,
@@ -125,15 +143,13 @@ impl Subscription {
                 })
             })
             .transpose()?;
-        Ok(Self {
+        Ok(Self::new(
             url,
-            client: FeedClient::new(tracker)?,
+            FeedClient::for_tracker(tracker)?,
             destination,
-            watch: request.watch,
+            request.watch,
             only,
-            seen: Seen::default(),
-            deadline: None,
-        })
+        ))
     }
 
     fn retries(&self, failure: &anyhow::Error) -> bool {

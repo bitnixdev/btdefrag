@@ -7,12 +7,21 @@ pub type Fields = std::collections::HashMap<Vec<u8>, serde_bencode::value::Value
 /// dictionaries may be unordered, but keys must be unique.
 pub(super) struct RawFields<'a>(Bencoded<'a>);
 impl<'a> RawFields<'a> {
-    pub fn new(bytes: &'a [u8]) -> Result<Self> {
+    fn new(fields: Bencoded<'a>) -> Self {
+        Self(fields)
+    }
+}
+
+impl<'a> TryFrom<&'a [u8]> for RawFields<'a> {
+    type Error = anyhow::Error;
+    fn try_from(bytes: &'a [u8]) -> Result<Self> {
         let fields = Bencoded::new(bytes);
         fields.validate()?;
-        Ok(Self(fields))
+        Ok(Self::new(fields))
     }
+}
 
+impl<'a> RawFields<'a> {
     pub fn value(&self) -> Result<Option<&'a [u8]>> {
         self.0.dictionary_value(b"v")
     }

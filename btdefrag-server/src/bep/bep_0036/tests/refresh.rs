@@ -43,7 +43,7 @@ async fn spock_bep_0036_refresh() -> Result<()> {
             watch: true,
             ..Default::default()
         };
-        let mut reader = Subscription::new(request, &tracker, None)?.loopback();
+        let mut reader = Subscription::from_request(request, &tracker, None)?.loopback();
         let mut run = vec![json!({"state":{"known":reader.seen.ids.len()}})];
         for &kind in steps {
             response.store(kind, SeqCst);

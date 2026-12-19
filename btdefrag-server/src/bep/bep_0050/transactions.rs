@@ -251,7 +251,7 @@ mod tests {
     async fn probes_are_distinct_bounded_and_expire() -> Result<()> {
         let own = "127.0.0.1:5000".parse()?;
         let id = NodeId::from([1; 20]);
-        let mut topic = Topic::new(MutableTarget::new([2; 32], b"news")?, own, id);
+        let mut topic = Topic::new(MutableTarget::salted([2; 32], b"news")?, own, id);
         assert!(topic.probe(own, None, 0).is_none());
         for address in [
             "127.0.0.1:0",

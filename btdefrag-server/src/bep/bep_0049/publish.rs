@@ -69,7 +69,7 @@ impl CreateFeed {
             self.piece_length.is_power_of_two() && (16384..=16777216).contains(&self.piece_length),
             "feed piece length must be a power of two between 16 KiB and 16 MiB"
         );
-        PathComponent::new(&self.name)?;
+        PathComponent::try_from(self.name.as_str())?;
         let mut links = std::collections::HashMap::new();
         if self.archive {
             links.insert(b"archive".to_vec(), Int(1));
@@ -91,7 +91,7 @@ impl CreateFeed {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .context("feed item needs a UTF-8 filename")?;
-            PathComponent::new(name)?;
+            PathComponent::try_from(name)?;
             ensure!(
                 seen.insert(name),
                 "use distinct item names when publishing a feed"

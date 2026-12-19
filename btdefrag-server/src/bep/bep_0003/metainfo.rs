@@ -11,14 +11,21 @@ use crate::bep::{
 pub struct PathComponent<'a>(&'a str);
 
 impl<'a> PathComponent<'a> {
-    pub fn new(name: &'a str) -> Result<Self> {
+    fn new(name: &'a str) -> Self {
+        Self(name)
+    }
+}
+
+impl<'a> TryFrom<&'a str> for PathComponent<'a> {
+    type Error = anyhow::Error;
+    fn try_from(name: &'a str) -> Result<Self> {
         ensure!(
             !matches!(name, "" | "." | "..")
                 && !name.contains(['/', '\\', '\0'])
                 && !matches!(name.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]),
             "invalid torrent path component"
         );
-        Ok(Self(name))
+        Ok(Self::new(name))
     }
 }
 
@@ -101,7 +108,7 @@ impl V1Metainfo {
         let Some(Value::Bytes(name)) = info.get(b"name".as_slice()) else {
             bail!("missing name")
         };
-        let name = PathComponent::new(std::str::from_utf8(name)?)?.to_string();
+        let name = PathComponent::try_from(std::str::from_utf8(name)?)?.to_string();
         let Some(&Value::Int(piece_length)) = info.get(b"piece length".as_slice()) else {
             bail!("missing piece length")
         };
@@ -130,7 +137,7 @@ impl V1Metainfo {
                     && !info.contains_key(b"meta version".as_slice())
                     && !info.contains_key(b"file tree".as_slice()) =>
             {
-                V1Hashes::Merkle(crate::bep::bep_0030::MerkleTorrent::new(
+                V1Hashes::Merkle(crate::bep::bep_0030::MerkleTorrent::from_layout(
                     root,
                     piece_length,
                     total,

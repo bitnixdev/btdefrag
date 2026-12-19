@@ -385,7 +385,7 @@ async fn an_unsigned_envelope_cannot_add_new_trackers_or_rotate_the_pin() -> Res
     .concat();
     let received = Publication::try_from(edited)?;
     assert_eq!(received.meta.tracker_url_tiers, vec![vec![extra]]);
-    let client = crate::bep::bep_0036::FeedClient::new(&TrackerClient::new())?;
+    let client = crate::bep::bep_0036::FeedClient::for_tracker(&TrackerClient::new())?;
     // Production rejects an ordinary loopback continuation even though
     // this test publisher's fixture client can follow it.
     let ordinary = Publication::try_from(server.signed(2, &owner)?)?;

@@ -74,7 +74,7 @@ impl Seed {
 
     fn publish(&self, hash: [u8; 20], sequence: i64, salt: &[u8]) -> Result<PublishUpdateRequest> {
         let value = [b"d2:ih20:".as_slice(), &hash, b"e"].concat();
-        let (key, signature) = Signable::new(salt, sequence, &value)?.sign(&self.0)?;
+        let (key, signature) = Signable::encode(salt, sequence, &value)?.sign(&self.0)?;
         let mut uri = format!("magnet:?xs=urn:btpk:{}", hex::encode(key));
         if !salt.is_empty() {
             uri.push_str("&s=");
@@ -158,9 +158,9 @@ mod tests {
             assert_eq!(rpc.value, expected);
             let signature: &[u8; 64] = rpc.signature.as_slice().try_into()?;
             let public: [u8; 32] = hex::decode(public)?.try_into().unwrap();
-            Signable::new(&[0x6e], 18, &expected)?.verify(&public, signature)?;
+            Signable::encode(&[0x6e], 18, &expected)?.verify(&public, signature)?;
             assert!(
-                Signable::new(&[], 18, &expected)?
+                Signable::encode(&[], 18, &expected)?
                     .verify(&public, signature)
                     .is_err()
             );

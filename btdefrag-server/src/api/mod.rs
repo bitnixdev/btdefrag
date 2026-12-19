@@ -755,7 +755,7 @@ impl BtDefrag for BtDefragRpc {
         request: Request<ReadRssRequest>,
     ) -> Result<Response<Self::ReadRssStream>, Status> {
         let state = self.state.read().await;
-        let feed = crate::bep::bep_0036::Subscription::new(
+        let feed = crate::bep::bep_0036::Subscription::from_request(
             request.into_inner(),
             &state.tracker_client,
             state.downloads.clone(),

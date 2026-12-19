@@ -24,7 +24,7 @@ impl Content {
         Ok(body)
     }
     pub(crate) fn parse(body: &[u8]) -> Result<Self> {
-        let raw = RawFields::new(body)?;
+        let raw = RawFields::try_from(body)?;
         let mut fields = Fields::new();
         for key in [b"k".as_slice(), b"sig", b"salt"] {
             if let Some(bytes) = raw.bytes(key)? {

@@ -507,7 +507,7 @@ impl Downloads {
 
     fn launch(&mut self, id: i64, path: &str, size: i64, sources: Vec<DownloadSource>) {
         let cancel = CancellationToken::new();
-        let download = MultiSourceDownload::new(
+        let download = MultiSourceDownload::joined(
             id,
             PathBuf::from(path),
             size,

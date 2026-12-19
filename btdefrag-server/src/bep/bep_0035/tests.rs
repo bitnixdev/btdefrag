@@ -15,7 +15,7 @@ const EXTRA: &[u8] = b"d10:update-url16:https://feed/abce";
 fn signed_info_roundtrip() -> Result<()> {
     let id = SigningIdentity::fixture("org.example.author")?;
     let issuer = PinnedOriginator::from_der(&id.certificate_der()?)?;
-    let roots = Trust::new(vec![id.certificate.clone()])?;
+    let roots = Trust::from_certificates(vec![id.certificate.clone()])?;
     let bytes = torrent();
     for embed in [false, true] {
         let signed = id.sign(&bytes, Some(EXTRA), embed)?;
@@ -59,7 +59,7 @@ fn only_configured_certificates_and_their_direct_children_are_trusted() -> Resul
     let ca = SigningIdentity::fixture("org.example.ca")?;
     let child = SigningIdentity::issued("org.example.author", Some(&ca), 2, true)?;
     let grandchild = SigningIdentity::issued("org.example.feed", Some(&child), 3, false)?;
-    let installed = Trust::new(vec![ca.certificate.clone()])?;
+    let installed = Trust::from_certificates(vec![ca.certificate.clone()])?;
     let signed = |identity: &SigningIdentity, embed| identity.sign(&torrent(), None, embed);
     assert_eq!(
         installed.inspect(&signed(&child, true)?)?[0].1,
@@ -78,7 +78,7 @@ fn only_configured_certificates_and_their_direct_children_are_trusted() -> Resul
             .verify(&signed(&child, true)?)
             .is_err()
     );
-    let explicitly_pinned = Trust::new(vec![grandchild.certificate.clone()])?;
+    let explicitly_pinned = Trust::from_certificates(vec![grandchild.certificate.clone()])?;
     assert_eq!(
         explicitly_pinned.inspect(&signed(&grandchild, false)?)?[0].1,
         Verdict::Trusted
@@ -110,11 +110,11 @@ fn rejects_ambiguous_or_malformed_signed_fields() -> Result<()> {
         assert!(Identity::try_from(invalid).is_err());
     }
     let second = SigningIdentity::fixture("org.example.author")?;
-    assert!(SigningIdentity::new(author.certificate.clone(), second.key.clone()).is_err());
+    assert!(SigningIdentity::checked(author.certificate.clone(), second.key.clone()).is_err());
     let signed = second.sign(&torrent(), Some(EXTRA), true)?;
     let originator = PinnedOriginator::from_der(&encoded)?;
     assert!(originator.verify(&signed).is_err());
-    let rotated = Trust::new(vec![author.certificate, second.certificate.clone()])?;
+    let rotated = Trust::from_certificates(vec![author.certificate, second.certificate.clone()])?;
     assert_eq!(
         rotated.inspect(&second.sign(&torrent(), None, false)?)?[0].1,
         Verdict::Trusted
@@ -169,7 +169,7 @@ fn spock_bep_0035() -> Result<()> {
     let author = SigningIdentity::issued("org.example.author", Some(&root), 2, true)?;
     let grandchild = SigningIdentity::issued("org.example.feed", Some(&author), 3, false)?;
     let impostor = SigningIdentity::fixture("org.example.root")?;
-    let installed = Trust::new(vec![root.certificate.clone()])?;
+    let installed = Trust::from_certificates(vec![root.certificate.clone()])?;
     let originator = PinnedOriginator::from_der(&root.certificate_der()?)?;
     let observe = |bytes: &[u8]| {
         let endorsed = originator.verify(bytes).ok();
@@ -206,7 +206,8 @@ fn spock_bep_0035_multiple() -> Result<()> {
         SigningIdentity::fixture("org.example.alpha")?,
         SigningIdentity::fixture("org.example.beta")?,
     ];
-    let installed = Trust::new(authors.iter().map(|a| a.certificate.clone()).collect())?;
+    let installed =
+        Trust::from_certificates(authors.iter().map(|a| a.certificate.clone()).collect())?;
     let mut file = torrent();
     let topic = Metainfo::parse(&file)?.info_hash;
     let observe = |bytes: &[u8]| -> Result<_> {

@@ -156,7 +156,7 @@ async fn spock_bep_0039_publication() -> Result<()> {
                 output_directory: Some(output.path().to_str().unwrap().to_owned()),
                 ..Default::default()
             };
-            let mut entries = Reader::new(
+            let mut entries = Reader::from_request(
                 request,
                 &TrackerClient::new(),
                 Some(runtime.downloads.clone()),

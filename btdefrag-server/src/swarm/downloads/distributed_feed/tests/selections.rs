@@ -78,7 +78,8 @@ impl Catalog {
             ..Default::default()
         };
         let reader =
-            Subscription::new(request, &TrackerClient::new(), Some(self.queue.clone()))?.loopback();
+            Subscription::from_request(request, &TrackerClient::new(), Some(self.queue.clone()))?
+                .loopback();
         let app = Router::new().route("/rss", get(move || async move { xml }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let entries = reader.updates().try_collect::<Vec<_>>().await;

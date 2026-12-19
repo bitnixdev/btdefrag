@@ -80,7 +80,7 @@ fn envelope(index: u32, input: u8) -> Vec<u8> {
 fn spock_bep_0030() -> Result<()> {
     let root = reference(vec![h(b"a"), h(b"b"), h(b"c")]);
     for first in 0..3 {
-        let tree = MerkleTorrent::new(&root, 1, 3)?;
+        let tree = MerkleTorrent::from_layout(&root, 1, 3)?;
         let known = || {
             (0..3)
                 .filter(|&i| tree.proof(i).is_ok())
@@ -158,7 +158,7 @@ fn relays_each_authenticated_piece_across_tree_depths() -> Result<()> {
     for count in 1..=65 {
         let leaves: Vec<_> = (0..count).map(|i| h(&[i as u8])).collect();
         let root = reference(leaves.clone());
-        let seed = MerkleTorrent::new(&root, 1, count)?;
+        let seed = MerkleTorrent::from_layout(&root, 1, count)?;
         assert!(seed.install(&leaves));
         for index in 0..count as u32 {
             let proof = seed.proof(index)?;
@@ -170,7 +170,7 @@ fn relays_each_authenticated_piece_across_tree_depths() -> Result<()> {
                     .collect::<Vec<_>>();
                 assert_eq!(offsets, [23, 24, 12, 6, 1, 0]);
             }
-            let peer = MerkleTorrent::new(&root, 1, count)?;
+            let peer = MerkleTorrent::from_layout(&root, 1, count)?;
             assert_eq!(peer.verifies(index, &[index as u8], 1), count == 1);
             peer.learn(index, &proof)?;
             assert!(peer.verifies(index, &[index as u8], 1));
@@ -186,11 +186,11 @@ fn relays_each_authenticated_piece_across_tree_depths() -> Result<()> {
 fn rejects_invalid_filler_even_with_consistent_root_and_bad_envelopes() -> Result<()> {
     let a = h(b"a");
     let root = combine(combine(a, a), combine(a, a));
-    let tree = MerkleTorrent::new(&root, 1, 3)?;
+    let tree = MerkleTorrent::from_layout(&root, 1, 3)?;
     let path = proof_bytes(&[(5, a), (6, a), (1, combine(a, a)), (0, root)]);
     assert!(tree.learn(2, &path).is_err());
     assert!(tree.proof(2).is_err());
-    let tree = MerkleTorrent::new(&h(b"abc"), 3, 3)?;
+    let tree = MerkleTorrent::from_layout(&h(b"abc"), 3, 3)?;
     let proof = tree.proof(0)?;
     for bytes in [
         raw(0, 0, b"le", b"a"),
@@ -207,8 +207,8 @@ fn rejects_invalid_filler_even_with_consistent_root_and_bad_envelopes() -> Resul
     for blank in [b"le".as_slice(), b""] {
         tree.receive(&raw(0, 1, blank, b"bc"))?;
     }
-    assert!(MerkleTorrent::new(&root, 1, i64::MAX).is_err());
-    assert!(MerkleTorrent::new(&root, i64::MAX, i64::MAX).is_err());
+    assert!(MerkleTorrent::from_layout(&root, 1, i64::MAX).is_err());
+    assert!(MerkleTorrent::from_layout(&root, i64::MAX, i64::MAX).is_err());
     Ok(())
 }
 

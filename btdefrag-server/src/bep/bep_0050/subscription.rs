@@ -30,7 +30,7 @@ impl Subscription {
     fn owner(&self) -> Result<MutableTarget> {
         match self {
             Self::Follow { owner, .. } => Ok(owner.clone()),
-            Self::Publish(item) => MutableTarget::new(item.public_key(), item.salt()),
+            Self::Publish(item) => MutableTarget::salted(item.public_key(), item.salt()),
         }
     }
 }
@@ -195,7 +195,7 @@ mod tests {
     async fn releasing_receivers_and_expiring_publishers_reclaims_capacity() -> Result<()> {
         let local = "127.0.0.1:7700".parse()?;
         let id = NodeId::from([7; 20]);
-        let owner = MutableTarget::new([3; 32], b"watch")?;
+        let owner = MutableTarget::salted([3; 32], b"watch")?;
         let mut topics = Overlays::default();
         let mut leases = Vec::new();
         for _ in 0..MAX_OBSERVERS {
@@ -240,7 +240,7 @@ mod tests {
     #[ignore = "requires spock"]
     async fn spock_bep_0050_transaction() -> Result<()> {
         let item = MutableItem::sign(&[4; 32], b"job", 1, b"1:x")?;
-        let owner = MutableTarget::new(item.public_key(), item.salt())?;
+        let owner = MutableTarget::salted(item.public_key(), item.salt())?;
         let target = owner.target();
         let own = NodeId::from([42; 20]);
         let peer = NodeId::from([43; 20]);

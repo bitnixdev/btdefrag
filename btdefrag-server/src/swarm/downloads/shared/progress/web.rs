@@ -205,7 +205,7 @@ impl Race {
             .create_download(target.to_str().unwrap(), 8, &[input])
             .await?;
         let cancel = CancellationToken::new();
-        let download = MultiSourceDownload::new(
+        let download = MultiSourceDownload::joined(
             id,
             target.clone(),
             8,

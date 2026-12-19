@@ -68,7 +68,7 @@ impl TryFrom<&str> for UpdateSource {
         }
         let key = publisher.context("missing BEP 46 btpk source")?;
         let salt = salt.unwrap_or_default();
-        let target = MutableTarget::new(key, &salt)?.target();
+        let target = MutableTarget::salted(key, &salt)?.target();
         let source = Self {
             key,
             salt,

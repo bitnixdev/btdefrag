@@ -9,7 +9,11 @@ use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 pub struct Signable(Vec<u8>);
 
 impl Signable {
-    pub fn new(salt: &[u8], seq: i64, value: &[u8]) -> Result<Self> {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn encode(salt: &[u8], seq: i64, value: &[u8]) -> Result<Self> {
         ensure!(salt.len() <= 64, "BEP 44 salt exceeds 64 bytes");
         ensure!(seq >= 0, "BEP 44 sequence must be non-negative");
         ensure!(
@@ -23,7 +27,7 @@ impl Signable {
         }
         bytes.extend(format!("3:seqi{seq}e1:v").bytes());
         bytes.extend_from_slice(value);
-        Ok(Self(bytes))
+        Ok(Self::new(bytes))
     }
 
     pub fn sign(&self, seed: &[u8; 32]) -> Result<([u8; 32], [u8; 64])> {
@@ -49,8 +53,8 @@ mod tests {
     #[test]
     fn signing_uses_the_original_bencoded_value_and_omits_an_empty_salt() -> Result<()> {
         let value = b"12:Hello World!";
-        let plain = Signable::new(b"", 1, value)?;
-        let salted = Signable::new(b"foobar", 1, value)?;
+        let plain = Signable::encode(b"", 1, value)?;
+        let salted = Signable::encode(b"foobar", 1, value)?;
         assert_eq!(plain.0, b"3:seqi1e1:v12:Hello World!");
         assert_eq!(salted.0, b"4:salt6:foobar3:seqi1e1:v12:Hello World!");
         let (key, signature) = plain.sign(&[7; 32])?;

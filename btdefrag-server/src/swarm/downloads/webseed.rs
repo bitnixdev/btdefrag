@@ -262,7 +262,7 @@ impl Mirrors {
             .await?;
         std::fs::remove_file(path)?;
         let restored = coordinator.stored_source(hash, file_index).await?;
-        let download = MultiSourceDownload::new(
+        let download = MultiSourceDownload::joined(
             id,
             output.clone(),
             5,
