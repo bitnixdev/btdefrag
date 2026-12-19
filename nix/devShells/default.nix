@@ -1,4 +1,5 @@
 {pkgs, ...}: let
+  beps = pkgs.callPackage ../bep-checks.nix {};
   udptConfig = pkgs.writeText "udpt.toml" ''
     mode = "dynamic"
 
@@ -39,10 +40,10 @@ in {
         (pkgs.writeShellApplication {
           name = "check-beps";
           text = ''
-            spock fmt --check spec
-            spock lint spec
-            spock check spec --exact --no-cache
+            ${beps.before}
+            trap 'rm -f -- "$BTDEFRAG_SPOCK_REPORTS"/{models,drivers,trace-*}; rmdir -- "$BTDEFRAG_SPOCK_REPORTS"' EXIT
             cargo test --workspace --locked -- --include-ignored
+            ${beps.after}
           '';
         })
       ];

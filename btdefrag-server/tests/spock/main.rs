@@ -36,7 +36,18 @@ fn main() -> Result<()> {
     cmd.current_dir(root)
         .args(["test", "spec", "--entry-bin"])
         .arg(format!("btdefrag-spock={}", env::current_exe()?.display()));
-    assert!(cmd.status()?.success(), "Spock model-driven tests failed");
+    if let Some(directory) = env::var_os("BTDEFRAG_SPOCK_REPORTS") {
+        let report = cmd.arg("--json").output()?;
+        anyhow::ensure!(
+            report.status.success(),
+            "Spock driver failed\n{}\n{}",
+            String::from_utf8_lossy(&report.stdout),
+            String::from_utf8_lossy(&report.stderr)
+        );
+        std::fs::write(Path::new(&directory).join("drivers"), report.stdout)?;
+    } else {
+        assert!(cmd.status()?.success(), "Spock model-driven tests failed");
+    }
     Ok(())
 }
 

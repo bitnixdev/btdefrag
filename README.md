@@ -343,7 +343,7 @@ btdefrag is under active development.
 
 The table covers the 47 non-deferred protocol specifications in [bittorrent.org](bittorrent.org), including drafts. Follow the BEP number for the specification, the feature for its implementation and the Spock links for its models. The sections above describe opt-in features and interoperability limits.
 
-Run `nix develop -c check-beps` to format-check and lint the [Spock](https://github.com/leostera/spock) models, run exact searches without cached results and replay Rust observations. The Nix server package also runs these checks. The workspace command includes the Spock tests that ordinary `cargo test` skips.
+Run `nix develop -c check-beps` to format-check and lint the [Spock](https://github.com/leostera/spock) models, run exact searches without cached results and replay Rust observations. The Nix server package also runs these checks. The workspace command includes the Spock tests that ordinary `cargo test` skips. It combines Spock’s JSON coverage reports across scenarios. An untested model, an unexercised action or an unchecked property fails the suite. The drivers check the actions they expose. Replays check observed fields, leaving private model state unobserved.
 
 The models explore bounded state spaces. The BEP 5 progress property checks all continuations of the lookup model. The lookup replay exercises the same transitions against the Rust implementation. Driver tests choose actions against real Rust code using local transports, files and SQLite. Other tests record how the implementation responds to inputs and use `spock trace` to compare the observations with the model. These checks do not establish live routing, NAT traversal or interoperability with every client.
 
