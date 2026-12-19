@@ -14,7 +14,7 @@ use tokio::time::{Duration, interval};
 use tokio_util::sync::CancellationToken;
 
 use crate::bep::bep_0003::choking::{PeerStats, UploadSlots};
-use crate::bep::bep_0011::{PexAction, PexEvent, PexState};
+use crate::bep::bep_0011::{Direction, PexState};
 use crate::bep::bep_0012::AnnounceList;
 use crate::bep::{
     bep_0003::bitfield::Bitfield, bep_0021::SeedStatus, bep_0052::hashes::HashSource,
@@ -51,7 +51,7 @@ pub struct SeedingSwarm {
     have_bitfield: Bitfield,
     status: SeedStatus,
     /// BEP 9: raw info dict bytes for serving metadata to peers.
-    info_metadata: Option<Arc<Vec<u8>>>,
+    info_metadata: crate::bep::bep_0009::MetadataSource,
     hashes: HashSource,
     /// BEP 11: PEX state machine for generating peer exchange messages.
     pex_state: PexState,
@@ -98,10 +98,10 @@ impl SeedingSwarm {
             event_rx,
             uploaded_total: 0,
             have_bitfield,
-            info_metadata,
+            info_metadata: crate::bep::bep_0009::MetadataSource::verified(info_hash, info_metadata),
             hashes,
             network,
-            pex_state: PexState::new(),
+            pex_state: PexState::default(),
         }
     }
 
@@ -123,6 +123,7 @@ impl SeedingSwarm {
         announce_timer.tick().await;
 
         let mut pex_timer = interval(Duration::from_secs(60));
+        pex_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         pex_timer.tick().await;
 
         loop {
@@ -149,8 +150,12 @@ impl SeedingSwarm {
                     self.announce_all(AnnounceEvent::None).await;
                 }
                 _ = pex_timer.tick(), if self.network.allows_exchange() => {
-                    let actions = self.pex_state.apply(PexEvent::Tick);
-                    self.execute_pex_actions(actions).await;
+                    self.pex_state.broadcast(|id, contacts| {
+                        if let Some(peer) = self.peers.get(&id) {
+                            // A busy writer retains its last sent snapshot and retries next tick.
+                            let _ = peer.cmd_tx.try_send(PeerCommand::SendPex { contacts });
+                        }
+                    });
                 }
             }
         }
@@ -201,6 +206,11 @@ impl SeedingSwarm {
             },
         );
 
+        if self.network.allows_exchange() {
+            self.pex_state
+                .connected(remote_peer_id, addr, Direction::Inbound);
+        }
+
         // Spawn the peer connection task
         tokio::spawn(self.trackers.peer_task(async move {
             if let Err(e) = peer_conn.run().await {
@@ -217,13 +227,7 @@ impl SeedingSwarm {
 
     async fn handle_peer_event(&mut self, event: PeerEvent) {
         match event {
-            PeerEvent::Connected { peer_id, addr } => {
-                self.pex_state.apply(PexEvent::PeerConnected {
-                    addr,
-                    flags: crate::bep::bep_0011::PeerFlags::default(),
-                });
-                let _ = peer_id; // suppress unused warning
-            }
+            PeerEvent::Connected { .. } => {}
             PeerEvent::Interested { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
                     handle.stats = handle.stats.became_interested();
@@ -237,9 +241,7 @@ impl SeedingSwarm {
             PeerEvent::Disconnected { peer_id } => {
                 if let Some(handle) = self.peers.remove(&peer_id) {
                     debug!("peer {} disconnected", handle.addr);
-                    self.pex_state
-                        .apply(PexEvent::PeerDisconnected { addr: handle.addr });
-                    self.pex_state.unregister_pex_peer(&peer_id);
+                    self.pex_state.disconnected(peer_id);
                 }
             }
             PeerEvent::BlockUploaded { peer_id, bytes } => {
@@ -255,53 +257,25 @@ impl SeedingSwarm {
             }
             PeerEvent::ExtensionHandshake {
                 peer_id,
-                client_version,
-                extensions,
-                upload_only,
-                ..
+                negotiated,
             } => {
-                if let Some(handle) = self.peers.get(&peer_id) {
-                    debug!(
-                        "peer {} extension handshake: v={:?}, ext={:?}",
-                        handle.addr, client_version, extensions
-                    );
-                    // BEP 11: register PEX peer if they support ut_pex
-                    if self.network.allows_exchange()
-                        && extensions.contains_key(crate::bep::bep_0011::EXTENSION_NAME)
-                    {
-                        self.pex_state.register_pex_peer(peer_id);
-                    }
-                    // Feed upload_only flag update to PEX state
-                    if upload_only == Some(true) {
-                        self.pex_state.apply(PexEvent::PeerFlagsUpdated {
-                            addr: handle.addr,
-                            flags: crate::bep::bep_0011::PeerFlags {
-                                is_seed: true,
-                                ..Default::default()
-                            },
-                        });
-                    }
+                if self.network.allows_exchange() && self.peers.contains_key(&peer_id) {
+                    self.pex_state.negotiated(peer_id, &negotiated);
                 }
             }
-            // Leeching events — not applicable for seeding swarm
             PeerEvent::BlockDownloaded { .. }
-            | PeerEvent::PeerBitfield { .. }
             | PeerEvent::PeerHave { .. }
             | PeerEvent::PeerChoked { .. }
             | PeerEvent::PeerUnchoked { .. } => {}
-            // BEP 6 Fast Extension events — logged and ignored for now
-            PeerEvent::PeerHaveAll { peer_id } => {
-                debug!(
-                    "peer {} sent HaveAll (ignored in seeding swarm)",
-                    hex::encode(peer_id)
-                );
+            PeerEvent::PeerBitfield { peer_id, bitfield } => {
+                let count = self.layout.total_pieces;
+                let complete = count > 0
+                    && bitfield.len() == count.div_ceil(8) as usize
+                    && Bitfield::from_wire(count, bitfield).count_ones() == count;
+                self.pex_state.availability(peer_id, complete);
             }
-            PeerEvent::PeerHaveNone { peer_id } => {
-                debug!(
-                    "peer {} sent HaveNone (ignored in seeding swarm)",
-                    hex::encode(peer_id)
-                );
-            }
+            PeerEvent::PeerHaveAll { peer_id } => self.pex_state.availability(peer_id, true),
+            PeerEvent::PeerHaveNone { peer_id } => self.pex_state.availability(peer_id, false),
             PeerEvent::SuggestPiece {
                 peer_id,
                 piece_index,
@@ -433,7 +407,7 @@ impl SeedingSwarm {
             else {
                 self.peers.clear();
                 self.choking = UploadSlots::new(4);
-                self.pex_state = PexState::new();
+                self.pex_state = PexState::default();
                 while self.event_rx.try_recv().is_ok() {}
                 for _ in 0..self.incoming_rx.len() {
                     let _ = self.incoming_rx.try_recv();
@@ -452,18 +426,6 @@ impl SeedingSwarm {
                 .db
                 .update_torrent_announce(&self.info_hash, resp.interval as i32)
                 .await;
-        }
-    }
-
-    async fn execute_pex_actions(&self, actions: Vec<PexAction>) {
-        for action in actions {
-            match action {
-                PexAction::SendPex { peer_id, message } => {
-                    if let Some(handle) = self.peers.get(&peer_id) {
-                        let _ = handle.cmd_tx.send(PeerCommand::SendPex { message }).await;
-                    }
-                }
-            }
         }
     }
 }

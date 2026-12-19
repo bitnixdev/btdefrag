@@ -1,0 +1,102 @@
+// BEP 53 + BEP 3. Selected files may participate in two v1 swarms.
+// Each swarm advertises a disjoint four-piece half of the same file.
+// Each has a second peer offering everything but never unchoking.
+// A second run queues 17 targets with one shared source, in either order.
+type Index = 0..8;
+
+struct Windows {
+    active: Nat,
+    queued: Nat,
+    requested: Set<Index>,
+    published: Bool,
+    choked: Nat,
+    blocked_requests: Nat,
+}
+
+impl Windows {
+    action init() -> Windows {
+        Windows {
+            active: 0,
+            queued: 0,
+            requested: {},
+            published: false,
+            choked: 0,
+            blocked_requests: 0,
+        }
+    }
+
+    action join(self) -> Windows {
+        require self.choked == 0 && self.active + self.queued < 17;
+        if self.active < 16 {
+            Self {
+                ..self,
+                active: self.active + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                queued: self.queued + 1,
+            }
+        }
+    }
+
+    action release(self) -> Windows {
+        require self.queued > 0;
+        Self {
+            ..self,
+            queued: self.queued - 1,
+        }
+    }
+
+    action choke(self) -> Windows {
+        require self.active == 0 && self.choked < 2;
+        Self {
+            ..self,
+            choked: self.choked + 1,
+        }
+    }
+
+    action request(self, high: Bool, index: Index) -> Windows {
+        require self.choked == 2 && !(index in self.requested);
+        require high == (index >= 4);
+        Self {
+            ..self,
+            requested: self.requested | {index},
+        }
+    }
+
+    action publish(self) -> Windows {
+        require self.requested.len() == 8 && !self.published;
+        Self {
+            ..self,
+            published: true,
+        }
+    }
+
+    action next(self) -> Windows {
+        any {
+            self.join(),
+            self.release(),
+            self.choke(),
+            any high: Bool,
+            index: Index {
+                self.request(high, index)
+            },
+            self.publish(),
+        }
+    }
+
+    fn bounded(self) -> Bool {
+        self.blocked_requests == 0
+        && self.active <= 16
+        && (self.queued > 0 ==> self.active == 16)
+        && (self.published ==> self.requested == 0..8)
+    }
+}
+
+model bep_0053_windows {
+    init = Windows::init;
+    next = Windows::next;
+    invariants = [Windows::bounded];
+    deadlock = false;
+}

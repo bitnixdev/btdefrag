@@ -90,6 +90,7 @@ pub struct DownloadInput {
     pub file_index: i32,
     pub file_offset: i64,
     pub torrent: Option<Metainfo>,
+    pub direct: Option<std::sync::Arc<crate::bep::bep_0009::PeerHints>>,
 }
 
 impl OwnDb {
@@ -1252,49 +1253,80 @@ impl OwnDb {
 
     // ---- Download tracking methods ----
 
-    /// V1 offsets include explicit padding. Downloading does not need to
-    /// resolve the local paths of every other file in the torrent.
-    pub async fn download_file_range(&self, hash: &[u8], index: i32) -> Result<(i64, i64, i64)> {
-        sqlx::query_as(
-            "SELECT COALESCE(SUM(size) FILTER (WHERE file_index < ?2), 0),
-                    SUM(size) FILTER (WHERE file_index = ?2), SUM(size)
-             FROM torrent_files WHERE info_hash = ?1
-             HAVING MIN(file_index) = 0 AND MAX(file_index) = COUNT(*) - 1
-                AND MIN(size) >= 0
-                AND COUNT(*) FILTER (WHERE file_index = ?2 AND NOT is_padding AND size > 0) = 1",
-        )
-        .bind(hash)
-        .bind(index)
-        .fetch_optional(&self.pool)
-        .await?
-        .context("incomplete layout or missing, padding or empty target")
+    pub(crate) async fn download_layout(&self, hash: &[u8]) -> Result<Vec<(i32, i64, bool)>> {
+        Ok(sqlx::query_as("SELECT file_index,size,is_padding FROM torrent_files WHERE info_hash=?1 ORDER BY file_index")
+             .bind(hash).fetch_all(&self.pool).await?)
     }
 
-    /// Persist everything required to restart before exposing a download.
-    /// Existing seed paths and piece availability belong to the seeder.
+    /// Repeated magnet links add only missing or previously cancelled files.
+    pub async fn selected_files(&self, hash: &[u8; 20]) -> Result<std::collections::HashSet<i32>> {
+        use std::os::unix::fs::MetadataExt;
+        // History persists after unregister. Only live jobs and a registered
+        // output still backed by its original regular file suppress re-adding.
+        let rows = sqlx::query_as::<_, (i32, bool, Option<String>, i64, i64, i64)>(
+            "SELECT DISTINCT ds.file_index, d.state='complete', fl.path, d.target_size,
+                    COALESCE(fl.inode,0), COALESCE(fl.device,0)
+             FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
+             LEFT JOIN file_locations fl ON fl.file_id=ds.file_id AND fl.path=ds.output_path
+             WHERE ds.info_hash=?1 AND d.state IN ('pending','downloading','complete')",
+        )
+        .bind(hash.as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut files = std::collections::HashSet::new();
+        for (index, complete, path, size, inode, device) in rows {
+            if !complete {
+                files.insert(index);
+            } else if let Some(path) = path
+                && let Ok(stat) = tokio::fs::symlink_metadata(path).await
+                && stat.is_file()
+                && stat.len() == size as u64
+                && stat.ino() == inode as u64
+                && stat.dev() == device as u64
+            {
+                files.insert(index);
+            }
+        }
+        Ok(files)
+    }
+
     pub async fn create_download(
         &self,
         target_path: &str,
         target_size: i64,
         inputs: &[DownloadInput],
     ) -> Result<i64> {
-        anyhow::ensure!(
-            !inputs.is_empty() && target_size > 0,
-            "expected sources and a positive file size"
-        );
+        let ids = self
+            .create_downloads(&[(target_path, target_size, inputs)])
+            .await?;
+        Ok(ids[0])
+    }
+
+    /// Persist the entire selection before exposing any of its downloads.
+    /// Existing seed paths and piece availability belong to the seeder.
+    pub(crate) async fn create_downloads(
+        &self,
+        files: &[(&str, i64, &[DownloadInput])],
+    ) -> Result<Vec<i64>> {
         let mut tx = self.pool.begin().await?;
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO downloads (target_path, target_size, state)
+        let mut ids = Vec::with_capacity(files.len());
+        for &(target_path, target_size, inputs) in files {
+            anyhow::ensure!(
+                !inputs.is_empty() && target_size >= 0,
+                "expected sources and a nonnegative file size"
+            );
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO downloads (target_path, target_size, state)
              VALUES (?, ?, 'downloading') RETURNING id",
-        )
-        .bind(target_path)
-        .bind(target_size)
-        .fetch_one(&mut *tx)
-        .await?;
-        for input in inputs {
-            let hash = &input.info_hash[..];
-            if let Some(t) = &input.torrent {
-                sqlx::query(
+            )
+            .bind(target_path)
+            .bind(target_size)
+            .fetch_one(&mut *tx)
+            .await?;
+            for input in inputs {
+                let hash = &input.info_hash[..];
+                if let Some(t) = &input.torrent {
+                    sqlx::query(
                     "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, info_dict, left_bytes, info_hash_v2, meta_version)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                      ON CONFLICT(info_hash) DO UPDATE SET
@@ -1312,60 +1344,63 @@ impl OwnDb {
                 .bind(t.version().to_db_int())
                 .execute(&mut *tx)
                 .await?;
-                for f in &t.file_metas {
-                    sqlx::query(
-                        "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding)
-                        VALUES (?,?,?,?,?) ON CONFLICT(info_hash,file_index) DO NOTHING",
-                    )
-                    .bind(hash)
-                    .bind(f.file_index)
-                    .bind(&f.path)
-                    .bind(f.size)
-                    .bind(f.is_padding())
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                for (index, root, layer) in t.rooted_files() {
-                    sqlx::query("UPDATE torrent_files SET pieces_root = ? WHERE info_hash = ? AND file_index = ?")
-                        .bind(root.as_slice()).bind(hash).bind(index).execute(&mut *tx).await?;
-                    if let Some(layer) = layer {
+                    for f in &t.file_metas {
                         sqlx::query(
+                            "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding)
+                        VALUES (?,?,?,?,?) ON CONFLICT(info_hash,file_index) DO NOTHING",
+                        )
+                        .bind(hash)
+                        .bind(f.file_index)
+                        .bind(&f.path)
+                        .bind(f.size)
+                        .bind(f.is_padding())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    for (index, root, layer) in t.rooted_files() {
+                        sqlx::query("UPDATE torrent_files SET pieces_root = ? WHERE info_hash = ? AND file_index = ?")
+                        .bind(root.as_slice()).bind(hash).bind(index).execute(&mut *tx).await?;
+                        if let Some(layer) = layer {
+                            sqlx::query(
                             "INSERT INTO torrent_piece_layers(info_hash, file_index, pieces_root, layer_hashes)
                              VALUES (?,?,?,?) ON CONFLICT(info_hash, file_index) DO UPDATE SET
                              pieces_root=excluded.pieces_root, layer_hashes=excluded.layer_hashes"
                         ).bind(hash).bind(index).bind(root.as_slice()).bind(layer).execute(&mut *tx).await?;
+                        }
+                    }
+                    match &t.verification {
+                        Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
+                            Self::insert_piece_batches(&mut tx, hash, hashes).await?
+                        }
+                        Verification::V2(_) => {
+                            // Availability rows use the same numbering as the seed path.
+                            // No SHA-1 placeholder is ever used to verify a v2 file.
+                            Self::insert_piece_batches(
+                                &mut tx,
+                                hash,
+                                &vec![[0; 20]; t.piece_count() as usize],
+                            )
+                            .await?;
+                        }
                     }
                 }
-                match &t.verification {
-                    Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
-                        Self::insert_piece_batches(&mut tx, hash, hashes).await?
-                    }
-                    Verification::V2(_) => {
-                        // Availability rows use the same numbering as the seed path.
-                        // No SHA-1 placeholder is ever used to verify a v2 file.
-                        Self::insert_piece_batches(
-                            &mut tx,
-                            hash,
-                            &vec![[0; 20]; t.piece_count() as usize],
-                        )
-                        .await?;
-                    }
-                }
+                sqlx::query(
+                    "INSERT INTO download_sources
+                    (download_id, info_hash, file_index, file_offset_in_torrent,direct_peers)
+                 VALUES (?, ?, ?, ?,?)",
+                )
+                .bind(id)
+                .bind(hash)
+                .bind(input.file_index)
+                .bind(input.file_offset)
+                .bind(serde_json::to_string(&input.direct.as_deref())?)
+                .execute(&mut *tx)
+                .await?;
             }
-            sqlx::query(
-                "INSERT INTO download_sources
-                    (download_id, info_hash, file_index, file_offset_in_torrent)
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(id)
-            .bind(hash)
-            .bind(input.file_index)
-            .bind(input.file_offset)
-            .execute(&mut *tx)
-            .await?;
+            ids.push(id);
         }
         tx.commit().await?;
-        Ok(id)
+        Ok(ids)
     }
 
     /// Update download progress counters.
@@ -1544,7 +1579,7 @@ impl OwnDb {
     pub async fn get_download_sources(&self, download_id: i64) -> Result<Vec<DownloadSourceRow>> {
         sqlx::query_as(
             "SELECT id, info_hash, file_index, file_offset_in_torrent, state, bytes_from_source, output_path,
-                    (SELECT content_sha256 FROM managed_files WHERE id = download_sources.file_id) AS output_digest, file_id
+                    (SELECT content_sha256 FROM managed_files WHERE id = download_sources.file_id) AS output_digest, file_id,direct_peers
              FROM download_sources WHERE download_id = ?1 ORDER BY id ASC",
         )
         .bind(download_id)
@@ -1604,7 +1639,59 @@ impl OwnDb {
 
     // ---- Additional torrent data methods ----
 
-    /// Get torrent info by info_hash.
+    /// Reuse only the topic of a previous authenticated resolution. Explicit
+    /// peer addresses never transfer from one magnet submission to another.
+    pub(crate) async fn preferred_topic(
+        &self,
+        identity: crate::bep::bep_0009::MetadataIdentity,
+    ) -> Result<[u8; 20]> {
+        let primary = identity.wire_hash();
+        let Some(secondary) = identity.alternate() else {
+            return Ok(primary);
+        };
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT ds.direct_peers FROM download_sources ds
+             WHERE ds.info_hash=?1 AND ds.direct_peers != 'null'
+             ORDER BY ds.id DESC LIMIT 1",
+        )
+        .bind(primary.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        let route = previous
+            .and_then(|hints| serde_json::from_str::<crate::bep::bep_0009::PeerHints>(&hints).ok());
+        Ok(
+            if route.is_some_and(|hints| hints.on_secondary(secondary)) {
+                secondary
+            } else {
+                primary
+            },
+        )
+    }
+
+    /// Hybrid metadata is stored under its v1 key. Check both wire identities.
+    pub(crate) async fn known_swarm(
+        &self,
+        identity: crate::bep::bep_0009::MetadataIdentity,
+    ) -> Result<Option<TorrentRow>> {
+        let key: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT info_hash FROM torrents
+             WHERE info_hash IN (?1,?2) OR substr(info_hash_v2,1,20) IN (?1,?2)
+             LIMIT 1",
+        )
+        .bind(identity.wire_hash().to_vec())
+        .bind(identity.alternate().map(|hash| hash.to_vec()))
+        .fetch_optional(&self.pool)
+        .await?;
+        match key {
+            None => Ok(None),
+            Some(primary) => Ok(Some(
+                self.get_torrent_info(&primary)
+                    .await?
+                    .context("stored torrent removed during resolution")?,
+            )),
+        }
+    }
+
     pub async fn get_torrent_info(&self, info_hash: &[u8]) -> Result<Option<TorrentRow>> {
         let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
             "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
@@ -1666,7 +1753,7 @@ impl OwnDb {
     /// Get all piece layers for a torrent, keyed by pieces_root.
     pub async fn get_all_piece_layers(&self, info_hash: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let rows = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
-            "SELECT pieces_root, layer_hashes FROM torrent_piece_layers WHERE info_hash = ?1",
+            "SELECT DISTINCT pieces_root, layer_hashes FROM torrent_piece_layers WHERE info_hash = ?1",
         )
         .bind(info_hash)
         .fetch_all(&self.pool)
@@ -2019,6 +2106,7 @@ pub struct DownloadRow {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DownloadSourceRow {
+    pub direct_peers: String,
     pub id: i64,
     pub info_hash: Vec<u8>,
     pub file_index: i32,
@@ -2225,6 +2313,7 @@ mod tests {
             info_hash,
             file_index: 0,
             file_offset: 0,
+            direct: None,
             torrent: None,
         });
         let id = db

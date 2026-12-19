@@ -118,9 +118,23 @@ btdefrag torrents
 btdefrag files
 ```
 
+### Download selected files from a magnet
+
+Use an existing output directory. Quote the URI to keep query parameters together. This example selects files 0, 2 and 3. Replace the example hash and peer address with your own.
+
+```sh
+btdefrag magnet 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&x.pe=127.0.0.1:6881&so=0,2-3' --output /data/downloads
+```
+
+A v1 topic accepts hex or Base32. For v2, supply `xt=urn:btmh:1220` followed by the 64 hexadecimal SHA-256 digits. Hybrid links can supply both topics. Repeat `tr` for trackers, `x.pe` for peer addresses or `so` for additional zero-based ranges. An omitted selection requests every regular file. Padding and symlinks keep their indices and never become outputs. Each filename starts with its index, for example `2-movie.mkv`. Nested torrent directories are discarded. Adding the link again schedules missing files.
+
+The server checks the original metadata against every supplied digest before accepting the file list. For v2 and hybrid files larger than a piece, it also needs a peer that can provide proofs over a v2 connection. Use trusted links. A peer or tracker named by the link may learn the requested hash before the private flag is known. Once authenticated as private, a torrent uses only its trackers. For public trackerless links without an explicit peer, enable DHT.
+
+Files selected from the same swarm share peers and piece requests. Each swarm processes up to 16 outputs at a time. Empty files complete without peer requests once their metadata is authenticated.
+
 ### Download from multiple swarms
 
-Pair each `--source` with a `--torrent` in the same order. Use the full 40-digit hexadecimal v1 info hash and zero-based file index. Use one source per torrent. All selected files must have the same byte size and can contain different versions. Replace the example hashes and paths below.
+Pair each `--source` with a `--torrent` in the same order. Use a 40-digit wire hash or a full 64-digit v2 hash in hexadecimal and a zero-based file index. Each `--torrent` accepts a path or a magnet URI. Use one source per torrent. All selected files must have the same byte size and can contain different versions. Replace the example hashes and paths below.
 
 ```sh
 btdefrag download \
@@ -148,7 +162,7 @@ btdefrag is under active development.
 
 ## BEP Roadmap
 
-Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/leostera/spock) models under [spec](spec) and replay Rust observations. Spock also drives real peer exchanges over a local in-memory stream, choosing the wire version, FAST capability and message sequence. The Nix server package also runs these checks. Files may have unsorted outer dictionary keys. The hashed info dictionary must be canonical. Duplicate keys and invalid private flags are rejected.
+Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/leostera/spock) models under [spec](spec) and replay Rust observations. Spock also drives peer exchanges over a local in-memory stream and selects, removes and restores files against a loopback peer and a SQLite database. The Nix server package also runs these checks. Files may have unsorted outer dictionary keys. The hashed info dictionary must be canonical. Duplicate keys and invalid private flags are rejected.
 
 ### Implemented
 
@@ -159,9 +173,9 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [5](btdefrag-server/src/bep/bep_0005/mod.rs)  | DHT Protocol            | Opt-in `--dht-listen`, PORT, bootstrap contacts and bounded peer store                            |
 | [6](btdefrag-server/src/bep/bep_0006.rs)      | Fast Extension          | HaveAll/None, Reject, AllowedFast, Suggest                                   |
 | [7](btdefrag-server/src/bep/bep_0007.rs)      | IPv6 Tracker            | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP    |
-| [9](btdefrag-server/src/bep/bep_0009.rs)      | Metadata Transfer       | ut_metadata, CQRS download state machine                                     |
-| [10](btdefrag-server/src/bep/bep_0010.rs)     | Extension Protocol      | Handshake, per-peer extension maps, fully wired                              |
-| [11](btdefrag-server/src/bep/bep_0011.rs)     | Peer Exchange (PEX)     | ut_pex via BEP 10, CQRS state machine, 60s batching                          |
+| [9](btdefrag-server/src/bep/bep_0009.rs)      | Metadata Transfer       | Authenticated magnets, metadata exchange and v2 layer retrieval                                     |
+| [10](btdefrag-server/src/bep/bep_0010.rs)     | Extension Protocol      | Directional IDs, additive updates, request limits                              |
+| [11](btdefrag-server/src/bep/bep_0011.rs)     | Peer Exchange (PEX)     | Batched differences, per-source limits and peer withdrawal                          |
 | [12](btdefrag-server/src/bep/bep_0012.rs)     | Multitracker            | Tiered announce, shuffle, success-to-front                                   |
 | [15](btdefrag-server/src/bep/bep_0015.rs)     | UDP Tracker             | Binary connect-announce, transparent dispatch                                |
 | [20](btdefrag-server/src/bep/bep_0020.rs)     | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification                              |
@@ -171,6 +185,7 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [27](btdefrag-server/src/bep/bep_0027.rs) | Private torrents | Tracker-only discovery, per-swarm tracker selection and peer revocation |
 | [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
 | [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade |
+| [53](btdefrag-server/src/bep/bep_0053.rs) | Magnet file selection | Combined ranges, zero-length files and repeated links |
 
 ### Phase 4: Swarm Intelligence — all dependencies satisfied
 
@@ -205,7 +220,6 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | 33  | DHT Scrapes                 | Swarm health without joining                               |
 | 17  | HTTP Seeding (Hoffman)      | Web seed support                                           |
 | 19  | HTTP/FTP Seeding (GetRight) | Web seed support                                           |
-| 53  | Magnet File Select          | Per-file magnet links                                      |
 
 ### Phase 8: Advanced DHT
 

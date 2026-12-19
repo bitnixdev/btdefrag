@@ -1,0 +1,74 @@
+// BEP 11 referrals have no topic field. A hybrid swarm must use the BEP 52
+// wire identity of the referring connection. One address, one referrer, and
+// an independent direct v1 source that outranks any untrusted PEX suggestion.
+struct Route {
+    referred: Bool,
+    v2: Bool,
+    direct: Bool,
+    dialed: Bool,
+    wire_v2: Bool,
+}
+
+impl Route {
+    action init() -> Route {
+        Self { referred: false, v2: false, direct: false, dialed: false, wire_v2: false }
+    }
+
+    action refer(self, v2: Bool) -> Route {
+        Self {
+            ..self,
+            referred: true,
+            v2,
+            dialed: false,
+            wire_v2: false,
+        }
+    }
+
+    action discover(self) -> Route {
+        Self {
+            ..self,
+            direct: true,
+            dialed: false,
+            wire_v2: false,
+        }
+    }
+
+    action withdraw(self) -> Route {
+        Self {
+            ..self,
+            referred: false,
+            dialed: false,
+            wire_v2: false,
+        }
+    }
+
+    action dial(self) -> Route {
+        Self {
+            ..self,
+            dialed: self.direct || self.referred,
+            wire_v2: self.referred && self.v2 && !self.direct,
+        }
+    }
+
+    action next(self) -> Route {
+        any {
+            any v: Bool {
+                self.refer(v)
+            },
+            self.discover(),
+            self.withdraw(),
+            self.dial(),
+        }
+    }
+
+    fn exact_topic(self) -> Bool {
+        self.dialed
+        ==> (if self.direct { !self.wire_v2 } else { self.referred && self.wire_v2 == self.v2 })
+    }
+}
+
+model bep_0011_route {
+    init = Route::init;
+    next = Route::next;
+    invariants = [Route::exact_topic];
+}

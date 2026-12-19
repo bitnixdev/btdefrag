@@ -1,0 +1,182 @@
+// BEPs 9, 10, 27, 52. One direct peer with two two-piece roots,
+// up to two tracker URLs, and v1/v2 topics of a hybrid dictionary.
+// A split handshake and a combined offer permit the same metadata request.
+// "responsive" concerns progress between proofs, not total elapsed time.
+struct Acquisition {
+    requested: Bool,
+    pending: Bool,
+    reissued: Bool,
+    v1Proof: Bool,
+    v2Proof: Bool,
+    authenticated: Bool,
+    private: Bool,
+    directProof: Bool,
+    dht: Bool,
+    tracker: Bool,
+    second: Bool,
+    alternate: Bool,
+    answered: Bool,
+    resolved: Bool,
+    retained: Bool,
+    done: Bool,
+}
+
+impl Acquisition {
+    action init() -> Acquisition {
+        Acquisition {
+            requested: false,
+            pending: false,
+            reissued: false,
+            v1Proof: false,
+            v2Proof: false,
+            authenticated: false,
+            private: false,
+            directProof: false,
+            dht: false,
+            tracker: false,
+            second: false,
+            alternate: false,
+            answered: false,
+            resolved: false,
+            retained: false,
+            done: false,
+        }
+    }
+
+    action offer(self) -> Acquisition {
+        require !self.done && !self.requested;
+        Self {
+            ..self,
+            requested: true,
+            pending: true,
+        }
+    }
+
+    // BEP 10 ID zero revokes the outstanding request. A later positive
+    // mapping for the same dictionary permits a new request on the new ID.
+    action disable(self) -> Acquisition {
+        require self.pending;
+        Self {
+            ..self,
+            pending: false,
+        }
+    }
+
+    action enable(self) -> Acquisition {
+        require self.requested && !self.pending && !self.authenticated;
+        Self {
+            ..self,
+            pending: true,
+            reissued: true,
+        }
+    }
+
+    // Authentication of the exact dictionary must precede *any* piece layer
+    // request. Private data immediately revokes the direct route for both topics.
+    action dictionary(self, closed: Bool) -> Acquisition {
+        require self.pending;
+        Self {
+            ..self,
+            authenticated: true,
+            pending: false,
+            v2Proof: !closed,
+            private: closed,
+            directProof: !closed,
+        }
+    }
+
+    // Test fixture: any final listed tracker has one available metadata seed.
+    // Without a tracker, a private dictionary must end resolution here.
+    action route(self, listed: Bool, emptyFirst: Bool, onlyV2: Bool) -> Acquisition {
+        require !self.done && (self.private || (!self.requested && listed));
+        Self {
+            ..self,
+            tracker: listed,
+            v2Proof: listed,
+            second: listed && emptyFirst,
+            alternate: listed && onlyV2,
+            resolved: listed,
+            done: true,
+        }
+    }
+
+    // A trackerless public seed, reachable before the dictionary is known.
+    action locate(self) -> Acquisition {
+        require !self.requested && !self.done;
+        Self {
+            ..self,
+            dht: true,
+            v2Proof: true,
+            resolved: true,
+            done: true,
+        }
+    }
+
+    // A peer may change its mapping then ask for metadata while serving
+    // proofs. The bounded trace checks the new ID and exact requested index.
+    action proofs(self, interleaved: Bool, responsive: Bool, other: Bool) -> Acquisition {
+        require self.directProof && !self.done;
+        Self {
+            ..self,
+            answered: interleaved,
+            alternate: responsive && other,
+            retained: responsive,
+            resolved: responsive,
+            done: true,
+        }
+    }
+
+    action next(self) -> Acquisition {
+        any {
+            self.offer(),
+            self.disable(),
+            self.enable(),
+            self.locate(),
+            any closed: Bool {
+                self.dictionary(closed)
+            },
+            any listed: Bool,
+            emptyFirst: Bool,
+            onlyV2: Bool {
+                self.route(listed, emptyFirst, onlyV2)
+            },
+            any interleaved: Bool,
+            responsive: Bool,
+            other: Bool {
+                self.proofs(interleaved, responsive, other)
+            },
+        }
+    }
+
+    // Both files require layer proofs. Metadata may come from either
+    // topic, but hash messages require a v2 handshake.
+    fn version_gate(self) -> Bool {
+        !self.v1Proof && (self.resolved ==> self.v2Proof)
+    }
+
+    fn no_private_exchange(self) -> Bool {
+        self.private
+        ==> (!self.dht && !self.directProof && !self.retained && (!self.resolved || self.tracker))
+    }
+
+    fn discovery_provenance(self) -> Bool {
+        (self.second ==> (self.tracker && self.resolved))
+        && (self.alternate ==> (self.tracker || self.retained))
+    }
+
+    fn scope_never_reopens(self, next: Acquisition) -> Bool {
+        self.private ==> (next.private && !next.dht && !next.retained)
+    }
+}
+
+model bep_0009_discovery {
+    init = Acquisition::init;
+    next = Acquisition::next;
+    invariants = [
+        Acquisition::version_gate,
+        Acquisition::no_private_exchange,
+        Acquisition::discovery_provenance,
+    ];
+    step_properties = [Acquisition::scope_never_reopens];
+    deadlock = false;
+}

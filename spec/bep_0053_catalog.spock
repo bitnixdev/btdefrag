@@ -1,0 +1,131 @@
+// BEP 53 with BEP 47. File 0 contains a byte, 1 is empty, 2 is padding,
+// 3 is a symlink. A link only adds missing regular files. Observe both the
+// catalog and published files after every action, including reconnects.
+type Index = 0..4;
+
+type End = 0..=4;
+
+struct Catalog {
+    active: Set<Index>,
+    added: Set<Index>,
+    complete: Set<Index>,
+    published: Set<Index>,
+    rejected: Bool,
+    unsafe_path: Bool,
+}
+
+impl Catalog {
+    action init() -> Catalog {
+        Self {
+            active: {},
+            added: {},
+            complete: {},
+            published: {},
+            rejected: false,
+            unsafe_path: false,
+        }
+    }
+
+    action select(self, first: End, last: End, zero: Bool) -> Catalog {
+        let valid = first <= last && last < 4;
+        let requested = {
+            i for i: Index if valid && ((first <= i && i <= last) || (zero && i == 0))
+        };
+        let additions = (requested & {0, 1}) - self.active;
+        Self {
+            ..self,
+            active: self.active | additions,
+            added: additions,
+            complete: additions,
+            published: self.published | additions,
+            rejected: !valid,
+        }
+    }
+
+    action unrestricted(self) -> Catalog {
+        Self {
+            ..self,
+            active: {0, 1},
+            added: {0, 1} - self.active,
+            complete: {0, 1} - self.active,
+            published: {0, 1},
+            rejected: false,
+        }
+    }
+
+    action malformed(self) -> Catalog {
+        Self {
+            ..self,
+            added: {},
+            complete: {},
+            rejected: true,
+        }
+    }
+
+    action remove(self, index: Index) -> Catalog {
+        Self {
+            ..self,
+            active: self.active - {index},
+            published: self.published - {index},
+            added: {},
+            complete: {},
+            rejected: false,
+        }
+    }
+
+    action restart(self) -> Catalog {
+        Self {
+            ..self,
+            added: {},
+            complete: {},
+            rejected: false,
+        }
+    }
+
+    action next(self) -> Catalog {
+        any {
+            any first: End,
+            last: End,
+            zero: Bool {
+                self.select(first, last, zero)
+            },
+            self.unrestricted(),
+            self.malformed(),
+            any index: Index {
+                self.remove(index)
+            },
+            self.restart(),
+        }
+    }
+
+    fn regular_files_only(self) -> Bool {
+        !self.unsafe_path && self.published <= {0, 1} && self.published == self.active
+    }
+
+    fn publish_once(self, next: Catalog) -> Bool {
+        next.complete == next.added
+        && next.added == next.published - self.published
+        && (next.rejected ==> self.published == next.published)
+    }
+}
+
+model bep_0053_catalog {
+    init = Catalog::init;
+    next = Catalog::next;
+    invariants = [Catalog::regular_files_only];
+    step_properties = [Catalog::publish_once];
+}
+
+test magnet_selection {
+    model = bep_0053_catalog;
+    mode = drive;
+    runtime = exec;
+    entry = "btdefrag-spock";
+    args = ["--drive", "magnet_selection"];
+    strategy = coverage;
+    seeds = 6;
+    steps = 24;
+    coverage = strict;
+    shrink = true;
+    expect = ok;
+}

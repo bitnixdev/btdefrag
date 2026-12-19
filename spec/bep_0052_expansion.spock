@@ -1,0 +1,90 @@
+// BEP 52 gives each file a separate, aligned piece range. A root used
+// repeatedly is fetched once by a BEP 9 magnet but stored once per large
+// file, even when BEP 53 selects only file 0. A 64-byte file can hash to
+// the very same root (the concatenated top two hashes) without a layer.
+// Local resource policy: at most 2^21 aligned slots per torrent. Each
+// slot can require one 32-byte layer hash and one 20-byte availability row.
+struct Expansion {
+    plans: Nat,
+    requested: Nat,
+    parsed: Bool,
+    restored: Bool,
+    selected: Nat,
+    slots: Nat,
+    layers: Nat,
+}
+
+impl Expansion {
+    action init() -> Expansion {
+        Self {
+            plans: 0,
+            requested: 0,
+            parsed: false,
+            restored: false,
+            selected: 0,
+            slots: 0,
+            layers: 0,
+        }
+    }
+
+    action resolve(self, copies: Nat, tiny: Bool) -> Expansion {
+        let pieces = copies * 16384;
+        let total = pieces + if tiny { 1 } else { 0 };
+        let fits = total <= 2097152;
+        Self {
+            plans: if fits { 1 } else { 0 },
+            requested: if fits { 524288 } else { 0 },
+            parsed: fits,
+            restored: fits,
+            selected: if fits { 1 } else { 0 },
+            slots: if fits { total } else { 0 },
+            layers: if fits { pieces * 32 } else { 0 },
+        }
+    }
+
+    // A 64 KiB parent directory repeated across empty files costs no
+    // pieces but does consume the 64 MiB expanded path budget.
+    action empty_tree(self, leaves: Nat) -> Expansion {
+        let initial = Expansion::init();
+        Self {
+            ..initial,
+            parsed: leaves < 1024,
+            restored: leaves < 1024,
+        }
+    }
+
+    action next(self) -> Expansion {
+        any tiny: Bool {
+            self.empty_tree(2),
+            self.empty_tree(1024),
+            self.resolve(1, tiny),
+            self.resolve(2, tiny),
+            self.resolve(127, tiny),
+            self.resolve(128, tiny),
+            self.resolve(129, tiny),
+            self.resolve(10000, tiny),
+        }
+    }
+
+    fn same_decision(self) -> Bool {
+        self.parsed == self.restored
+        && (self.slots == 0 || self.parsed == (self.plans == 1))
+        && (self.slots == 0 || self.parsed == (self.selected == 1))
+    }
+
+    fn bounded_storage(self) -> Bool {
+        self.slots * 20 <= 41943040
+        && self.layers <= 67108864
+        && self.layers <= self.slots * 32
+        && self.requested <= self.layers
+    }
+}
+
+model bep_0052_expansion {
+    init = Expansion::init;
+    next = Expansion::next;
+    invariants = [
+        Expansion::same_decision,
+        Expansion::bounded_storage,
+    ];
+}

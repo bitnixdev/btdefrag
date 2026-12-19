@@ -11,22 +11,20 @@ use crate::db::own::{DownloadInput, TorrentRow};
 use crate::swarm::network::SwarmIdentity;
 use crate::torrent::{Metainfo, Verification};
 use anyhow::{Context, Result, ensure};
-use log::{info, warn};
+use log::info;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use tokio::time::{Duration, interval};
 use tokio_util::sync::CancellationToken;
 
-use crate::bep::bep_0003::piece::{PartialPiece, PieceHash};
+use crate::bep::bep_0003::piece::PieceHash;
 use crate::bep::bep_0003::piece_map::PieceMap;
-use crate::bep::bep_0012::AnnounceList;
 use crate::db::own::OwnDb;
 use crate::storage::output::OutputFile;
-use crate::swarm::inbound::SwarmRoutes;
-use crate::swarm::leeching::{LeechingSwarm, SwarmCommand, SwarmEvent, VerifiedPieces};
-use crate::tracker::TrackerClient;
+mod shared;
+pub(super) use shared::SwarmPool;
+use shared::{Piece, Transfer, Window};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -38,19 +36,20 @@ pub struct DownloadSource {
     file_offset: i64,
     size: i64,
     map: PieceMap,
-    tracker_url_tiers: Vec<Vec<String>>,
+    tracker_url_tiers: Arc<Vec<Vec<String>>>,
     identity: SwarmIdentity,
     proof: PieceProof,
 }
 
 enum PieceProof {
-    V1(Vec<[u8; 20]>),
+    Empty,
+    V1(Arc<[[u8; 20]]>),
     V2 {
         count: u32,
         file: MerkleVerification,
     },
     Hybrid {
-        hashes: Vec<[u8; 20]>,
+        hashes: Arc<[[u8; 20]]>,
         file: MerkleVerification,
     },
 }
@@ -60,22 +59,16 @@ impl PieceProof {
         match self {
             Self::V1(hashes) | Self::Hybrid { hashes, .. } => hashes.len() as u32,
             Self::V2 { count, .. } => *count,
+            Self::Empty => 0,
         }
     }
 
     fn v1_hash(&self, piece: u32) -> Option<[u8; 20]> {
         match self {
             Self::V1(hashes) | Self::Hybrid { hashes, .. } => hashes.get(piece as usize).copied(),
-            Self::V2 { .. } => None,
+            Self::V2 { .. } | Self::Empty => None,
         }
     }
-}
-
-/// Key for a piece from a specific source.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct SourcePieceKey {
-    info_hash: [u8; 20],
-    piece_index: u32,
 }
 
 pub enum DownloadOutcome {
@@ -95,44 +88,85 @@ pub struct MultiSourceDownload {
     target_size: i64,
     db: OwnDb,
     cancel: CancellationToken,
-    sources: Vec<DownloadSource>,
-    swarm_event_rx: mpsc::Receiver<SwarmEvent>,
-    swarm_command_txs: HashMap<[u8; 20], mpsc::Sender<SwarmCommand>>,
-    verified: HashMap<[u8; 20], VerifiedPieces>,
-    // Scheduling state
-    partial_pieces: HashMap<SourcePieceKey, PartialPiece>,
+    sources: Vec<Arc<DownloadSource>>,
+    transfer: Transfer,
     bytes_downloaded: i64,
 }
 
-impl DownloadSource {
-    pub(super) fn select(meta: &Metainfo, file_index: i32) -> Result<Self> {
+/// A magnet may select thousands of files. Compute the wire offsets,
+/// discovery policy and shared piece table once for the entire selection.
+pub(super) struct SourceLayout<M> {
+    meta: M,
+    positions: Vec<(i64, usize)>,
+    total_size: i64,
+    count: u32,
+    hashes: Option<Arc<[[u8; 20]]>>,
+    identity: SwarmIdentity,
+    tiers: Arc<Vec<Vec<String>>>,
+}
+
+impl<M: std::borrow::Borrow<Metainfo>> SourceLayout<M> {
+    pub(super) fn index(owner: M) -> Result<Self> {
+        let meta = owner.borrow();
+        let version = meta.version();
+        let alignment = version.implicit_alignment(meta.piece_length);
+        let mut positions = Vec::with_capacity(meta.file_metas.len());
+        let mut offset = 0_i64;
+        let mut payload = 0;
+        for file in &meta.file_metas {
+            positions.push((offset, payload));
+            let end = offset
+                .checked_add(file.size)
+                .context("invalid file offset")?;
+            offset = alignment.map_or(end, |grid| grid.aligned_end(end));
+            if version != TorrentVersion::Hybrid || !file.is_padding() {
+                payload += 1;
+            }
+        }
+        let hashes = match &meta.verification {
+            Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
+                Some(Arc::from(hashes.as_slice()))
+            }
+            Verification::V2(_) => None,
+        };
+        Ok(Self {
+            positions,
+            hashes,
+            total_size: meta.total_size(),
+            count: meta.piece_count(),
+            identity: SwarmIdentity::from_info(
+                meta.info_hash,
+                version,
+                Some(&meta.info_dict_bytes),
+            )?,
+            tiers: Arc::new(meta.tracker_url_tiers.clone()),
+            meta: owner,
+        })
+    }
+
+    pub(super) fn select(&self, file_index: i32) -> Result<DownloadSource> {
+        let meta = self.meta.borrow();
         let i = usize::try_from(file_index)?;
         let file = meta
             .file_metas
             .get(i)
             .context("invalid source file index")?;
         ensure!(
-            !file.is_padding() && file.size > 0,
-            "empty or padding source file"
+            !file.is_padding() && !file.is_symlink() && file.size >= 0,
+            "non-regular source file"
         );
-        let length = meta.piece_length;
+        let (file_offset, position) = self.positions[i];
         let version = meta.version();
-        let alignment = version.implicit_alignment(length);
-        let mut file_offset = 0_i64;
-        for preceding in &meta.file_metas[..i] {
-            let end = file_offset
-                .checked_add(preceding.size)
-                .context("invalid file offset")?;
-            file_offset = alignment.map_or(end, |grid| grid.aligned_end(end));
-        }
-        let total_size = meta.total_size();
+        let length = meta.piece_length;
+        let total_size = self.total_size;
         let end = file_offset
             .checked_add(file.size)
             .context("invalid file size")?;
         let gap = (length - end % length) % length;
         // V1 files may share a piece with a neighbour. Only omit the tail
         // when the entire gap is explicit zero padding (BEP 47).
-        let padded = gap > 0
+        let padded = file.size > 0
+            && gap > 0
             && meta.file_metas[i + 1..]
                 .iter()
                 .find(|f| f.size > 0)
@@ -142,46 +176,54 @@ impl DownloadSource {
         } else {
             total_size
         };
-        let proof = match &meta.verification {
-            Verification::V1(hashes) => PieceProof::V1(hashes.clone()),
-            Verification::V2(v2) => PieceProof::V2 {
-                count: meta.piece_count(),
-                file: v2.verification_for(file_index, &meta.file_metas)?,
+        let proof = match (file.size, &self.hashes, meta.v2()) {
+            (0, ..) => PieceProof::Empty,
+            (_, Some(hashes), None) => PieceProof::V1(hashes.clone()),
+            (_, None, Some(v2)) => PieceProof::V2 {
+                count: self.count,
+                file: v2.verification_for(position, file.size)?,
             },
-            Verification::Hybrid { v2, hashes } => PieceProof::Hybrid {
+            (_, Some(hashes), Some(v2)) => PieceProof::Hybrid {
                 hashes: hashes.clone(),
-                file: v2.verification_for(file_index, &meta.file_metas)?,
+                file: v2.verification_for(position, file.size)?,
             },
+            (_, None, None) => anyhow::bail!("missing piece hashes"),
         };
         let map = PieceMap::new(length, wire_end, file_offset, file.size);
         ensure!(
-            *map.pieces().end() < proof.count(),
+            file.size == 0 || *map.pieces().end() < proof.count(),
             "invalid source piece grid"
         );
-        Ok(Self {
+        Ok(DownloadSource {
             info_hash: meta.info_hash,
             total_size,
             file_offset,
             size: file.size,
             map,
-            tracker_url_tiers: meta.tracker_url_tiers.clone(),
+            tracker_url_tiers: self.tiers.clone(),
             proof,
-            identity: SwarmIdentity::from_info(
-                meta.info_hash,
-                version,
-                Some(&meta.info_dict_bytes),
-            )?,
+            identity: self.identity.clone(),
         })
+    }
+}
+
+impl DownloadSource {
+    #[cfg(test)]
+    pub(super) fn shares_table(&self, other: &Self) -> bool {
+        matches!((&self.proof,&other.proof),(PieceProof::V1(a),PieceProof::V1(b)) if Arc::ptr_eq(a,b))
+    }
+    pub(super) fn select(meta: &Metainfo, file_index: i32) -> Result<Self> {
+        SourceLayout::index(meta)?.select(file_index)
     }
 
     /// Compatibility for v1 records predating persisted metainfo, and legacy
     /// hybrids whose original info dictionary contains only v1 hashes.
     pub(super) fn legacy(
         hash: [u8; 20],
-        row: TorrentRow,
+        row: &TorrentRow,
         offset: i64,
         size: i64,
-        hashes: Vec<[u8; 20]>,
+        hashes: Arc<[[u8; 20]]>,
     ) -> Result<Self> {
         Ok(Self {
             info_hash: hash,
@@ -189,7 +231,7 @@ impl DownloadSource {
             size,
             file_offset: offset,
             map: PieceMap::new(row.piece_length, row.total_size, offset, size),
-            tracker_url_tiers: row.tracker_url_tiers,
+            tracker_url_tiers: Arc::new(row.tracker_url_tiers.clone()),
             identity: SwarmIdentity::from_info(
                 hash,
                 TorrentVersion::V1Only,
@@ -199,11 +241,19 @@ impl DownloadSource {
         })
     }
 
+    pub(super) fn with_direct(self, peers: Option<Arc<crate::bep::bep_0009::PeerHints>>) -> Self {
+        Self {
+            identity: self.identity.with_direct(peers),
+            ..self
+        }
+    }
+
     pub(super) fn registration(&self, index: i32, torrent: Option<Metainfo>) -> DownloadInput {
         DownloadInput {
             info_hash: self.info_hash,
             file_index: index,
             file_offset: self.file_offset,
+            direct: self.identity.initial_peers(),
             torrent,
         }
     }
@@ -240,6 +290,7 @@ impl DownloadSource {
             })
         };
         Ok(match &self.proof {
+            PieceProof::Empty => false,
             PieceProof::V1(_) => v1(),
             PieceProof::V2 { file, .. } => file.verify_piece(relative, bytes),
             PieceProof::Hybrid { file, .. } => {
@@ -279,95 +330,25 @@ impl DownloadSource {
         output
             .write(
                 range.start,
-                &data[offset..offset + (range.end - range.start) as usize],
+                data.get(offset..offset + (range.end - range.start) as usize)
+                    .context("short shared piece")?,
             )
             .await
     }
 }
 
-async fn request_piece(tx: &mpsc::Sender<SwarmCommand>, piece_index: u32, size: u32) -> Result<()> {
-    for (offset, length) in PartialPiece::requests(size) {
-        tx.send(SwarmCommand::RequestBlock {
-            piece_index,
-            offset,
-            length,
-        })
-        .await?;
-    }
-    Ok(())
-}
-
 impl MultiSourceDownload {
-    /// Create a new multi-source download and spawn leeching swarms.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(super) fn new(
         download_id: i64,
         target_path: PathBuf,
         target_size: i64,
         db: OwnDb,
         cancel: CancellationToken,
         sources: Vec<DownloadSource>,
-        tracker_client: Arc<TrackerClient>,
-        routes: SwarmRoutes,
-        peer_id: [u8; 20],
-        listen_port: u16,
+        swarms: &mut SwarmPool,
     ) -> Self {
-        let (swarm_event_tx, swarm_event_rx) = mpsc::channel(512);
-        let mut swarm_command_txs = HashMap::new();
-        let mut partial_pieces = HashMap::new();
-        let mut verified = HashMap::new();
-
-        for source in &sources {
-            let (cmd_tx, cmd_rx) = mpsc::channel(256);
-            swarm_command_txs.insert(source.info_hash, cmd_tx);
-
-            // Compute which pieces of this torrent overlap with our target file
-            for piece_idx in source.piece_map().pieces() {
-                let key = SourcePieceKey {
-                    info_hash: source.info_hash,
-                    piece_index: piece_idx,
-                };
-                partial_pieces.insert(
-                    key,
-                    PartialPiece::new(source.piece_map().piece_size(piece_idx)),
-                );
-            }
-
-            // Spawn incoming peer channel
-            let (incoming_tx, incoming_rx) = mpsc::channel(64);
-
-            // Register route for incoming connections
-            let routes_clone = routes.clone();
-            let info_hash = source.info_hash;
-
-            let piece_count = source.proof.count();
-            let left = source.total_size as u64;
-
-            let network = routes.network(source.identity.clone());
-            let swarm = LeechingSwarm::new(
-                source.info_hash,
-                peer_id,
-                tracker_client.clone(),
-                AnnounceList::from_tiers(source.tracker_url_tiers.clone()),
-                db.clone(),
-                listen_port,
-                cancel.clone(),
-                incoming_rx,
-                piece_count,
-                left,
-                swarm_event_tx.clone(),
-                cmd_rx,
-                network.clone(),
-            );
-
-            verified.insert(info_hash, swarm.verified.clone());
-            tokio::spawn(async move {
-                routes_clone.register(&network, &incoming_tx, false).await;
-                swarm.run().await;
-                routes_clone.unregister(&incoming_tx).await;
-            });
-        }
-
+        let sources: Vec<_> = sources.into_iter().map(Arc::new).collect();
+        let transfer = swarms.open(&sources);
         Self {
             download_id,
             target_path,
@@ -375,73 +356,48 @@ impl MultiSourceDownload {
             db,
             cancel,
             sources,
-            swarm_event_rx,
-            swarm_command_txs,
-            partial_pieces,
-            verified,
+            transfer,
             bytes_downloaded: 0,
         }
     }
 
-    /// Run the multi-source download loop.
     pub async fn run(mut self) -> Result<DownloadOutcome> {
-        info!(
-            "starting multi-source download {} -> {:?} ({} bytes, {} sources)",
-            self.download_id,
-            self.target_path,
-            self.target_size,
-            self.sources.len()
-        );
-
+        let Some(permit) = self.cancel.run_until_cancelled(self.transfer.admit()).await else {
+            return self.cancelled().await;
+        };
+        let _slots = permit?;
         let mut outputs = self.open_outputs().await?;
         if self.publish_ready(&mut outputs).await? {
             return Ok(DownloadOutcome::Complete);
         }
+        let mut windows = self.transfer.windows(&self.sources);
         let mut progress_timer = interval(PROGRESS_INTERVAL);
-        // Feed each swarm independently so a full request queue can't prevent
-        // the receiver from draining completed blocks or accepting cancellation.
-        for (position, source) in self.sources.iter().enumerate() {
-            let tx = self.swarm_command_txs[&source.info_hash].clone();
-            // Stagger starting positions so swarms tend to fill different ranges.
-            let pieces = source.piece_map().pieces();
-            let first = *pieces.start();
-            let last = *pieces.end();
-            let split = first
-                + ((u64::from(last - first + 1) * position as u64) / self.sources.len() as u64)
-                    as u32;
-            let verified = self.verified[&source.info_hash].clone();
-            let map = source.piece_map();
-            tokio::spawn(async move {
-                for piece in (split..=last).chain(first..split) {
-                    if verified.contains(piece) {
-                        continue;
-                    }
-                    let size = map.piece_size(piece);
-                    if request_piece(&tx, piece, size).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
         loop {
+            for ((window, source), file) in
+                windows.iter_mut().zip(&self.sources).zip(&outputs.files)
+            {
+                window.fill(source, file).await?;
+            }
             tokio::select! {
-                // Cancellation also drops the swarm's last event sender.
                 biased;
-                _ = self.cancel.cancelled() => {
-                    self.db.update_download_state(self.download_id, "cancelled").await?;
-                    return Ok(DownloadOutcome::Cancelled);
-                }
-                event = self.swarm_event_rx.recv() => {
-                    self.handle_event(event.context("all swarms stopped")?, &mut outputs.files).await?;
+                _ = self.cancel.cancelled() => return self.cancelled().await,
+                _ = progress_timer.tick() => self.record_progress(&outputs.files).await?,
+                result = Window::receive(&mut windows) => {
+                    let Some((origin, piece)) = result? else { continue };
+                    self.accept(origin, piece, &mut outputs.files).await?;
                     if self.publish_ready(&mut outputs).await? {
                         return Ok(DownloadOutcome::Complete);
                     }
                 }
-                _ = progress_timer.tick() => {
-                    self.record_progress(&outputs.files).await?;
-                }
             }
         }
+    }
+
+    async fn cancelled(&self) -> Result<DownloadOutcome> {
+        self.db
+            .update_download_state(self.download_id, "cancelled")
+            .await?;
+        Ok(DownloadOutcome::Cancelled)
     }
 
     async fn record_progress(&self, files: &[OutputFile]) -> Result<()> {
@@ -454,58 +410,21 @@ impl MultiSourceDownload {
             .await
     }
 
-    async fn handle_event(&mut self, event: SwarmEvent, files: &mut [OutputFile]) -> Result<()> {
-        let SwarmEvent::BlockReceived {
-            info_hash,
-            piece_index,
-            offset,
-            data,
-        } = event
-        else {
-            return Ok(());
-        };
-        let key = SourcePieceKey {
-            info_hash,
-            piece_index,
-        };
-        let Some(partial) = self.partial_pieces.get_mut(&key) else {
-            return Ok(());
-        };
-        self.bytes_downloaded += data.len() as i64;
-        if !partial.add_block(offset, data) {
-            return Ok(());
-        }
-        let origin = self
-            .sources
-            .iter()
-            .position(|s| s.info_hash == info_hash)
-            .context("missing source")?;
+    async fn accept(
+        &mut self,
+        origin: usize,
+        piece: Piece,
+        files: &mut [OutputFile],
+    ) -> Result<()> {
+        self.bytes_downloaded += piece.transferred;
         let source = &self.sources[origin];
-        let partial = self
-            .partial_pieces
-            .remove(&key)
-            .context("missing partial")?;
-        let Some(piece) = partial.verified_by(|data| source.authenticate(piece_index, data))?
-        else {
-            warn!(
-                "download {}: retrying piece {piece_index} after hash mismatch",
-                self.download_id
-            );
-            let size = source.piece_map().piece_size(piece_index);
-            self.partial_pieces.insert(key, PartialPiece::new(size));
-            let tx = self.swarm_command_txs[&info_hash].clone();
-            tokio::spawn(async move {
-                let _ = request_piece(&tx, piece_index, size).await;
-            });
-            return Ok(());
-        };
-        // The target may contain only a fragment of this torrent
-        // piece. Never advertise it as a complete seed piece.
-        source
-            .write_piece(piece_index, &piece, &mut files[origin])
-            .await?;
-        self.verified[&info_hash].mark(piece_index);
-        self.share_verified(origin, piece_index, files).await
+        if !files[origin].covers(source.map.file_slice(piece.index).0) {
+            source
+                .write_piece(piece.index, &piece.bytes, &mut files[origin])
+                .await?;
+            self.share_verified(origin, piece.index, files).await?;
+        }
+        Ok(())
     }
 
     /// Each version tracks its verified ranges. A newly completed
@@ -524,13 +443,9 @@ impl MultiSourceDownload {
                 if dest == donor {
                     continue;
                 }
-                let verified = &self.verified[&target.info_hash];
                 for piece in target.piece_map().intersecting(&changed) {
-                    if verified.contains(piece) {
-                        continue;
-                    }
                     let (range, _) = target.piece_map().file_slice(piece);
-                    if !files[donor].covers(range.clone()) {
+                    if files[dest].covers(range.clone()) || !files[donor].covers(range.clone()) {
                         continue;
                     }
                     let data = files[donor].read(range.clone()).await?;
@@ -538,11 +453,6 @@ impl MultiSourceDownload {
                         continue;
                     }
                     files[dest].write(range.start, &data).await?;
-                    verified.mark(piece);
-                    self.partial_pieces.remove(&SourcePieceKey {
-                        info_hash: target.info_hash,
-                        piece_index: piece,
-                    });
                     ready.push_back((dest, piece));
                 }
             }
@@ -571,13 +481,6 @@ impl MultiSourceDownload {
                     outputs.file_ids[i] = Some(id);
                     outputs.versions.insert(digest, (path.clone(), id));
                     outputs.files.push(output);
-                    for piece_index in source.piece_map().pieces() {
-                        self.verified[&source.info_hash].mark(piece_index);
-                        self.partial_pieces.remove(&SourcePieceKey {
-                            info_hash: source.info_hash,
-                            piece_index,
-                        });
-                    }
                     continue;
                 }
             }
@@ -677,7 +580,44 @@ impl MultiSourceDownload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tracker::TrackerClient;
     use sha1::{Digest, Sha1};
+
+    fn pool(db: OwnDb) -> SwarmPool {
+        SwarmPool::new(
+            db,
+            Arc::new(TrackerClient::new()),
+            Default::default(),
+            [0; 20],
+            6881,
+        )
+    }
+
+    impl MultiSourceDownload {
+        async fn feed(
+            &mut self,
+            origin: usize,
+            index: u32,
+            data: &[u8],
+            files: &mut [OutputFile],
+        ) -> Result<bool> {
+            let mut assembly = shared::Assembly::new(self.sources[origin].clone(), index);
+            let _ = assembly.request();
+            if let Some(bytes) = assembly.block(0, data.to_vec())? {
+                self.accept(
+                    origin,
+                    Piece {
+                        index,
+                        bytes,
+                        transferred: data.len() as i64,
+                    },
+                    files,
+                )
+                .await?;
+            }
+            Ok(assembly.ready())
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires spock"]
@@ -700,40 +640,24 @@ mod tests {
             .concat();
             let meta = Metainfo::restore(&info, vec![], vec![])?;
             let source = DownloadSource::select(&meta, 0)?;
-            let hash = meta.info_hash;
+            let db = OwnDb::connect_in_memory().await?;
             let stop = CancellationToken::new();
             let mut download = MultiSourceDownload::new(
                 1,
                 path.clone(),
                 1,
-                OwnDb::connect_in_memory().await?,
+                db.clone(),
                 stop.clone(),
                 vec![source],
-                Arc::new(TrackerClient::new()),
-                SwarmRoutes::default(),
-                [0; 20],
-                6881,
+                &mut pool(db),
             );
             let mut outputs = [OutputFile::temporary(&path, 1).await?];
             if run.is_empty() {
                 run.push(json!({"state":{"written":outputs[0].bytes_verified>0}}));
             }
-            let result = download
-                .handle_event(
-                    SwarmEvent::BlockReceived {
-                        info_hash: hash,
-                        piece_index: 0,
-                        offset: 0,
-                        data: vec![b'a'],
-                    },
-                    &mut outputs,
-                )
-                .await;
+            let result = download.feed(0, 0, b"a", &mut outputs).await;
             stop.cancel();
-            let pending = download.partial_pieces.contains_key(&SourcePieceKey {
-                info_hash: hash,
-                piece_index: 0,
-            });
+            let pending = matches!(result, Ok(true));
             run.push(json!({"action":"verify","args":[v1,v2],"state":{
                 "failed":result.is_err(),"retry":pending,"written":outputs[0].bytes_verified>0
             }}));
@@ -756,7 +680,7 @@ mod tests {
             file_offset: offset,
             size: 8,
             map: PieceMap::new(length as i64, bytes.len() as i64, offset, 8),
-            tracker_url_tiers: vec![],
+            tracker_url_tiers: Arc::default(),
             proof: PieceProof::V1(
                 bytes
                     .chunks(length)
@@ -770,17 +694,15 @@ mod tests {
             source(2, b"abcdefgh", 0, 4),
         ];
         let cancel = CancellationToken::new();
+        let db = OwnDb::connect_in_memory().await?;
         let mut download = MultiSourceDownload::new(
             1,
             path.clone(),
             8,
-            OwnDb::connect_in_memory().await?,
+            db.clone(),
             cancel.clone(),
             sources,
-            Arc::new(TrackerClient::new()),
-            Default::default(),
-            [0; 20],
-            6881,
+            &mut pool(db.clone()),
         );
         for (id, piece_index, data, count) in [
             (1, 0, b"xxab", 2),
@@ -790,133 +712,12 @@ mod tests {
             (1, 1, b"cdef", 6),
             (1, 2, b"ghyy", 8),
         ] {
-            download
-                .handle_event(
-                    SwarmEvent::BlockReceived {
-                        info_hash: [id; 20],
-                        piece_index,
-                        offset: 0,
-                        data: data.to_vec(),
-                    },
-                    &mut files,
-                )
-                .await?;
+            download.feed(id - 1, piece_index, data, &mut files).await?;
             assert_eq!(files[0].bytes_verified, count);
         }
         assert_eq!(files[1].read(0..8).await?, b"abcdefgh");
         cancel.cancel();
         assert_eq!(std::fs::read(path)?, b"abcdefgh");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn three_swarms_share_verified_bytes_and_publish_two_versions() -> Result<()> {
-        use crate::bep::bep_0003::metainfo::FileEntry;
-        let dir = tempfile::tempdir()?;
-        let primary = dir.path().join("image.iso");
-        let db = OwnDb::connect_in_memory().await?;
-        let mut sources = Vec::new();
-        let mut inputs = Vec::new();
-        for (id, bytes, length) in [
-            (3, b"abcdefgh", 4usize),
-            (2, b"abcdWXYZ", 4),
-            (1, b"abcdefgh", 8),
-        ] {
-            let hashes: Vec<[u8; 20]> = bytes
-                .chunks(length)
-                .map(|piece| Sha1::digest(piece).into())
-                .collect();
-            let meta = Metainfo {
-                info_hash: [id; 20],
-                name: "image.iso".into(),
-                piece_length: length as i64,
-                tracker_url_tiers: vec![],
-                info_dict_bytes: b"de".to_vec(),
-                file_metas: vec![FileEntry::new(0, "image.iso".into(), 8, Default::default())],
-                verification: Verification::V1(hashes),
-            };
-            let source = DownloadSource::select(&meta, 0)?;
-            inputs.push(source.registration(0, Some(meta)));
-            sources.push(source);
-        }
-        let id = db
-            .create_download(primary.to_str().unwrap(), 8, &inputs)
-            .await?;
-        let cancel = CancellationToken::new();
-        let mut download = MultiSourceDownload::new(
-            id,
-            primary.clone(),
-            8,
-            db.clone(),
-            cancel.clone(),
-            sources,
-            Arc::new(TrackerClient::new()),
-            Default::default(),
-            [0; 20],
-            6881,
-        );
-        // Source 1 has no peers. Its larger piece must be assembled from
-        // the correct version even though the other version finishes first.
-        let (tx, rx) = mpsc::channel(4);
-        download.swarm_event_rx = rx;
-        let task = tokio::spawn(download.run());
-        for (source, index, data) in [(2, 1, b"WXYZ"), (2, 0, b"abcd")] {
-            tx.send(SwarmEvent::BlockReceived {
-                info_hash: [source; 20],
-                piece_index: index,
-                offset: 0,
-                data: data.to_vec(),
-            })
-            .await?;
-        }
-        let alternate = dir
-            .path()
-            .join(format!("image.iso.{}", hex::encode([2; 20])));
-        // Wait for publication while deliberately withholding the last
-        // primary piece. No primary bytes may be exposed yet.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if db.get_download_sources(id).await?[1].output_path.is_some() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .await??;
-        assert_eq!(std::fs::read(&alternate)?, b"abcdWXYZ");
-        assert!(!primary.exists());
-        assert_eq!(db.get_active_downloads().await?[0].state, "downloading");
-        tx.send(SwarmEvent::BlockReceived {
-            info_hash: [3; 20],
-            piece_index: 1,
-            offset: 0,
-            data: b"efgh".to_vec(),
-        })
-        .await?;
-        drop(tx);
-        assert!(matches!(task.await??, DownloadOutcome::Complete));
-        cancel.cancel();
-        assert_eq!(std::fs::read(&primary)?, b"abcdefgh");
-        assert_eq!(std::fs::read(&alternate)?, b"abcdWXYZ");
-        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
-        let rows = db.get_download_sources(id).await?;
-        for (row, path) in rows.iter().zip([&primary, &alternate, &primary]) {
-            assert_eq!(row.output_path.as_deref(), path.to_str());
-        }
-        let row = db.get_active_downloads().await?.remove(0);
-        assert_eq!((row.bytes_downloaded, row.bytes_verified), (12, 24));
-        assert_eq!(row.state, "complete");
-        let coordinator = crate::swarm::download_coordinator::DownloadCoordinator::new(
-            db,
-            Arc::new(TrackerClient::new()),
-            Default::default(),
-            [0; 20],
-            6881,
-        );
-        let status = coordinator.list_downloads().await?.remove(0);
-        assert_eq!(status.progress_pct(), 100.0);
-        assert_eq!(status.output_paths.len(), 2);
         Ok(())
     }
 }

@@ -1,0 +1,81 @@
+// BEP 10. Two peers support two extension names. A handshake can omit
+// either name (3), disable it (0), or remap it (1, 2). Model whole
+// dictionaries atomically so two IDs can be swapped in one handshake.
+type Peer = 0..2;
+
+type Delta = 0..4;
+
+struct Mapping {
+    metadata: Int,
+    pex: Int,
+}
+
+impl Mapping {
+    fn unique(self) -> Bool {
+        self.metadata == 0 || self.metadata != self.pex
+    }
+
+    fn merge(self, metadata: Delta, pex: Delta) -> Mapping {
+        Self {
+            metadata: if metadata == 3 { self.metadata } else { metadata },
+            pex: if pex == 3 { self.pex } else { pex },
+        }
+    }
+}
+
+struct Sessions {
+    outgoing: Map<Peer, Mapping>,
+    accepted: Bool,
+}
+
+impl Sessions {
+    action init() -> Sessions {
+        Self { outgoing: {p -> Mapping { metadata: 0, pex: 0 } for p: Peer}, accepted: true, }
+    }
+
+    action handshake(self, peer: Peer, metadata: Delta, pex: Delta) -> Sessions {
+        let updated = self.outgoing[peer].merge(metadata, pex);
+        if updated.unique() {
+            Self { outgoing: self.outgoing.update(peer, updated), accepted: true }
+        } else {
+            Self {
+                ..self,
+                accepted: false,
+            }
+        }
+    }
+
+    action next(self) -> Sessions {
+        any p: Peer,
+        a: Delta,
+        b: Delta {
+            self.handshake(p, a, b)
+        }
+    }
+
+    fn exclusive(self) -> Bool {
+        all p: Peer {
+            self.outgoing[p].unique()
+        }
+    }
+
+    fn isolated(self, next: Sessions) -> Bool {
+        exists p: Peer {
+            self.outgoing[p] == next.outgoing[p]
+        }
+    }
+
+    fn atomic(self, next: Sessions) -> Bool {
+        next.accepted || self.outgoing == next.outgoing
+    }
+}
+
+model bep_0010 {
+    init = Sessions::init;
+    next = Sessions::next;
+    invariants = [Sessions::exclusive];
+    step_properties = [
+        Sessions::isolated,
+        Sessions::atomic,
+    ];
+}

@@ -1,0 +1,122 @@
+// BEPs 9, 27 and 52. Only a hybrid's v2 tracker can supply a peer.
+// After registration the local primary key remains v1. Payload discovery
+// must stay on the topic that actually yielded the authenticated dictionary.
+struct Route {
+    dual: Bool,
+    primary: Bool,
+    secondary: Bool,
+    metadata: Bool,
+    registered: Bool,
+    announced: Bool,
+    dialed: Bool,
+    published: Bool,
+}
+
+impl Route {
+    action init() -> Route {
+        Self {
+            dual: false,
+            primary: false,
+            secondary: false,
+            metadata: false,
+            registered: false,
+            announced: false,
+            dialed: false,
+            published: false,
+        }
+    }
+
+    action open(self, dual: Bool) -> Route {
+        let start = Route::init();
+        Self {
+            ..start,
+            dual,
+        }
+    }
+
+    action primary_empty(self) -> Route {
+        require self.dual && !self.secondary;
+        Self {
+            ..self,
+            primary: true,
+        }
+    }
+
+    action secondary_seed(self) -> Route {
+        require (!self.dual || self.primary);
+        Self {
+            ..self,
+            secondary: true,
+        }
+    }
+
+    action authenticate(self) -> Route {
+        require self.secondary;
+        Self {
+            ..self,
+            metadata: true,
+        }
+    }
+
+    action restart(self) -> Route {
+        require self.metadata;
+        Self {
+            ..self,
+            registered: true,
+            announced: false,
+            dialed: false,
+            published: false,
+        }
+    }
+
+    action announce(self) -> Route {
+        require self.registered;
+        Self {
+            ..self,
+            announced: self.secondary,
+        }
+    }
+
+    action connect(self) -> Route {
+        require self.announced;
+        Self {
+            ..self,
+            dialed: true,
+        }
+    }
+
+    action complete(self) -> Route {
+        require self.dialed;
+        Self {
+            ..self,
+            published: true,
+        }
+    }
+
+    action next(self) -> Route {
+        any {
+            any dual: Bool {
+                self.open(dual)
+            },
+            self.primary_empty(),
+            self.secondary_seed(),
+            self.authenticate(),
+            self.restart(),
+            self.announce(),
+            self.connect(),
+            self.complete(),
+        }
+    }
+
+    fn authorized(self) -> Bool {
+        (self.announced ==> self.metadata && self.secondary && self.registered)
+        && (self.published ==> self.dialed && self.announced)
+        && (self.primary ==> self.dual)
+    }
+}
+
+model bep_0009_route {
+    init = Route::init;
+    next = Route::next;
+    invariants = [Route::authorized];
+}

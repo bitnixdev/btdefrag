@@ -2,7 +2,9 @@
 //
 // Owns MultiSourceDownload instances and manages their lifecycle.
 
+use super::magnet::ResolvedMagnet;
 use anyhow::{Context, Result, ensure};
+use btdefrag_proto::TorrentReference;
 use log::info;
 #[cfg(test)]
 use sha1::{Digest, Sha1};
@@ -16,9 +18,12 @@ use crate::bep::bep_0027::Discovery;
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 use crate::db::own::{DownloadInput, OwnDb};
 use crate::swarm::inbound::SwarmRoutes;
-use crate::swarm::multi_source::{DownloadOutcome, DownloadSource, MultiSourceDownload};
+use crate::swarm::multi_source::{DownloadOutcome, DownloadSource, MultiSourceDownload, SwarmPool};
 use crate::torrent::Metainfo;
 use crate::tracker::TrackerClient;
+
+mod stored;
+use stored::Resumption;
 
 struct ActiveDownload {
     cancel: CancellationToken,
@@ -32,6 +37,7 @@ pub struct DownloadCoordinator {
     listen_port: u16,
     routes: SwarmRoutes,
     active_downloads: HashMap<i64, ActiveDownload>,
+    swarms: SwarmPool,
 }
 
 /// Info about a download for listing.
@@ -49,6 +55,9 @@ pub struct DownloadStatus {
 
 impl DownloadStatus {
     pub fn progress_pct(&self) -> f64 {
+        if self.target_size == 0 && self.state == "complete" {
+            return 100.0;
+        }
         if self.target_size <= 0 {
             return 0.0;
         }
@@ -56,11 +65,294 @@ impl DownloadStatus {
     }
 }
 
-/// Source membership info for starting a download.
+/// A wire identity can be exactly twenty bytes. A full v2 identity must
+/// match the complete digest even when the wire prefix already matches.
+enum ExpectedHash {
+    Wire([u8; 20]),
+    Sha256([u8; 32]),
+}
+
+impl TryFrom<&str> for ExpectedHash {
+    type Error = anyhow::Error;
+
+    fn try_from(text: &str) -> Result<Self> {
+        match text.len() {
+            40 => {
+                let mut digest = [0; 20];
+                hex::decode_to_slice(text, &mut digest)?;
+                Ok(Self::Wire(digest))
+            }
+            64 => {
+                let mut digest = [0; 32];
+                hex::decode_to_slice(text, &mut digest)?;
+                Ok(Self::Sha256(digest))
+            }
+            _ => anyhow::bail!("expected a 40 or 64 digit hexadecimal info hash"),
+        }
+    }
+}
+
+impl ExpectedHash {
+    fn authenticates(&self, meta: &Metainfo) -> bool {
+        match self {
+            Self::Wire(hash) => {
+                *hash == meta.info_hash
+                    || meta
+                        .v2()
+                        .is_some_and(|v| v.identity_bytes().starts_with(hash))
+            }
+            Self::Sha256(hash) => meta.v2().is_some_and(|v| v.identity_bytes() == hash),
+        }
+    }
+}
+
 pub struct SourceMembership {
-    pub info_hash: [u8; 20],
-    pub file_index: i32,
-    pub torrent_path: String,
+    expected: ExpectedHash,
+    file_index: i32,
+    torrent_path: String,
+}
+
+impl TryFrom<btdefrag_proto::btdefrag::DownloadSourceMsg> for SourceMembership {
+    type Error = anyhow::Error;
+
+    fn try_from(msg: btdefrag_proto::btdefrag::DownloadSourceMsg) -> Result<Self> {
+        ensure!(msg.file_index >= 0, "file index must be nonnegative");
+        Ok(Self {
+            expected: ExpectedHash::try_from(msg.info_hash.as_str())?,
+            file_index: msg.file_index,
+            torrent_path: msg.torrent_path,
+        })
+    }
+}
+
+/// Resolve metadata outside the coordinator mutex. No DB writes or download
+/// tasks start until every requested source has been authenticated.
+pub struct SourceResolver {
+    db: OwnDb,
+    routes: SwarmRoutes,
+    magnets: super::magnet::MagnetResolver,
+}
+
+impl SourceResolver {
+    pub(super) async fn magnet(
+        &self,
+        magnet: &crate::bep::bep_0009::Magnet,
+    ) -> Result<ResolvedMagnet> {
+        if let Some(row) = self.db.known_swarm(magnet.identity()).await?
+            && let Some(info) = row.info_dict.as_deref()
+        {
+            ensure!(
+                magnet.identity().verify(info),
+                "stored magnet identity mismatch"
+            );
+            let layers = self.db.get_all_piece_layers(&row.info_hash).await?;
+            let mut tiers = row.tracker_url_tiers;
+            let public = Discovery::try_from(info)?.allows_exchange();
+            if public {
+                for url in magnet.trackers() {
+                    if !tiers.iter().flatten().any(|t| t == url) {
+                        tiers.push(vec![url.to_owned()]);
+                    }
+                }
+            }
+            let meta = Metainfo::restore(info, layers, tiers)?;
+            ensure!(
+                meta.info_hash.as_slice() == row.info_hash
+                    && meta.v2().map(|v| v.identity_bytes()) == row.info_hash_v2.as_deref(),
+                "cached info does not match stored torrent identity"
+            );
+            let peers = if public {
+                self.magnets.direct(magnet).await
+            } else {
+                Vec::new()
+            };
+            Ok(ResolvedMagnet::new(
+                meta,
+                self.db.preferred_topic(magnet.identity()).await?,
+                peers,
+            ))
+        } else {
+            self.magnets.routed(magnet).await
+        }
+    }
+
+    async fn parse_source(
+        &self,
+        membership: SourceMembership,
+        target_size: i64,
+    ) -> Result<(DownloadInput, DownloadSource)> {
+        let SourceMembership {
+            expected,
+            file_index,
+            torrent_path,
+        } = membership;
+        let (meta, direct) = match TorrentReference::from(torrent_path.as_str()) {
+            TorrentReference::Magnet(uri) => {
+                let link = self.select(uri).await?;
+                ensure!(
+                    link.selection
+                        .permits(file_index, link.meta.file_metas.len())?,
+                    "file excluded by magnet selection"
+                );
+                (link.meta, link.peers)
+            }
+            TorrentReference::File(path) => {
+                let bytes = tokio::fs::read(path)
+                    .await
+                    .with_context(|| format!("read {torrent_path}"))?;
+                let meta = Metainfo::parse(&bytes)?;
+                ensure!(expected.authenticates(&meta), "info hash mismatch");
+                let discovery = Discovery::try_from(meta.info_dict_bytes.as_slice())?;
+                self.routes.bootstrap(&bytes, discovery).await?;
+                (meta, None)
+            }
+        };
+        ensure!(expected.authenticates(&meta), "info hash mismatch");
+        let source = DownloadSource::select(&meta, file_index)?.with_direct(direct);
+        ensure!(
+            source.file_length() == target_size,
+            "source does not match the target size"
+        );
+        Ok((source.registration(file_index, Some(meta)), source))
+    }
+
+    pub async fn prepare(
+        &self,
+        target_size: i64,
+        memberships: Vec<SourceMembership>,
+    ) -> Result<PreparedDownload> {
+        ensure!(
+            target_size > 0 && !memberships.is_empty(),
+            "expected positive size and at least one source"
+        );
+        target_size
+            .checked_mul(i64::try_from(memberships.len())?)
+            .context("combined download size overflow")?;
+        let mut seen = std::collections::HashSet::new();
+        let mut sources = Vec::new();
+        let mut inputs = Vec::new();
+        for membership in memberships {
+            let (input, source) = self.parse_source(membership, target_size).await?;
+            ensure!(seen.insert(input.info_hash), "duplicate torrent source");
+            inputs.push(input);
+            sources.push(source);
+        }
+        Ok(PreparedDownload {
+            target_size,
+            inputs,
+            sources,
+        })
+    }
+}
+
+use crate::bep::bep_0009::{Magnet, PeerHints};
+use crate::bep::bep_0053::FileSelection;
+
+pub struct MagnetDownload {
+    selection: FileSelection,
+    meta: Metainfo,
+    peers: Option<Arc<PeerHints>>,
+}
+
+impl SourceResolver {
+    pub async fn select(&self, text: &str) -> Result<MagnetDownload> {
+        let magnet = Magnet::try_from(text)?;
+        let selection = FileSelection::try_from(&magnet)?;
+        Ok(self.magnet(&magnet).await?.selecting(selection))
+    }
+}
+
+impl ResolvedMagnet {
+    fn selecting(self, selection: FileSelection) -> MagnetDownload {
+        MagnetDownload {
+            selection,
+            meta: self.meta,
+            peers: Some(self.hints),
+        }
+    }
+}
+impl MagnetDownload {
+    /// Keep output names under the user-selected directory. An index prefix
+    /// disambiguates duplicate basenames without following any torrent-supplied
+    /// directory components or symlinks.
+    pub async fn start(
+        self,
+        coordinator: &mut DownloadCoordinator,
+        directory: &std::path::Path,
+    ) -> Result<Vec<i64>> {
+        let directory = tokio::fs::canonicalize(directory)
+            .await
+            .context("magnet output directory")?;
+        ensure!(directory.is_dir(), "magnet output must be a directory");
+        let active = coordinator.db.selected_files(&self.meta.info_hash).await?;
+        let layout = super::multi_source::SourceLayout::index(&self.meta)?;
+        let mut pending = Vec::new();
+        for index in self
+            .selection
+            .pending(self.meta.file_metas.len(), &active)?
+        {
+            let file = &self.meta.file_metas[index as usize];
+            if file.is_padding() || file.is_symlink() {
+                continue;
+            }
+            let name = std::path::Path::new(&file.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("invalid output file name")?;
+            let path = directory.join(format!("{index}-{name}"));
+            let source = layout.select(index)?.with_direct(self.peers.clone());
+            pending.push((
+                index,
+                path.to_str()
+                    .context("invalid output directory")?
+                    .to_owned(),
+                source,
+            ));
+        }
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut meta = Some(self.meta);
+        let inputs: Vec<_> = pending
+            .iter()
+            .map(|(index, _, source)| source.registration(*index, meta.take()))
+            .collect();
+        let files: Vec<_> = pending
+            .iter()
+            .zip(&inputs)
+            .map(|((_, path, source), input)| {
+                (
+                    path.as_str(),
+                    source.file_length(),
+                    std::slice::from_ref(input),
+                )
+            })
+            .collect();
+        let ids = coordinator.db.create_downloads(&files).await?;
+        coordinator.reap();
+        for (&id, (_, path, source)) in ids.iter().zip(pending) {
+            coordinator.launch(id, &path, source.file_length(), vec![source]);
+        }
+        Ok(ids)
+    }
+}
+
+pub struct PreparedDownload {
+    target_size: i64,
+    inputs: Vec<DownloadInput>,
+    sources: Vec<DownloadSource>,
+}
+
+impl PreparedDownload {
+    pub async fn start(self, coordinator: &mut DownloadCoordinator, path: &str) -> Result<i64> {
+        let id = coordinator
+            .db
+            .create_download(path, self.target_size, &self.inputs)
+            .await?;
+        coordinator.reap();
+        coordinator.launch(id, path, self.target_size, self.sources);
+        Ok(id)
+    }
 }
 
 impl DownloadCoordinator {
@@ -72,6 +364,13 @@ impl DownloadCoordinator {
         listen_port: u16,
     ) -> Self {
         Self {
+            swarms: SwarmPool::new(
+                db.clone(),
+                tracker_client.clone(),
+                routes.clone(),
+                peer_id,
+                listen_port,
+            ),
             db,
             tracker_client,
             peer_id,
@@ -81,134 +380,21 @@ impl DownloadCoordinator {
         }
     }
 
-    async fn parse_source(
-        &self,
-        membership: SourceMembership,
-        target_size: i64,
-    ) -> Result<(DownloadInput, DownloadSource)> {
-        let SourceMembership {
-            info_hash,
-            file_index,
-            torrent_path,
-        } = membership;
-        let bytes = tokio::fs::read(&torrent_path)
-            .await
-            .with_context(|| format!("read {torrent_path}"))?;
-        let meta = Metainfo::parse(&bytes)?;
-        ensure!(
-            meta.info_hash == info_hash,
-            "info hash mismatch for {torrent_path}"
-        );
-        let source = DownloadSource::select(&meta, file_index)?;
-        ensure!(
-            source.file_length() == target_size,
-            "source does not match the target size"
-        );
-        let discovery = Discovery::try_from(meta.info_dict_bytes.as_slice())?;
-        self.routes.bootstrap(&bytes, discovery).await?;
-        Ok((source.registration(file_index, Some(meta)), source))
+    pub fn resolver(&self) -> SourceResolver {
+        SourceResolver {
+            db: self.db.clone(),
+            routes: self.routes.clone(),
+            magnets: super::magnet::MagnetResolver::new(
+                self.routes.clone(),
+                self.tracker_client.clone(),
+                self.peer_id,
+                self.listen_port,
+            ),
+        }
     }
 
-    pub async fn start_download(
-        &mut self,
-        target_path: &str,
-        target_size: i64,
-        memberships: Vec<SourceMembership>,
-    ) -> Result<i64> {
-        ensure!(
-            target_size > 0 && !memberships.is_empty(),
-            "expected positive size and at least one source"
-        );
-        target_size
-            .checked_mul(i64::try_from(memberships.len())?)
-            .context("combined download size overflow")?;
-        let mut inputs = Vec::new();
-        let mut sources = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for membership in memberships {
-            ensure!(
-                seen.insert(membership.info_hash),
-                "duplicate torrent source"
-            );
-            let (input, source) = self.parse_source(membership, target_size).await?;
-            inputs.push(input);
-            sources.push(source);
-        }
-        let id = self
-            .db
-            .create_download(target_path, target_size, &inputs)
-            .await?;
-        self.launch(id, target_path, target_size, sources);
-        Ok(id)
-    }
-
-    async fn stored_source(&self, info_hash: [u8; 20], file_index: i32) -> Result<DownloadSource> {
-        let torrent = self
-            .db
-            .get_torrent_info(&info_hash)
-            .await?
-            .context("unknown torrent")?;
-        let (offset, size, total) = self.db.download_file_range(&info_hash, file_index).await?;
-        ensure!(total == torrent.total_size, "inconsistent torrent layout");
-        if torrent.meta_version == TorrentVersion::V1Only
-            && let Some(info) = torrent.info_dict.as_deref()
-        {
-            let restored = Metainfo::restore(info, vec![], torrent.tracker_url_tiers)?;
-            ensure!(
-                restored.info_hash == info_hash
-                    && restored.version() == TorrentVersion::V1Only
-                    && restored.total_size() == total
-                    && restored.piece_length == torrent.piece_length,
-                "persisted v1 metainfo mismatch"
-            );
-            let source = DownloadSource::select(&restored, file_index)?;
-            ensure!(
-                source.matches_layout(size, offset),
-                "stored v1 layout mismatch"
-            );
-            return Ok(source);
-        }
-        if torrent.meta_version.has_v2() {
-            let info = torrent
-                .info_dict
-                .as_deref()
-                .context("missing v2 info dictionary")?;
-            if Bencoded::new(info)
-                .dictionary_value(b"meta version")?
-                .is_some()
-            {
-                // Re-validate the original dictionary and all referenced layer
-                // hashes just as on import. Never trust v2 placeholder SHA-1s.
-                let rows = self.db.get_all_piece_layers(&info_hash).await?;
-                let restored = Metainfo::restore(info, rows, torrent.tracker_url_tiers)?;
-                ensure!(
-                    restored.info_hash == info_hash
-                        && restored.version() == torrent.meta_version
-                        && restored.total_size() == total
-                        && restored.piece_length == torrent.piece_length
-                        && restored.v2().map(|v| v.identity_bytes())
-                            == torrent.info_hash_v2.as_deref(),
-                    "persisted v2 metainfo mismatch"
-                );
-                let source = DownloadSource::select(&restored, file_index)?;
-                ensure!(source.file_length() == size, "stored file size mismatch");
-                return Ok(source);
-            }
-            ensure!(
-                torrent.meta_version == TorrentVersion::Hybrid,
-                "missing v2 tree"
-            );
-        }
-        let hashes = self
-            .db
-            .wire_hashes(
-                &info_hash,
-                torrent.meta_version,
-                torrent.info_dict.as_deref(),
-            )
-            .await?
-            .for_download(torrent.piece_length, total)?;
-        DownloadSource::legacy(info_hash, torrent, offset, size, hashes)
+    async fn stored_source(&self, hash: [u8; 20], index: i32) -> Result<DownloadSource> {
+        Resumption::default().source(&self.db, hash, index).await
     }
 
     pub async fn start_download_from_db(
@@ -223,12 +409,15 @@ impl DownloadCoordinator {
             .db
             .create_download(target_path, source.file_length(), &[input])
             .await?;
+        self.reap();
         self.launch(id, target_path, source.file_length(), vec![source]);
         Ok(id)
     }
 
     pub async fn resume_downloads(&mut self) -> Result<usize> {
+        self.reap();
         let mut resumed = 0;
+        let mut catalog = Resumption::default();
         for row in self.db.get_active_downloads().await? {
             if row.state != "downloading" || self.active_downloads.contains_key(&row.id) {
                 continue;
@@ -240,11 +429,14 @@ impl DownloadCoordinator {
                 let Ok(hash) = input.info_hash.try_into() else {
                     continue;
                 };
-                match self.stored_source(hash, input.file_index).await {
+                match catalog.source(&self.db, hash, input.file_index).await {
                     Ok(source)
                         if source.matches_layout(row.target_size, input.file_offset_in_torrent) =>
                     {
-                        sources.push(source)
+                        let peers = serde_json::from_str::<Option<PeerHints>>(&input.direct_peers)
+                            .unwrap_or_default()
+                            .map(Arc::new);
+                        sources.push(source.with_direct(peers))
                     }
                     other => log::warn!(
                         "download {}: inconsistent source {} ({:?})",
@@ -265,9 +457,15 @@ impl DownloadCoordinator {
         Ok(resumed)
     }
 
-    fn launch(&mut self, id: i64, path: &str, size: i64, sources: Vec<DownloadSource>) {
+    /// Reap once per selection. Scanning every live handle on every file
+    /// makes a large magnet addition quadratic in the number of files.
+    fn reap(&mut self) {
         self.active_downloads
             .retain(|_, active| !active.task.is_finished());
+        self.swarms.reap();
+    }
+
+    fn launch(&mut self, id: i64, path: &str, size: i64, sources: Vec<DownloadSource>) {
         let cancel = CancellationToken::new();
         let download = MultiSourceDownload::new(
             id,
@@ -276,10 +474,7 @@ impl DownloadCoordinator {
             self.db.clone(),
             cancel.clone(),
             sources,
-            self.tracker_client.clone(),
-            self.routes.clone(),
-            self.peer_id,
-            self.listen_port,
+            &mut self.swarms,
         );
         let db = self.db.clone();
         let stop = cancel.clone();
@@ -349,6 +544,55 @@ impl DownloadCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0053_resume() -> Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("restart.db");
+        let db = OwnDb::connect(&file).await?;
+        let paths = (b'a'..=b'r')
+            .map(|n| format!("d6:lengthi1e4:pathl1:{}ee", n as char))
+            .collect::<String>();
+        let info = [
+            b"d5:filesl".as_slice(),
+            paths.as_bytes(),
+            b"e4:name3:set12:piece lengthi32e6:pieces20:",
+            &Sha1::digest([5; 18]),
+            b"e",
+        ]
+        .concat();
+        let meta = Metainfo::restore(&info, vec![], vec![])?;
+        let hash = meta.info_hash;
+        let source = DownloadSource::select(&meta, 0)?;
+        db.create_download("a", 1, &[source.registration(0, Some(meta))])
+            .await?;
+        drop(db);
+        let db = OwnDb::connect(&file).await?;
+        let client = DownloadCoordinator::new(
+            db,
+            Arc::new(TrackerClient::new()),
+            Default::default(),
+            [42; 20],
+            6881,
+        );
+        let mut sources = Vec::new();
+        let mut trace = vec![json!({"state":{"files":sources.len()}})];
+        let mut catalog = Resumption::default();
+        let mut tables = 0;
+        for index in 0..18 {
+            let source = catalog.source(&client.db, hash, index).await?;
+            if !sources.iter().any(|other| source.shares_table(other)) {
+                tables += 1;
+            }
+            let correct =
+                source.matches_layout(1, i64::from(index)) && source.verifies(0, &[5; 18]);
+            sources.push(source);
+            trace.push(json!({"action":"select","args":[],"state":{"files":sources.len(),"tables":tables,"correct":correct}}));
+        }
+        crate::bep::conformance::trace_model("bep_0053_resume", 53, trace);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn fresh_download_is_atomic_and_restorable_without_torrent_file() -> Result<()> {
@@ -361,7 +605,7 @@ mod tests {
         let hash: [u8; 20] = Sha1::digest(&info).into();
         std::fs::write(&path, [&b"d4:info"[..], &info, b"e"].concat())?;
         let membership = |info_hash, file_index| SourceMembership {
-            info_hash,
+            expected: ExpectedHash::Wire(info_hash),
             file_index,
             torrent_path: path.to_string_lossy().into_owned(),
         };
@@ -376,16 +620,21 @@ mod tests {
         for (h, i, size) in [(hash, 2, 5), (hash, 1, 6), ([0; 20], 1, 5)] {
             assert!(
                 coordinator
-                    .start_download(target, size, vec![membership(h, i)])
+                    .resolver()
+                    .prepare(size, vec![membership(h, i)])
                     .await
                     .is_err()
             );
         }
-        let (input, _) = coordinator.parse_source(membership(hash, 1), 5).await?;
+        let (input, _) = coordinator
+            .resolver()
+            .parse_source(membership(hash, 1), 5)
+            .await?;
         let invalid = DownloadInput {
             info_hash: [0; 20],
             file_index: 0,
             file_offset: 0,
+            direct: None,
             torrent: None,
         };
         assert!(
@@ -396,7 +645,10 @@ mod tests {
         assert!(db.get_active_downloads().await?.is_empty());
         assert!(db.get_torrent_info(&hash).await?.is_none());
 
-        let (input, _) = coordinator.parse_source(membership(hash, 1), 5).await?;
+        let (input, _) = coordinator
+            .resolver()
+            .parse_source(membership(hash, 1), 5)
+            .await?;
         let paused = db
             .create_download(target, 5, std::slice::from_ref(&input))
             .await?;
@@ -455,5 +707,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod route;
+#[cfg(test)]
+mod shared;
 #[cfg(test)]
 mod v2;

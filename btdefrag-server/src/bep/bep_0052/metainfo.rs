@@ -87,6 +87,98 @@ struct V2FileEntry {
     attributes: FileProperties,
 }
 
+/// BEP 9 transfers exactly `info`. Larger v2 files need their authenticated
+/// piece layer from BEP 52 before the metainfo can be published.
+pub struct LayerPlan {
+    root: Hash256,
+    base: u32,
+    pieces: u32,
+}
+
+impl LayerPlan {
+    pub fn for_metadata(info: &[u8]) -> Result<Vec<Self>> {
+        if Bencoded::new(info)
+            .dictionary_value(b"meta version")?
+            .is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let bytes = [b"d4:info".as_slice(), info, b"12:piece layersdee"].concat();
+        let manifest = V2TorrentInfo::read(&bytes)?;
+        let mut files = std::collections::BTreeMap::new();
+        let mut budget = 64 * 1024 * 1024usize;
+        for file in manifest.files {
+            if file.length <= manifest.piece_length {
+                continue;
+            }
+            let root = file.pieces_root.context("missing pieces root")?;
+            let pieces = u32::try_from(file.length.div_ceil(manifest.piece_length))?;
+            if let Some(previous) = files.insert(root, pieces) {
+                ensure!(pieces == previous, "conflicting piece layer lengths");
+            } else {
+                budget = budget
+                    .checked_sub(pieces as usize * 32)
+                    .context("magnet piece layers too large")?;
+            }
+        }
+        let base = (manifest.piece_length / BLOCK_SIZE as u64).ilog2();
+        Ok(files
+            .into_iter()
+            .map(|(root, pieces)| Self { root, base, pieces })
+            .collect())
+    }
+
+    pub fn requests(&self) -> impl Iterator<Item = LayerBlock> + '_ {
+        let padded = self.pieces.next_power_of_two();
+        let width = padded.min(512);
+        let height = padded.ilog2();
+        (0..self.pieces)
+            .step_by(width as usize)
+            .map(move |index| LayerBlock {
+                request: super::hashes::HashRequest::new(
+                    self.root,
+                    self.base,
+                    index,
+                    width,
+                    height - 1,
+                ),
+                root_layer: self.base + height,
+                bytes: (self.pieces - index).min(width) as usize * 32,
+            })
+    }
+
+    pub fn finish(self, hashes: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>)> {
+        ensure!(
+            hashes.len() == self.pieces as usize * 32,
+            "incomplete piece layer"
+        );
+        Ok((self.root.to_vec(), hashes))
+    }
+}
+
+pub struct LayerBlock {
+    request: super::hashes::HashRequest,
+    root_layer: u32,
+    bytes: usize,
+}
+
+impl LayerBlock {
+    pub fn message(&self) -> crate::bep::bep_0003::messages::PeerMessage {
+        crate::bep::bep_0003::messages::PeerMessage::HashRequest(self.request)
+    }
+
+    pub fn authenticated(self, reply: &super::hashes::HashResponse) -> Result<&[u8]> {
+        ensure!(
+            self.request.authenticates(reply, self.root_layer),
+            "invalid BEP 52 piece layer proof"
+        );
+        let super::hashes::HashResponse::Hashes { hashes, .. } = reply else {
+            bail!("rejected piece layer");
+        };
+        Ok(&hashes[..self.bytes])
+    }
+}
+
 /// Parsed v2 torrent metadata.
 #[derive(Debug, Clone)]
 pub struct V2TorrentInfo {
@@ -110,8 +202,20 @@ pub struct V2TorrentInfo {
 }
 
 impl V2TorrentInfo {
+    /// Local registration budget, independent of the magnet transfer limit.
+    /// Each file owns distinct piece slots, even if its root is shared or
+    /// BEP 53 skips it. Each slot costs at most one SHA-256 layer hash
+    /// (64 MiB total) and one availability digest (40 MiB total).
+    pub(crate) const MAX_PIECES: u64 = 64 * 1024 * 1024 / size_of::<Hash256>() as u64;
+
     /// Parse a v2 or hybrid torrent file.
     pub fn parse(torrent_bytes: &[u8]) -> Result<Self> {
+        let parsed = Self::read(torrent_bytes)?;
+        parsed.validate_piece_layers()?;
+        Ok(parsed)
+    }
+
+    fn read(torrent_bytes: &[u8]) -> Result<Self> {
         let version = TorrentVersion::detect(torrent_bytes)?;
         ensure!(version.has_v2(), "not a v2 torrent");
         Bencoded::new(torrent_bytes).validate_metainfo()?;
@@ -171,7 +275,8 @@ impl V2TorrentInfo {
             _ => bail!("missing or invalid file tree"),
         };
 
-        let files = FileTree(file_tree).files(&[])?;
+        let mut path_budget = 64 * 1024 * 1024;
+        let files = FileTree(file_tree).files(&mut Vec::new(), &mut path_budget)?;
         ensure!(
             !files.is_empty() && files.len() <= i32::MAX as usize,
             "invalid file count"
@@ -179,7 +284,10 @@ impl V2TorrentInfo {
         let mut piece_count = 0u64;
         for file in &files {
             piece_count += file.length.div_ceil(piece_length);
-            ensure!(piece_count <= i32::MAX as u64, "too many pieces");
+            ensure!(
+                piece_count <= Self::MAX_PIECES,
+                "v2 registration exceeds the piece budget"
+            );
         }
 
         // V1 pieces (for hybrid)
@@ -214,7 +322,7 @@ impl V2TorrentInfo {
             _ => bail!("invalid piece layers"),
         };
 
-        let parsed = Self {
+        Ok(Self {
             tracker_tiers: TrackerTiers::from_dict(&dict),
             version,
             name,
@@ -226,9 +334,7 @@ impl V2TorrentInfo {
             info_hash_v2_truncated,
             info_hash_v1,
             v1_pieces,
-        };
-        parsed.validate_piece_layers()?;
-        Ok(parsed)
+        })
     }
 
     /// Only explicit BEP 47 padding may fill the gap before the next file.
@@ -277,11 +383,14 @@ impl V2TorrentInfo {
             .zip(&self.files)
             .filter_map(move |(file, entry)| {
                 let root = entry.pieces_root?;
-                Some((
-                    file.file_index,
-                    root,
-                    self.piece_layers.hashes(&root).map(|l| l.as_flattened()),
-                ))
+                // A short file can hash to the same root as a larger file
+                // without owning that larger file's layer.
+                let layer = if entry.length > self.piece_length {
+                    self.piece_layers.hashes(&root).map(|l| l.as_flattened())
+                } else {
+                    None
+                };
+                Some((file.file_index, root, layer))
             })
     }
 
@@ -308,20 +417,11 @@ impl V2TorrentInfo {
         )
     }
 
-    /// Hybrid file indices include padding entries that own no v2 hashes.
-    pub fn verification_for(
-        &self,
-        file_index: i32,
-        entries: &[FileEntry],
-    ) -> Result<MerkleVerification> {
-        let (entry, file) = entries
-            .iter()
-            .filter(|entry| self.version != TorrentVersion::Hybrid || !entry.is_padding())
-            .zip(&self.files)
-            .find(|(entry, _)| entry.file_index == file_index)
-            .context("missing v2 file")?;
+    /// Hybrid payload positions omit explicit BEP 47 padding entries.
+    pub fn verification_for(&self, position: usize, length: i64) -> Result<MerkleVerification> {
+        let file = self.files.get(position).context("missing v2 file")?;
         ensure!(
-            u64::try_from(entry.size)? == file.length,
+            u64::try_from(length)? == file.length,
             "inconsistent file length"
         );
         let root = file.pieces_root.context("empty file has no v2 hashes")?;
@@ -398,7 +498,9 @@ impl V2TorrentInfo {
 struct FileTree<'a>(&'a HashMap<Vec<u8>, serde_bencode::value::Value>);
 
 impl FileTree<'_> {
-    fn files(&self, path_prefix: &[String]) -> Result<Vec<V2FileEntry>> {
+    // Charge the expanded manifest before cloning a path. An empty
+    // file can repeat a long parent name without using a piece slot.
+    fn files(&self, prefix: &mut Vec<String>, remaining: &mut usize) -> Result<Vec<V2FileEntry>> {
         let mut files = Vec::new();
 
         // File indices use the raw bencoded key order, before UTF-8 sanitization.
@@ -441,8 +543,21 @@ impl FileTree<'_> {
                             None
                         };
 
-                        let mut path = path_prefix.to_vec();
-                        path.push(name);
+                        prefix.push(name);
+                        *remaining = prefix
+                            .iter()
+                            .try_fold(
+                                remaining
+                                    .checked_sub(size_of::<V2FileEntry>())
+                                    .context("too many file entries")?,
+                                |left, part| {
+                                    left.checked_sub(size_of::<String>())?
+                                        .checked_sub(part.len())
+                                },
+                            )
+                            .context("expanded file paths exceed the manifest budget")?;
+                        let path = prefix.clone();
+                        prefix.pop();
 
                         files.push(V2FileEntry {
                             path,
@@ -452,10 +567,9 @@ impl FileTree<'_> {
                         });
                     } else {
                         // This is a directory — recurse
-                        let mut subpath = path_prefix.to_vec();
-                        subpath.push(name);
-                        let sub_files = FileTree(inner).files(&subpath)?;
-                        files.extend(sub_files);
+                        prefix.push(name);
+                        files.extend(FileTree(inner).files(prefix, remaining)?);
+                        prefix.pop();
                     }
                 }
                 _ => bail!("unexpected value type in file tree"),
@@ -465,6 +579,9 @@ impl FileTree<'_> {
         Ok(files)
     }
 }
+
+#[cfg(test)]
+mod expansion;
 
 #[cfg(test)]
 mod tests {

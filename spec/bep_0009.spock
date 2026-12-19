@@ -1,0 +1,314 @@
+// BEP 9 request/data/reject. One metadata owner, one unrelated sender,
+// two blocks including a short tail. Index 2 is outside the dictionary.
+// A corrupt block abstracts a failed hash of the complete original bytes.
+type Piece = 0..2;
+
+type Request = 0..3;
+
+struct Transfer {
+    pending: Set<Piece>,
+    received: Set<Piece>,
+    corrupt: Bool,
+    failed: Bool,
+    complete: Bool,
+    sent: Bool,
+    reply: Request,
+}
+
+impl Transfer {
+    action init() -> Transfer {
+        Transfer {
+            pending: {},
+            received: {},
+            corrupt: false,
+            failed: false,
+            complete: false,
+            sent: false,
+            reply: 0,
+        }
+    }
+
+    action offer(self) -> Transfer {
+        require !self.complete && self.pending.len() == 0;
+        Self {
+            ..self,
+            pending: 0..2,
+            failed: false,
+            corrupt: false,
+            received: {},
+        }
+    }
+
+    action block(self, index: Piece, owner: Bool, intact: Bool) -> Transfer {
+        if owner && index in self.pending {
+            let received = self.received | {index};
+            let full = received.len() == 2;
+            let corrupt = self.corrupt || !intact;
+            Self {
+                ..self,
+                received,
+                corrupt,
+                pending: self.pending - {index},
+                failed: full && corrupt,
+                complete: full && !corrupt,
+            }
+        } else {
+            self
+        }
+    }
+
+    action reject(self) -> Transfer {
+        require self.pending.len() > 0;
+        Transfer {
+            pending: {},
+            received: {},
+            corrupt: false,
+            failed: false,
+            complete: false,
+            sent: false,
+            reply: 0,
+        }
+    }
+
+    action request(self, index: Request) -> Transfer {
+        Self {
+            ..self,
+            sent: self.complete && index < 2,
+            reply: index,
+        }
+    }
+
+    action next(self) -> Transfer {
+        any {
+            self.offer(),
+            any index: Piece,
+            owner: Bool,
+            intact: Bool {
+                self.block(index, owner, intact)
+            },
+            self.reject(),
+            any piece: Request {
+                self.request(piece)
+            },
+        }
+    }
+
+    fn never_serve_partial_or_corrupt(self) -> Bool {
+        (self.complete || self.sent) ==> (self.received.len() == 2 && !self.corrupt && !self.failed)
+    }
+
+    fn discard_bad_batches(self) -> Bool {
+        self.failed ==> (self.pending.len() == 0 && !self.complete && self.corrupt)
+    }
+
+    fn replies_and_pending(self) -> Bool {
+        (self.pending & self.received).len() == 0 && (self.sent ==> self.reply < 2)
+    }
+
+    fn immutable_when_verified(self, next: Transfer) -> Bool {
+        self.complete ==> (next.complete && next.received == self.received && !next.corrupt)
+    }
+}
+
+model bep_0009 {
+    init = Transfer::init;
+    next = Transfer::next;
+    invariants = [
+        Transfer::never_serve_partial_or_corrupt,
+        Transfer::discard_bad_batches,
+        Transfer::replies_and_pending,
+    ];
+    step_properties = [Transfer::immutable_when_verified];
+}
+
+// Two-piece v2 file. BEP 9 authorizes the proof request after authenticating
+// the whole dictionary. A future message between the offer and the data
+// cannot disable the pending request. Publication follows a valid BEP 52 proof.
+struct Retrieval {
+    pending: Bool,
+    future: Bool,
+    requested: Bool,
+    proof: Bool,
+    failed: Bool,
+    resolved: Bool,
+    verified: Bool,
+}
+
+impl Retrieval {
+    action init() -> Retrieval {
+        Self {
+            pending: false,
+            future: false,
+            requested: false,
+            proof: false,
+            failed: false,
+            resolved: false,
+            verified: false,
+        }
+    }
+
+    action offer(self) -> Retrieval {
+        let start = Retrieval::init();
+        Self {
+            ..start,
+            pending: true,
+        }
+    }
+
+    action extension(self) -> Retrieval {
+        require self.pending;
+        Self {
+            ..self,
+            future: true,
+        }
+    }
+
+    action dictionary(self, intact: Bool) -> Retrieval {
+        require self.pending;
+        Self {
+            ..self,
+            pending: false,
+            requested: intact,
+            failed: !intact,
+        }
+    }
+
+    action hashes(self, valid: Bool) -> Retrieval {
+        require self.requested && !self.failed && !self.proof;
+        Self {
+            ..self,
+            proof: valid,
+            failed: !valid,
+            verified: valid,
+        }
+    }
+
+    action finish(self) -> Retrieval {
+        require self.failed || self.proof;
+        Self {
+            ..self,
+            resolved: !self.failed,
+        }
+    }
+
+    action next(self) -> Retrieval {
+        any {
+            self.offer(),
+            self.extension(),
+            any intact: Bool {
+                self.dictionary(intact)
+            },
+            any valid: Bool {
+                self.hashes(valid)
+            },
+            self.finish(),
+        }
+    }
+
+    fn complete_proof(self) -> Bool {
+        (self.resolved ==> self.requested && self.verified && !self.failed)
+        && (self.failed ==> !self.pending && !self.resolved)
+    }
+
+    fn unknown_message_preserves_request(self, next: Retrieval) -> Bool {
+        (!self.future && next.future)
+        ==> (self.pending && next.pending && self.requested == next.requested)
+    }
+}
+
+model bep_0009_v2 {
+    init = Retrieval::init;
+    next = Retrieval::next;
+    invariants = [Retrieval::complete_proof];
+    step_properties = [Retrieval::unknown_message_preserves_request];
+}
+
+// One stored hybrid, looked up under a v1, v2 or dual topic. Topic 3
+// collides on the twenty-byte prefix and differs in the full v2 digest.
+type Topic = 0..=3;
+
+struct Cached {
+    hit: Bool,
+    private: Bool,
+    authenticated: Bool,
+    secondary: Bool,
+    reused: Bool,
+    dialed: Bool,
+    available: Bool,
+    alternate: Bool,
+}
+
+impl Cached {
+    action init() -> Cached {
+        Self {
+            hit: false,
+            private: false,
+            authenticated: false,
+            secondary: false,
+            reused: false,
+            dialed: false,
+            available: false,
+            alternate: false,
+        }
+    }
+
+    action lookup(self, private: Bool, topic: Topic) -> Cached {
+        let initial = Cached::init();
+        Self {
+            ..initial,
+            hit: true,
+            private,
+            secondary: topic == 1 || topic == 3,
+            authenticated: topic != 3,
+        }
+    }
+
+    action resolve(self) -> Cached {
+        require self.hit;
+        Self {
+            ..self,
+            reused: self.authenticated,
+        }
+    }
+
+    action allow_hint(self) -> Cached {
+        require self.hit;
+        Self {
+            ..self,
+            available: self.reused && !self.private,
+        }
+    }
+
+    action connect(self) -> Cached {
+        require self.available;
+        Self {
+            ..self,
+            alternate: self.secondary,
+        }
+    }
+
+    action next(self) -> Cached {
+        any {
+            any private: Bool,
+            topic: Topic {
+                self.lookup(private, topic)
+            },
+            self.resolve(),
+            self.allow_hint(),
+            self.connect(),
+        }
+    }
+
+    fn guarded(self) -> Bool {
+        !self.dialed
+        && (self.available ==> self.reused && self.authenticated && !self.private)
+        && (self.alternate ==> self.available && self.secondary)
+        && (!self.authenticated ==> !self.reused)
+    }
+}
+
+model bep_0009_cached {
+    init = Cached::init;
+    next = Cached::next;
+    invariants = [Cached::guarded];
+}

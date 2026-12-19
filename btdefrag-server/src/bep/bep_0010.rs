@@ -1,781 +1,560 @@
-// BEP 10 extension protocol framework.
-//
-// Defines the extension handshake message format and per-peer extension ID mappings.
-// The extension handshake is bencoded and sent as Extended { ext_id: 0 }.
-
-use crate::bep::bep_0003::messages::PeerMessage;
+//! BEP 10. Local IDs dispatch incoming messages. Each peer chooses a
+//! separate set for our replies, and can change that set at any time.
+use crate::bep::bep_0003::{bencode::Bencoded, messages::PeerMessage};
 use crate::bep::bep_0009::UtMetadataMessage;
 use crate::bep::bep_0011::PexMessage;
+use crate::bep::bep_0024::parse_packed_ip;
+use serde_bencode::value::Value;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 
-/// A BEP 10 payload. Each extension owns its advertised name and wire format.
 pub trait ExtensionMessage {
     const NAME: &'static str;
     fn encode(&self) -> Vec<u8>;
 }
 
-use serde_bencode::value::Value;
+pub const UT_METADATA_ID: u8 = 1;
+pub const UT_PEX_ID: u8 = 2;
 
-/// Parsed BEP 10 extension handshake message.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalExtensionMap(Vec<(u8, &'static str)>);
+
+impl Default for LocalExtensionMap {
+    fn default() -> Self {
+        Self(Vec::new())
+            .with::<UtMetadataMessage>(UT_METADATA_ID)
+            .and_then(|map| map.with::<PexMessage>(UT_PEX_ID))
+            .expect("built-in extension IDs must be nonzero and distinct")
+    }
+}
+
+impl LocalExtensionMap {
+    pub fn tracker_only(mut self) -> Self {
+        self.0
+            .retain(|&(_, name)| !matches!(name, PexMessage::NAME | "ut_holepunch"));
+        self
+    }
+
+    pub fn with<M: ExtensionMessage>(mut self, id: u8) -> Result<Self, DecodeError> {
+        if id == 0
+            || M::NAME.len() <= 2
+            || self.0.iter().any(|&(i, name)| i == id || name == M::NAME)
+        {
+            return Err(DecodeError::InvalidAssignment);
+        }
+        self.0.push((id, M::NAME));
+        Ok(self)
+    }
+
+    fn understood_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        // Public PEX may report holepunch capability even without local support.
+        let report_holepunch = self.0.iter().any(|&(_, name)| name == PexMessage::NAME)
+            && !self.0.iter().any(|&(_, name)| name == "ut_holepunch");
+        self.0
+            .iter()
+            .map(|&(_, name)| name)
+            .chain(report_holepunch.then_some("ut_holepunch"))
+    }
+
+    fn name_for(&self, id: u8) -> Option<&'static str> {
+        self.0
+            .iter()
+            .find_map(|&(i, name)| (i == id).then_some(name))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    InvalidDictionary,
+    InvalidAssignment,
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidDictionary => "invalid extension handshake dictionary",
+            Self::InvalidAssignment => "invalid or conflicting extension ID",
+        })
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Only interpret keys the client understands. Unknown keys, binary
+/// extension names and arbitrarily large unknown integers need no allocation.
+#[derive(Clone, Copy)]
+struct Fields<'a>(Bencoded<'a>);
+
+impl<'a> Fields<'a> {
+    fn value(self, key: &[u8]) -> Result<Option<&'a [u8]>, DecodeError> {
+        self.0
+            .dictionary_value(key)
+            .map_err(|_| DecodeError::InvalidDictionary)
+    }
+
+    fn integer<T: TryFrom<i64>>(self, key: &[u8]) -> Result<Option<T>, DecodeError> {
+        Ok(self
+            .value(key)?
+            .and_then(|value| Bencoded::new(value).integer().ok())
+            .and_then(|n| n.try_into().ok()))
+    }
+
+    fn flag(self, key: &[u8]) -> Result<Option<bool>, DecodeError> {
+        Ok(match self.integer::<u8>(key)? {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        })
+    }
+
+    fn bytes(self, key: &[u8]) -> Result<Option<&'a [u8]>, DecodeError> {
+        Ok(self
+            .value(key)?
+            .and_then(|v| Bencoded::new(v).byte_string().ok()))
+    }
+
+    fn address<const N: usize>(self, key: &[u8]) -> Result<Option<[u8; N]>, DecodeError> {
+        Ok(self.bytes(key)?.and_then(|bytes| bytes.try_into().ok()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExtensionHandshake {
-    /// The `m` dictionary: extension name → message ID.
-    pub extensions: HashMap<String, u8>,
-    /// `p` — local TCP listen port.
-    pub listen_port: Option<u16>,
-    /// `v` — client name and version string.
-    pub client_version: Option<String>,
-    /// `yourip` — compact IP as seen by the remote peer.
-    pub your_ip: Option<Vec<u8>>,
-    /// `ipv6` — our compact IPv6 address (16 bytes).
-    pub ipv6: Option<[u8; 16]>,
-    /// `ipv4` — our compact IPv4 address (4 bytes).
-    pub ipv4: Option<[u8; 4]>,
-    /// `reqq` — max outstanding requests.
-    pub max_requests: Option<u32>,
-    /// `metadata_size` — BEP 9: total size of the info dictionary in bytes.
-    pub metadata_size: Option<u64>,
-    /// `upload_only` — BEP 21: peer is a partial seed (not downloading anything).
-    pub upload_only: Option<bool>,
+    extensions: HashMap<&'static str, u8>,
+    listen_port: Option<u16>,
+    client_version: Option<String>,
+    your_ip: Option<IpAddr>,
+    ipv6: Option<[u8; 16]>,
+    ipv4: Option<[u8; 4]>,
+    max_requests: Option<u32>,
+    metadata_size: Option<u64>,
+    upload_only: Option<bool>,
+    encryption: Option<bool>,
 }
 
 impl ExtensionHandshake {
-    /// Build our outgoing handshake.
     pub fn ours(
         listen_port: Option<u16>,
         local: &LocalExtensionMap,
         metadata_size: Option<u64>,
         upload_only: bool,
     ) -> Self {
-        let mut extensions = HashMap::new();
-        for (&id, name) in &local.id_to_name {
-            extensions.insert(name.clone(), id);
-        }
         Self {
-            extensions,
-            listen_port,
-            client_version: Some("btdefrag 0.1.0".to_string()),
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
+            extensions: local.0.iter().map(|&(id, name)| (name, id)).collect(),
+            listen_port: listen_port.filter(|&port| port != 0),
+            client_version: Some(concat!("btdefrag ", env!("CARGO_PKG_VERSION")).into()),
             metadata_size,
-            upload_only: if upload_only { Some(true) } else { None },
+            upload_only: upload_only.then_some(true),
+            ..Self::default()
         }
     }
 
-    /// Encode to bencoded bytes for transmission.
+    fn observing(self, address: IpAddr) -> Self {
+        Self {
+            your_ip: Some(address.to_canonical()),
+            ..self
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-
-        // Always include `m` dict (even if empty).
-        let mut m: HashMap<Vec<u8>, Value> = HashMap::new();
-        for (name, &id) in &self.extensions {
-            m.insert(name.as_bytes().to_vec(), Value::Int(id as i64));
+        let m = self
+            .extensions
+            .iter()
+            .map(|(name, &id)| (name.as_bytes().to_vec(), Value::Int(i64::from(id))))
+            .collect();
+        let mut dict = HashMap::from([(b"m".to_vec(), Value::Dict(m))]);
+        for (key, value) in [
+            ("p", self.listen_port.map(i64::from)),
+            ("reqq", self.max_requests.map(i64::from)),
+            (
+                "metadata_size",
+                self.metadata_size.and_then(|n| i64::try_from(n).ok()),
+            ),
+            ("upload_only", self.upload_only.map(i64::from)),
+            ("e", self.encryption.map(i64::from)),
+        ] {
+            if let Some(value) = value {
+                dict.insert(key.as_bytes().to_vec(), Value::Int(value));
+            }
         }
-        dict.insert(b"m".to_vec(), Value::Dict(m));
-
-        if let Some(port) = self.listen_port {
-            dict.insert(b"p".to_vec(), Value::Int(port as i64));
+        for (key, bytes) in [
+            (
+                "v",
+                self.client_version.as_ref().map(|v| v.as_bytes().to_vec()),
+            ),
+            (
+                "yourip",
+                self.your_ip.map(|addr| match addr {
+                    IpAddr::V4(ip) => ip.octets().to_vec(),
+                    IpAddr::V6(ip) => ip.octets().to_vec(),
+                }),
+            ),
+            ("ipv4", self.ipv4.map(|addr| addr.to_vec())),
+            ("ipv6", self.ipv6.map(|addr| addr.to_vec())),
+        ] {
+            if let Some(value) = bytes {
+                dict.insert(key.as_bytes().to_vec(), Value::Bytes(value));
+            }
         }
-        if let Some(ref v) = self.client_version {
-            dict.insert(b"v".to_vec(), Value::Bytes(v.as_bytes().to_vec()));
-        }
-        if let Some(ref ip) = self.your_ip {
-            dict.insert(b"yourip".to_vec(), Value::Bytes(ip.clone()));
-        }
-        if let Some(ref addr) = self.ipv6 {
-            dict.insert(b"ipv6".to_vec(), Value::Bytes(addr.to_vec()));
-        }
-        if let Some(ref addr) = self.ipv4 {
-            dict.insert(b"ipv4".to_vec(), Value::Bytes(addr.to_vec()));
-        }
-        if let Some(reqq) = self.max_requests {
-            dict.insert(b"reqq".to_vec(), Value::Int(reqq as i64));
-        }
-        if let Some(size) = self.metadata_size {
-            dict.insert(b"metadata_size".to_vec(), Value::Int(size as i64));
-        }
-        if let Some(val) = self.upload_only {
-            dict.insert(b"upload_only".to_vec(), Value::Int(if val { 1 } else { 0 }));
-        }
-
-        serde_bencode::to_bytes(&Value::Dict(dict)).expect("bencode encoding should not fail")
+        serde_bencode::to_bytes(&Value::Dict(dict))
+            .expect("handshake contains only bencoded values")
     }
 
-    /// Decode from bencoded bytes received from a peer.
-    pub fn decode(data: &[u8]) -> Result<Self, DecodeError> {
-        let value: Value =
-            serde_bencode::from_bytes(data).map_err(|_| DecodeError::InvalidBencode)?;
-
-        let dict = match value {
-            Value::Dict(d) => d,
-            _ => return Err(DecodeError::NotADict),
-        };
-
-        // Parse `m` dict
-        let mut extensions = HashMap::new();
-        if let Some(Value::Dict(m)) = dict.get(&b"m".to_vec()) {
-            for (name_bytes, val) in m {
-                if let (Ok(name), Value::Int(id)) = (String::from_utf8(name_bytes.clone()), val) {
-                    extensions.insert(name, *id as u8);
+    /// Validate the final assignment, never an intermediate dictionary order.
+    /// Two extensions may swap IDs in the same handshake.
+    fn updated(&self, local: &LocalExtensionMap, payload: &[u8]) -> Result<Self, DecodeError> {
+        let fields = Fields(Bencoded::new(payload));
+        let mut extensions = self.extensions.clone();
+        if let Some(mapping) = fields.value(b"m")? {
+            let changes = Fields(Bencoded::new(mapping));
+            for name in local.understood_names() {
+                let Some(raw) = changes.value(name.as_bytes())? else {
+                    continue;
+                };
+                let id = Bencoded::new(raw)
+                    .integer()
+                    .ok()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or(DecodeError::InvalidAssignment)?;
+                if id == 0 {
+                    extensions.remove(name);
+                } else {
+                    extensions.insert(name, id);
+                }
+            }
+            let mut taken = [false; 256];
+            for &id in extensions.values() {
+                if std::mem::replace(&mut taken[usize::from(id)], true) {
+                    return Err(DecodeError::InvalidAssignment);
                 }
             }
         }
-
-        let listen_port = dict.get(&b"p".to_vec()).and_then(|v| {
-            if let Value::Int(i) = v {
-                Some(*i as u16)
-            } else {
-                None
-            }
-        });
-
-        let client_version = dict.get(&b"v".to_vec()).and_then(|v| {
-            if let Value::Bytes(b) = v {
-                String::from_utf8(b.clone()).ok()
-            } else {
-                None
-            }
-        });
-
-        let your_ip = dict.get(&b"yourip".to_vec()).and_then(|v| {
-            if let Value::Bytes(b) = v {
-                Some(b.clone())
-            } else {
-                None
-            }
-        });
-
-        let ipv6 = dict.get(&b"ipv6".to_vec()).and_then(|v| {
-            if let Value::Bytes(b) = v {
-                <[u8; 16]>::try_from(b.as_slice()).ok()
-            } else {
-                None
-            }
-        });
-
-        let ipv4 = dict.get(&b"ipv4".to_vec()).and_then(|v| {
-            if let Value::Bytes(b) = v {
-                <[u8; 4]>::try_from(b.as_slice()).ok()
-            } else {
-                None
-            }
-        });
-
-        let max_requests = dict.get(&b"reqq".to_vec()).and_then(|v| {
-            if let Value::Int(i) = v {
-                Some(*i as u32)
-            } else {
-                None
-            }
-        });
-
-        let metadata_size = dict.get(&b"metadata_size".to_vec()).and_then(|v| {
-            if let Value::Int(i) = v {
-                Some(*i as u64)
-            } else {
-                None
-            }
-        });
-
-        let upload_only = dict.get(&b"upload_only".to_vec()).and_then(|v| {
-            if let Value::Int(i) = v {
-                Some(*i != 0)
-            } else {
-                None
-            }
-        });
-
+        let your_ip = fields.bytes(b"yourip")?.and_then(parse_packed_ip);
         Ok(Self {
             extensions,
-            listen_port,
-            client_version,
-            your_ip,
-            ipv6,
-            ipv4,
-            max_requests,
-            metadata_size,
-            upload_only,
+            listen_port: fields
+                .integer(b"p")?
+                .filter(|&p| p != 0)
+                .or(self.listen_port),
+            client_version: fields
+                .bytes(b"v")?
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .map(str::to_owned)
+                .or_else(|| self.client_version.clone()),
+            your_ip: your_ip.or(self.your_ip),
+            ipv6: fields.address(b"ipv6")?.or(self.ipv6),
+            ipv4: fields.address(b"ipv4")?.or(self.ipv4),
+            max_requests: fields.integer(b"reqq")?.or(self.max_requests),
+            metadata_size: fields.integer(b"metadata_size")?.or(self.metadata_size),
+            upload_only: fields.flag(b"upload_only")?.or(self.upload_only),
+            encryption: fields.flag(b"e")?.or(self.encryption),
         })
     }
 }
 
-#[derive(Debug)]
-pub enum DecodeError {
-    InvalidBencode,
-    NotADict,
-}
-
-impl std::fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DecodeError::InvalidBencode => write!(f, "invalid bencode"),
-            DecodeError::NotADict => write!(f, "extension handshake is not a dictionary"),
-        }
-    }
-}
-
-impl std::error::Error for DecodeError {}
-
-/// Remote peer's extension name→ID mapping. Updated additively per BEP 10.
-#[derive(Debug, Clone, Default)]
+/// Independent incoming and outgoing namespaces for one connection.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PeerExtensionMap {
-    name_to_id: HashMap<String, u8>,
+    local: LocalExtensionMap,
+    remote: ExtensionHandshake,
 }
 
 impl PeerExtensionMap {
-    /// Only encode enabled extensions, using the remote peer's current ID.
+    pub fn new(local: LocalExtensionMap) -> Self {
+        Self {
+            local,
+            remote: ExtensionHandshake::default(),
+        }
+    }
+
+    pub fn offer(
+        &self,
+        observed: IpAddr,
+        port: Option<u16>,
+        size: Option<u64>,
+        upload_only: bool,
+    ) -> PeerMessage {
+        let handshake =
+            ExtensionHandshake::ours(port, &self.local, size, upload_only).observing(observed);
+        PeerMessage::Extended {
+            ext_id: 0,
+            payload: handshake.encode(),
+        }
+    }
+
+    pub fn negotiated(&self, payload: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            local: self.local.clone(),
+            remote: self.remote.updated(&self.local, payload)?,
+        })
+    }
+
     pub fn frame<M: ExtensionMessage>(&self, message: &M) -> Option<PeerMessage> {
-        self.id_for(M::NAME).map(|ext_id| PeerMessage::Extended {
+        let &ext_id = self.remote.extensions.get(M::NAME)?;
+        Some(PeerMessage::Extended {
             ext_id,
             payload: message.encode(),
         })
     }
 
-    pub fn accept_handshake(&mut self, payload: &[u8]) -> Result<ExtensionHandshake, DecodeError> {
-        let handshake = ExtensionHandshake::decode(payload)?;
-        self.update(&handshake);
-        Ok(handshake)
+    pub fn receiving(&self, id: u8) -> Option<&'static str> {
+        self.local.name_for(id)
     }
 
-    /// Merge a handshake's `m` dict additively. ID 0 disables the extension.
-    fn update(&mut self, hs: &ExtensionHandshake) {
-        for (name, &id) in &hs.extensions {
-            if id == 0 {
-                self.name_to_id.remove(name);
-            } else {
-                self.name_to_id.insert(name.clone(), id);
-            }
-        }
+    pub fn supports<M: ExtensionMessage>(&self) -> bool {
+        self.remote.extensions.contains_key(M::NAME)
     }
 
-    /// Look up the remote peer's message ID for an extension by name.
-    fn id_for(&self, name: &str) -> Option<u8> {
-        self.name_to_id.get(name).copied()
-    }
-}
-
-/// Our local extension ID→name mapping. Defines what IDs we assign to incoming messages.
-#[derive(Debug, Clone)]
-pub struct LocalExtensionMap {
-    id_to_name: HashMap<u8, String>,
-}
-
-/// The local ID we assign to ut_metadata (BEP 9).
-pub const UT_METADATA_ID: u8 = 1;
-/// The local ID we assign to ut_pex (BEP 11).
-pub const UT_PEX_ID: u8 = 2;
-
-impl Default for LocalExtensionMap {
-    fn default() -> Self {
-        let mut id_to_name = HashMap::new();
-        id_to_name.insert(UT_METADATA_ID, UtMetadataMessage::NAME.to_string());
-        id_to_name.insert(UT_PEX_ID, PexMessage::NAME.to_string());
-        Self { id_to_name }
-    }
-}
-
-impl LocalExtensionMap {
-    /// Suppress negotiation and inbound PEX dispatch on private torrents.
-    pub fn tracker_only(mut self) -> Self {
-        self.id_to_name.remove(&UT_PEX_ID);
-        self
+    pub fn request_window(&self, limit: usize) -> usize {
+        self.remote
+            .max_requests
+            .map_or(limit, |n| limit.min(n as usize))
     }
 
-    /// Look up the extension name for a message ID we assigned.
-    pub fn name_for(&self, id: u8) -> Option<&str> {
-        self.id_to_name.get(&id).map(|s| s.as_str())
+    pub fn metadata_size(&self) -> Option<u64> {
+        self.remote
+            .metadata_size
+            .filter(|_| self.supports::<UtMetadataMessage>())
+    }
+
+    pub fn listening_at(&self, endpoint: SocketAddr) -> Option<SocketAddr> {
+        self.remote
+            .listen_port
+            .map(|port| SocketAddr::new(endpoint.ip(), port))
+    }
+
+    pub fn upload_only(&self) -> bool {
+        self.remote.upload_only == Some(true)
+    }
+
+    pub fn prefers_encryption(&self) -> bool {
+        self.remote.encryption == Some(true)
+    }
+
+    pub fn advertises_holepunch(&self) -> bool {
+        self.remote.extensions.contains_key("ut_holepunch")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    // ── Command-side tests ──
-
-    #[test]
-    fn encode_empty_handshake() {
-        let hs = ExtensionHandshake {
-            extensions: HashMap::new(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        let bytes = hs.encode();
-        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
-        assert!(decoded.extensions.is_empty());
-        assert!(decoded.listen_port.is_none());
-        assert!(decoded.client_version.is_none());
-    }
-
-    #[test]
-    fn encode_with_extensions() {
-        let mut extensions = HashMap::new();
-        extensions.insert("ut_metadata".to_string(), 1u8);
-        extensions.insert("ut_pex".to_string(), 2u8);
-        let hs = ExtensionHandshake {
-            extensions,
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        let bytes = hs.encode();
-        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(decoded.extensions.get("ut_metadata"), Some(&1));
-        assert_eq!(decoded.extensions.get("ut_pex"), Some(&2));
-    }
-
-    #[test]
-    fn encode_with_optional_fields() {
-        let hs = ExtensionHandshake {
-            extensions: HashMap::new(),
-            listen_port: Some(6881),
-            client_version: Some("test 1.0".to_string()),
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: Some(250),
-            metadata_size: None,
-            upload_only: None,
-        };
-        let bytes = hs.encode();
-        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(decoded.listen_port, Some(6881));
-        assert_eq!(decoded.client_version.as_deref(), Some("test 1.0"));
-        assert_eq!(decoded.max_requests, Some(250));
-    }
-
-    #[test]
-    fn encode_omits_none_fields() {
-        let hs = ExtensionHandshake {
-            extensions: HashMap::new(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        let bytes = hs.encode();
-        // Only `m` key should be present — the encoded dict should be small
-        // (just "d1:mde" = 6 bytes for empty m dict)
-        let value: Value = serde_bencode::from_bytes(&bytes).unwrap();
-        if let Value::Dict(d) = value {
-            assert_eq!(d.len(), 1, "only 'm' key expected");
-            assert!(d.contains_key(&b"m".to_vec()));
-        } else {
-            panic!("expected dict");
+    fn outgoing<M: ExtensionMessage>(map: &PeerExtensionMap, message: &M) -> u8 {
+        match map.frame(message) {
+            Some(PeerMessage::Extended { ext_id, payload }) => {
+                assert_eq!(payload, message.encode());
+                assert_ne!(ext_id, 0, "handshake ID cannot carry extension data");
+                ext_id
+            }
+            None => 0,
+            other => panic!("unexpected frame {other:?}"),
         }
     }
 
     #[test]
-    fn ours_includes_version_string() {
-        let local = LocalExtensionMap::default();
-        let hs = ExtensionHandshake::ours(Some(6881), &local, None, false);
-        assert_eq!(hs.client_version.as_deref(), Some("btdefrag 0.1.0"));
-        assert_eq!(hs.listen_port, Some(6881));
-        assert_eq!(hs.extensions.get("ut_metadata"), Some(&UT_METADATA_ID));
-    }
-
-    // ── Query-side tests ──
-
-    #[test]
-    fn decode_minimal_handshake() {
-        // Just an empty `m` dict
-        let bytes = b"d1:mdee";
-        let hs = ExtensionHandshake::decode(bytes).unwrap();
-        assert!(hs.extensions.is_empty());
-        assert!(hs.listen_port.is_none());
-        assert!(hs.client_version.is_none());
-    }
-
-    #[test]
-    fn decode_full_handshake() {
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-        let mut m: HashMap<Vec<u8>, Value> = HashMap::new();
-        m.insert(b"ut_pex".to_vec(), Value::Int(2));
-        dict.insert(b"m".to_vec(), Value::Dict(m));
-        dict.insert(b"p".to_vec(), Value::Int(6881));
-        dict.insert(b"v".to_vec(), Value::Bytes(b"TestClient 1.0".to_vec()));
-        dict.insert(b"reqq".to_vec(), Value::Int(500));
-        dict.insert(b"yourip".to_vec(), Value::Bytes(vec![127, 0, 0, 1]));
-        dict.insert(b"ipv4".to_vec(), Value::Bytes(vec![192, 168, 1, 1]));
-        dict.insert(b"ipv6".to_vec(), Value::Bytes(vec![0; 16]));
-
-        let bytes = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
-        let hs = ExtensionHandshake::decode(&bytes).unwrap();
-
-        assert_eq!(hs.extensions.get("ut_pex"), Some(&2));
-        assert_eq!(hs.listen_port, Some(6881));
-        assert_eq!(hs.client_version.as_deref(), Some("TestClient 1.0"));
-        assert_eq!(hs.max_requests, Some(500));
-        assert_eq!(hs.your_ip, Some(vec![127, 0, 0, 1]));
-        assert_eq!(hs.ipv4, Some([192, 168, 1, 1]));
-        assert_eq!(hs.ipv6, Some([0; 16]));
-    }
-
-    #[test]
-    fn decode_unknown_keys_ignored() {
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-        dict.insert(b"m".to_vec(), Value::Dict(HashMap::new()));
-        dict.insert(b"totally_unknown".to_vec(), Value::Int(42));
-        dict.insert(b"another".to_vec(), Value::Bytes(b"whatever".to_vec()));
-
-        let bytes = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
-        let hs = ExtensionHandshake::decode(&bytes).unwrap();
-        assert!(hs.extensions.is_empty());
-    }
-
-    #[test]
-    fn decode_invalid_bencode_errors() {
-        let result = ExtensionHandshake::decode(b"not bencode at all!!!");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn decode_yourip_ipv4() {
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-        dict.insert(b"m".to_vec(), Value::Dict(HashMap::new()));
-        dict.insert(b"yourip".to_vec(), Value::Bytes(vec![10, 0, 0, 1]));
-
-        let bytes = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
-        let hs = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(hs.your_ip, Some(vec![10, 0, 0, 1]));
-    }
-
-    #[test]
-    fn decode_yourip_ipv6() {
-        let ipv6 = vec![0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-        dict.insert(b"m".to_vec(), Value::Dict(HashMap::new()));
-        dict.insert(b"yourip".to_vec(), Value::Bytes(ipv6.clone()));
-
-        let bytes = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
-        let hs = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(hs.your_ip, Some(ipv6));
-    }
-
-    #[test]
-    fn roundtrip_encode_decode() {
-        let mut extensions = HashMap::new();
-        extensions.insert("ut_metadata".to_string(), 1u8);
-        extensions.insert("ut_pex".to_string(), 2u8);
-        let original = ExtensionHandshake {
-            extensions,
-            listen_port: Some(6881),
-            client_version: Some("btdefrag 0.1.0".to_string()),
-            your_ip: Some(vec![192, 168, 0, 1]),
-            ipv6: Some([1; 16]),
-            ipv4: Some([10, 0, 0, 1]),
-            max_requests: Some(250),
-            metadata_size: Some(31235),
-            upload_only: Some(true),
-        };
-        let bytes = original.encode();
-        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(original, decoded);
-    }
-
-    #[test]
-    fn outgoing_frames_follow_remote_remaps_and_disable() {
-        let mut remote = PeerExtensionMap::default();
+    fn all_byte_ids_are_directional_and_zero_disables() {
         let request = UtMetadataMessage::Request { piece: 37 };
-        assert!(remote.frame(&request).is_none());
-        for id in [255u8, 2, 11] {
+        let mut sender = PeerExtensionMap::default();
+        for id in (0..=u8::MAX).rev() {
             let handshake = format!("d1:md11:ut_metadatai{id}eee");
-            remote.accept_handshake(handshake.as_bytes()).unwrap();
-            let Some(PeerMessage::Extended { ext_id, payload }) = remote.frame(&request) else {
-                panic!("expected negotiated extension frame")
-            };
-            assert_eq!(ext_id, id);
-            assert_eq!(UtMetadataMessage::decode(&payload).unwrap(), request);
+            sender = sender.negotiated(handshake.as_bytes()).unwrap();
+            assert_eq!(outgoing(&sender, &request), id);
+            assert_eq!(
+                sender.receiving(UT_METADATA_ID),
+                Some(UtMetadataMessage::NAME)
+            );
+            assert_eq!(sender.receiving(UT_PEX_ID), Some(PexMessage::NAME));
+            assert_eq!(sender.receiving(0), None);
+            assert_eq!(sender.receiving(255), None);
         }
-        remote
-            .accept_handshake(b"d1:md11:ut_metadatai0eee")
+    }
+
+    #[test]
+    fn new_extensions_can_register_without_aliasing() {
+        struct Example;
+        impl ExtensionMessage for Example {
+            const NAME: &'static str = "LT_metadata";
+            fn encode(&self) -> Vec<u8> {
+                vec![7]
+            }
+        }
+        let local = LocalExtensionMap::default();
+        assert!(local.clone().with::<Example>(0).is_err());
+        assert!(local.clone().with::<Example>(UT_PEX_ID).is_err());
+        assert!(local.clone().with::<PexMessage>(7).is_err());
+        let local = local.with::<Example>(7).unwrap();
+        let session = PeerExtensionMap::new(local)
+            .negotiated(b"d1:md11:LT_metadatai1e6:ut_pexi2ee1:pi6881e1:v13:\xc2\xb5Torrent 1.2e")
             .unwrap();
-        assert!(remote.frame(&request).is_none());
-    }
-
-    #[test]
-    fn peer_extension_map_update_additive() {
-        let mut map = PeerExtensionMap::default();
-
-        let hs1 = ExtensionHandshake {
-            extensions: [("ut_metadata".to_string(), 1u8)].into_iter().collect(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        map.update(&hs1);
-        assert_eq!(map.id_for("ut_metadata"), Some(1));
-
-        // Second handshake adds ut_pex, doesn't remove ut_metadata
-        let hs2 = ExtensionHandshake {
-            extensions: [("ut_pex".to_string(), 2u8)].into_iter().collect(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        map.update(&hs2);
-        assert_eq!(map.id_for("ut_metadata"), Some(1));
-        assert_eq!(map.id_for("ut_pex"), Some(2));
-    }
-
-    #[test]
-    fn peer_extension_map_disable_with_zero() {
-        let mut map = PeerExtensionMap::default();
-
-        let hs1 = ExtensionHandshake {
-            extensions: [
-                ("ut_metadata".to_string(), 1u8),
-                ("ut_pex".to_string(), 2u8),
-            ]
-            .into_iter()
-            .collect(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        map.update(&hs1);
-
-        // Disable ut_metadata with ID 0
-        let hs2 = ExtensionHandshake {
-            extensions: [("ut_metadata".to_string(), 0u8)].into_iter().collect(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        map.update(&hs2);
-
-        assert_eq!(map.id_for("ut_metadata"), None);
-        assert_eq!(map.id_for("ut_pex"), Some(2));
-    }
-
-    #[test]
-    fn local_extension_map_has_ut_metadata() {
-        let local = LocalExtensionMap::default();
-        assert_eq!(local.name_for(UT_METADATA_ID), Some("ut_metadata"));
-        assert_eq!(local.name_for(UT_PEX_ID), Some("ut_pex"));
-        assert_eq!(local.name_for(0), None);
-        assert_eq!(local.name_for(255), None);
-    }
-
-    #[test]
-    fn decode_spec_example() {
-        // From BEP 10: d1:md11:LT_metadatai1e6:ut_pexi2ee1:pi6881e1:v13:µTorrent 1.2e
-        // (using ASCII 'u' instead of µ for simplicity in the test — the point
-        //  is structural correctness, not exact client string bytes)
-        let mut m: HashMap<Vec<u8>, Value> = HashMap::new();
-        m.insert(b"LT_metadata".to_vec(), Value::Int(1));
-        m.insert(b"ut_pex".to_vec(), Value::Int(2));
-
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-        dict.insert(b"m".to_vec(), Value::Dict(m));
-        dict.insert(b"p".to_vec(), Value::Int(6881));
-        dict.insert(
-            b"v".to_vec(),
-            Value::Bytes("µTorrent 1.2".as_bytes().to_vec()),
+        assert_eq!(session.receiving(7), Some(Example::NAME));
+        assert_eq!(
+            session.remote.client_version.as_deref(),
+            Some("µTorrent 1.2")
         );
-
-        let bytes = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
-        let hs = ExtensionHandshake::decode(&bytes).unwrap();
-
-        assert_eq!(hs.extensions.get("LT_metadata"), Some(&1));
-        assert_eq!(hs.extensions.get("ut_pex"), Some(&2));
-        assert_eq!(hs.listen_port, Some(6881));
-        assert_eq!(hs.client_version.as_deref(), Some("µTorrent 1.2"));
+        assert_eq!(session.remote.listen_port, Some(6881));
+        assert_eq!(outgoing(&session, &Example), 1);
+        assert!(session.supports::<PexMessage>());
+        assert!(!session.supports::<UtMetadataMessage>());
     }
 
-    // ── BEP 9 metadata_size tests ──
-
     #[test]
-    fn encode_decode_metadata_size() {
-        let hs = ExtensionHandshake {
-            extensions: [("ut_metadata".to_string(), 3u8)].into_iter().collect(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: Some(31235),
-            upload_only: None,
+    fn optional_items_survive_additive_handshakes() {
+        let addr = "[2001:db8::1]:51000".parse::<SocketAddr>().unwrap();
+        let offer = ExtensionHandshake {
+            ipv4: Some([127, 0, 0, 1]),
+            ipv6: Some([1; 16]),
+            encryption: Some(true),
+            max_requests: Some(250),
+            ..ExtensionHandshake::ours(Some(6881), &LocalExtensionMap::default(), Some(31235), true)
+                .observing(addr.ip())
         };
-        let bytes = hs.encode();
-        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(decoded.metadata_size, Some(31235));
-        assert_eq!(decoded.extensions.get("ut_metadata"), Some(&3));
+        let remote = PeerExtensionMap::default()
+            .negotiated(&offer.encode())
+            .unwrap();
+        assert_eq!(remote.remote, offer);
+        assert_eq!(
+            remote.remote.client_version.as_deref(),
+            Some(concat!("btdefrag ", env!("CARGO_PKG_VERSION")))
+        );
+        assert_eq!(remote.remote.your_ip, Some(addr.ip()));
+        assert_eq!(
+            remote.listening_at(addr),
+            Some("[2001:db8::1]:6881".parse().unwrap())
+        );
+        assert_eq!(remote.request_window(10), 10);
+        assert_eq!(remote.request_window(300), 250);
+        assert_eq!(remote.metadata_size(), Some(31235));
+        assert!(remote.upload_only() && remote.prefers_encryption());
+        assert_eq!(remote.negotiated(b"de").unwrap(), remote);
+        let changed = remote
+            .negotiated(b"d1:md11:ut_metadatai0e12:ut_holepunchi3ee11:upload_onlyi0ee")
+            .unwrap();
+        assert!(changed.advertises_holepunch() && changed.prefers_encryption());
+        assert!(!changed.upload_only());
+        assert_eq!(changed.metadata_size(), None);
+        assert_eq!(changed.request_window(300), 250);
+        assert_eq!(changed.listening_at(addr), remote.listening_at(addr));
     }
 
     #[test]
-    fn decode_bep9_spec_example() {
-        // BEP 9: {'m': {'ut_metadata': 3}, 'metadata_size': 31235}
-        let mut m: HashMap<Vec<u8>, Value> = HashMap::new();
-        m.insert(b"ut_metadata".to_vec(), Value::Int(3));
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-        dict.insert(b"m".to_vec(), Value::Dict(m));
-        dict.insert(b"metadata_size".to_vec(), Value::Int(31235));
-
-        let bytes = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
-        let hs = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(hs.extensions.get("ut_metadata"), Some(&3));
-        assert_eq!(hs.metadata_size, Some(31235));
-    }
-
-    #[test]
-    fn ours_with_metadata_size() {
-        let local = LocalExtensionMap::default();
-        let hs = ExtensionHandshake::ours(Some(6881), &local, Some(99999), false);
-        assert_eq!(hs.metadata_size, Some(99999));
-        let bytes = hs.encode();
-        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(decoded.metadata_size, Some(99999));
-    }
-
-    #[test]
-    fn ours_without_metadata_size_omits_field() {
-        let local = LocalExtensionMap::default();
-        let hs = ExtensionHandshake::ours(Some(6881), &local, None, false);
-        assert!(hs.metadata_size.is_none());
-        let bytes = hs.encode();
-        let value: Value = serde_bencode::from_bytes(&bytes).unwrap();
-        if let Value::Dict(d) = value {
-            assert!(!d.contains_key(&b"metadata_size".to_vec()));
-        } else {
-            panic!("expected dict");
+    fn private_map_never_advertises_or_accepts_pex() {
+        let local = PeerExtensionMap::new(LocalExtensionMap::default().tracker_only());
+        let PeerMessage::Extended { ext_id: 0, payload } =
+            local.offer("127.0.0.1".parse().unwrap(), None, None, false)
+        else {
+            panic!("expected extended handshake");
+        };
+        Bencoded::new(&payload).validate_canonical().unwrap();
+        for key in [b"metadata_size".as_slice(), b"upload_only", b"p"] {
+            assert_eq!(Bencoded::new(&payload).dictionary_value(key).unwrap(), None);
         }
-    }
-
-    // ── BEP 21 upload_only tests ──
-
-    #[test]
-    fn encode_decode_upload_only_true() {
-        let hs = ExtensionHandshake {
-            extensions: HashMap::new(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: Some(true),
-        };
-        let bytes = hs.encode();
-        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(decoded.upload_only, Some(true));
+        let offer = PeerExtensionMap::default().negotiated(&payload).unwrap();
+        assert_eq!(offer.remote.your_ip, Some("127.0.0.1".parse().unwrap()));
+        assert!(offer.supports::<UtMetadataMessage>());
+        assert!(!offer.supports::<PexMessage>());
+        let forced = local
+            .negotiated(b"d1:md6:ut_pexi7e12:ut_holepunchi8eee")
+            .unwrap();
+        assert_eq!(forced.receiving(UT_PEX_ID), None);
+        assert!(!forced.supports::<PexMessage>());
+        assert!(!forced.advertises_holepunch());
     }
 
     #[test]
-    fn encode_decode_upload_only_false() {
-        let hs = ExtensionHandshake {
-            extensions: HashMap::new(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: Some(false),
-        };
-        let bytes = hs.encode();
-        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(decoded.upload_only, Some(false));
-    }
-
-    #[test]
-    fn upload_only_none_omits_field() {
-        let hs = ExtensionHandshake {
-            extensions: HashMap::new(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        let bytes = hs.encode();
-        let value: Value = serde_bencode::from_bytes(&bytes).unwrap();
-        if let Value::Dict(d) = value {
-            assert!(!d.contains_key(&b"upload_only".to_vec()));
-        } else {
-            panic!("expected dict");
+    fn unknown_names_and_out_of_range_hints_are_ignored() {
+        let map = PeerExtensionMap::default();
+        for bytes in [
+            b"d1:mdee".as_slice(),
+            b"d1:md6:UT_PEXi1e1:\xffi3ee5:extrali99999999999999999999999999999eee",
+            b"d1:pi65536e4:reqqi4294967296e13:metadata_sizei-1e11:upload_onlyi2ee",
+            b"d1:pi-1e4:reqqi-1e1:v1:\xff6:yourip5:abcde4:ipv43:1234:ipv60:e",
+        ] {
+            assert_eq!(map.negotiated(bytes).unwrap(), map);
         }
     }
 
     #[test]
-    fn decode_bep21_spec_example() {
-        // BEP 21: {'m': {'ut_metadata': 3}, 'upload_only': 1}
-        let mut m: HashMap<Vec<u8>, Value> = HashMap::new();
-        m.insert(b"ut_metadata".to_vec(), Value::Int(3));
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-        dict.insert(b"m".to_vec(), Value::Dict(m));
-        dict.insert(b"upload_only".to_vec(), Value::Int(1));
-
-        let bytes = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
-        let hs = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(hs.extensions.get("ut_metadata"), Some(&3));
-        assert_eq!(hs.upload_only, Some(true));
-    }
-
-    #[test]
-    fn ours_with_upload_only_true() {
-        let local = LocalExtensionMap::default();
-        let hs = ExtensionHandshake::ours(Some(6881), &local, None, true);
-        assert_eq!(hs.upload_only, Some(true));
-        let bytes = hs.encode();
-        let decoded = ExtensionHandshake::decode(&bytes).unwrap();
-        assert_eq!(decoded.upload_only, Some(true));
-    }
-
-    #[test]
-    fn ours_with_upload_only_false_omits_field() {
-        let local = LocalExtensionMap::default();
-        let hs = ExtensionHandshake::ours(Some(6881), &local, None, false);
-        assert!(hs.upload_only.is_none());
-        let bytes = hs.encode();
-        let value: Value = serde_bencode::from_bytes(&bytes).unwrap();
-        if let Value::Dict(d) = value {
-            assert!(!d.contains_key(&b"upload_only".to_vec()));
-        } else {
-            panic!("expected dict");
+    fn invalid_patches_leave_previous_assignment_intact() {
+        let session = PeerExtensionMap::default()
+            .negotiated(b"d1:md11:ut_metadatai1e6:ut_pexi2eee")
+            .unwrap();
+        for invalid in [
+            b"le".as_slice(),
+            b"d1:mlee",
+            b"de0:",
+            b"d1:mde1:mdee",
+            b"d1:md6:ut_pexi-1eee",
+            b"d1:md6:ut_pexi256eee",
+            b"d1:md6:ut_pex1:1ee",
+            b"d1:md6:ut_pexi1eee",
+            b"d1:md6:ut_pexi1e11:ut_metadatai1eee",
+            b"d1:md6:ut_pexi0e6:ut_pexi1eee",
+        ] {
+            assert!(session.negotiated(invalid).is_err(), "{invalid:?}");
         }
+        let deep = [b"d1:x".as_slice(), &[b'l'; 100], &[b'e'; 101]].concat();
+        assert!(session.negotiated(&deep).is_err());
+        let swapped = session
+            .negotiated(b"d1:md6:ut_pexi1e11:ut_metadatai2eee")
+            .unwrap();
+        let request = UtMetadataMessage::Request { piece: 0 };
+        assert_eq!(outgoing(&session, &request), 1);
+        assert_eq!(outgoing(&swapped, &request), 2);
+        let disabled = session
+            .negotiated(b"d1:md11:ut_metadatai0e6:ut_pexi0eee")
+            .unwrap();
+        assert_eq!(disabled, PeerExtensionMap::default());
+    }
+
+    #[test]
+    #[ignore = "requires spock"]
+    fn spock_bep_0010() {
+        let request = UtMetadataMessage::Request { piece: 0 };
+        let pex = PexMessage::decode(b"d5:added6:\x01\x02\x03\x04\x1a\xe1e").unwrap();
+        let mut peers = [PeerExtensionMap::default(), PeerExtensionMap::default()];
+        let observe = |peers: &[PeerExtensionMap; 2]| {
+            [0, 1].map(|i| {
+                (
+                    i,
+                    json!({
+                        "metadata": outgoing(&peers[i], &request),
+                        "pex": outgoing(&peers[i], &pex),
+                    }),
+                )
+            })
+        };
+        let mut run = vec![json!({"state":{"outgoing":observe(&peers)}})];
+        // Try all deltas from each distinct valid base assignment, including
+        // swaps, removal of both IDs and collisions with an omitted name.
+        let mut apply = |i: usize, metadata: u8, pex: u8| {
+            let mut wire = String::from("d1:md");
+            if metadata != 3 {
+                wire.push_str(&format!("11:ut_metadatai{metadata}e"));
+            }
+            if pex != 3 {
+                wire.push_str(&format!("6:ut_pexi{pex}e"));
+            }
+            wire.push_str("ee");
+            let patch = peers[i].negotiated(wire.as_bytes());
+            let accepted = patch.is_ok();
+            if let Ok(updated) = patch {
+                peers[i] = updated;
+            }
+            run.push(json!({"action":"handshake", "args":[i, metadata, pex],
+                "state":{"outgoing":observe(&peers), "accepted":accepted}}));
+        };
+        for (a, b) in [(0, 0), (0, 1), (0, 2), (1, 0), (2, 0), (1, 2), (2, 1)] {
+            for metadata in 0..4 {
+                for pex in 0..4 {
+                    for i in 0..2 {
+                        apply(i, a, b);
+                        apply(i, metadata, pex);
+                    }
+                }
+            }
+        }
+        crate::bep::conformance::trace(10, run);
     }
 }

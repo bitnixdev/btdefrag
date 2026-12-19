@@ -108,14 +108,11 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - Types: `AnnounceRequest.key`, `CompactPeersV6`, dual-stack HTTP/UDP clients, `AnnounceResponse::merge()`, `TrackerAddresses`
   - Fully wired
 - **BEP 9** — `bep/bep_0009`
-  - Types: `UtMetadataMessage`, `MetadataDownload`
-  - Seams: MetadataDownload not hosted by any async task; no magnet URI parsing
+  - `MagnetResolver` drives `MetadataDownload` over the negotiated connection. Check every exact topic against the original dictionary. Preserve the successful wire topic across tracker requests, dials and restarts. Treat peer hints as untrusted and stop direct discovery on learning a private flag.
 - **BEP 10** — `bep/bep_0010`
-  - Types: `ExtensionHandshake`, `PeerExtensionMap`, `LocalExtensionMap`
-  - Fully wired
+  - `PeerExtensionMap` merges incremental remote handshakes. Use the local receive ID to decode and the negotiated remote ID to send. Disabling an extension must invalidate its use.
 - **BEP 11** — `bep/bep_0011`
-  - Types: `PeerFlags`, `PexMessage`, `PexState` (CQRS: `apply(PexEvent)`)
-  - Fully wired: registered in LocalExtensionMap, handled in PeerConnection, integrated in both swarms
+  - `PexState` retains referrals per source. `PexSession` computes timed changes for one connection. A referral retains its source’s wire topic. Direct discovery survives referral withdrawal.
 - **BEP 12** — `bep/bep_0012`
   - Types: `AnnounceList` (CQRS: `apply(AnnounceOutcome)`)
   - Fully wired
@@ -139,6 +136,9 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 - **BEP 52** — `bep/bep_0052`
   - Types: `MerkleVerification`, `V2TorrentInfo`, `TorrentVersion`, `VerificationPlan`, `HashRequest`/`Hashes`/`HashReject`
   - Hybrids can upgrade the handshake and verify both digests. A disagreement aborts the download. V2 requires correlated replies even without FAST. Pure v2 downloads restore verified layers and aligned piece grids. DHT lookups use 20-byte wire hashes.
+
+- **BEP 53** — `bep/bep_0053`
+  - `FileSelection` coalesces ranges before expansion. `MagnetDownload` registers pending regular files in one transaction. Preserve original indices when filtering synthetic entries. `Resumption` authenticates and shares one layout per torrent on restart. `SwarmPool` shares a peer session per route. Each output reserves every participating session in a stable order. `Pieces` processes the final block and any later withdrawal in order.
 
 Use `FileProperties` with the original bencoded fields for both v1 and v2 files. Preserve raw info bytes for identity. Treat attributes as metadata and use piece verification for integrity.
 
@@ -171,13 +171,13 @@ These are the most common change patterns when implementing BEPs. They save sign
 - **`PeerEvent`**: `protocol/peer.rs` (emit), `swarm/seeding.rs` + `swarm/leeching.rs` (match)
 - **`PeerCommand`**: `protocol/peer.rs` (`run()` match only)
 
-Feature-gated messages: `bail!` if not negotiated. Non-gated (like PORT): no guard needed — check the BEP. New swarm arms: log-and-ignore initially.
+Check the negotiated capabilities before handling gated messages, including PORT. Unknown extension IDs are ignored. A new message needs both a wire test and a host-level behavior test.
 
 ### Adding Fields to SeedingSwarm / LeechingSwarm
 
 **`SeedingSwarm::new()`** call sites (via `start_swarm()`): `resume_seeding()`, `check_inactive_torrents()`, `add_torrent()`, `attach_paths()`, `detach_paths()`.
 
-**`LeechingSwarm::new()`** call sites (via `MultiSourceDownload::new()`): `start_download()`, `start_download_from_db()`, `resume_downloads()`.
+**`LeechingSwarm::new()`** runs in `SwarmPool::join()` when no live session matches the source and its discovery policy.
 
 Data flows: `TorrentRow` (DB) → coordinator → swarm constructor. Raw types in `TorrentRow`/`DownloadSource`, domain types at the swarm boundary.
 
@@ -210,7 +210,7 @@ Nullable columns: use `COALESCE(EXCLUDED.col, torrents.col)` in ON CONFLICT (see
 
 ## Adding a New BEP 10 Extension
 
-1. Register in `LocalExtensionMap` `Default` impl (pick a stable u8 ID) — auto-advertised in handshake
+1. Implement `ExtensionMessage` and register a nonzero local ID with `LocalExtensionMap::with`. Restrict offers to permitted swarms.
 2. Handle incoming in `PeerConnection::handle_extended()` — add match arm for the name
 3. Send outgoing via `PeerExtensionMap::frame()` for remote's assigned ID
 4. Add `PeerEvent` variant if swarm layer needs to react

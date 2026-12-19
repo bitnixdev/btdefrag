@@ -36,5 +36,8 @@ pub mod bep_0047;
 /// BitTorrent v2 and hybrid metainfo, Merkle trees and hash exchange.
 pub mod bep_0052;
 
+/// Select-only file ranges in magnet URIs.
+pub mod bep_0053;
+
 #[cfg(test)]
 pub(crate) mod conformance;

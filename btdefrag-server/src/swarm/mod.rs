@@ -5,6 +5,7 @@ pub mod dht;
 pub mod download_coordinator;
 pub mod inbound;
 pub mod leeching;
+mod magnet;
 pub mod multi_source;
 pub mod network;
 pub mod outbound;

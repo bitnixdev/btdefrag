@@ -11,9 +11,13 @@ pub(super) fn trace(bep: u16, observations: impl IntoIterator<Item = Value>) {
 }
 
 pub(crate) fn trace_model(model: &str, bep: u16, observations: impl IntoIterator<Item = Value>) {
-    let spec = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../spec")
-        .join(format!("bep_{bep:04}.spock"));
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../spec");
+    let dedicated = directory.join(format!("{model}.spock"));
+    let spec = if dedicated.is_file() {
+        dedicated
+    } else {
+        directory.join(format!("bep_{bep:04}.spock"))
+    };
     let mut run = tempfile::Builder::new()
         .suffix(".jsonl")
         .tempfile()

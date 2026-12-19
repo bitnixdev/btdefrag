@@ -8,7 +8,7 @@ fn file_byte_range_to_pieces(piece_length: i64, offset: i64, size: i64) -> Range
     first as u32..=last as u32
 }
 
-/// The piece grid for a nonempty file in a validated v1 torrent.
+/// The wire piece grid for one file in a validated torrent.
 #[derive(Clone, Copy)]
 pub struct PieceMap {
     piece_length: i64,
@@ -32,6 +32,9 @@ impl PieceMap {
         }
     }
     pub fn pieces(&self) -> RangeInclusive<u32> {
+        if self.file_size == 0 {
+            return RangeInclusive::new(1, 0);
+        }
         file_byte_range_to_pieces(
             self.piece_length,
             self.file_offset_in_torrent,

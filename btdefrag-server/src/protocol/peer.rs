@@ -21,10 +21,8 @@ use crate::bep::bep_0004::Capabilities;
 use crate::bep::bep_0004::PeerProtocol;
 use crate::bep::bep_0006::{AllowedFastSet, FastExtension};
 use crate::bep::bep_0009::{MetadataSource, UtMetadataMessage};
-use crate::bep::bep_0010::{
-    ExtensionHandshake, ExtensionMessage, LocalExtensionMap, PeerExtensionMap,
-};
-use crate::bep::bep_0011::PexMessage;
+use crate::bep::bep_0010::{ExtensionMessage, LocalExtensionMap, PeerExtensionMap};
+use crate::bep::bep_0011::{PexContacts, PexMessage, PexSession};
 use crate::bep::bep_0052::hashes::{HashRequest, HashResponse};
 use crate::storage::layout::TorrentLayout;
 use crate::swarm::network::SwarmNetwork;
@@ -75,13 +73,7 @@ pub enum PeerEvent {
     },
     ExtensionHandshake {
         peer_id: [u8; 20],
-        extensions: std::collections::HashMap<String, u8>,
-        client_version: Option<String>,
-        listen_port: Option<u16>,
-        max_requests: Option<u32>,
-        your_ip: Option<Vec<u8>>,
-        metadata_size: Option<u64>,
-        upload_only: Option<bool>,
+        negotiated: Arc<PeerExtensionMap>,
     },
     // BEP 9 ut_metadata events
     MetadataRequest {
@@ -127,8 +119,7 @@ pub enum PeerEvent {
     // BEP 11 PEX
     PexReceived {
         peer_id: [u8; 20],
-        added: Vec<(SocketAddr, crate::bep::bep_0011::PeerFlags)>,
-        dropped: Vec<SocketAddr>,
+        message: PexMessage,
     },
     // BEP 52 v2 hash messages
     HashRequestReceived {
@@ -155,36 +146,15 @@ pub enum PeerCommand {
     // Leeching commands
     SendInterested,
     SendNotInterested,
-    RequestBlock {
-        index: u32,
-        begin: u32,
-        length: u32,
-    },
-    CancelBlock {
-        index: u32,
-        begin: u32,
-        length: u32,
-    },
+    RequestBlock { index: u32, begin: u32, length: u32 },
+    CancelBlock { index: u32, begin: u32, length: u32 },
     // BEP 6 Fast Extension commands
-    SendSuggestPiece {
-        piece_index: u32,
-    },
+    SendSuggestPiece { piece_index: u32 },
     // BEP 9 ut_metadata commands
-    SendMetadataRequest {
-        piece: u32,
-    },
-    SendMetadataData {
-        piece: u32,
-        total_size: u64,
-        data: Vec<u8>,
-    },
-    SendMetadataReject {
-        piece: u32,
-    },
+    SendMetadataRequest { piece: u32 },
+    SendMetadataReject { piece: u32 },
     // BEP 11 PEX commands
-    SendPex {
-        message: PexMessage,
-    },
+    SendPex { contacts: Arc<PexContacts> },
     // BEP 52 v2 hash commands
     SendHashRequest(HashRequest),
     SendHashResponse(HashResponse),
@@ -203,10 +173,9 @@ pub struct PeerConnection<S = TcpStream> {
     have_bitfield: Bitfield,
     event_tx: mpsc::Sender<PeerEvent>,
     cmd_rx: mpsc::Receiver<PeerCommand>,
-    peer_supports_extensions: bool,
     dht_port: Option<PeerMessage>,
-    local_extensions: LocalExtensionMap,
-    peer_extensions: PeerExtensionMap,
+    peer_extensions: Option<Arc<PeerExtensionMap>>,
+    pex: PexSession,
     listen_port: Option<u16>,
     // BEP 6 Fast Extension
     fast: FastExtension,
@@ -231,14 +200,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         negotiated: PeerProtocol,
         network: &SwarmNetwork,
         listen_port: Option<u16>,
-        info_metadata: Option<Arc<Vec<u8>>>,
+        info_metadata: MetadataSource,
         upload_only: bool,
     ) -> Self {
         let piece_count = layout.total_pieces;
         Self {
             layout: Some(layout),
             have_bitfield,
-            info_metadata: MetadataSource::new(info_metadata),
+            info_metadata,
             upload_only,
             leeching_mode: false,
             ..Self::new_leeching(
@@ -268,13 +237,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
     ) -> Self {
         Self {
             dht_port: network.port_message(negotiated),
-            local_extensions: if network.allows_exchange() {
-                LocalExtensionMap::default()
-            } else {
-                LocalExtensionMap::default().tracker_only()
-            },
+            peer_extensions: negotiated.extensions().then(|| {
+                let local = LocalExtensionMap::default();
+                Arc::new(PeerExtensionMap::new(if network.allows_exchange() {
+                    local
+                } else {
+                    local.tracker_only()
+                }))
+            }),
             fast: negotiated.into(),
-            peer_supports_extensions: negotiated.extensions(),
             listen_port,
             ..Self::connected(peer_id, addr, stream, event_tx, cmd_rx, piece_count)
         }
@@ -302,10 +273,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             have_bitfield: Bitfield::default(),
             event_tx,
             cmd_rx,
-            peer_supports_extensions: false,
             dht_port: None,
-            local_extensions: LocalExtensionMap::default(),
-            peer_extensions: PeerExtensionMap::default(),
+            peer_extensions: None,
+            pex: PexSession::default(),
             listen_port: None,
             fast: FastExtension::default(),
             info_metadata: MetadataSource::default(),
@@ -341,7 +311,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         listen_port: Option<u16>,
     ) -> Self {
         Self {
-            peer_supports_extensions,
+            peer_extensions: peer_supports_extensions.then(Arc::default),
             listen_port,
             ..Self::new_test_seeding(peer_id, addr, stream, have_bitfield, event_tx, cmd_rx)
         }
@@ -358,7 +328,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         listen_port: Option<u16>,
     ) -> Self {
         Self {
-            peer_supports_extensions,
+            peer_extensions: peer_supports_extensions.then(Arc::default),
             listen_port,
             ..Self::connected(peer_id, addr, stream, event_tx, cmd_rx, 0)
         }
@@ -390,20 +360,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         }
 
         // BEP 10: send extension handshake immediately after BT handshake/bitfield
-        if self.peer_supports_extensions {
-            let metadata_size = self.info_metadata.size();
-            let hs = ExtensionHandshake::ours(
+        if let Some(extensions) = &self.peer_extensions {
+            let offer = extensions.offer(
+                self.addr.ip(),
                 self.listen_port,
-                &self.local_extensions,
-                metadata_size,
+                self.info_metadata.size(),
                 self.upload_only,
             );
-            let payload = hs.encode();
-            if let Err(e) = self
-                .framed
-                .send(PeerMessage::Extended { ext_id: 0, payload })
-                .await
-            {
+            if let Err(e) = self.framed.send(offer).await {
                 debug!("failed to send extension handshake to {}: {e}", self.addr);
                 self.send_disconnected().await;
                 return Ok(());
@@ -497,31 +461,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                         }
                         // BEP 9 ut_metadata commands
                         Some(PeerCommand::SendMetadataRequest { piece }) => {
-                            if let Err(e) = self.send_extension(UtMetadataMessage::Request { piece }).await {
+                            if let Err(e) = self.send_extension(&UtMetadataMessage::Request { piece }).await {
                                 debug!("failed to send metadata request to {}: {e}", self.addr);
                                 break;
                             }
                         }
-                        Some(PeerCommand::SendMetadataData { piece, total_size, data }) => {
-                            if let Err(e) = self.send_extension(UtMetadataMessage::Data { piece, total_size, data }).await {
-                                debug!("failed to send metadata data to {}: {e}", self.addr);
-                                break;
-                            }
-                        }
                         Some(PeerCommand::SendMetadataReject { piece }) => {
-                            if let Err(e) = self.send_extension(UtMetadataMessage::Reject { piece }).await {
+                            if let Err(e) = self.send_extension(&UtMetadataMessage::Reject { piece }).await {
                                 debug!("failed to send metadata reject to {}: {e}", self.addr);
                                 break;
                             }
                         }
                         // BEP 11 PEX
-                        Some(PeerCommand::SendPex { message }) => {
-                            if self.local_extensions.name_for(crate::bep::bep_0010::UT_PEX_ID).is_none() {
-                                continue;
-                            }
-                            if let Err(e) = self.send_extension(message).await {
-                                debug!("failed to send PEX to {}: {e}", self.addr);
-                                break;
+                        Some(PeerCommand::SendPex { contacts }) => {
+                            if self.peer_extensions.as_ref().is_some_and(|m| m.supports::<PexMessage>())
+                                && let Some(message) = self.pex.diff(self.peer_id, &contacts, tokio::time::Instant::now())
+                            {
+                                if let Err(e) = self.send_extension(&message).await {
+                                    debug!("failed to send PEX to {}: {e}", self.addr);
+                                    break;
+                                }
+                                self.pex.sent(message, tokio::time::Instant::now());
                             }
                         }
                         // BEP 52 v2 hash commands
@@ -776,66 +736,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         Ok(())
     }
 
-    async fn send_extension(&mut self, message: impl ExtensionMessage) -> Result<()> {
-        if let Some(frame) = self.peer_extensions.frame(&message) {
+    async fn send_extension(&mut self, message: &impl ExtensionMessage) -> Result<()> {
+        if let Some(frame) = self
+            .peer_extensions
+            .as_ref()
+            .and_then(|map| map.frame(message))
+        {
             self.framed.send(frame).await?;
         }
         Ok(())
     }
 
     async fn handle_extended(&mut self, ext_id: u8, payload: &[u8]) -> Result<()> {
+        let Some(extensions) = &self.peer_extensions else {
+            // The remote never advertised the BEP 10 bit.
+            return Ok(());
+        };
         if ext_id == 0 {
-            // Extension handshake
-            match self.peer_extensions.accept_handshake(payload) {
-                Ok(hs) => {
-                    debug!(
-                        "extension handshake from {}: v={:?}, extensions={:?}",
-                        self.addr, hs.client_version, hs.extensions
-                    );
+            match extensions.negotiated(payload) {
+                Ok(next) => {
+                    let negotiated = Arc::new(next);
+                    self.peer_extensions = Some(negotiated.clone());
                     let _ = self
                         .event_tx
                         .send(PeerEvent::ExtensionHandshake {
                             peer_id: self.peer_id,
-                            extensions: hs.extensions,
-                            client_version: hs.client_version,
-                            listen_port: hs.listen_port,
-                            max_requests: hs.max_requests,
-                            your_ip: hs.your_ip,
-                            metadata_size: hs.metadata_size,
-                            upload_only: hs.upload_only,
+                            negotiated,
                         })
                         .await;
                 }
-                Err(e) => {
-                    warn!("invalid extension handshake from {}: {e}", self.addr);
-                }
+                Err(e) => debug!("invalid extension handshake from {}: {e}", self.addr),
             }
         } else {
-            // Known extension message — look up by our local ID assignment
-            match self.local_extensions.name_for(ext_id) {
-                Some(UtMetadataMessage::NAME) => {
+            // Local IDs select the decoder. BEPs 9 and 11 require negotiation.
+            match extensions.receiving(ext_id) {
+                Some(UtMetadataMessage::NAME) if extensions.supports::<UtMetadataMessage>() => {
                     self.handle_ut_metadata(payload).await?;
                 }
-                Some(PexMessage::NAME) => {
+                Some(PexMessage::NAME) if extensions.supports::<PexMessage>() => {
                     self.handle_ut_pex(payload).await?;
                 }
-                Some(name) => {
-                    debug!(
-                        "extension message '{}' (id={}) from {} ({} bytes) — not yet handled",
-                        name,
-                        ext_id,
-                        self.addr,
-                        payload.len()
-                    );
-                }
-                None => {
-                    debug!(
-                        "unknown extension id {} from {} ({} bytes) — ignoring",
-                        ext_id,
-                        self.addr,
-                        payload.len()
-                    );
-                }
+                _ => {}
             }
         }
         Ok(())
@@ -846,7 +787,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         match UtMetadataMessage::decode(payload) {
             Ok(UtMetadataMessage::Request { piece }) => {
                 let reply = self.info_metadata.response(piece);
-                let _ = self.send_extension(reply).await;
+                self.send_extension(&reply).await?;
                 // Also emit event so the swarm knows about the request
                 let _ = self
                     .event_tx
@@ -890,14 +831,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
     /// Handle an incoming BEP 11 ut_pex message.
     async fn handle_ut_pex(&mut self, payload: &[u8]) -> Result<()> {
         match PexMessage::decode(payload) {
-            Ok(msg) => {
-                let (added, dropped) = msg.into_changes();
+            Ok(message) => {
                 let _ = self
                     .event_tx
                     .send(PeerEvent::PexReceived {
                         peer_id: self.peer_id,
-                        added,
-                        dropped,
+                        message,
                     })
                     .await;
             }
@@ -1170,9 +1109,10 @@ mod tests {
         match msg {
             PeerMessage::Extended { ext_id, payload } => {
                 assert_eq!(ext_id, 0);
-                let hs = ExtensionHandshake::decode(&payload).unwrap();
-                assert_eq!(hs.client_version.as_deref(), Some("btdefrag 0.1.0"));
-                assert_eq!(hs.listen_port, Some(6881));
+                let map = PeerExtensionMap::default().negotiated(&payload).unwrap();
+                assert_eq!(map.listening_at(test_addr()).unwrap().port(), 6881);
+                assert!(map.supports::<UtMetadataMessage>());
+                assert!(map.supports::<PexMessage>());
             }
             other => panic!("expected Extended, got {:?}", other),
         }
@@ -1218,45 +1158,25 @@ mod tests {
         // Read our extension handshake first
         let _ = remote_framed.next().await;
 
-        // Now send an extension handshake from the "remote" peer
-        let mut m = std::collections::HashMap::new();
-        m.insert("ut_pex".to_string(), 2u8);
-        let remote_hs = ExtensionHandshake {
-            extensions: m,
-            listen_port: Some(9999),
-            client_version: Some("TestPeer 2.0".to_string()),
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: Some(100),
-            metadata_size: None,
-            upload_only: None,
-        };
-        let payload = remote_hs.encode();
         remote_framed
-            .send(PeerMessage::Extended { ext_id: 0, payload })
+            .send(PeerMessage::Extended {
+                ext_id: 0,
+                payload: b"d1:md6:ut_pexi2ee1:pi9999e1:v12:TestPeer 2.04:reqqi100ee".to_vec(),
+            })
             .await
             .unwrap();
 
-        // Should receive ExtensionHandshake event
-        match event_rx.recv().await.unwrap() {
-            PeerEvent::ExtensionHandshake {
-                peer_id,
-                extensions,
-                client_version,
-                listen_port,
-                max_requests,
-                ..
-            } => {
-                assert_eq!(peer_id, test_peer_id());
-                assert_eq!(extensions.get("ut_pex"), Some(&2));
-                assert_eq!(client_version.as_deref(), Some("TestPeer 2.0"));
-                assert_eq!(listen_port, Some(9999));
-                assert_eq!(max_requests, Some(100));
-            }
-            other => panic!("expected ExtensionHandshake, got {:?}", other),
-        }
-
+        let PeerEvent::ExtensionHandshake {
+            peer_id,
+            negotiated,
+        } = event_rx.recv().await.unwrap()
+        else {
+            panic!("expected extension handshake");
+        };
+        assert_eq!(peer_id, test_peer_id());
+        assert!(negotiated.supports::<PexMessage>());
+        assert_eq!(negotiated.listening_at(test_addr()).unwrap().port(), 9999);
+        assert_eq!(negotiated.request_window(150), 100);
         drop(remote_framed);
         let _ = handle.await;
     }
@@ -1304,68 +1224,135 @@ mod tests {
         let _ = event_rx.recv().await; // Connected
         let _ = remote_framed.next().await; // Our extension handshake
 
-        // First remote handshake: ut_metadata=1
-        let hs1 = ExtensionHandshake {
-            extensions: [("ut_metadata".to_string(), 1u8)].into_iter().collect(),
-            listen_port: None,
-            client_version: None,
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        remote_framed
-            .send(PeerMessage::Extended {
-                ext_id: 0,
-                payload: hs1.encode(),
-            })
-            .await
-            .unwrap();
-
-        match event_rx.recv().await.unwrap() {
-            PeerEvent::ExtensionHandshake { extensions, .. } => {
-                assert_eq!(extensions.get("ut_metadata"), Some(&1));
-            }
-            other => panic!("expected ExtensionHandshake, got {:?}", other),
+        for (wire, metadata, pex) in [
+            (&b"d1:md11:ut_metadatai7eee"[..], true, false),
+            (b"d1:md6:ut_pexi2eee", true, true),
+            (b"d1:md11:ut_metadatai0eee", false, true),
+            (b"de", false, true),
+        ] {
+            remote_framed
+                .send(PeerMessage::Extended {
+                    ext_id: 0,
+                    payload: wire.to_vec(),
+                })
+                .await
+                .unwrap();
+            let PeerEvent::ExtensionHandshake { negotiated, .. } = event_rx.recv().await.unwrap()
+            else {
+                panic!("expected extension handshake");
+            };
+            assert_eq!(negotiated.supports::<UtMetadataMessage>(), metadata);
+            assert_eq!(negotiated.supports::<PexMessage>(), pex);
         }
-
-        // Second remote handshake: adds ut_pex=2
-        let hs2 = ExtensionHandshake {
-            extensions: [("ut_pex".to_string(), 2u8)].into_iter().collect(),
-            listen_port: None,
-            client_version: Some("Updated 3.0".to_string()),
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
-        remote_framed
-            .send(PeerMessage::Extended {
-                ext_id: 0,
-                payload: hs2.encode(),
-            })
-            .await
-            .unwrap();
-
-        match event_rx.recv().await.unwrap() {
-            PeerEvent::ExtensionHandshake {
-                extensions,
-                client_version,
-                ..
-            } => {
-                // This event contains the *new* handshake's extensions only
-                assert_eq!(extensions.get("ut_pex"), Some(&2));
-                assert_eq!(client_version.as_deref(), Some("Updated 3.0"));
-            }
-            other => panic!("expected ExtensionHandshake, got {:?}", other),
-        }
-
         drop(remote_framed);
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn unsolicited_extensions_never_bypass_negotiation() {
+        for enabled in [false, true] {
+            let (peer, remote, mut events, _commands) =
+                make_seeding_peer_with_extensions(Bitfield::default(), enabled, None);
+            let mut wire = Framed::new(remote, PeerCodec::default());
+            let run = tokio::spawn(peer.run());
+            assert!(matches!(
+                events.recv().await,
+                Some(PeerEvent::Connected { .. })
+            ));
+            if enabled {
+                let _ = wire.next().await;
+            }
+            // Disabled connections ignore the handshake itself. Enabled
+            // connections retain an empty mapping after a malformed handshake.
+            let handshake = if enabled {
+                b"d1:md11:ut_metadatai257eee".as_slice()
+            } else {
+                b"d1:md11:ut_metadatai4eee"
+            };
+            wire.send(PeerMessage::Extended {
+                ext_id: 0,
+                payload: handshake.to_vec(),
+            })
+            .await
+            .unwrap();
+            wire.send(PeerMessage::Extended {
+                ext_id: 1,
+                payload: UtMetadataMessage::Request { piece: 0 }.encode(),
+            })
+            .await
+            .unwrap();
+            wire.send(PeerMessage::Interested).await.unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(PeerEvent::Interested { .. })
+            ));
+            drop(wire);
+            run.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_replies_follow_remote_remaps_while_local_id_stays_fixed() {
+        let (peer, remote, mut events, _commands) =
+            make_seeding_peer_with_extensions(Bitfield::default(), true, None);
+        let mut wire = Framed::new(remote, PeerCodec::default());
+        let run = tokio::spawn(peer.run());
+        assert!(matches!(
+            events.recv().await,
+            Some(PeerEvent::Connected { .. })
+        ));
+        let _ = wire.next().await;
+        for (offer, id, accepted) in [
+            (&b"d1:md11:ut_metadatai7e6:ut_pexi3eee"[..], 7, true),
+            (b"d1:md11:ut_metadatai3eee", 7, false),
+            (b"d1:md11:ut_metadatai3e6:ut_pexi7eee", 3, true),
+            (b"d1:md11:ut_metadatai0eee", 0, true),
+        ] {
+            wire.send(PeerMessage::Extended {
+                ext_id: 0,
+                payload: offer.to_vec(),
+            })
+            .await
+            .unwrap();
+            if accepted {
+                assert!(matches!(
+                    events.recv().await,
+                    Some(PeerEvent::ExtensionHandshake { .. })
+                ));
+            }
+            wire.send(PeerMessage::Extended {
+                ext_id: crate::bep::bep_0010::UT_METADATA_ID,
+                payload: UtMetadataMessage::Request { piece: 0 }.encode(),
+            })
+            .await
+            .unwrap();
+            if id == 0 {
+                // A following message establishes that the peer processed the
+                // disabled request without emitting an event or a reply.
+                wire.send(PeerMessage::Interested).await.unwrap();
+                assert!(matches!(
+                    events.recv().await,
+                    Some(PeerEvent::Interested { .. })
+                ));
+            } else {
+                assert!(matches!(
+                    events.recv().await,
+                    Some(PeerEvent::MetadataRequest { .. })
+                ));
+                let PeerMessage::Extended { ext_id, payload } = wire.next().await.unwrap().unwrap()
+                else {
+                    panic!("expected metadata reply");
+                };
+                assert_eq!(ext_id, id);
+                assert_eq!(
+                    UtMetadataMessage::decode(&payload).unwrap(),
+                    UtMetadataMessage::Reject { piece: 0 }
+                );
+            }
+        }
+        wire.close().await.unwrap();
+        assert!(wire.next().await.is_none());
+        run.await.unwrap().unwrap();
     }
 
     // -- BEP 6 Fast Extension tests --
@@ -1862,7 +1849,7 @@ mod tests {
     #[tokio::test]
     async fn control_messages_before_availability_do_not_discharge_a_fast_report() {
         let (mut peer, remote, mut events, _commands) = make_leeching_peer_with_fast_extension();
-        peer.peer_supports_extensions = true;
+        peer.peer_extensions = Some(Arc::default());
         let mut wire = Framed::new(remote, PeerCodec::default());
         let run = tokio::spawn(peer.run());
         for message in [
@@ -2186,7 +2173,7 @@ mod tests {
         let (local, remote) = tokio::io::duplex(8192);
         let (event_tx, event_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let mut peer = PeerConnection::new_test_seeding_with_extensions(
+        let peer = PeerConnection::new_test_seeding_with_extensions(
             test_peer_id(),
             test_addr(),
             local,
@@ -2196,30 +2183,24 @@ mod tests {
             true,
             Some(6881),
         );
-        peer.info_metadata = MetadataSource::new(info_metadata);
+        use sha1::{Digest, Sha1};
+        let hash = info_metadata
+            .as_ref()
+            .map(|bytes| Sha1::digest(bytes.as_slice()).into())
+            .unwrap_or_default();
+        let peer = PeerConnection {
+            info_metadata: MetadataSource::verified(hash, info_metadata),
+            ..peer
+        };
         (peer, remote, event_rx, cmd_tx)
     }
 
     /// Send an extension handshake from remote that advertises ut_metadata.
-    /// Returns the ext_id the remote assigned for ut_metadata (so we can decode responses).
     async fn send_remote_extension_handshake(remote_framed: &mut Framed<DuplexStream, PeerCodec>) {
-        let mut m = std::collections::HashMap::new();
-        m.insert("ut_metadata".to_string(), 3u8); // remote assigns id=3
-        let hs = ExtensionHandshake {
-            extensions: m,
-            listen_port: None,
-            client_version: Some("TestPeer".to_string()),
-            your_ip: None,
-            ipv6: None,
-            ipv4: None,
-            max_requests: None,
-            metadata_size: None,
-            upload_only: None,
-        };
         remote_framed
             .send(PeerMessage::Extended {
                 ext_id: 0,
-                payload: hs.encode(),
+                payload: b"d1:md11:ut_metadatai3eee".to_vec(),
             })
             .await
             .unwrap();
@@ -2227,7 +2208,7 @@ mod tests {
 
     #[tokio::test]
     async fn ut_metadata_seeding_peer_serves_single_piece() {
-        let metadata = vec![0xAB; 500];
+        let metadata = [b"d1:x491:".as_slice(), &[0xAB; 491], b"e"].concat();
         let (peer, remote, mut event_rx, _cmd_tx) =
             make_seeding_peer_with_metadata(Some(Arc::new(metadata.clone())));
         let mut remote_framed = Framed::new(remote, PeerCodec::default());
@@ -2240,10 +2221,9 @@ mod tests {
         match &msg {
             PeerMessage::Extended { ext_id, payload } => {
                 assert_eq!(*ext_id, 0);
-                let hs = ExtensionHandshake::decode(payload).unwrap();
-                assert_eq!(hs.metadata_size, Some(500));
-                // ut_metadata should be in the m dict
-                assert!(hs.extensions.contains_key("ut_metadata"));
+                let map = PeerExtensionMap::default().negotiated(payload).unwrap();
+                assert_eq!(map.metadata_size(), Some(500));
+                assert!(map.supports::<UtMetadataMessage>());
             }
             other => panic!("expected Extended handshake, got {:?}", other),
         }
@@ -2313,8 +2293,8 @@ mod tests {
         match &msg {
             PeerMessage::Extended { ext_id, payload } => {
                 assert_eq!(*ext_id, 0);
-                let hs = ExtensionHandshake::decode(payload).unwrap();
-                assert_eq!(hs.metadata_size, None);
+                let map = PeerExtensionMap::default().negotiated(payload).unwrap();
+                assert_eq!(map.metadata_size(), None);
             }
             other => panic!("expected Extended handshake, got {:?}", other),
         }
@@ -2354,9 +2334,11 @@ mod tests {
     async fn ut_metadata_multi_piece_serving() {
         use crate::bep::bep_0009::METADATA_PIECE_SIZE;
 
-        // Create metadata that spans 2.5 pieces
-        let total_size = METADATA_PIECE_SIZE * 2 + 100;
-        let metadata: Vec<u8> = (0..total_size).map(|i| (i % 256) as u8).collect();
+        let blob: Vec<_> = (0..METADATA_PIECE_SIZE * 2 + 100)
+            .map(|i| i as u8)
+            .collect();
+        let metadata = [format!("d1:x{}:", blob.len()).as_bytes(), &blob, b"e"].concat();
+        let total_size = metadata.len();
         let (peer, remote, mut event_rx, _cmd_tx) =
             make_seeding_peer_with_metadata(Some(Arc::new(metadata.clone())));
         let mut remote_framed = Framed::new(remote, PeerCodec::default());
@@ -2441,7 +2423,7 @@ mod tests {
         // Remote sends us a metadata Data message (simulating us as a leecher receiving data)
         let data_msg = UtMetadataMessage::Data {
             piece: 0,
-            total_size: 5000,
+            total_size: 100,
             data: vec![0xDE; 100],
         };
         remote_framed
@@ -2460,7 +2442,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(piece, 0);
-                assert_eq!(total_size, 5000);
+                assert_eq!(total_size, 100);
                 assert_eq!(data, vec![0xDE; 100]);
             }
             other => panic!("expected MetadataData event, got {:?}", other),

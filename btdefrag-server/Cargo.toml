@@ -9,6 +9,7 @@ btdefrag-proto = { path = "../btdefrag-proto" }
 anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
+data-encoding.workspace = true
 hex.workspace = true
 log.workspace = true
 prost.workspace = true

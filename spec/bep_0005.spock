@@ -368,41 +368,60 @@ model bep_0005_timeout {
 }
 
 // BEPs 5, 11 and 52. The first 4095 endpoints occupy fixed slots.
-// Learn the last endpoint via the secondary swarm or PEX. A competing
+// Only direct discovery may claim the final slot. A competing
 // referral cannot overflow a full cache. No orphaned v2 dial targets.
 struct Cache {
+    referred: Bool,
     extra: Int,
     alternate: Bool,
 }
 
 impl Cache {
     action init() -> Cache {
-        Self { extra: 0, alternate: false }
+        Self { referred: false, extra: 0, alternate: false }
     }
 
     action advertise(self) -> Cache {
         Self {
             ..self,
-            extra: 1,
+            referred: true,
         }
     }
 
-    action withdraw(self) -> Cache {
-        Self { extra: 0, alternate: false }
+    action withdraw(self, referral: Bool) -> Cache {
+        // The source may retract its own referral or a peer learned via DHT.
+        Self {
+            ..self,
+            referred: self.referred && !referral,
+        }
     }
 
     action discover(self, secondary: Bool) -> Cache {
-        Self { extra: 1, alternate: secondary || self.alternate }
+        Self {
+            ..self,
+            extra: 1,
+            alternate: secondary || self.alternate,
+        }
     }
 
     action next(self) -> Cache {
         any {
             self.advertise(),
-            self.withdraw(),
+            any referral: Bool {
+                self.withdraw(referral)
+            },
             any secondary: Bool {
                 self.discover(secondary)
             },
         }
+    }
+
+    fn independent_sources(self, next: Cache) -> Bool {
+        (
+            self.referred != next.referred
+            ==> (self.extra == next.extra && self.alternate == next.alternate)
+        )
+        && (self.alternate ==> next.alternate)
     }
 
     fn safe(self) -> Bool {
@@ -414,4 +433,5 @@ model bep_0005_cache {
     init = Cache::init;
     next = Cache::next;
     invariants = [Cache::safe];
+    step_properties = [Cache::independent_sources];
 }

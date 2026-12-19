@@ -1,0 +1,95 @@
+// BEP 11. One negotiated recipient, two other contacts (IPv4, IPv6).
+// A minute makes the wire eligible again. A poll may be skipped by a
+// congested writer. The unchanged snapshot must then allow a later retry.
+// Larger batches, flag alignment and parsing are checked separately in Rust.
+type Contact = 0..2;
+
+struct Exchange {
+    live: Set<Contact>,
+    seen: Set<Contact>,
+    ready: Bool,
+    opportunity: Bool,
+    added: Set<Contact>,
+    dropped: Set<Contact>,
+}
+
+impl Exchange {
+    action init() -> Exchange {
+        Self { live: {}, seen: {}, ready: true, opportunity: false, added: {}, dropped: {} }
+    }
+
+    action connection(self, peer: Contact, up: Bool) -> Exchange {
+        Self {
+            ..self,
+            live: if up { self.live | {peer} } else { self.live - {peer} },
+            opportunity: false,
+            added: {},
+            dropped: {},
+        }
+    }
+
+    action minute(self) -> Exchange {
+        Self {
+            ..self,
+            ready: true,
+            opportunity: false,
+            added: {},
+            dropped: {},
+        }
+    }
+
+    action poll(self, writable: Bool) -> Exchange {
+        let send = self.ready && writable && self.live != self.seen;
+        Self {
+            ..self,
+            ready: self.ready && !send,
+            opportunity: writable,
+            seen: if send { self.live } else { self.seen },
+            added: if send { self.live - self.seen } else { {} },
+            dropped: if send { self.seen - self.live } else { {} },
+        }
+    }
+
+    action next(self) -> Exchange {
+        any {
+            any peer: Contact,
+            up: Bool {
+                self.connection(peer, up)
+            },
+            self.minute(),
+            any writable: Bool {
+                self.poll(writable)
+            },
+        }
+    }
+
+    fn live_only(self) -> Bool {
+        self.added <= self.live && (self.dropped & self.live) == {}
+    }
+
+    fn balanced(self, next: Exchange) -> Bool {
+        (self.seen & next.added) == {}
+        && next.dropped <= self.seen
+        && next.seen == ((self.seen | next.added) - next.dropped)
+    }
+
+    fn flush_when_possible(self, next: Exchange) -> Bool {
+        self.ready && next.opportunity ==> next.seen == self.live
+    }
+
+    fn paced(self, next: Exchange) -> Bool {
+        (next.added | next.dropped) != {}
+        ==> self.ready && next.opportunity && !next.ready && next.seen == self.live
+    }
+}
+
+model bep_0011 {
+    init = Exchange::init;
+    next = Exchange::next;
+    invariants = [Exchange::live_only];
+    step_properties = [
+        Exchange::balanced,
+        Exchange::paced,
+        Exchange::flush_when_possible,
+    ];
+}

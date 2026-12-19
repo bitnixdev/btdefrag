@@ -35,6 +35,7 @@ service BtDefrag {
   rpc RemoveFile(RemoveFileRequest) returns (RemoveFileResponse);
 
   // Start downloading a file from multiple torrent sources
+  rpc DownloadMagnet(DownloadMagnetRequest) returns (DownloadMagnetResponse);
   rpc DownloadFile(DownloadFileRequest) returns (DownloadFileResponse);
 
   // List active and completed downloads
@@ -219,6 +220,16 @@ message RemoveFileRequest {
 message RemoveFileResponse {
   repeated string removed_info_hashes = 1;
   string error = 2;
+}
+
+// Resolve metadata and download missing selected files.
+message DownloadMagnetRequest {
+  string uri = 1;
+  string output_directory = 2;
+}
+
+message DownloadMagnetResponse {
+  repeated int64 download_ids = 1;
 }
 
 // DownloadFile

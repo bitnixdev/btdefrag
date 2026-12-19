@@ -1,777 +1,840 @@
-// BEP 11 — Peer Exchange (PEX).
-//
-// Wire message encoding/decoding for ut_pex, and a CQRS state machine
-// that tracks connected peers and generates periodic PEX diffs.
+//! BEP 11. Separate fully handshaken contacts from untrusted third-party
+//! suggestions. Only the former can enter another peer's outbound delta.
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
-use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
-
+use anyhow::{Result, ensure};
 use serde_bencode::value::Value;
+use tokio::time::{Duration, Instant};
 
+use crate::bep::bep_0003::bencode::Bencoded;
 use crate::bep::bep_0007::CompactPeersV6;
-use crate::bep::bep_0010::ExtensionMessage;
+use crate::bep::bep_0010::{ExtensionMessage, PeerExtensionMap};
 use crate::bep::bep_0023::CompactPeersV4;
-pub const EXTENSION_NAME: &str = "ut_pex";
 
-/// BEP 11 peer flags carried in the `added.f` / `added6.f` byte strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PeerFlags {
-    pub prefers_encryption: bool,
-    pub is_seed: bool,
-    pub supports_utp: bool,
-    pub supports_holepunch: bool,
-    pub is_reachable: bool,
-}
+pub const EXTENSION_NAME: &str = "ut_pex";
+const INTERVAL: Duration = Duration::from_secs(60);
+const PER_DELTA: usize = 50;
+// BEP 11 permits a larger first message. Bound memory even for the first one.
+const INITIAL: usize = 1024;
+const PER_SOURCE: usize = 8;
+type PeerId = [u8; 20];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PeerFlags(u8);
 
 impl PeerFlags {
-    pub fn to_byte(self) -> u8 {
-        let mut b = 0u8;
-        if self.prefers_encryption {
-            b |= 0x01;
-        }
-        if self.is_seed {
-            b |= 0x02;
-        }
-        if self.supports_utp {
-            b |= 0x04;
-        }
-        if self.supports_holepunch {
-            b |= 0x08;
-        }
-        if self.is_reachable {
-            b |= 0x10;
-        }
-        b
+    const ENCRYPTION: u8 = 0x01;
+    const SEED: u8 = 0x02;
+    const UTP: u8 = 0x04;
+    const HOLEPUNCH: u8 = 0x08;
+    const OUTGOING: u8 = 0x10;
+
+    fn carries(self, flag: u8) -> bool {
+        self.0 & flag != 0
     }
 
-    pub fn from_byte(b: u8) -> Self {
-        Self {
-            prefers_encryption: b & 0x01 != 0,
-            is_seed: b & 0x02 != 0,
-            supports_utp: b & 0x04 != 0,
-            supports_holepunch: b & 0x08 != 0,
-            is_reachable: b & 0x10 != 0,
-        }
+    fn with(self, flag: u8, enabled: bool) -> Self {
+        Self(if enabled {
+            self.0 | flag
+        } else {
+            self.0 & !flag
+        })
     }
 }
 
-/// A decoded BEP 11 PEX message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl From<u8> for PeerFlags {
+    fn from(byte: u8) -> Self {
+        Self(byte & (Self::ENCRYPTION | Self::SEED | Self::UTP | Self::HOLEPUNCH | Self::OUTGOING))
+    }
+}
+
+/// Every contact occurs at most once, in exactly one side of the delta.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PexMessage {
-    added_v4: Vec<(SocketAddr, PeerFlags)>,
-    added_v6: Vec<(SocketAddr, PeerFlags)>,
-    dropped_v4: Vec<SocketAddr>,
-    dropped_v6: Vec<SocketAddr>,
+    added: BTreeMap<SocketAddr, PeerFlags>,
+    dropped: BTreeSet<SocketAddr>,
 }
 
 impl PexMessage {
-    pub fn is_empty(&self) -> bool {
-        self.added_v4.is_empty()
-            && self.added_v6.is_empty()
-            && self.dropped_v4.is_empty()
-            && self.dropped_v6.is_empty()
-    }
-
-    /// Preserve address-family order and each peer's flags when delivering a diff.
-    pub fn into_changes(mut self) -> (Vec<(SocketAddr, PeerFlags)>, Vec<SocketAddr>) {
-        self.added_v4.extend(self.added_v6);
-        self.dropped_v4.extend(self.dropped_v6);
-        (self.added_v4, self.dropped_v4)
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        ensure!(payload.len() <= 40 * 1024, "oversized PEX message");
+        let dict = Bencoded::new(payload);
+        let field = |name: &[u8]| -> Result<Option<&[u8]>> {
+            dict.dictionary_value(name)?
+                .map(|raw| Bencoded::new(raw).byte_string())
+                .transpose()
+        };
+        let mut added = BTreeMap::new();
+        let mut dropped = BTreeSet::new();
+        for ipv6 in [false, true] {
+            let (plus, flags, minus, width) = if ipv6 {
+                (&b"added6"[..], &b"added6.f"[..], &b"dropped6"[..], 18)
+            } else {
+                (&b"added"[..], &b"added.f"[..], &b"dropped"[..], 6)
+            };
+            let contacts = |name: &[u8]| -> Result<Vec<SocketAddr>> {
+                let bytes = field(name)?.unwrap_or_default();
+                ensure!(bytes.len() <= INITIAL * width, "excessive PEX contacts");
+                let peers = if ipv6 {
+                    CompactPeersV6(bytes).decode()
+                } else {
+                    CompactPeersV4(bytes).decode()
+                };
+                // The shared tracker codecs skip zero ports or partial records.
+                // Losing an entry here would move flags onto a different peer.
+                ensure!(peers.len() * width == bytes.len(), "bad PEX compact list");
+                Ok(peers)
+            };
+            let peers = contacts(plus)?;
+            let flags = field(flags)?;
+            ensure!(
+                flags.is_none_or(|f| f.len() == peers.len()),
+                "bad PEX flag count"
+            );
+            for (index, addr) in peers.into_iter().enumerate() {
+                let bits = PeerFlags::from(flags.map_or(0, |f| f[index]));
+                ensure!(added.insert(addr, bits).is_none(), "duplicate PEX addition");
+            }
+            for addr in contacts(minus)? {
+                ensure!(
+                    !added.contains_key(&addr) && dropped.insert(addr),
+                    "conflicting PEX removal"
+                );
+            }
+        }
+        ensure!(
+            !added.is_empty() || !dropped.is_empty(),
+            "empty PEX message"
+        );
+        ensure!(
+            added.len() <= INITIAL && dropped.len() <= INITIAL,
+            "excessive PEX delta"
+        );
+        Ok(Self { added, dropped })
     }
 }
 
 impl ExtensionMessage for PexMessage {
     const NAME: &'static str = EXTENSION_NAME;
 
-    /// Encode to bencoded bytes for transmission as an Extended message payload.
     fn encode(&self) -> Vec<u8> {
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-
-        // added (compact v4)
-        let added_addrs: Vec<SocketAddr> = self.added_v4.iter().map(|(a, _)| *a).collect();
-        dict.insert(
-            b"added".to_vec(),
-            Value::Bytes(CompactPeersV4::encode(&added_addrs)),
-        );
-
-        // added.f (flags for v4)
-        let added_flags: Vec<u8> = self.added_v4.iter().map(|(_, f)| f.to_byte()).collect();
-        dict.insert(b"added.f".to_vec(), Value::Bytes(added_flags));
-
-        // added6 (compact v6)
-        let added6_addrs: Vec<SocketAddr> = self.added_v6.iter().map(|(a, _)| *a).collect();
-        dict.insert(
-            b"added6".to_vec(),
-            Value::Bytes(CompactPeersV6::encode(&added6_addrs)),
-        );
-
-        // added6.f (flags for v6)
-        let added6_flags: Vec<u8> = self.added_v6.iter().map(|(_, f)| f.to_byte()).collect();
-        dict.insert(b"added6.f".to_vec(), Value::Bytes(added6_flags));
-
-        // dropped (compact v4)
-        dict.insert(
-            b"dropped".to_vec(),
-            Value::Bytes(CompactPeersV4::encode(&self.dropped_v4)),
-        );
-
-        // dropped6 (compact v6)
-        dict.insert(
-            b"dropped6".to_vec(),
-            Value::Bytes(CompactPeersV6::encode(&self.dropped_v6)),
-        );
-
-        serde_bencode::to_bytes(&Value::Dict(dict)).expect("bencode encoding should not fail")
+        let mut dict = HashMap::new();
+        let added: Vec<_> = self.added.keys().copied().collect();
+        let dropped: Vec<_> = self.dropped.iter().copied().collect();
+        for ipv6 in [false, true] {
+            let (plus, flags, minus) = if ipv6 {
+                (&b"added6"[..], &b"added6.f"[..], &b"dropped6"[..])
+            } else {
+                (&b"added"[..], &b"added.f"[..], &b"dropped"[..])
+            };
+            let compact = if ipv6 {
+                CompactPeersV6::encode
+            } else {
+                CompactPeersV4::encode
+            };
+            let addresses = compact(&added);
+            if !addresses.is_empty() {
+                let bytes = self
+                    .added
+                    .iter()
+                    .filter(|(addr, _)| addr.is_ipv6() == ipv6)
+                    .map(|(_, bits)| bits.0)
+                    .collect();
+                dict.insert(plus.to_vec(), Value::Bytes(addresses));
+                dict.insert(flags.to_vec(), Value::Bytes(bytes));
+            }
+            let removed = compact(&dropped);
+            if !removed.is_empty() {
+                dict.insert(minus.to_vec(), Value::Bytes(removed));
+            }
+        }
+        serde_bencode::to_bytes(&Value::Dict(dict)).expect("PEX contains only byte strings")
     }
 }
 
-impl PexMessage {
-    /// Decode from bencoded bytes received as an Extended message payload.
-    pub fn decode(payload: &[u8]) -> Result<Self, PexDecodeError> {
-        let value: Value =
-            serde_bencode::from_bytes(payload).map_err(|_| PexDecodeError::InvalidBencode)?;
+/// Directions are properties of authenticated connections, never of hearsay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Inbound,
+    Outbound,
+}
 
-        let dict = match value {
-            Value::Dict(d) => d,
-            _ => return Err(PexDecodeError::NotADict),
-        };
+/// A contact offered over public PEX must be usable by another internet peer.
+/// In particular, never publish a local endpoint or dial one on a stranger's advice.
+struct PeerEndpoint(SocketAddr);
 
-        let get_bytes = |key: &[u8]| -> Vec<u8> {
-            dict.get(&key.to_vec())
-                .and_then(|v| {
-                    if let Value::Bytes(b) = v {
-                        Some(b.clone())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_default()
-        };
-
-        let added_bytes = get_bytes(b"added");
-        let added_flags_bytes = get_bytes(b"added.f");
-        let added_addrs = CompactPeersV4(&added_bytes).decode();
-        let added_v4: Vec<(SocketAddr, PeerFlags)> = added_addrs
-            .into_iter()
-            .enumerate()
-            .map(|(i, addr)| {
-                let flags = added_flags_bytes
-                    .get(i)
-                    .copied()
-                    .map(PeerFlags::from_byte)
-                    .unwrap_or_default();
-                (addr, flags)
-            })
-            .collect();
-
-        let added6_bytes = get_bytes(b"added6");
-        let added6_flags_bytes = get_bytes(b"added6.f");
-        let added6_addrs = CompactPeersV6(&added6_bytes).decode();
-        let added_v6: Vec<(SocketAddr, PeerFlags)> = added6_addrs
-            .into_iter()
-            .enumerate()
-            .map(|(i, addr)| {
-                let flags = added6_flags_bytes
-                    .get(i)
-                    .copied()
-                    .map(PeerFlags::from_byte)
-                    .unwrap_or_default();
-                (addr, flags)
-            })
-            .collect();
-
-        let dropped_bytes = get_bytes(b"dropped");
-        let dropped_v4 = CompactPeersV4(&dropped_bytes).decode();
-
-        let dropped6_bytes = get_bytes(b"dropped6");
-        let dropped_v6 = CompactPeersV6(&dropped6_bytes).decode();
-
-        Ok(Self {
-            added_v4,
-            added_v6,
-            dropped_v4,
-            dropped_v6,
-        })
+impl PeerEndpoint {
+    fn shareable(&self) -> bool {
+        self.0.port() != 0
+            && match self.0.ip() {
+                IpAddr::V4(ip) => {
+                    let [a, b, c, _] = ip.octets();
+                    (1..224).contains(&a)
+                        && !ip.is_loopback()
+                        && !ip.is_private()
+                        && !ip.is_link_local()
+                        && !ip.is_documentation()
+                        && !matches!(
+                            (a, b, c),
+                            (100, 64..=127, _) | (198, 18..=19, _) | (192, 0, 0) | (192, 88, 99)
+                        )
+                }
+                IpAddr::V6(ip) => {
+                    let [prefix, next, ..] = ip.segments();
+                    // Global unicast only. Exclude transition and documentation ranges.
+                    (0x2000..=0x3fff).contains(&prefix)
+                        && !matches!(
+                            (prefix, next),
+                            (0x2001, 0..=0x01ff | 0x0db8) | (0x2002, _) | (0x3fff, 0..=0x0fff)
+                        )
+                }
+            }
     }
 }
 
 #[derive(Debug)]
-pub enum PexDecodeError {
-    InvalidBencode,
-    NotADict,
+struct Connection {
+    socket: SocketAddr,
+    secondary: Option<[u8; 20]>,
+    listening: Option<SocketAddr>,
+    flags: PeerFlags,
+    complete: bool,
+    enabled: bool,
+    received: Option<Instant>,
+    offered: BTreeMap<IpAddr, SocketAddr>,
 }
 
-impl std::fmt::Display for PexDecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PexDecodeError::InvalidBencode => write!(f, "invalid bencode"),
-            PexDecodeError::NotADict => write!(f, "ut_pex message is not a dictionary"),
+impl Connection {
+    fn negotiated(&mut self, extensions: &PeerExtensionMap) {
+        self.enabled = extensions.supports::<PexMessage>();
+        if !self.enabled {
+            self.offered.clear();
+        }
+        if !self.flags.carries(PeerFlags::OUTGOING) {
+            self.listening = extensions.listening_at(self.socket);
+        }
+        self.flags = self
+            .flags
+            .with(PeerFlags::ENCRYPTION, extensions.prefers_encryption())
+            .with(PeerFlags::SEED, extensions.upload_only())
+            .with(PeerFlags::HOLEPUNCH, extensions.advertises_holepunch());
+    }
+
+    fn advertisement(&self) -> Option<(SocketAddr, PeerFlags)> {
+        let addr = self.listening?;
+        PeerEndpoint(addr).shareable().then_some((
+            addr,
+            self.flags.with(
+                PeerFlags::SEED,
+                self.complete || self.flags.carries(PeerFlags::SEED),
+            ),
+        ))
+    }
+
+    fn receive(&mut self, message: PexMessage, now: Instant) {
+        if !self.enabled {
+            return;
+        }
+        if self.received.is_some()
+            && (message.added.len() > PER_DELTA || message.dropped.len() > PER_DELTA)
+        {
+            return;
+        }
+        // Each sender may withdraw only its own exact referral. Other peers,
+        // the tracker and the DHT may still have a reason to dial that address.
+        for addr in message.dropped {
+            if self.offered.get(&addr.ip()) == Some(&addr) {
+                self.offered.remove(&addr.ip());
+            }
+        }
+        // Only the sender controls the one-minute interval. Allow delivery
+        // jitter on additions. Never lose a withdrawal to the rate limit.
+        if let Some(last) = self.received
+            && now.saturating_duration_since(last) < INTERVAL - Duration::from_secs(2)
+        {
+            return;
+        }
+        self.received = Some(now);
+        for addr in message.added.into_keys() {
+            if self.offered.len() == PER_SOURCE {
+                break;
+            }
+            if PeerEndpoint(addr).shareable() && self.socket.ip().to_canonical() != addr.ip() {
+                self.offered.entry(addr.ip()).or_insert(addr);
+            }
         }
     }
 }
 
-impl std::error::Error for PexDecodeError {}
-
-// ── CQRS state machine for PEX ──
-
-/// Events fed into the PexState state machine.
-#[derive(Debug, Clone)]
-pub enum PexEvent {
-    PeerConnected {
-        addr: SocketAddr,
-        flags: PeerFlags,
-    },
-    PeerDisconnected {
-        addr: SocketAddr,
-    },
-    PeerFlagsUpdated {
-        addr: SocketAddr,
-        flags: PeerFlags,
-    },
-    /// 60-second timer tick — triggers PEX message generation.
-    Tick,
-}
-
-/// Actions produced by the PexState state machine.
-#[derive(Debug, Clone)]
-pub enum PexAction {
-    SendPex {
-        peer_id: [u8; 20],
-        message: PexMessage,
-    },
-}
-
-/// CQRS state machine for generating outbound PEX messages.
-///
-/// Tracks connected peers and produces per-remote diffs on each tick.
-#[derive(Debug)]
-pub struct PexState {
-    /// Ground truth: all currently connected peers and their flags.
-    live_peers: HashMap<SocketAddr, PeerFlags>,
-    /// Per-PEX-capable remote: what addresses we last told them about.
-    peer_snapshots: HashMap<[u8; 20], HashSet<SocketAddr>>,
-    /// Remotes that advertised ut_pex support.
-    pex_peers: HashSet<[u8; 20]>,
-}
-
-/// Maximum added+dropped entries per non-initial PEX message.
-const PEX_MAX_ENTRIES: usize = 50;
+/// Owned by the swarm actor. The maps of handshaken connections and untrusted
+/// referrals have separate lifetimes and never feed into one another.
+#[derive(Default)]
+pub struct PexState(BTreeMap<PeerId, Connection>);
 
 impl PexState {
-    pub fn new() -> Self {
-        Self {
-            live_peers: HashMap::new(),
-            peer_snapshots: HashMap::new(),
-            pex_peers: HashSet::new(),
+    pub fn connected(&mut self, peer_id: PeerId, addr: SocketAddr, direction: Direction) {
+        self.connected_via(peer_id, addr, direction, None);
+    }
+
+    pub fn connected_via(
+        &mut self,
+        peer_id: PeerId,
+        addr: SocketAddr,
+        direction: Direction,
+        secondary: Option<[u8; 20]>,
+    ) {
+        let outgoing = direction == Direction::Outbound;
+        let socket = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        self.0.insert(
+            peer_id,
+            Connection {
+                socket,
+                secondary,
+                listening: outgoing.then_some(socket),
+                flags: PeerFlags::default().with(PeerFlags::OUTGOING, outgoing),
+                complete: false,
+                enabled: false,
+                received: None,
+                offered: BTreeMap::new(),
+            },
+        );
+    }
+
+    pub fn disconnected(&mut self, peer_id: PeerId) {
+        self.0.remove(&peer_id);
+    }
+
+    pub fn negotiated(&mut self, peer_id: PeerId, extensions: &PeerExtensionMap) {
+        if let Some(peer) = self.0.get_mut(&peer_id) {
+            peer.negotiated(extensions);
         }
     }
 
-    /// Register a remote peer as PEX-capable (learned from extension handshake).
-    pub fn register_pex_peer(&mut self, peer_id: [u8; 20]) {
-        self.pex_peers.insert(peer_id);
-        // Don't create snapshot yet — initial message will be sent on next Tick.
-    }
-
-    /// Unregister a PEX peer (disconnected).
-    pub fn unregister_pex_peer(&mut self, peer_id: &[u8; 20]) {
-        self.pex_peers.remove(peer_id);
-        self.peer_snapshots.remove(peer_id);
-    }
-
-    /// Apply an event and return any resulting actions.
-    pub fn apply(&mut self, event: PexEvent) -> Vec<PexAction> {
-        match event {
-            PexEvent::PeerConnected { addr, flags } => {
-                self.live_peers.insert(addr, flags);
-                Vec::new()
-            }
-            PexEvent::PeerDisconnected { addr } => {
-                self.live_peers.remove(&addr);
-                Vec::new()
-            }
-            PexEvent::PeerFlagsUpdated { addr, flags } => {
-                if self.live_peers.contains_key(&addr) {
-                    self.live_peers.insert(addr, flags);
-                }
-                Vec::new()
-            }
-            PexEvent::Tick => self.generate_pex_messages(),
+    pub fn availability(&mut self, peer_id: PeerId, complete: bool) {
+        if let Some(peer) = self.0.get_mut(&peer_id) {
+            peer.complete = complete;
         }
     }
 
-    fn generate_pex_messages(&mut self) -> Vec<PexAction> {
-        let mut actions = Vec::new();
-        let live_addrs: HashSet<SocketAddr> = self.live_peers.keys().copied().collect();
+    pub fn received(&mut self, peer_id: PeerId, message: PexMessage, now: Instant) {
+        if let Some(peer) = self.0.get_mut(&peer_id) {
+            peer.receive(message, now);
+        }
+    }
 
-        // Collect peer_ids to iterate (avoid borrow conflict)
-        let peer_ids: Vec<[u8; 20]> = self.pex_peers.iter().copied().collect();
-
-        for peer_id in peer_ids {
-            // Look up this peer's address so we can exclude it from its own PEX message
-            // We don't have a direct peer_id→addr mapping in PexState, so we just
-            // generate the diff and rely on the fact that the peer's own address
-            // won't be in live_peers (we don't add ourselves).
-            let is_initial = !self.peer_snapshots.contains_key(&peer_id);
-            let prev = self
-                .peer_snapshots
-                .get(&peer_id)
-                .cloned()
-                .unwrap_or_default();
-
-            let added_addrs: Vec<SocketAddr> = live_addrs.difference(&prev).copied().collect();
-            let dropped_addrs: Vec<SocketAddr> = prev.difference(&live_addrs).copied().collect();
-
-            if added_addrs.is_empty() && dropped_addrs.is_empty() {
-                continue;
-            }
-
-            // Apply 50-entry cap on non-initial messages
-            let (added_addrs, dropped_addrs) = if is_initial {
-                (added_addrs, dropped_addrs)
-            } else {
-                let added_capped: Vec<_> = added_addrs.into_iter().take(PEX_MAX_ENTRIES).collect();
-                let dropped_capped: Vec<_> =
-                    dropped_addrs.into_iter().take(PEX_MAX_ENTRIES).collect();
-                (added_capped, dropped_capped)
-            };
-
-            // Separate into v4/v6 with flags
-            let mut added_v4 = Vec::new();
-            let mut added_v6 = Vec::new();
-            for addr in &added_addrs {
-                let flags = self.live_peers.get(addr).copied().unwrap_or_default();
-                match addr {
-                    SocketAddr::V4(_) => added_v4.push((*addr, flags)),
-                    SocketAddr::V6(_) => added_v6.push((*addr, flags)),
+    /// Round-robin across bounded sources, eliminating aliases and IPs for
+    /// which another discovery mechanism already supplied a destination.
+    pub fn candidates<'a>(
+        &self,
+        known: impl Iterator<Item = &'a SocketAddr>,
+        limit: usize,
+    ) -> Vec<(SocketAddr, Option<[u8; 20]>)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut providers = HashSet::new();
+        let mut sources: Vec<_> = self
+            .0
+            .values()
+            .filter(|p| !p.offered.is_empty() && providers.insert(p.socket.ip()))
+            .map(|p| (p.offered.values(), p.secondary))
+            .collect();
+        if sources.is_empty() {
+            return Vec::new();
+        }
+        let mut seen: HashSet<_> = known
+            .map(|addr| addr.ip().to_canonical())
+            .chain(self.0.values().map(|p| p.socket.ip()))
+            .collect();
+        let mut selected = Vec::new();
+        for _ in 0..PER_SOURCE {
+            for (source, secondary) in &mut sources {
+                if let Some(&addr) = source.find(|addr| seen.insert(addr.ip())) {
+                    selected.push((addr, *secondary));
+                    if selected.len() == limit {
+                        return selected;
+                    }
                 }
-            }
-
-            let mut dropped_v4 = Vec::new();
-            let mut dropped_v6 = Vec::new();
-            for addr in &dropped_addrs {
-                match addr {
-                    SocketAddr::V4(_) => dropped_v4.push(*addr),
-                    SocketAddr::V6(_) => dropped_v6.push(*addr),
-                }
-            }
-
-            let message = PexMessage {
-                added_v4,
-                added_v6,
-                dropped_v4,
-                dropped_v6,
-            };
-
-            if !message.is_empty() {
-                actions.push(PexAction::SendPex { peer_id, message });
-            }
-
-            // Update snapshot: apply what we actually told them
-            let snapshot = self.peer_snapshots.entry(peer_id).or_default();
-            for addr in &added_addrs {
-                snapshot.insert(*addr);
-            }
-            for addr in &dropped_addrs {
-                snapshot.remove(addr);
             }
         }
+        selected
+    }
 
-        actions
+    pub fn broadcast(&self, mut dispatch: impl FnMut(PeerId, Arc<PexContacts>)) {
+        let contacts = Arc::new(PexContacts(
+            self.0
+                .iter()
+                .filter_map(|(id, peer)| Some((*id, peer.advertisement()?)))
+                .collect(),
+        ));
+        for (&id, peer) in &self.0 {
+            if peer.enabled {
+                dispatch(id, contacts.clone());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PexContacts(BTreeMap<PeerId, (SocketAddr, PeerFlags)>);
+
+/// Owned by the peer writer. A failed enqueue, disabled extension, or slow
+/// socket never advances this recipient's snapshot or rate-limit clock.
+#[derive(Debug, Default)]
+pub struct PexSession {
+    seen: BTreeSet<SocketAddr>,
+    last: Option<Instant>,
+}
+
+impl PexSession {
+    fn ready(&self, now: Instant) -> bool {
+        self.last
+            .is_none_or(|last| now.saturating_duration_since(last) >= INTERVAL)
+    }
+
+    pub fn diff(
+        &self,
+        recipient: PeerId,
+        contacts: &PexContacts,
+        now: Instant,
+    ) -> Option<PexMessage> {
+        if !self.ready(now) {
+            return None;
+        }
+        let mut seen_ip = HashSet::new();
+        if let Some((addr, _)) = contacts.0.get(&recipient) {
+            seen_ip.insert(addr.ip());
+        }
+        let live: BTreeMap<_, _> = contacts
+            .0
+            .values()
+            .copied()
+            .filter(|(addr, _)| seen_ip.insert(addr.ip()))
+            .collect();
+        let cap = if self.last.is_none() {
+            INITIAL
+        } else {
+            PER_DELTA
+        };
+        let dropped: BTreeSet<_> = self
+            .seen
+            .iter()
+            .filter(|addr| !live.contains_key(addr))
+            .take(cap)
+            .copied()
+            .collect();
+        // Bound retained state even in a long-lived, growing swarm.
+        let available = INITIAL - (self.seen.len() - dropped.len());
+        let added: BTreeMap<_, _> = live
+            .into_iter()
+            .filter(|(addr, _)| !self.seen.contains(addr))
+            .take(cap.min(available))
+            .collect();
+        (!added.is_empty() || !dropped.is_empty()).then_some(PexMessage { added, dropped })
+    }
+
+    pub fn sent(&mut self, message: PexMessage, now: Instant) {
+        for addr in message.dropped {
+            self.seen.remove(&addr);
+        }
+        self.seen.extend(message.added.into_keys());
+        self.last = Some(now);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    use serde_json::json;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
-    fn v4(port: u16) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), port))
+    // Addresses here are values only. None of these tests opens a socket.
+    fn address(id: u16) -> SocketAddr {
+        if id.is_multiple_of(2) {
+            (Ipv4Addr::new(11, 22, (id >> 8) as u8, id as u8), 6881).into()
+        } else {
+            (Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, id), 6881).into()
+        }
     }
 
-    fn v6(port: u16) -> SocketAddr {
-        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0))
+    fn offer() -> PeerExtensionMap {
+        PeerExtensionMap::default()
+            .negotiated(b"d1:md6:ut_pexi3eee")
+            .unwrap()
     }
 
-    fn peer(n: u8) -> [u8; 20] {
-        let mut id = [0u8; 20];
-        id[0] = n;
-        id
+    fn additions(addresses: impl IntoIterator<Item = SocketAddr>) -> PexMessage {
+        PexMessage {
+            added: addresses
+                .into_iter()
+                .map(|addr| (addr, PeerFlags::default()))
+                .collect(),
+            dropped: BTreeSet::new(),
+        }
     }
-
-    // ── PeerFlags tests ──
 
     #[test]
-    fn peer_flags_roundtrip() {
-        let flags = PeerFlags {
-            prefers_encryption: true,
-            is_seed: true,
-            supports_utp: false,
-            supports_holepunch: true,
-            is_reachable: false,
+    fn wire_fields_keep_flags_aligned_across_families_and_ignore_unknown_bits() {
+        // A non-canonical dictionary order is common on the wire. The two
+        // IPv4 peers are deliberately reversed. IPv6 omits its flag vector.
+        let payload = [
+            b"d6:added6" as &[u8],
+            b"18:",
+            &CompactPeersV6::encode(&[address(1)]),
+            b"5:added12:",
+            &CompactPeersV4::encode(&[address(4), address(2)]),
+            b"7:added.f2:\xfd\x0210:irrelevanti1ee",
+        ]
+        .concat();
+        let decoded = PexMessage::decode(&payload).unwrap();
+        assert_eq!(decoded.added[&address(1)], PeerFlags(0));
+        assert_eq!(decoded.added[&address(4)], PeerFlags(0x1d));
+        assert_eq!(decoded.added[&address(2)], PeerFlags(0x02));
+        for flag in 0..=u8::MAX {
+            let mut message = decoded.clone();
+            message.added.insert(address(3), PeerFlags::from(flag));
+            message.dropped.extend([address(6), address(7)]);
+            let bytes = message.encode();
+            Bencoded::new(&bytes).validate_canonical().unwrap();
+            let roundtrip = PexMessage::decode(&bytes).unwrap();
+            assert_eq!(roundtrip, message);
+            assert_eq!(roundtrip.added[&address(3)].0, flag & 0x1f);
+        }
+    }
+
+    #[test]
+    fn invalid_contact_and_flag_lists_cannot_shift_or_hide_entries() {
+        for malformed in [
+            b"de" as &[u8],
+            b"le",
+            b"d5:added0:e",
+            b"d5:addedi1ee",
+            b"d5:added6:abcdef7:added.f0:e",
+            b"d5:added6:abcdef7:added.f2:ffe",
+            b"d5:added12:abcd\0\0abcdef7:added.f2:ffe",
+            b"d5:added12:abcdefabcdefe",
+            b"d5:added6:abcdef7:dropped6:abcdefe",
+            b"d5:added6:abcdef5:added6:abcdege",
+            b"d5:added6:abcdefe0:",
+            b"d6:added66:abcdefe",
+            b"d7:dropped12:abcdefabcdefe",
+            b"d7:dropped7:abcdefge",
+            b"d7:dropped6:abcdef8:added6.f1:xe",
+        ] {
+            assert!(PexMessage::decode(malformed).is_err(), "{malformed:?}");
+        }
+        let oversize = additions((1..=(INITIAL as u16 + 1)).map(address)).encode();
+        assert!(PexMessage::decode(&oversize).is_err());
+    }
+
+    #[test]
+    fn snapshots_exclude_self_ephemeral_ports_and_nonpublic_contacts() {
+        let mut swarm = PexState::default();
+        let recipient = [10; 20];
+        swarm.connected(recipient, address(10), Direction::Outbound);
+        swarm.negotiated(recipient, &offer());
+        let mut incoming = address(11);
+        incoming.set_port(53210);
+        swarm.connected([11; 20], incoming, Direction::Inbound);
+        swarm.connected([12; 20], address(12), Direction::Outbound);
+        swarm.connected([13; 20], "[::1]:6881".parse().unwrap(), Direction::Outbound);
+        let mut session = PexSession::default();
+        let t = Instant::now();
+        swarm.broadcast(|id, contacts| {
+            assert_eq!(id, recipient);
+            let initial = session.diff(id, &contacts, t).unwrap();
+            assert_eq!(
+                initial.added,
+                BTreeMap::from([(address(12), PeerFlags(0x10))])
+            );
+            session.sent(initial, t);
+        });
+        let handshake = PeerExtensionMap::default()
+            .negotiated(b"d1:ei1e1:md12:ut_holepunchi4ee1:pi6881e11:upload_onlyi1ee")
+            .unwrap();
+        swarm.negotiated([11; 20], &handshake);
+        swarm.disconnected([12; 20]);
+        let mut delivered = 0;
+        swarm.broadcast(|id, contacts| {
+            assert!(
+                session
+                    .diff(id, &contacts, t + Duration::from_millis(59999))
+                    .is_none()
+            );
+            let delta = session.diff(id, &contacts, t + INTERVAL).unwrap();
+            assert_eq!(
+                delta.added,
+                BTreeMap::from([(address(11), PeerFlags(0x0b))])
+            );
+            assert_eq!(delta.dropped, BTreeSet::from([address(12)]));
+            delivered += 1;
+        });
+        assert_eq!(delivered, 1);
+        swarm.negotiated(
+            recipient,
+            &offer().negotiated(b"d1:md6:ut_pexi0eee").unwrap(),
+        );
+        swarm.broadcast(|_, _| panic!("disabled recipient"));
+    }
+
+    #[test]
+    fn initial_snapshot_and_separate_mixed_family_limits_converge_without_lost_drops() {
+        let recipient = [0; 20];
+        let mut session = PexSession::default();
+        let t = Instant::now();
+        let generation = |start: u8| {
+            PexContacts(
+                (start..start + 111)
+                    .map(|id| ([id; 20], (address(id.into()), PeerFlags(0x10))))
+                    .collect(),
+            )
         };
-        let byte = flags.to_byte();
-        assert_eq!(byte, 0x01 | 0x02 | 0x08);
-        assert_eq!(PeerFlags::from_byte(byte), flags);
+        let first = generation(1);
+        let second = generation(120);
+        let initial = session.diff(recipient, &first, t).unwrap();
+        assert_eq!(initial.added.len(), 111);
+        session.sent(initial, t);
+        for (minute, count) in [(1, 50), (2, 50), (3, 11)] {
+            let now = t + INTERVAL * minute;
+            let message = session.diff(recipient, &second, now).unwrap();
+            assert_eq!((message.added.len(), message.dropped.len()), (count, count));
+            assert_eq!(session.diff(recipient, &second, now), Some(message.clone()));
+            session.sent(PexMessage::decode(&message.encode()).unwrap(), now);
+        }
+        assert_eq!(session.seen, (120..231).map(address).collect());
+        assert!(session.diff(recipient, &second, t + INTERVAL * 4).is_none());
     }
 
     #[test]
-    fn peer_flags_all_bits() {
-        let flags = PeerFlags {
-            prefers_encryption: true,
-            is_seed: true,
-            supports_utp: true,
-            supports_holepunch: true,
-            is_reachable: true,
+    fn referrals_are_bounded_distinct_and_revocable_only_by_their_source() {
+        let mut swarm = PexState::default();
+        let t = Instant::now();
+        let a = [1; 20];
+        let b = [2; 20];
+        for id in [a, b] {
+            swarm.connected(id, address(id[0].into()), Direction::Outbound);
+            swarm.negotiated(id, &offer());
+        }
+        let mut duplicate = address(20);
+        duplicate.set_port(8001);
+        let local = [
+            "127.0.0.1:8080",
+            "0.0.0.0:443",
+            "10.0.0.1:6881",
+            "100.64.1.1:6881",
+            "192.168.0.1:6881",
+            "169.254.169.254:80",
+            "224.0.0.9:6881",
+            "[::1]:80",
+            "[::ffff:10.0.0.1]:21",
+            "[fc00::1]:80",
+            "[fe80::1]:443",
+            "[ff02::1]:6881",
+            "[64:ff9b::a00:1]:443",
+        ];
+        swarm.received(
+            a,
+            additions(local.map(|s| s.parse().unwrap()).into_iter().chain([
+                address(1),
+                address(20),
+                duplicate,
+                address(21),
+            ])),
+            t,
+        );
+        swarm.received(b, additions((30..131).map(address)), t);
+        let peers = swarm.candidates([address(21)].iter(), 100);
+        assert_eq!(peers.len(), PER_SOURCE + 1);
+        assert_eq!(peers[0], (address(20), None));
+        assert!(
+            peers[1..]
+                .iter()
+                .all(|(a, _)| (30..131).map(address).any(|b| b == *a))
+        );
+        let withdraw = || PexMessage {
+            added: BTreeMap::new(),
+            dropped: [address(20), address(21)].into(),
         };
-        assert_eq!(flags.to_byte(), 0x1F);
+        swarm.received(b, withdraw(), t + INTERVAL);
+        assert!(
+            swarm
+                .candidates(std::iter::empty(), 100)
+                .contains(&(address(20), None))
+        );
+        swarm.received(a, withdraw(), t + Duration::from_secs(2));
+        swarm.received(a, additions([address(22)]), t + Duration::from_secs(3));
+        assert_eq!(swarm.candidates(std::iter::empty(), 100).len(), PER_SOURCE);
+        swarm.disconnected(b);
+        assert!(swarm.candidates(std::iter::empty(), 100).is_empty());
+        swarm.received(a, additions((50..101).map(address)), t + 2 * INTERVAL);
+        assert!(swarm.candidates(std::iter::empty(), 100).is_empty());
     }
 
-    #[test]
-    fn peer_flags_default_is_zero() {
-        assert_eq!(PeerFlags::default().to_byte(), 0);
-    }
-
-    // ── PexMessage encode/decode tests ──
-
-    #[test]
-    fn encode_decode_empty_message() {
-        let msg = PexMessage {
-            added_v4: vec![],
-            added_v6: vec![],
-            dropped_v4: vec![],
-            dropped_v6: vec![],
+    #[tokio::test(start_paused = true)]
+    async fn peer_writer_observes_remote_ids_and_real_time_between_writes() -> Result<()> {
+        use crate::bep::{
+            bep_0003::messages::{PeerCodec, PeerMessage},
+            bep_0004::Capabilities,
+            bep_0010::UT_PEX_ID,
+            bep_0027::Discovery,
         };
-        assert!(msg.is_empty());
-        let encoded = msg.encode();
-        let decoded = PexMessage::decode(&encoded).unwrap();
-        assert_eq!(decoded, msg);
-    }
+        use crate::protocol::peer::{PeerCommand, PeerConnection, PeerEvent};
+        use crate::swarm::network::SwarmIdentity;
+        use futures::{SinkExt, StreamExt};
+        use tokio::{sync::mpsc, time::timeout};
+        use tokio_util::codec::Framed;
 
-    #[test]
-    fn encode_decode_with_v4_peers() {
-        let flags = PeerFlags {
-            is_seed: true,
-            ..Default::default()
-        };
-        let msg = PexMessage {
-            added_v4: vec![(v4(6881), flags)],
-            added_v6: vec![],
-            dropped_v4: vec![v4(7000)],
-            dropped_v6: vec![],
-        };
-        let encoded = msg.encode();
-        let decoded = PexMessage::decode(&encoded).unwrap();
-        assert_eq!(decoded, msg);
-    }
-
-    #[test]
-    fn encode_decode_with_v6_peers() {
-        let flags = PeerFlags {
-            supports_utp: true,
-            ..Default::default()
-        };
-        let msg = PexMessage {
-            added_v4: vec![],
-            added_v6: vec![(v6(6881), flags)],
-            dropped_v4: vec![],
-            dropped_v6: vec![v6(7000)],
-        };
-        let encoded = msg.encode();
-        let decoded = PexMessage::decode(&encoded).unwrap();
-        assert_eq!(decoded, msg);
-    }
-
-    #[test]
-    fn decode_missing_keys_graceful() {
-        // Just an empty dict — all fields should default to empty
-        let encoded = b"de";
-        let msg = PexMessage::decode(encoded).unwrap();
-        assert!(msg.is_empty());
-    }
-
-    #[test]
-    fn decode_mismatched_flag_length() {
-        // More addrs than flags — extra addrs get default flags
-        let mut dict: HashMap<Vec<u8>, Value> = HashMap::new();
-        // Two v4 peers but only one flag byte
-        let mut addrs = Vec::new();
-        addrs.extend_from_slice(&[10, 0, 0, 1]);
-        addrs.extend_from_slice(&6881u16.to_be_bytes());
-        addrs.extend_from_slice(&[10, 0, 0, 2]);
-        addrs.extend_from_slice(&6882u16.to_be_bytes());
-        dict.insert(b"added".to_vec(), Value::Bytes(addrs));
-        dict.insert(b"added.f".to_vec(), Value::Bytes(vec![0x02])); // only one flag
-
-        let encoded = serde_bencode::to_bytes(&Value::Dict(dict)).unwrap();
-        let msg = PexMessage::decode(&encoded).unwrap();
-        assert_eq!(msg.added_v4.len(), 2);
+        let (local, remote) = tokio::io::duplex(8192);
+        let (events, mut reports) = mpsc::channel(8);
+        let (commands, queue) = mpsc::channel(8);
+        let network = SwarmIdentity::new([31; 20], Discovery::Public).on(None);
+        let connection = PeerConnection::new_leeching(
+            [4; 20],
+            address(4),
+            local,
+            events,
+            queue,
+            Capabilities::from([0, 0, 0, 0, 0, 0x10, 0, 0]).into(),
+            &network,
+            Some(6881),
+            1,
+        );
+        let peer = tokio::spawn(connection.run());
+        let mut remote = Framed::new(remote, PeerCodec::default());
+        assert!(matches!(
+            reports.recv().await,
+            Some(PeerEvent::Connected { .. })
+        ));
+        assert!(matches!(
+            remote.next().await,
+            Some(Ok(PeerMessage::Extended { ext_id: 0, .. }))
+        ));
+        remote
+            .send(PeerMessage::Extended {
+                ext_id: 0,
+                payload: b"d1:md6:ut_pexi29eee".to_vec(),
+            })
+            .await?;
+        assert!(matches!(
+            reports.recv().await,
+            Some(PeerEvent::ExtensionHandshake { .. })
+        ));
+        let advertised = additions([address(2), address(3)]);
+        let contacts = PexContacts(BTreeMap::from([
+            ([2; 20], (address(2), PeerFlags(0))),
+            ([3; 20], (address(3), PeerFlags(0))),
+        ]));
+        commands
+            .send(PeerCommand::SendPex {
+                contacts: Arc::new(contacts),
+            })
+            .await?;
         assert_eq!(
-            msg.added_v4[0].1,
-            PeerFlags {
-                is_seed: true,
-                ..Default::default()
+            remote.next().await.unwrap()?,
+            PeerMessage::Extended {
+                ext_id: 29,
+                payload: advertised.encode()
             }
         );
-        assert_eq!(msg.added_v4[1].1, PeerFlags::default());
-    }
 
-    #[test]
-    fn decode_invalid_bencode_errors() {
-        assert!(PexMessage::decode(b"not bencode!!!").is_err());
-    }
-
-    #[test]
-    fn decode_not_a_dict_errors() {
-        assert!(PexMessage::decode(b"le").is_err());
-    }
-
-    // ── PexState CQRS tests ──
-
-    #[test]
-    fn initial_message_sends_all_known_peers() {
-        let mut state = PexState::new();
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags: PeerFlags::default(),
-        });
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6882),
-            flags: PeerFlags::default(),
-        });
-        state.register_pex_peer(peer(1));
-
-        let actions = state.apply(PexEvent::Tick);
-        assert_eq!(actions.len(), 1);
-        let PexAction::SendPex { message, .. } = &actions[0];
-        assert_eq!(message.added_v4.len(), 2);
-        assert!(message.dropped_v4.is_empty());
-    }
-
-    #[test]
-    fn subsequent_messages_only_send_diff() {
-        let mut state = PexState::new();
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags: PeerFlags::default(),
-        });
-        state.register_pex_peer(peer(1));
-
-        // First tick: initial message
-        state.apply(PexEvent::Tick);
-
-        // Add a new peer
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6882),
-            flags: PeerFlags::default(),
-        });
-
-        // Second tick: should only send the new peer as added
-        let actions = state.apply(PexEvent::Tick);
-        assert_eq!(actions.len(), 1);
-        let PexAction::SendPex { message, .. } = &actions[0];
-        assert_eq!(message.added_v4.len(), 1);
-        assert_eq!(message.added_v4[0].0, v4(6882));
-        assert!(message.dropped_v4.is_empty());
-    }
-
-    #[test]
-    fn event_elision_connect_disconnect() {
-        let mut state = PexState::new();
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags: PeerFlags::default(),
-        });
-        state.register_pex_peer(peer(1));
-        state.apply(PexEvent::Tick); // initial
-
-        // Connect and disconnect between ticks — should cancel out
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(9999),
-            flags: PeerFlags::default(),
-        });
-        state.apply(PexEvent::PeerDisconnected { addr: v4(9999) });
-
-        let actions = state.apply(PexEvent::Tick);
-        assert!(actions.is_empty());
-    }
-
-    #[test]
-    fn event_elision_disconnect_reconnect() {
-        let mut state = PexState::new();
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags: PeerFlags::default(),
-        });
-        state.register_pex_peer(peer(1));
-        state.apply(PexEvent::Tick); // initial: snapshot has v4(6881)
-
-        // Disconnect and reconnect between ticks — net effect is nothing
-        state.apply(PexEvent::PeerDisconnected { addr: v4(6881) });
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags: PeerFlags::default(),
-        });
-
-        let actions = state.apply(PexEvent::Tick);
-        assert!(actions.is_empty());
-    }
-
-    #[test]
-    fn cap_enforced_on_non_initial() {
-        let mut state = PexState::new();
-        state.register_pex_peer(peer(1));
-
-        // Add one peer and tick to create initial snapshot
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(1),
-            flags: PeerFlags::default(),
-        });
-        state.apply(PexEvent::Tick);
-
-        // Now add 60 more peers between ticks
-        for port in 100..160 {
-            state.apply(PexEvent::PeerConnected {
-                addr: v4(port),
-                flags: PeerFlags::default(),
-            });
-        }
-
-        let actions = state.apply(PexEvent::Tick);
-        assert_eq!(actions.len(), 1);
-        let PexAction::SendPex { message, .. } = &actions[0];
-        assert_eq!(message.added_v4.len(), PEX_MAX_ENTRIES);
-    }
-
-    #[test]
-    fn initial_message_uncapped() {
-        let mut state = PexState::new();
-
-        // Add 60 peers before registering PEX peer
-        for port in 100..160 {
-            state.apply(PexEvent::PeerConnected {
-                addr: v4(port),
-                flags: PeerFlags::default(),
-            });
-        }
-        state.register_pex_peer(peer(1));
-
-        let actions = state.apply(PexEvent::Tick);
-        assert_eq!(actions.len(), 1);
-        let PexAction::SendPex { message, .. } = &actions[0];
-        // Initial message should have all 60, not capped at 50
-        assert_eq!(message.added_v4.len(), 60);
-    }
-
-    #[test]
-    fn unregister_cleans_up_snapshot() {
-        let mut state = PexState::new();
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags: PeerFlags::default(),
-        });
-        state.register_pex_peer(peer(1));
-        state.apply(PexEvent::Tick);
-
-        state.unregister_pex_peer(&peer(1));
-
-        // Re-register — should get initial message again (no previous snapshot)
-        state.register_pex_peer(peer(1));
-        let actions = state.apply(PexEvent::Tick);
-        assert_eq!(actions.len(), 1);
-        let PexAction::SendPex { message, .. } = &actions[0];
-        assert_eq!(message.added_v4.len(), 1);
-    }
-
-    #[test]
-    fn empty_tick_no_actions() {
-        let mut state = PexState::new();
-        state.register_pex_peer(peer(1));
-        let actions = state.apply(PexEvent::Tick);
-        assert!(actions.is_empty());
-    }
-
-    #[test]
-    fn flags_preserved_through_state_machine() {
-        let mut state = PexState::new();
-        let flags = PeerFlags {
-            is_seed: true,
-            supports_utp: true,
-            ..Default::default()
-        };
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags,
-        });
-        state.register_pex_peer(peer(1));
-
-        let actions = state.apply(PexEvent::Tick);
-        let PexAction::SendPex { message, .. } = &actions[0];
-        assert_eq!(message.added_v4[0].1, flags);
-    }
-
-    #[test]
-    fn flags_updated_event() {
-        let mut state = PexState::new();
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags: PeerFlags::default(),
-        });
-        state.apply(PexEvent::PeerFlagsUpdated {
-            addr: v4(6881),
-            flags: PeerFlags {
-                is_seed: true,
-                ..Default::default()
-            },
-        });
-        state.register_pex_peer(peer(1));
-
-        let actions = state.apply(PexEvent::Tick);
-        let PexAction::SendPex { message, .. } = &actions[0];
-        assert!(message.added_v4[0].1.is_seed);
-    }
-
-    #[test]
-    fn v4_v6_separated_in_output() {
-        let mut state = PexState::new();
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags: PeerFlags::default(),
-        });
-        state.apply(PexEvent::PeerConnected {
-            addr: v6(6882),
-            flags: PeerFlags::default(),
-        });
-        state.register_pex_peer(peer(1));
-
-        let actions = state.apply(PexEvent::Tick);
-        let PexAction::SendPex { message, .. } = &actions[0];
-        assert_eq!(message.added_v4.len(), 1);
-        assert_eq!(message.added_v6.len(), 1);
-        assert!(message.added_v4[0].0.is_ipv4());
-        assert!(message.added_v6[0].0.is_ipv6());
-    }
-
-    #[test]
-    fn multiple_pex_peers_each_get_own_diff() {
-        let mut state = PexState::new();
-        state.apply(PexEvent::PeerConnected {
-            addr: v4(6881),
-            flags: PeerFlags::default(),
-        });
-        state.register_pex_peer(peer(1));
-        state.register_pex_peer(peer(2));
-
-        let actions = state.apply(PexEvent::Tick);
-        assert_eq!(actions.len(), 2);
-
-        let peer_ids: HashSet<[u8; 20]> = actions
-            .iter()
-            .map(|a| match a {
-                PexAction::SendPex { peer_id, .. } => *peer_id,
+        let incoming = additions([address(8)]);
+        remote
+            .send(PeerMessage::Extended {
+                ext_id: UT_PEX_ID,
+                payload: incoming.encode(),
             })
-            .collect();
-        assert!(peer_ids.contains(&peer(1)));
-        assert!(peer_ids.contains(&peer(2)));
+            .await?;
+        assert!(
+            matches!(reports.recv().await, Some(PeerEvent::PexReceived {message,..}) if message == incoming)
+        );
+
+        // Retries with changed content must still wait an entire minute.
+        commands
+            .send(PeerCommand::SendPex {
+                contacts: Arc::default(),
+            })
+            .await?;
+        assert!(
+            timeout(Duration::from_secs(59), remote.next())
+                .await
+                .is_err()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        commands
+            .send(PeerCommand::SendPex {
+                contacts: Arc::default(),
+            })
+            .await?;
+        let PeerMessage::Extended {
+            ext_id: 29,
+            payload,
+        } = remote.next().await.unwrap()?
+        else {
+            panic!("expected removal over negotiated extension")
+        };
+        let removed = PexMessage::decode(&payload)?;
+        assert_eq!(removed.dropped, advertised.added.into_keys().collect());
+        assert!(removed.added.is_empty());
+        commands.send(PeerCommand::Shutdown).await?;
+        peer.await??;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires spock"]
+    fn spock_bep_0011() {
+        use crate::bep::conformance::trace;
+        let recipient = [9; 20];
+        let mut swarm = PexState::default();
+        swarm.connected(recipient, address(9), Direction::Outbound);
+        swarm.negotiated(recipient, &offer());
+        let mut writer = PexSession::default();
+        let mut now = Instant::now();
+        let number = |addr: &SocketAddr| u8::from(addr.is_ipv6());
+        let mut run = vec![json!({"state":{"ready": writer.ready(now), "seen":writer.seen}})];
+        for (peer, up, elapsed, writable) in [
+            (0, true, false, false),
+            (1, true, false, true),
+            (0, false, false, true),
+            (0, true, true, true),
+            (1, false, false, true),
+            (0, false, false, false),
+            (1, true, true, true),
+            (1, false, false, true),
+            (0, true, true, true),
+            (0, false, true, true),
+        ] {
+            let id = [peer; 20];
+            if up {
+                swarm.connected(id, address(peer.into()), Direction::Outbound);
+            } else {
+                swarm.disconnected(id);
+            }
+            swarm.broadcast(|id, contacts| {
+                let live: Vec<_> = contacts.0.iter().filter(|(other,_)| **other != id)
+                    .map(|(_, (addr, _))| number(addr)).collect();
+                run.push(json!({"action":"connection","args":[peer,up],"state":{"live":live}}));
+                if elapsed {
+                    now += INTERVAL;
+                    run.push(json!({"action":"minute","args":[],"state":{"ready":writer.ready(now)}}));
+                }
+                let proposal = writer.diff(id, &contacts, now);
+                let mut added = Vec::new();
+                let mut dropped = Vec::new();
+                if let Some(message) = proposal.filter(|_| writable) {
+                    let received = PexMessage::decode(&message.encode()).unwrap();
+                    added.extend(received.added.keys().map(number));
+                    dropped.extend(received.dropped.iter().map(number));
+                    writer.sent(message, now);
+                }
+                run.push(json!({"action":"poll","args":[writable],"state":{
+                    "ready":writer.ready(now),"seen":writer.seen.iter().map(number).collect::<Vec<_>>(),
+                    "added":added,"dropped":dropped
+                }}));
+            });
+        }
+        trace(11, run);
     }
 }

@@ -1,6 +1,7 @@
 //! Cargo builds this driver in the same profile as the tests. Spock chooses
 //! the actions and checks each observed result against the corresponding model.
 mod peer_wire;
+mod selection;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
@@ -36,6 +37,7 @@ fn main() -> Result<()> {
 }
 
 async fn drive(name: &str) -> Result<()> {
+    let mut catalog: Option<selection::Catalog> = None;
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let msg: Value = serde_json::from_str(&line?)?;
@@ -43,11 +45,27 @@ async fn drive(name: &str) -> Result<()> {
             break;
         }
         let observation = match name {
+            "magnet_selection" => {
+                if msg["op"] == "reset" {
+                    if let Some(current) = catalog.take() {
+                        current.finish().await?;
+                    }
+                    catalog = Some(selection::Catalog::open().await?);
+                }
+                catalog
+                    .as_mut()
+                    .context("expected catalog reset")?
+                    .observe(&msg)
+                    .await?
+            }
             "peer_wire" => peer_wire::observe(&msg).await?,
             _ => anyhow::bail!("unknown test {name}"),
         };
         writeln!(out, "{}", json!({"state":observation}))?;
         out.flush()?;
+    }
+    if let Some(current) = catalog {
+        current.finish().await?;
     }
     Ok(())
 }

@@ -67,6 +67,9 @@ impl PeerProtocol {
     pub fn negotiated(common: Capabilities, v2: bool) -> Self {
         Self { common, v2 }
     }
+    pub fn uses_v2(self) -> bool {
+        self.v2
+    }
     pub fn tracks_replies(self) -> bool {
         self.v2 || self.common.fast()
     }

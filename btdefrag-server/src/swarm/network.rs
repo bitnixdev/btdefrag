@@ -4,11 +4,13 @@ use crate::bep::bep_0003::handshake::Handshake;
 use crate::bep::bep_0003::messages::PeerMessage;
 use crate::bep::bep_0004::{Capabilities, PeerProtocol};
 use crate::bep::bep_0005::node::DhtHandle;
+use crate::bep::bep_0009::PeerHints;
 use crate::bep::bep_0027::{Discovery, TrackerAccess, TrackerRegistry};
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +21,7 @@ pub struct SwarmIdentity {
     hybrid: Option<[u8; 20]>,
     direct_v2: bool,
     discovery: Discovery,
+    direct: Option<Arc<PeerHints>>,
 }
 
 impl SwarmIdentity {
@@ -27,6 +30,7 @@ impl SwarmIdentity {
             hash,
             discovery,
             hybrid: None,
+            direct: None,
             direct_v2: false,
         }
     }
@@ -47,8 +51,20 @@ impl SwarmIdentity {
             hash,
             hybrid,
             direct_v2: version == TorrentVersion::V2Only,
+            direct: None,
             discovery,
         })
+    }
+
+    pub(super) fn with_direct(self, direct: Option<Arc<PeerHints>>) -> Self {
+        let direct = direct.and_then(|hints| {
+            hints.for_swarm(self.hash, self.hybrid, self.discovery.allows_exchange())
+        });
+        Self { direct, ..self }
+    }
+
+    pub(super) fn initial_peers(&self) -> Option<Arc<PeerHints>> {
+        self.direct.clone()
     }
 
     pub fn on(self, dht: Option<DhtHandle>) -> SwarmNetwork {
@@ -80,8 +96,28 @@ impl SwarmNetwork {
             .participate(self.identity.hash, self.identity.discovery)
     }
 
+    /// Announce and dial under the successful metadata topic. Private tracker
+    /// ownership stays on the common primary key for both hybrid identities.
+    pub(super) fn tracker_topic(&self) -> [u8; 20] {
+        self.secondary_tracker().unwrap_or(self.identity.hash)
+    }
+    pub(super) fn secondary_tracker(&self) -> Option<[u8; 20]> {
+        self.identity.hybrid.filter(|secondary| {
+            self.identity
+                .direct
+                .as_ref()
+                .is_some_and(|route| route.on_secondary(*secondary))
+        })
+    }
+
     pub fn wire_hashes(&self) -> impl Iterator<Item = [u8; 20]> {
         std::iter::once(self.identity.hash).chain(self.identity.hybrid)
+    }
+
+    /// PEX carries addresses only. Match the referring connection's negotiated
+    /// hash, including a v1 handshake that upgraded to v2.
+    pub(super) fn referral_topic(&self, protocol: PeerProtocol) -> Option<[u8; 20]> {
+        self.identity.hybrid.filter(|_| protocol.uses_v2())
     }
 
     pub fn allows_exchange(&self) -> bool {
@@ -159,6 +195,21 @@ impl SwarmNetwork {
         }
     }
 
+    /// A trackerless magnet only needs an initial lookup. Never announce a
+    /// magnet until its metadata and private flag have been authenticated.
+    pub async fn locate(&self, hash: [u8; 20]) -> Result<Vec<SocketAddr>> {
+        let node = self
+            .dht
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("magnet requires a tracker, x.pe or an enabled DHT"))?;
+        Ok(node
+            .get_peers(hash)
+            .await?
+            .into_iter()
+            .map(SocketAddr::V4)
+            .collect())
+    }
+
     /// Keep discovery off the peer event loop. A lookup can span several RPC
     /// timeouts. Cancellation drops both the pending lookup and its receiver.
     pub fn discover(
@@ -167,6 +218,14 @@ impl SwarmNetwork {
         cancel: CancellationToken,
     ) -> mpsc::Receiver<(SocketAddr, [u8; 20])> {
         let (tx, rx) = mpsc::channel(128);
+        for contact in self
+            .identity
+            .direct
+            .iter()
+            .flat_map(|peers| peers.contacts())
+        {
+            let _ = tx.try_send(contact);
+        }
         let Some(node) = self.dht.clone() else {
             return rx;
         };

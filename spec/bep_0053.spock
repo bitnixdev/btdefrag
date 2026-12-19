@@ -1,0 +1,174 @@
+// BEP 53. One four-file torrent. A link can be added any number of times.
+// Endpoint 4 is out of bounds. A second 'so' term optionally includes index 0,
+// covering overlaps, duplicates and partial validity of a selection.
+type File = 0..4;
+
+type Endpoint = 0..=4;
+
+struct Selection {
+    active: Set<File>,
+    selected: Set<File>,
+    added: Set<File>,
+    rejected: Bool,
+}
+
+impl Selection {
+    action init() -> Selection {
+        Selection { active: {}, selected: {}, added: {}, rejected: false }
+    }
+
+    action link(self, first: Endpoint, last: Endpoint, zero: Bool) -> Selection {
+        let valid = first <= last && last < 4;
+        let selected = {i for i: File if valid && ((first <= i && i <= last) || (zero && i == 0))};
+        Self {
+            active: self.active | selected,
+            selected,
+            added: selected - self.active,
+            rejected: !valid,
+        }
+    }
+
+    action unrestricted(self) -> Selection {
+        Self { active: 0..4, selected: 0..4, added: (0..4) - self.active, rejected: false }
+    }
+
+    action malformed(self) -> Selection {
+        Self {
+            ..self,
+            selected: {},
+            added: {},
+            rejected: true,
+        }
+    }
+
+    action next(self) -> Selection {
+        any {
+            any first: Endpoint,
+            last: Endpoint,
+            zero: Bool {
+                self.link(first, last, zero)
+            },
+            self.unrestricted(),
+            self.malformed(),
+        }
+    }
+
+    fn selected_files_are_active(self) -> Bool {
+        self.added <= self.selected
+        && self.selected <= self.active
+        && (self.rejected ==> self.selected.len() == 0)
+    }
+
+    fn readding_only_starts_missing_files(self, next: Selection) -> Bool {
+        self.active <= next.active
+        && next.added == next.active - self.active
+        && (next.rejected ==> self.active == next.active)
+    }
+}
+
+model bep_0053 {
+    init = Selection::init;
+    next = Selection::next;
+    invariants = [Selection::selected_files_are_active];
+    step_properties = [Selection::readding_only_starts_missing_files];
+}
+
+// BEP 53 + BEP 3. Files 0, 1 and 2 share one v1 piece (one block).
+// A peer with a stable ID advertises it. Add 0-1, repeat the same link,
+// then extend to 0-2 while the request is in flight. A bad copy is retried
+// once. A cancelled file cannot stop either of the other files.
+type Member = 0..3;
+
+struct Boundary {
+    active: Set<Member>,
+    completed: Set<Member>,
+    removed: Set<Member>,
+    connections: Nat,
+    requests: Nat,
+}
+
+impl Boundary {
+    action init() -> Boundary {
+        Boundary { active: {}, completed: {}, removed: {}, connections: 0, requests: 0 }
+    }
+
+    action start(self) -> Boundary {
+        require self.connections == 0;
+        Self {
+            ..self,
+            active: {0, 1},
+            connections: 1,
+            requests: 1,
+        }
+    }
+
+    action add(self, extend: Bool) -> Boundary {
+        require self.active.len() > 0 && self.removed.len() == 0;
+        let selected = if extend { 0..3 } else { 0..2 };
+        Self {
+            ..self,
+            active: self.active | selected,
+        }
+    }
+
+    action cancel(self, member: Member) -> Boundary {
+        require member in self.active && self.active.len() > 1;
+        Self {
+            ..self,
+            active: self.active - {member},
+            removed: self.removed | {member},
+        }
+    }
+
+    action corrupt(self) -> Boundary {
+        require self.active.len() > 0 && self.requests == 1;
+        Self {
+            ..self,
+            requests: self.requests + 1,
+        }
+    }
+
+    action finish(self) -> Boundary {
+        require self.active.len() > 0;
+        Self {
+            ..self,
+            completed: self.active,
+            active: {},
+        }
+    }
+
+    action next(self) -> Boundary {
+        any {
+            self.start(),
+            any extend: Bool {
+                self.add(extend)
+            },
+            any member: Member {
+                self.cancel(member)
+            },
+            self.corrupt(),
+            self.finish(),
+        }
+    }
+
+    fn one_transfer(self) -> Bool {
+        self.connections <= 1
+        && self.requests <= 2
+        && (self.requests > 0 ==> self.connections == 1)
+        && (self.removed & (self.completed | self.active)).len() == 0
+    }
+
+    fn membership_conserved(self, next: Boundary) -> Bool {
+        self.active <= (next.active | next.removed | next.completed)
+        && (self.active != next.active && self.connections == 1 ==> self.requests == next.requests)
+        && (next.completed.len() > 0 ==> next.completed == self.active)
+    }
+}
+
+model bep_0053_shared {
+    init = Boundary::init;
+    next = Boundary::next;
+    invariants = [Boundary::one_transfer];
+    step_properties = [Boundary::membership_conserved];
+    deadlock = false;
+}

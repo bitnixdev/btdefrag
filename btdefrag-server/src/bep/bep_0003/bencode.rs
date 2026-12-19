@@ -62,6 +62,24 @@ impl<'a> Bencoded<'a> {
         Ok(result)
     }
 
+    /// Require a single, minimally encoded integer in the supported range.
+    pub fn integer(self) -> Result<i64> {
+        self.validate()?;
+        let bytes = self
+            .0
+            .strip_prefix(b"i")
+            .and_then(|rest| rest.strip_suffix(b"e"))
+            .context("expected integer")?;
+        Ok(std::str::from_utf8(bytes)?.parse()?)
+    }
+
+    /// Decode a byte string without interpreting the payload as text.
+    pub fn byte_string(self) -> Result<&'a [u8]> {
+        let (bytes, rest) = self.split_string()?;
+        ensure!(rest.0.is_empty(), "trailing bencode data");
+        Ok(bytes)
+    }
+
     fn split_string(self) -> Result<(&'a [u8], Self)> {
         let colon = self
             .0

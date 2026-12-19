@@ -635,6 +635,34 @@ impl BtDefrag for BtDefragService {
         }
     }
 
+    async fn download_magnet(
+        &self,
+        request: Request<DownloadMagnetRequest>,
+    ) -> Result<Response<DownloadMagnetResponse>, Status> {
+        let dl_coord = self
+            .state
+            .read()
+            .await
+            .download_coordinator
+            .clone()
+            .ok_or_else(|| Status::unavailable("downloading not configured"))?;
+        let req = request.into_inner();
+        let resolver = dl_coord.lock().await.resolver();
+        let magnet = resolver
+            .select(&req.uri)
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut coordinator = dl_coord.lock().await;
+        let download_ids = magnet
+            .start(
+                &mut coordinator,
+                std::path::Path::new(&req.output_directory),
+            )
+            .await
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        Ok(Response::new(DownloadMagnetResponse { download_ids }))
+    }
+
     async fn download_file(
         &self,
         request: Request<DownloadFileRequest>,
@@ -657,32 +685,26 @@ impl BtDefrag for BtDefragService {
             return Err(Status::invalid_argument("file_size must be positive"));
         }
 
-        let memberships: Vec<crate::swarm::download_coordinator::SourceMembership> = req
+        drop(state);
+        let source_count = req.sources.len() as i32;
+        let memberships = req
             .sources
-            .iter()
-            .map(|s| {
-                let info_hash_bytes = hex::decode(&s.info_hash)
-                    .map_err(|e| Status::invalid_argument(format!("invalid info_hash: {e}")))?;
-                let info_hash: [u8; 20] = info_hash_bytes
-                    .try_into()
-                    .map_err(|_| Status::invalid_argument("info_hash must be 20 bytes"))?;
-                Ok(crate::swarm::download_coordinator::SourceMembership {
-                    info_hash,
-                    file_index: s.file_index,
-                    torrent_path: s.torrent_path.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>, Status>>()?;
-
-        let mut coord = dl_coord.lock().await;
-        match coord
-            .start_download(&req.output_path, req.file_size, memberships)
-            .await
-        {
+            .into_iter()
+            .map(crate::swarm::download_coordinator::SourceMembership::try_from)
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let resolver = dl_coord.lock().await.resolver();
+        let result = async {
+            let prepared = resolver.prepare(req.file_size, memberships).await?;
+            let mut coordinator = dl_coord.lock().await;
+            prepared.start(&mut coordinator, &req.output_path).await
+        }
+        .await;
+        match result {
             Ok(download_id) => Ok(Response::new(DownloadFileResponse {
                 download_id,
                 state: "downloading".to_string(),
-                source_count: req.sources.len() as i32,
+                source_count,
                 error: String::new(),
             })),
             Err(e) => Ok(Response::new(DownloadFileResponse {

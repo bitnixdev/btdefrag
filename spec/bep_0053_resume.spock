@@ -1,0 +1,36 @@
+// Restore the same 18-file selection after reopening the catalog. A file
+// needs a new range, but all ranges use one authenticated v1 piece table.
+struct Restore {
+    files: Int,
+    tables: Int,
+    correct: Bool,
+}
+
+impl Restore {
+    action init() -> Restore {
+        Self { files: 0, tables: 0, correct: true }
+    }
+
+    action select(self) -> Restore {
+        require self.files < 18;
+        Self {
+            ..self,
+            files: self.files + 1,
+            tables: 1,
+        }
+    }
+
+    action next(self) -> Restore {
+        any { self.select(), Restore::init() }
+    }
+
+    fn shared(self) -> Bool {
+        self.correct && (self.files > 0 ==> self.tables == 1)
+    }
+}
+
+model bep_0053_resume {
+    init = Restore::init;
+    next = Restore::next;
+    invariants = [Restore::shared];
+}

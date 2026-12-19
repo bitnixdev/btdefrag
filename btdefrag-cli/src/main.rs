@@ -134,6 +134,14 @@ enum Commands {
         paths: Vec<String>,
     },
 
+    /// Fetch magnet metadata and add the selected files (BEP 53 so= ranges).
+    Magnet {
+        uri: String,
+        /// Existing directory. Each output is named INDEX-BASENAME.
+        #[arg(long)]
+        output: String,
+    },
+
     /// Download distinct versions separately, sharing verified pieces
     Download {
         /// Output for the first source. Other versions append .<full_info_hash> to the entire filename
@@ -142,10 +150,10 @@ enum Commands {
         /// File size in bytes
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         size: i64,
-        /// INFO_HASH:FILE_INDEX (40 hex digits, zero-based index). Repeat for same-size sources
+        /// INFO_HASH:FILE_INDEX (40 or 64 hex digits, zero-based index). Repeat for same-size sources
         #[arg(long, required = true, value_parser = parse_source)]
         source: Vec<(String, i32)>,
-        /// Path to .torrent file for each source (same order as --source)
+        /// A .torrent path or magnet URI for each source (same order as --source)
         #[arg(long, required = true)]
         torrent: Vec<String>,
     },
@@ -195,8 +203,8 @@ fn parse_source(value: &str) -> Result<(String, i32)> {
         .split_once(':')
         .context("expected info_hash:file_index")?;
     ensure!(
-        hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-        "expected a 40-digit hexadecimal info hash"
+        matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected a 40 or 64 digit hexadecimal info hash"
     );
     let index: i32 = index.parse().context("invalid file index")?;
     ensure!(index >= 0, "file index must be nonnegative");
@@ -716,6 +724,23 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::Magnet { uri, output } => {
+            let directory = std::fs::canonicalize(output).context("magnet output directory")?;
+            ensure!(directory.is_dir(), "expected a directory for --output");
+            let reply = client
+                .download_magnet(DownloadMagnetRequest {
+                    uri,
+                    output_directory: directory
+                        .to_str()
+                        .context("invalid output path")?
+                        .to_owned(),
+                })
+                .await?
+                .into_inner();
+            for id in reply.download_ids {
+                println!("Download started: id={id}");
+            }
+        }
         Commands::Download {
             output,
             size,
@@ -740,12 +765,20 @@ async fn main() -> Result<()> {
                 output.clone()
             };
 
+            ensure!(
+                source.len() == torrent.len(),
+                "one --torrent required for each --source"
+            );
             let mut sources = Vec::new();
             for ((info_hash, file_index), t) in source.into_iter().zip(torrent.iter()) {
-                let torrent_path = std::fs::canonicalize(t)
-                    .with_context(|| format!("failed to resolve torrent path: {t}"))?
-                    .to_string_lossy()
-                    .into_owned();
+                use btdefrag_proto::TorrentReference;
+                let torrent_path = match TorrentReference::from(t.as_str()) {
+                    TorrentReference::Magnet(uri) => uri.to_owned(),
+                    TorrentReference::File(file) => std::fs::canonicalize(file)
+                        .with_context(|| format!("failed to resolve torrent path: {file}"))?
+                        .to_string_lossy()
+                        .into_owned(),
+                };
 
                 sources.push(DownloadSourceMsg {
                     info_hash,
