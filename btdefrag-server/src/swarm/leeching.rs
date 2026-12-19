@@ -433,12 +433,14 @@ impl LeechingSwarm {
             .await;
     }
 
-    pub fn peer_count(&self) -> usize {
+    #[cfg(test)]
+    fn peer_count(&self) -> usize {
         self.peers.len()
     }
 
     /// Each peer contributes at most once, from its latest report.
-    pub fn piece_availability(&self, piece_index: u32) -> usize {
+    #[cfg(test)]
+    fn piece_availability(&self, piece_index: u32) -> usize {
         self.peer_bitfields
             .values()
             .filter(|bits| bits.contains(piece_index))
@@ -1260,7 +1262,7 @@ impl LeechingSwarm {
     async fn connect_to_new_peers(&mut self) {
         // A named referral gets one attempt per announce. DNS stays inside
         // CONNECT. Reserve room for literal addresses in a mixed response.
-        if self.network.transport.anonymous_mode() {
+        if self.network.anonymous_mode() {
             let free = MAX_PEERS.saturating_sub(self.peers.len() + self.connections.len());
             let budget = if self.known_peers.is_empty() {
                 free

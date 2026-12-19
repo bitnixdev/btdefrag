@@ -210,11 +210,7 @@ impl Catalog {
             .filter_map(|(id, index)| {
                 statuses
                     .iter()
-                    .any(|r| {
-                        r.download_id == id
-                            && r.state == DownloadState::Complete
-                            && r.progress_pct() == 100.0
-                    })
+                    .any(|r| r.belongs_to(id) && r.is_complete() && r.progress_pct() == 100.0)
                     .then_some(index)
             })
             .collect();

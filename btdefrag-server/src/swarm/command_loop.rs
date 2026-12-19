@@ -5,15 +5,11 @@
 // OwnDb, FileStore, TrackerClient, SwarmRoutes).
 // Only reachable via the command channel.
 
-use anyhow::Result;
 use log::{info, warn};
 use tokio::sync::mpsc;
 
-use btdefrag_proto::btdefrag::ScanProgress;
-
-use crate::storage::scan::DirectoryScan;
 use crate::swarm::catalog::SeedCatalog;
-use crate::swarm::commands::{Command, FileRef, ScanCommandResult};
+use crate::swarm::commands::Command;
 use crate::web::events::{EventTx, StateEvent};
 
 pub struct SeedingLoop {
@@ -119,7 +115,7 @@ impl SeedingLoop {
             }
 
             Command::UnregisterFile { file, reply } => {
-                let result = self.handle_unregister_file(file).await;
+                let result = self.catalog.unregister(file).await;
                 if result.is_ok() {
                     self.emit_event();
                 }
@@ -133,7 +129,8 @@ impl SeedingLoop {
                 reply,
             } => {
                 let result = self
-                    .handle_scan(&paths, include_dotfiles, &progress_tx)
+                    .catalog
+                    .scan(&paths, include_dotfiles, &progress_tx)
                     .await;
                 if result.is_ok() {
                     self.emit_event();
@@ -157,62 +154,5 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
         }
-    }
-
-    async fn handle_unregister_file(&self, file: FileRef) -> Result<(bool, String)> {
-        let db = self.catalog.db();
-        match file {
-            FileRef::Id(file_id) => {
-                let ok = db.unregister_file_by_id(file_id).await?;
-                Ok((ok, format!("file_id={file_id}")))
-            }
-            FileRef::Path(path) => {
-                let path = path.to_string_lossy().into_owned();
-                let ok = db.unregister_file_by_path(&path).await?;
-                Ok((ok, path))
-            }
-        }
-    }
-
-    async fn handle_scan(
-        &mut self,
-        paths: &[String],
-        include_dotfiles: bool,
-        progress_tx: &mpsc::Sender<ScanProgress>,
-    ) -> Result<ScanCommandResult> {
-        let result = DirectoryScan::new(self.catalog.file_store().clone())
-            .scan_directories(paths, include_dotfiles, progress_tx)
-            .await?;
-
-        let scan_result = ScanCommandResult {
-            files_found: result.files_found,
-            files_registered: result.files_registered,
-            files_skipped: result.files_skipped,
-            errors: result.errors,
-            file_paths: result.file_paths,
-        };
-
-        // Reconcile memberships and check inactive torrents after scan
-        let _ = progress_tx
-            .send(ScanProgress {
-                phase: "reconciling".into(),
-                files_found: result.files_found,
-                files_registered: result.files_registered,
-                files_skipped: result.files_skipped,
-                files_total: result.files_found,
-                ..Default::default()
-            })
-            .await;
-
-        if let Err(e) = self.catalog.reconcile_memberships().await {
-            warn!("post-scan membership reconciliation failed: {e}");
-        }
-        if result.files_registered > 0 {
-            if let Err(e) = self.catalog.check_inactive_torrents().await {
-                warn!("post-scan torrent check failed: {e}");
-            }
-        }
-
-        Ok(scan_result)
     }
 }

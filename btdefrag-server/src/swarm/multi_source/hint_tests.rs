@@ -458,14 +458,15 @@ async fn receive(related: bool) -> Result<serde_json::Value> {
     loop {
         tokio::select! {
             _=tick.tick()=>{
-                let status=coordinator.list_downloads().await?.into_iter().find(|s|s.download_id==id).context("missing transfer")?;
-                if status.state == crate::db::own::DownloadState::Complete {
+                let status=coordinator.list_downloads().await?.into_iter().find(|s|s.belongs_to(id)).context("missing transfer")?;
+                if status.is_complete() {
                     assert_eq!(fs::read(&target)?,WANTED);
-                    assert_eq!(status.bytes_verified,WANTED.len() as i64);
+                    assert!(status.verified(WANTED.len() as i64));
                     assert_eq!(fs::read(root.join("film.ts"))?,original);
                     assert_eq!(db.get_have_piece_indices(&hash).await?,[0,1,2]);
                     requests.sort_unstable();
-                    return Ok(json!({"requests":requests,"published":target.exists(),"bytes":status.bytes_downloaded}))
+                    let bytes = btdefrag_proto::btdefrag::DownloadInfo::from(status).bytes_downloaded;
+                    return Ok(json!({"requests":requests,"published":target.exists(),"bytes":bytes}))
                 }
             }
             message=wire.next(),if !eof=>{

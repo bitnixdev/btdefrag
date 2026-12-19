@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use btdefrag_proto::btdefrag::{AddTorrentProgress, ScanProgress};
+use btdefrag_proto::btdefrag::AddTorrentProgress;
 
 use crate::bep::{
     bep_0003::{bitfield::Bitfield, piece::PieceHash},
@@ -16,7 +16,8 @@ use crate::bep::{
 use crate::db::own::{OwnDb, TorrentState};
 use crate::storage::file_store::FileStore;
 use crate::storage::layout::{TorrentFile, TorrentLayout};
-use crate::storage::scan::DirectoryScan;
+use crate::storage::scan::{DirectoryScan, ScanProgress, ScanResult};
+use crate::swarm::commands::FileRef;
 use crate::swarm::inbound::SwarmRoutes;
 use crate::swarm::seeding::{ActiveSwarm, SeedSource, SeedView, Serving};
 use crate::torrent::{Metainfo, Verification};
@@ -70,14 +71,56 @@ impl SeedCatalog {
         Self { super_seed, ..self }
     }
 
-    /// Access the database handle (for seeding loop delegation).
-    pub fn db(&self) -> &OwnDb {
-        &self.db
+    pub async fn register_file(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::storage::file_store::RegisterResult> {
+        self.file_store.register_file(path).await
     }
 
-    /// Access the file store (for seeding loop delegation).
-    pub fn file_store(&self) -> &FileStore {
-        &self.file_store
+    pub async fn unregister(&self, file: FileRef) -> Result<(bool, String)> {
+        match file {
+            FileRef::Id(file_id) => {
+                let ok = self.db.unregister_file_by_id(file_id).await?;
+                Ok((ok, format!("file_id={file_id}")))
+            }
+            FileRef::Path(path) => {
+                let path = path.to_string_lossy().into_owned();
+                let ok = self.db.unregister_file_by_path(&path).await?;
+                Ok((ok, path))
+            }
+        }
+    }
+
+    /// Scan paths into the file store, then reconcile memberships.
+    pub async fn scan(
+        &mut self,
+        paths: &[String],
+        include_dotfiles: bool,
+        progress_tx: &mpsc::Sender<ScanProgress>,
+    ) -> Result<ScanResult> {
+        let result = DirectoryScan::new(self.file_store.clone())
+            .scan_directories(paths, include_dotfiles, progress_tx)
+            .await?;
+
+        let _ = progress_tx
+            .send(ScanProgress::Reconciling {
+                found: result.files_found,
+                registered: result.files_registered,
+                skipped: result.files_skipped,
+            })
+            .await;
+
+        if let Err(e) = self.reconcile_memberships().await {
+            warn!("post-scan membership reconciliation failed: {e}");
+        }
+        if result.files_registered > 0
+            && let Err(e) = self.check_inactive_torrents().await
+        {
+            warn!("post-scan torrent check failed: {e}");
+        }
+
+        Ok(result)
     }
 
     /// Resume seeding torrents that were in 'seeding' state when the server last shut down.
@@ -1794,7 +1837,7 @@ mod tests {
             std::fs::write(path("a"), original)?;
             std::fs::write(path("b"), other)?;
             let mut coord = test_catalog().await;
-            let db = coord.db().clone();
+            let db = coord.db.clone();
             let mut topics = Vec::new();
             let mut views = Vec::new();
             for name in ["left", "right"] {
@@ -2242,7 +2285,7 @@ mod tests {
     #[tokio::test]
     async fn fill_file_copies_missing_pieces() {
         let coord = test_catalog().await;
-        let db = coord.db();
+        let db = &coord.db;
         let tmp = TempDir::new().unwrap();
 
         // Parameters
@@ -2361,7 +2404,7 @@ mod tests {
     #[tokio::test]
     async fn fill_file_rejects_unrelated_file() {
         let coord = test_catalog().await;
-        let db = coord.db();
+        let db = &coord.db;
         let tmp = TempDir::new().unwrap();
 
         let piece_length: i64 = 1024;

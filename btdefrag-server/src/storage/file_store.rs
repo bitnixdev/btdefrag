@@ -53,7 +53,7 @@ impl FileStore {
 
         // Slow path: compute SHA-256.
         let path_owned = path.to_path_buf();
-        let sha256 = tokio::task::spawn_blocking(move || compute_sha256(&path_owned))
+        let sha256 = tokio::task::spawn_blocking(move || FileDigest::new(&path_owned).sha256())
             .await
             .context("sha256 task panicked")?
             .with_context(|| format!("sha256 failed: {}", path.display()))?;
@@ -85,25 +85,35 @@ impl FileStore {
         self.db.find_hardlink_candidates().await
     }
 
-    pub fn db(&self) -> &OwnDb {
-        &self.db
+    pub async fn relocate(&self, file_id: i64, path: &str, inode: i64, device: i64) -> Result<()> {
+        self.db
+            .upsert_file_location(file_id, path, inode, device)
+            .await
     }
 }
 
-/// Compute SHA-256 of a file using 64KB buffered reads.
-pub(crate) fn compute_sha256(path: &Path) -> Result<Vec<u8>> {
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("open failed: {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("read failed: {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+/// SHA-256 of the bytes at a path, read in 64KB chunks.
+pub(crate) struct FileDigest<'a>(&'a Path);
+
+impl FileDigest<'_> {
+    pub(crate) fn new(path: &Path) -> FileDigest<'_> {
+        FileDigest(path)
     }
-    Ok(hasher.finalize().to_vec())
+
+    pub(crate) fn sha256(&self) -> Result<[u8; 32]> {
+        let mut file = std::fs::File::open(self.0)
+            .with_context(|| format!("open failed: {}", self.0.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("read failed: {}", self.0.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize().into())
+    }
 }

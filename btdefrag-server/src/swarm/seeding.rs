@@ -126,10 +126,6 @@ pub struct SeedingSwarm {
 }
 
 impl SeedingSwarm {
-    pub fn peer_count(&self) -> usize {
-        self.peers.len()
-    }
-
     /// Run the swarm loop. Blocks until cancelled.
     pub async fn run(mut self) {
         let updates = self.updates.clone();

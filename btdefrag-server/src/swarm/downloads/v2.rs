@@ -484,11 +484,8 @@ async fn magnet_exchanges() -> Result<Vec<serde_json::Value>> {
         observations
             .push(json!({"action":"dictionary","args":[intact],"state":{"requested":requested}}));
         let resolved = result.is_ok();
-        let verified = if let Ok(ResolvedMagnet {
-            meta: downloaded,
-            hints,
-        }) = result
-        {
+        let verified = if let Ok(resolved) = result {
+            let (downloaded, hints) = resolved.into_parts();
             assert_eq!(
                 hints.contacts().collect::<Vec<_>>(),
                 [(address, meta.info_hash)]
@@ -587,11 +584,10 @@ async fn spock_bep_0009_cached() -> Result<()> {
                 response=resolver.magnet(&magnet)=>(response.ok(),false),
                 peer=listener.accept()=>{let _=peer?;(None,true)}
             };
-            let reused = result.as_ref().is_some_and(|link| {
-                link.meta.info_hash == hash && link.meta.info_dict_bytes == info
-            });
-            let available = result
-                .is_some_and(|link| link.hints.contacts().any(|(contact, _)| contact == addr));
+            let reused = result
+                .as_ref()
+                .is_some_and(|link| link.carries(hash, &info));
+            let available = result.is_some_and(|link| link.reached(addr));
             let alternate = if available {
                 let directory = tempfile::tempdir()?;
                 let link = resolver

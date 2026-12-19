@@ -227,7 +227,7 @@ async fn spock_bep_0017_publication() -> Result<()> {
                 2 | 6 | 7 => {
                     if event >= 6 {
                         fs::write(path("copy"), A)?;
-                        host.file_store().register_file(&root.join("copy")).await?;
+                        host.register_file(&root.join("copy")).await?;
                         if event == 7 {
                             fs::write(path("copy"), EDIT)?;
                         }

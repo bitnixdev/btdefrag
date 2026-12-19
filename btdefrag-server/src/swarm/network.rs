@@ -88,7 +88,7 @@ impl SwarmIdentity {
 
 #[derive(Clone)]
 pub struct SwarmNetwork {
-    pub(super) transport: Transport,
+    transport: Transport,
     local_discovery: Option<LocalDiscovery>,
     identity: SwarmIdentity,
     dht: Option<DhtHandle>,
@@ -157,6 +157,21 @@ impl SwarmNetwork {
 
     pub(super) fn over(self, transport: Transport) -> Self {
         Self { transport, ..self }
+    }
+
+    pub(super) fn anonymous_mode(&self) -> bool {
+        self.transport.anonymous_mode()
+    }
+
+    pub(super) async fn open(
+        &self,
+        target: crate::bep::bep_0023::PeerTarget,
+    ) -> Result<(crate::bep::bep_0023::PeerEndpoint, PeerStream)> {
+        self.transport.open(target).await
+    }
+
+    pub(super) async fn connect_utp(&self, addr: SocketAddr) -> std::io::Result<PeerStream> {
+        self.transport.utp(addr).await
     }
     pub fn utp_addr(&self) -> Option<SocketAddr> {
         self.transport.utp_addr()

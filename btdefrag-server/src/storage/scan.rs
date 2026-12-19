@@ -5,9 +5,23 @@ use log::{info, warn};
 use tokio::sync::mpsc;
 use walkdir::WalkDir;
 
-use btdefrag_proto::btdefrag::ScanProgress;
-
 use crate::storage::file_store::{FileStore, RegisterResult};
+
+/// Progress while a directory scan is walking or registering files.
+pub enum ScanProgress {
+    Walking,
+    Registering {
+        found: u64,
+        registered: u64,
+        skipped: u64,
+        current: PathBuf,
+    },
+    Reconciling {
+        found: u64,
+        registered: u64,
+        skipped: u64,
+    },
+}
 
 /// Result of a directory scan.
 pub struct ScanResult {
@@ -37,13 +51,7 @@ impl DirectoryScan {
         include_dotfiles: bool,
         progress_tx: &mpsc::Sender<ScanProgress>,
     ) -> Result<ScanResult> {
-        // Send "walking" phase
-        let _ = progress_tx
-            .send(ScanProgress {
-                phase: "walking".into(),
-                ..Default::default()
-            })
-            .await;
+        let _ = progress_tx.send(ScanProgress::Walking).await;
 
         // Collect all file paths using spawn_blocking (walkdir is sync).
         let dirs_owned: Vec<String> = dirs.to_vec();
@@ -83,13 +91,12 @@ impl DirectoryScan {
         let mut files_skipped = 0u64;
         let mut errors = Vec::new();
 
-        // Send initial "registering" progress
         let _ = progress_tx
-            .send(ScanProgress {
-                phase: "registering".into(),
-                files_found,
-                files_total: files_found,
-                ..Default::default()
+            .send(ScanProgress::Registering {
+                found: files_found,
+                registered: 0,
+                skipped: 0,
+                current: PathBuf::new(),
             })
             .await;
 
@@ -126,14 +133,11 @@ impl DirectoryScan {
             // Send progress every 10 files
             if (i + 1) % 10 == 0 || i + 1 == paths.len() {
                 let _ = progress_tx
-                    .send(ScanProgress {
-                        phase: "registering".into(),
-                        files_found,
-                        files_registered,
-                        files_skipped,
-                        files_total: files_found,
-                        current_path: path.display().to_string(),
-                        ..Default::default()
+                    .send(ScanProgress::Registering {
+                        found: files_found,
+                        registered: files_registered,
+                        skipped: files_skipped,
+                        current: path.clone(),
                     })
                     .await;
             }

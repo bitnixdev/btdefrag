@@ -37,6 +37,42 @@ async fn get_command_tx(
     })
 }
 
+fn proto_scan_progress(progress: crate::storage::scan::ScanProgress) -> ScanProgress {
+    use crate::storage::scan::ScanProgress as Domain;
+    match progress {
+        Domain::Walking => ScanProgress {
+            phase: "walking".into(),
+            ..Default::default()
+        },
+        Domain::Registering {
+            found,
+            registered,
+            skipped,
+            current,
+        } => ScanProgress {
+            phase: "registering".into(),
+            files_found: found,
+            files_registered: registered,
+            files_skipped: skipped,
+            files_total: found,
+            current_path: current.display().to_string(),
+            ..Default::default()
+        },
+        Domain::Reconciling {
+            found,
+            registered,
+            skipped,
+        } => ScanProgress {
+            phase: "reconciling".into(),
+            files_found: found,
+            files_registered: registered,
+            files_skipped: skipped,
+            files_total: found,
+            ..Default::default()
+        },
+    }
+}
+
 /// Helper to get the own_db from state.
 async fn get_db(state: &tokio::sync::RwLock<ServerState>) -> Result<OwnDb, Status> {
     let s = state.read().await;
@@ -198,13 +234,14 @@ impl BtDefrag for BtDefragRpc {
         let (resp_tx, resp_rx) = mpsc::channel(64);
 
         tokio::spawn(async move {
-            let (progress_tx, mut progress_rx) = mpsc::channel::<ScanProgress>(64);
+            let (progress_tx, mut progress_rx) =
+                mpsc::channel::<crate::storage::scan::ScanProgress>(64);
 
             // Forward progress updates to the gRPC stream
             let resp_tx2 = resp_tx.clone();
             let fwd = tokio::spawn(async move {
                 while let Some(p) = progress_rx.recv().await {
-                    if resp_tx2.send(Ok(p)).await.is_err() {
+                    if resp_tx2.send(Ok(proto_scan_progress(p))).await.is_err() {
                         break; // client disconnected
                     }
                 }
@@ -902,25 +939,7 @@ impl BtDefrag for BtDefragRpc {
             .await
             .map_err(|e| Status::internal(format!("list downloads failed: {e}")))?;
 
-        let infos = downloads
-            .into_iter()
-            .map(|d| {
-                let progress_pct = d.progress_pct();
-                DownloadInfo {
-                    download_id: d.download_id,
-                    target_path: d.target_path,
-                    output_paths: d.output_paths,
-                    target_size: d.target_size,
-                    state: d.state.to_string(),
-                    bytes_downloaded: d.bytes_downloaded,
-                    bytes_verified: d.bytes_verified,
-                    progress_pct,
-                    source_count: d.source_count,
-                    peers_connected: i32::try_from(d.peers_connected.unwrap_or(0))
-                        .unwrap_or(i32::MAX),
-                }
-            })
-            .collect();
+        let infos = downloads.into_iter().map(Into::into).collect();
 
         Ok(Response::new(ListDownloadsResponse { downloads: infos }))
     }

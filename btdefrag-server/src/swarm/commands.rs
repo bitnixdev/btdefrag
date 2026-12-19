@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
 
-use btdefrag_proto::btdefrag::{AddTorrentProgress, ScanProgress};
+use btdefrag_proto::btdefrag::AddTorrentProgress;
 
+use crate::storage::scan::{ScanProgress, ScanResult};
 use crate::swarm::catalog::{AddTorrentResult, AttachResult, DetachResult, FillFileResult};
 
 /// A managed file named by its database id or by a disk path.
@@ -71,7 +72,7 @@ pub enum Command {
         paths: Vec<String>,
         include_dotfiles: bool,
         progress_tx: mpsc::Sender<ScanProgress>,
-        reply: oneshot::Sender<Result<ScanCommandResult>>,
+        reply: oneshot::Sender<Result<ScanResult>>,
     },
     FillFile {
         target_path: String,
@@ -79,14 +80,6 @@ pub enum Command {
         source_file_index: i32,
         reply: oneshot::Sender<Result<FillFileResult>>,
     },
-}
-
-pub struct ScanCommandResult {
-    pub files_found: u64,
-    pub files_registered: u64,
-    pub files_skipped: u64,
-    pub errors: Vec<String>,
-    pub file_paths: Vec<String>,
 }
 
 #[cfg(test)]

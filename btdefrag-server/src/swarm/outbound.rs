@@ -33,23 +33,12 @@ impl OutboundHandshake {
         self.dial(addr.into(), timeout).await
     }
     pub(crate) async fn dial(&self, target: PeerTarget, timeout: Duration) -> Result<IncomingPeer> {
-        let transport = &self.network.transport;
-        match target {
-            PeerTarget::Socket(peer) => {
-                self.exchange(peer, timeout, transport.connect(*peer.as_ref()))
-                    .await
-            }
-            PeerTarget::Named(name) => {
-                let super::transport::Transport::Anonymous(proxy) = transport else {
-                    anyhow::bail!("remote peer name requires SOCKS5");
-                };
-                let (peer, authority) = name.through((*proxy).into());
-                self.exchange(peer, timeout, async move {
-                    proxy.connect(authority).await.map(PeerStream::Left)
-                })
-                .await
-            }
-        }
+        tokio::time::timeout(timeout, async {
+            let (peer, stream) = self.network.open(target).await.context("connect to peer")?;
+            self.finish(peer, stream).await
+        })
+        .await
+        .context("connection or handshake timed out")?
     }
 
     pub(crate) async fn dial_utp(
@@ -57,7 +46,8 @@ impl OutboundHandshake {
         peer: PeerEndpoint,
         timeout: Duration,
     ) -> Result<IncomingPeer> {
-        self.exchange(peer, timeout, self.network.transport.utp(*peer.as_ref()))
+        let addr = *peer.as_ref();
+        self.exchange(peer, timeout, self.network.connect_utp(addr))
             .await
     }
 
@@ -67,23 +57,26 @@ impl OutboundHandshake {
         timeout: Duration,
         connection: impl Future<Output = std::io::Result<PeerStream>>,
     ) -> Result<IncomingPeer> {
-        let addr = *peer.as_ref();
         tokio::time::timeout(timeout, async {
-            let mut stream = connection.await.context("connect to peer")?;
-            let network = self.network.negotiating(&stream, addr)?;
-            let offer = network.offer(self.our_peer_id);
-            if let (PeerStream::Right(utp), Some(active)) = (&mut stream, &self.scope) {
-                utp.bind(active)?;
-            }
-            offer.write(&mut stream).await?;
-            let response = Handshake::read(&mut stream).await?;
-            let (id, negotiated) = network.accept(&offer, &response)?;
-            peer.verify(id)?;
-            Ok(IncomingPeer::new(stream, addr, id, negotiated, response)
-                .in_scope(self.scope.clone()))
+            let stream = connection.await.context("connect to peer")?;
+            self.finish(peer, stream).await
         })
         .await
         .context("connection or handshake timed out")?
+    }
+
+    async fn finish(&self, peer: PeerEndpoint, mut stream: PeerStream) -> Result<IncomingPeer> {
+        let addr = *peer.as_ref();
+        let network = self.network.negotiating(&stream, addr)?;
+        let offer = network.offer(self.our_peer_id);
+        if let (PeerStream::Right(utp), Some(active)) = (&mut stream, &self.scope) {
+            utp.bind(active)?;
+        }
+        offer.write(&mut stream).await?;
+        let response = Handshake::read(&mut stream).await?;
+        let (id, negotiated) = network.accept(&offer, &response)?;
+        peer.verify(id)?;
+        Ok(IncomingPeer::new(stream, addr, id, negotiated, response).in_scope(self.scope.clone()))
     }
 }
 

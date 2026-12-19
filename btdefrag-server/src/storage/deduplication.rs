@@ -119,9 +119,9 @@ impl Deduplication {
 
                     // Update the DB location with the new inode.
                     let new_meta = std::fs::metadata(dup_path).context("stat after hardlink")?;
-                    let db = self.file_store.db();
-                    if let Err(e) = db
-                        .upsert_file_location(
+                    if let Err(e) = self
+                        .file_store
+                        .relocate(
                             dup.file_id,
                             &dup.path,
                             new_meta.ino() as i64,

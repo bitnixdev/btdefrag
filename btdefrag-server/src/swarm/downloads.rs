@@ -46,18 +46,46 @@ pub struct Downloads {
 
 /// Info about a download for listing.
 pub struct DownloadStatus {
-    pub output_paths: Vec<String>,
-    pub download_id: i64,
-    pub target_path: String,
-    pub target_size: i64,
-    pub state: crate::db::own::DownloadState,
-    pub bytes_downloaded: i64,
-    pub bytes_verified: i64,
-    pub source_count: i32,
-    pub peers_connected: Option<u32>,
+    output_paths: Vec<String>,
+    download_id: i64,
+    target_path: String,
+    target_size: i64,
+    state: crate::db::own::DownloadState,
+    bytes_downloaded: i64,
+    bytes_verified: i64,
+    source_count: i32,
+    peers_connected: Option<u32>,
 }
 
 impl DownloadStatus {
+    pub fn belongs_to(&self, id: i64) -> bool {
+        self.download_id == id
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.state == DownloadState::Complete
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.state == DownloadState::Downloading
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.state == DownloadState::Pending
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.state == DownloadState::Failed
+    }
+
+    pub fn verified(&self, bytes: i64) -> bool {
+        self.bytes_verified == bytes
+    }
+
+    pub fn published(&self, copies: usize) -> bool {
+        self.output_paths.len() == copies
+    }
+
     pub fn progress_pct(&self) -> f64 {
         if self.target_size == 0 && self.state == DownloadState::Complete {
             return 100.0;
@@ -66,6 +94,24 @@ impl DownloadStatus {
             return 0.0;
         }
         self.bytes_verified as f64 / self.target_size as f64 * 100.0
+    }
+}
+
+impl From<DownloadStatus> for btdefrag_proto::btdefrag::DownloadInfo {
+    fn from(status: DownloadStatus) -> Self {
+        let progress_pct = status.progress_pct();
+        Self {
+            download_id: status.download_id,
+            target_path: status.target_path,
+            output_paths: status.output_paths,
+            target_size: status.target_size,
+            state: status.state.to_string(),
+            bytes_downloaded: status.bytes_downloaded,
+            bytes_verified: status.bytes_verified,
+            progress_pct,
+            source_count: status.source_count,
+            peers_connected: i32::try_from(status.peers_connected.unwrap_or(0)).unwrap_or(i32::MAX),
+        }
     }
 }
 
@@ -274,10 +320,11 @@ impl SourceCatalog {
 
 impl ResolvedMagnet {
     fn selecting(self, selection: FileSelection) -> MagnetDownload {
+        let (meta, hints) = self.into_parts();
         MagnetDownload {
             selection,
-            meta: self.meta,
-            peers: Some(self.hints),
+            meta,
+            peers: Some(hints),
         }
     }
 }

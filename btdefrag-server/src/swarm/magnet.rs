@@ -33,8 +33,8 @@ use tokio_util::codec::Framed;
 
 /// Keep authenticated bytes and the route which supplied them together.
 pub(super) struct ResolvedMagnet {
-    pub(super) meta: Metainfo,
-    pub(super) hints: Arc<PeerHints>,
+    meta: Metainfo,
+    hints: Arc<PeerHints>,
 }
 
 impl ResolvedMagnet {
@@ -43,6 +43,20 @@ impl ResolvedMagnet {
             meta,
             hints: Arc::new(PeerHints::from((topic, peers))),
         }
+    }
+
+    pub(super) fn into_parts(self) -> (Metainfo, Arc<PeerHints>) {
+        (self.meta, self.hints)
+    }
+
+    #[cfg(test)]
+    pub(super) fn carries(&self, hash: [u8; 20], info: &[u8]) -> bool {
+        self.meta.info_hash == hash && self.meta.info_dict_bytes == info
+    }
+
+    #[cfg(test)]
+    pub(super) fn reached(&self, address: SocketAddr) -> bool {
+        self.hints.contacts().any(|(contact, _)| contact == address)
     }
 
     fn preferring_tracker(mut self, index: usize) -> Self {

@@ -1,6 +1,8 @@
 //! Select the peer transport before revealing the swarm identity.
 //! The winner alone performs the BitTorrent handshake.
+use crate::bep::bep_0023::{PeerEndpoint, PeerTarget};
 use crate::bep::bep_0029::{UtpOutbound, UtpPort, UtpStream};
+use anyhow::{Result, bail};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::either::Either;
@@ -37,6 +39,23 @@ impl Transport {
             return Err(io::ErrorKind::Unsupported.into());
         };
         dialer.connect(addr).await.map(Either::Right)
+    }
+
+    pub async fn open(&self, target: PeerTarget) -> Result<(PeerEndpoint, PeerStream)> {
+        match target {
+            PeerTarget::Socket(peer) => {
+                let stream = self.connect(*peer.as_ref()).await?;
+                Ok((peer, stream))
+            }
+            PeerTarget::Named(name) => {
+                let Self::Anonymous(proxy) = self else {
+                    bail!("remote peer name requires SOCKS5");
+                };
+                let (peer, authority) = name.through((*proxy).into());
+                let stream = (*proxy).connect(authority).await.map(Either::Left)?;
+                Ok((peer, stream))
+            }
+        }
     }
 
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<PeerStream> {

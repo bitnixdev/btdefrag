@@ -24,11 +24,11 @@ impl RegisteredFile<'_> {
             return Ok(false);
         }
         let path = std::path::PathBuf::from(self.path);
-        Ok(
-            tokio::task::spawn_blocking(move || crate::storage::file_store::compute_sha256(&path))
-                .await?
-                .is_ok_and(|digest| digest == expected),
-        )
+        Ok(tokio::task::spawn_blocking(move || {
+            crate::storage::file_store::FileDigest::new(&path).sha256()
+        })
+        .await?
+        .is_ok_and(|digest| digest.as_slice() == expected))
     }
 
     pub async fn present(&self) -> bool {

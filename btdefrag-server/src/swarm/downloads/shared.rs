@@ -464,8 +464,9 @@ async fn three_versions() -> Result<()> {
     assert_eq!((row.bytes_downloaded, row.bytes_verified), (12, 24));
     assert_eq!(row.state, DownloadState::Complete);
     let status = coordinator.list_downloads().await?.remove(0);
+    assert!(status.is_complete());
     assert_eq!(status.progress_pct(), 100.0);
-    assert_eq!(status.output_paths.len(), 2);
+    assert!(status.published(2));
     Ok(())
 }
 
