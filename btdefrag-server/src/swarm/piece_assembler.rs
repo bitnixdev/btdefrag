@@ -1,91 +1,63 @@
-// In-memory tracker for partially-received pieces.
-//
-// Standard 16 KiB blocks. Tracks which blocks have been received,
-// assembles complete pieces, and verifies SHA-1.
-
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-const BLOCK_SIZE: u32 = 16 * 1024; // 16 KiB
+const BLOCK_SIZE: u32 = 16 * 1024;
 
+/// Store only received blocks. The request grid makes overlap impossible.
 pub struct PieceAssembler {
-    pub piece_index: u32,
-    piece_length: u32,
-    expected_hash: [u8; 20],
-    blocks: HashMap<u32, Vec<u8>>, // offset -> data
-    bytes_received: u32,
+    length: u32,
+    blocks: BTreeMap<u32, Vec<u8>>,
 }
 
 impl PieceAssembler {
-    pub fn new(piece_index: u32, piece_length: u32, expected_hash: [u8; 20]) -> Self {
+    pub fn new(length: u32) -> Self {
         Self {
-            piece_index,
-            piece_length,
-            expected_hash,
-            blocks: HashMap::new(),
-            bytes_received: 0,
+            length,
+            blocks: BTreeMap::new(),
         }
     }
 
-    /// Add a block at the given offset. Returns true when all blocks have been received.
+    pub fn requests(length: u32) -> impl Iterator<Item = (u32, u32)> {
+        (0..length)
+            .step_by(BLOCK_SIZE as usize)
+            .map(move |offset| (offset, BLOCK_SIZE.min(length - offset)))
+    }
+
     pub fn add_block(&mut self, offset: u32, data: Vec<u8>) -> bool {
-        let len = data.len() as u32;
-        if self.blocks.contains_key(&offset) {
-            return self.is_complete();
+        if offset >= self.length
+            || !offset.is_multiple_of(BLOCK_SIZE)
+            || data.len() != BLOCK_SIZE.min(self.length - offset) as usize
+        {
+            return false;
         }
-        self.blocks.insert(offset, data);
-        self.bytes_received += len;
-        self.is_complete()
+        self.blocks.entry(offset).or_insert(data);
+        self.blocks.len() == self.length.div_ceil(BLOCK_SIZE) as usize
     }
 
-    /// Check if all bytes of the piece have been received.
-    pub fn is_complete(&self) -> bool {
-        self.bytes_received >= self.piece_length
-    }
-
-    /// Concatenate all blocks in order to produce the full piece data.
-    pub fn assemble(&self) -> Vec<u8> {
-        let mut offsets: Vec<u32> = self.blocks.keys().copied().collect();
-        offsets.sort();
-        let mut result = Vec::with_capacity(self.piece_length as usize);
-        for offset in offsets {
-            result.extend_from_slice(&self.blocks[&offset]);
+    pub fn finish(self, expected: &[u8; 20]) -> Option<Vec<u8>> {
+        let mut piece = Vec::with_capacity(self.length as usize);
+        for block in self.blocks.into_values() {
+            piece.extend_from_slice(&block);
         }
-        result
+        (piece.len() == self.length as usize && Sha1::digest(&piece)[..] == expected[..])
+            .then_some(piece)
     }
+}
 
-    /// Verify the assembled piece against the expected SHA-1 hash.
-    pub fn verify(&self) -> bool {
-        let data = self.assemble();
-        let mut hasher = Sha1::new();
-        hasher.update(&data);
-        let hash: [u8; 20] = hasher.finalize().into();
-        hash == self.expected_hash
-    }
-
-    /// Return list of (offset, length) for blocks not yet received.
-    pub fn missing_blocks(&self) -> Vec<(u32, u32)> {
-        let mut missing = Vec::new();
-        let mut offset = 0u32;
-        while offset < self.piece_length {
-            let len = BLOCK_SIZE.min(self.piece_length - offset);
-            if !self.blocks.contains_key(&offset) {
-                missing.push((offset, len));
-            }
-            offset += len;
-        }
-        missing
-    }
-
-    /// Return all block requests for this piece: Vec<(offset, length)>.
-    pub fn all_blocks(&self) -> Vec<(u32, u32)> {
-        let mut blocks = Vec::new();
-        let mut offset = 0u32;
-        while offset < self.piece_length {
-            let len = BLOCK_SIZE.min(self.piece_length - offset);
-            blocks.push((offset, len));
-            offset += len;
-        }
-        blocks
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn out_of_order_with_duplicates_and_invalid_ranges() {
+        let mut data = vec![42; BLOCK_SIZE as usize];
+        data.extend(b"end");
+        let mut piece = PieceAssembler::new(data.len() as u32);
+        assert!(!piece.add_block(BLOCK_SIZE, b"end".to_vec()));
+        assert!(!piece.add_block(BLOCK_SIZE, b"bad".to_vec()));
+        assert!(!piece.add_block(1, data.clone()));
+        assert!(!piece.add_block(0, data.clone()));
+        assert!(!piece.add_block(u32::MAX, vec![1]));
+        assert!(piece.add_block(0, data[..BLOCK_SIZE as usize].to_vec()));
+        assert_eq!(piece.finish(&Sha1::digest(&data).into()).unwrap(), data);
     }
 }

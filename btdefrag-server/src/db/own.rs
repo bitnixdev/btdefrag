@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use sqlx::sqlite::SqlitePool;
 use sqlx::QueryBuilder;
+use sqlx::sqlite::SqlitePool;
 
 use crate::torrent::v2::TorrentVersion;
 
@@ -54,7 +54,19 @@ fn parse_tracker_urls(json: &str) -> Vec<Vec<String>> {
 }
 
 fn torrent_row_from_db(
-    row: (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32),
+    row: (
+        Vec<u8>,
+        String,
+        i64,
+        i64,
+        String,
+        String,
+        i64,
+        i32,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        i32,
+    ),
 ) -> TorrentRow {
     TorrentRow {
         info_hash: row.0,
@@ -69,6 +81,23 @@ fn torrent_row_from_db(
         info_hash_v2: row.9,
         meta_version: TorrentVersion::from_db_int(row.10),
     }
+}
+
+pub struct DownloadInput {
+    pub info_hash: [u8; 20],
+    pub file_index: i32,
+    pub file_offset: i64,
+    pub torrent: Option<NewTorrent>,
+}
+
+pub struct NewTorrent {
+    pub name: String,
+    pub piece_length: i64,
+    pub total_size: i64,
+    pub tracker_tiers: Vec<Vec<String>>,
+    pub info_dict: Vec<u8>,
+    pub files: Vec<TorrentFileInsert>,
+    pub hashes: Vec<[u8; 20]>,
 }
 
 impl OwnDb {
@@ -355,13 +384,12 @@ impl OwnDb {
             .await
             .context("delete file_location failed")?;
 
-        let remaining = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM file_locations WHERE file_id = ?1",
-        )
-        .bind(file_id)
-        .fetch_one(&self.pool)
-        .await
-        .context("count remaining locations failed")?;
+        let remaining =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM file_locations WHERE file_id = ?1")
+                .bind(file_id)
+                .fetch_one(&self.pool)
+                .await
+                .context("count remaining locations failed")?;
 
         if remaining == 0 {
             sqlx::query("DELETE FROM torrent_memberships WHERE file_id = ?1")
@@ -383,13 +411,12 @@ impl OwnDb {
     /// Unregister a managed file by id: remove all locations, memberships, and the file itself.
     /// Returns true if the file existed.
     pub async fn unregister_file_by_id(&self, file_id: i64) -> Result<bool> {
-        let exists = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM managed_files WHERE id = ?1",
-        )
-        .bind(file_id)
-        .fetch_one(&self.pool)
-        .await
-        .context("check file exists failed")?;
+        let exists =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM managed_files WHERE id = ?1")
+                .bind(file_id)
+                .fetch_one(&self.pool)
+                .await
+                .context("check file exists failed")?;
 
         if exists == 0 {
             return Ok(false);
@@ -424,6 +451,11 @@ impl OwnDb {
              FROM torrent_files tf
              JOIN file_locations fl ON fl.path = tf.disk_path
              WHERE tf.disk_path != ''
+               AND tf.info_hash NOT IN (
+                   SELECT ds.info_hash FROM download_sources ds
+                   JOIN downloads d ON d.id = ds.download_id
+                   WHERE d.state IN ('pending', 'downloading')
+               )
              ON CONFLICT (file_id, info_hash, file_index) DO NOTHING",
         )
         .execute(&self.pool)
@@ -441,9 +473,7 @@ impl OwnDb {
     /// candidate managed_files matched by size.
     /// Returns (info_hash, file_index, path_in_torrent, piece_length, file_offset,
     ///          file_id, file_location_path).
-    pub async fn find_unresolved_torrent_files(
-        &self,
-    ) -> Result<Vec<UnresolvedTorrentFile>> {
+    pub async fn find_unresolved_torrent_files(&self) -> Result<Vec<UnresolvedTorrentFile>> {
         let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, i64, i64, i64, String, i32)>(
             "SELECT tf.info_hash, tf.file_index, tf.path AS path_in_torrent, t.piece_length,
                     COALESCE((SELECT SUM(tf2.size) FROM torrent_files tf2
@@ -456,6 +486,11 @@ impl OwnDb {
              LEFT JOIN torrent_memberships tm
                  ON tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index AND tm.file_id = mf.id
              WHERE tm.id IS NULL
+               AND tf.info_hash NOT IN (
+                   SELECT ds.info_hash FROM download_sources ds
+                   JOIN downloads d ON d.id = ds.download_id
+                   WHERE d.state IN ('pending', 'downloading')
+               )
              ORDER BY tf.info_hash, tf.file_index",
         )
         .fetch_all(&self.pool)
@@ -465,7 +500,16 @@ impl OwnDb {
         Ok(rows
             .into_iter()
             .map(
-                |(info_hash, file_index, path_in_torrent, piece_length, file_offset, file_id, disk_path, meta_version)| {
+                |(
+                    info_hash,
+                    file_index,
+                    path_in_torrent,
+                    piece_length,
+                    file_offset,
+                    file_id,
+                    disk_path,
+                    meta_version,
+                )| {
                     UnresolvedTorrentFile {
                         info_hash,
                         file_index,
@@ -483,15 +527,17 @@ impl OwnDb {
 
     /// Reset torrents stuck in 'verifying' (from interrupted runs) back to 'registered'.
     pub async fn reset_verifying_torrents(&self) -> Result<u64> {
-        let result = sqlx::query(
-            "UPDATE torrents SET state = 'registered' WHERE state = 'verifying'",
-        )
-        .execute(&self.pool)
-        .await
-        .context("reset_verifying_torrents failed")?;
+        let result =
+            sqlx::query("UPDATE torrents SET state = 'registered' WHERE state = 'verifying'")
+                .execute(&self.pool)
+                .await
+                .context("reset_verifying_torrents failed")?;
         let count = result.rows_affected();
         if count > 0 {
-            log::info!("reset {} torrent(s) from 'verifying' to 'registered'", count);
+            log::info!(
+                "reset {} torrent(s) from 'verifying' to 'registered'",
+                count
+            );
         }
         Ok(count)
     }
@@ -512,19 +558,24 @@ impl OwnDb {
 
         Ok(rows
             .into_iter()
-            .map(|(info_hash, file_index, path_in_torrent, torrent_name, state)| FileTorrentRow {
-                info_hash,
-                file_index,
-                path_in_torrent,
-                torrent_name,
-                state,
-            })
+            .map(
+                |(info_hash, file_index, path_in_torrent, torrent_name, state)| FileTorrentRow {
+                    info_hash,
+                    file_index,
+                    path_in_torrent,
+                    torrent_name,
+                    state,
+                },
+            )
             .collect())
     }
 
     /// Get contributing files for a torrent: which managed files have memberships
     /// and where they live on disk.
-    pub async fn get_torrent_contributing_files(&self, info_hash: &[u8]) -> Result<Vec<ContributingFile>> {
+    pub async fn get_torrent_contributing_files(
+        &self,
+        info_hash: &[u8],
+    ) -> Result<Vec<ContributingFile>> {
         let rows = sqlx::query_as::<_, (i64, i64, i32, String, String)>(
             "SELECT mf.id, mf.size, tm.file_index, tm.path_in_torrent,
                     COALESCE(GROUP_CONCAT(fl.path, '\n'), '')
@@ -542,13 +593,19 @@ impl OwnDb {
 
         Ok(rows
             .into_iter()
-            .map(|(file_id, size, file_index, path_in_torrent, disk_paths)| ContributingFile {
-                file_id,
-                size,
-                file_index,
-                path_in_torrent,
-                disk_paths: disk_paths.split('\n').filter(|s| !s.is_empty()).map(String::from).collect(),
-            })
+            .map(
+                |(file_id, size, file_index, path_in_torrent, disk_paths)| ContributingFile {
+                    file_id,
+                    size,
+                    file_index,
+                    path_in_torrent,
+                    disk_paths: disk_paths
+                        .split('\n')
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                },
+            )
             .collect())
     }
 
@@ -606,21 +663,19 @@ impl OwnDb {
 
     /// Count total managed files.
     pub async fn count_managed_files(&self) -> Result<u64> {
-        let count =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM managed_files")
-                .fetch_one(&self.pool)
-                .await
-                .context("count_managed_files failed")?;
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM managed_files")
+            .fetch_one(&self.pool)
+            .await
+            .context("count_managed_files failed")?;
         Ok(count as u64)
     }
 
     /// Count tracked torrents.
     pub async fn count_tracked_torrents(&self) -> Result<u64> {
-        let count =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM torrents")
-                .fetch_one(&self.pool)
-                .await
-                .context("count_tracked_torrents failed")?;
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM torrents")
+            .fetch_one(&self.pool)
+            .await
+            .context("count_tracked_torrents failed")?;
         Ok(count as u64)
     }
 
@@ -668,8 +723,8 @@ impl OwnDb {
         info_hash_v2: Option<&[u8]>,
         meta_version: TorrentVersion,
     ) -> Result<()> {
-        let tracker_json = serde_json::to_string(tracker_url_tiers)
-            .unwrap_or_else(|_| "[]".to_string());
+        let tracker_json =
+            serde_json::to_string(tracker_url_tiers).unwrap_or_else(|_| "[]".to_string());
         sqlx::query(
             "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, our_peer_id, listen_port, info_dict, info_hash_v2, meta_version)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -742,11 +797,7 @@ impl OwnDb {
     }
 
     /// Update announce timing.
-    pub async fn update_torrent_announce(
-        &self,
-        info_hash: &[u8],
-        interval: i32,
-    ) -> Result<()> {
+    pub async fn update_torrent_announce(&self, info_hash: &[u8], interval: i32) -> Result<()> {
         sqlx::query(
             "UPDATE torrents SET
                 last_announce_at = datetime('now'),
@@ -822,9 +873,8 @@ impl OwnDb {
         if disk_paths.is_empty() {
             return Ok(0);
         }
-        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-            "DELETE FROM torrent_memberships WHERE info_hash = ",
-        );
+        let mut builder =
+            QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM torrent_memberships WHERE info_hash = ");
         builder.push_bind(info_hash);
         builder.push(
             " AND file_id IN (
@@ -955,7 +1005,11 @@ impl OwnDb {
     }
 
     /// Mark specific pieces as not-have.
-    pub async fn mark_pieces_not_have(&self, info_hash: &[u8], piece_indices: &[i32]) -> Result<()> {
+    pub async fn mark_pieces_not_have(
+        &self,
+        info_hash: &[u8],
+        piece_indices: &[i32],
+    ) -> Result<()> {
         if piece_indices.is_empty() {
             return Ok(());
         }
@@ -981,13 +1035,11 @@ impl OwnDb {
 
     /// Reset all pieces to have=false for a torrent.
     pub async fn reset_pieces_have(&self, info_hash: &[u8]) -> Result<()> {
-        sqlx::query(
-            "UPDATE torrent_pieces SET have = 0 WHERE info_hash = ?1",
-        )
-        .bind(info_hash)
-        .execute(&self.pool)
-        .await
-        .context("reset_pieces_have failed")?;
+        sqlx::query("UPDATE torrent_pieces SET have = 0 WHERE info_hash = ?1")
+            .bind(info_hash)
+            .execute(&self.pool)
+            .await
+            .context("reset_pieces_have failed")?;
         Ok(())
     }
 
@@ -1022,11 +1074,7 @@ impl OwnDb {
     }
 
     /// Get the relative path of a torrent file within the torrent.
-    pub async fn get_torrent_file_path(
-        &self,
-        info_hash: &[u8],
-        file_index: i32,
-    ) -> Result<String> {
+    pub async fn get_torrent_file_path(&self, info_hash: &[u8], file_index: i32) -> Result<String> {
         let path = sqlx::query_scalar::<_, String>(
             "SELECT path FROM torrent_files WHERE info_hash = ?1 AND file_index = ?2",
         )
@@ -1080,31 +1128,32 @@ impl OwnDb {
     }
 
     /// Insert torrent pieces (SHA-1 hashes) in bulk.
-    pub async fn insert_torrent_pieces(
-        &self,
+    pub async fn insert_torrent_pieces(&self, info_hash: &[u8], pieces: &[[u8; 20]]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        Self::insert_piece_batches(&mut tx, info_hash, pieces).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_piece_batches(
+        conn: &mut sqlx::SqliteConnection,
         info_hash: &[u8],
         pieces: &[[u8; 20]],
     ) -> Result<()> {
-        for chunk_start in (0..pieces.len()).step_by(5000) {
-            let chunk_end = (chunk_start + 5000).min(pieces.len());
-            let chunk = &pieces[chunk_start..chunk_end];
-
-            let mut tx = self.pool.begin().await.context("begin transaction failed")?;
-            for (i, hash) in chunk.iter().enumerate() {
-                let piece_index = (chunk_start + i) as i32;
-                sqlx::query(
-                    "INSERT INTO torrent_pieces (info_hash, piece_index, sha1_hash)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT (info_hash, piece_index) DO NOTHING",
-                )
-                .bind(info_hash)
-                .bind(piece_index)
-                .bind(hash.as_slice())
-                .execute(&mut *tx)
-                .await
-                .context("insert_torrent_pieces failed")?;
-            }
-            tx.commit().await.context("commit transaction failed")?;
+        // Three parameters per row, within SQLite's traditional 999 bind limit.
+        const ROWS: usize = 300;
+        for (batch, hashes) in pieces.chunks(ROWS).enumerate() {
+            let mut query = QueryBuilder::new(
+                "INSERT INTO torrent_pieces (info_hash, piece_index, sha1_hash) ",
+            );
+            query
+                .push_values(hashes.iter().enumerate(), |mut row, (i, piece)| {
+                    row.push_bind(info_hash)
+                        .push_bind((batch * ROWS + i) as i64)
+                        .push_bind(&piece[..]);
+                })
+                .push(" ON CONFLICT(info_hash, piece_index) DO NOTHING");
+            query.build().execute(&mut *conn).await?;
         }
         Ok(())
     }
@@ -1182,6 +1231,11 @@ impl OwnDb {
         let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, String, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
             "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents WHERE state NOT IN ('seeding', 'verifying')
+               AND info_hash NOT IN (
+                   SELECT ds.info_hash FROM download_sources ds
+                   JOIN downloads d ON d.id = ds.download_id
+                   WHERE d.state IN ('pending', 'downloading')
+               )
              ORDER BY name",
         )
         .fetch_all(&self.pool)
@@ -1206,42 +1260,92 @@ impl OwnDb {
 
     // ---- Download tracking methods ----
 
-    /// Create a new download record, returning its id.
-    pub async fn create_download(&self, target_path: &str, target_size: i64) -> Result<i64> {
-        let id = sqlx::query_scalar::<_, i64>(
+    /// V1 offsets include explicit padding. Downloading does not need to
+    /// resolve the local paths of every other file in the torrent.
+    pub async fn download_file_range(&self, hash: &[u8], index: i32) -> Result<(i64, i64, i64)> {
+        sqlx::query_as(
+            "SELECT COALESCE(SUM(size) FILTER (WHERE file_index < ?2), 0),
+                    SUM(size) FILTER (WHERE file_index = ?2), SUM(size)
+             FROM torrent_files WHERE info_hash = ?1
+             HAVING MIN(file_index) = 0 AND MAX(file_index) = COUNT(*) - 1
+                AND MIN(size) >= 0
+                AND COUNT(*) FILTER (WHERE file_index = ?2 AND NOT is_padding AND size > 0) = 1",
+        )
+        .bind(hash)
+        .bind(index)
+        .fetch_optional(&self.pool)
+        .await?
+        .context("incomplete layout or missing, padding or empty target")
+    }
+
+    /// Persist everything required to restart before exposing a download.
+    /// Existing seed paths and piece availability belong to the seeder.
+    pub async fn create_download(
+        &self,
+        target_path: &str,
+        target_size: i64,
+        inputs: &[DownloadInput],
+    ) -> Result<i64> {
+        anyhow::ensure!(
+            !inputs.is_empty() && target_size > 0,
+            "expected sources and a positive file size"
+        );
+        let mut tx = self.pool.begin().await?;
+        let id: i64 = sqlx::query_scalar(
             "INSERT INTO downloads (target_path, target_size, state)
-             VALUES (?1, ?2, 'pending')
-             RETURNING id",
+             VALUES (?, ?, 'downloading') RETURNING id",
         )
         .bind(target_path)
         .bind(target_size)
-        .fetch_one(&self.pool)
-        .await
-        .context("create_download failed")?;
+        .fetch_one(&mut *tx)
+        .await?;
+        for input in inputs {
+            let hash = &input.info_hash[..];
+            if let Some(t) = &input.torrent {
+                sqlx::query(
+                    "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, info_dict, left_bytes)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(info_hash) DO UPDATE SET
+                        tracker_urls = excluded.tracker_urls, info_dict = excluded.info_dict",
+                )
+                .bind(hash)
+                .bind(&t.name)
+                .bind(t.piece_length)
+                .bind(t.total_size)
+                .bind(serde_json::to_string(&t.tracker_tiers)?)
+                .bind(&t.info_dict)
+                .bind(t.total_size)
+                .execute(&mut *tx)
+                .await?;
+                for f in &t.files {
+                    sqlx::query(
+                        "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding)
+                        VALUES (?,?,?,?,?) ON CONFLICT(info_hash,file_index) DO NOTHING",
+                    )
+                    .bind(hash)
+                    .bind(f.file_index)
+                    .bind(&f.path)
+                    .bind(f.size)
+                    .bind(f.is_padding)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                Self::insert_piece_batches(&mut tx, hash, &t.hashes).await?;
+            }
+            sqlx::query(
+                "INSERT INTO download_sources
+                    (download_id, info_hash, file_index, file_offset_in_torrent)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(hash)
+            .bind(input.file_index)
+            .bind(input.file_offset)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(id)
-    }
-
-    /// Create a download source record.
-    pub async fn create_download_source(
-        &self,
-        download_id: i64,
-        info_hash: &[u8],
-        file_index: i32,
-        file_offset: i64,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO download_sources (download_id, info_hash, file_index, file_offset_in_torrent)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (download_id, info_hash) DO NOTHING",
-        )
-        .bind(download_id)
-        .bind(info_hash)
-        .bind(file_index)
-        .bind(file_offset)
-        .execute(&self.pool)
-        .await
-        .context("create_download_source failed")?;
-        Ok(())
     }
 
     /// Update download progress counters.
@@ -1263,11 +1367,83 @@ impl OwnDb {
         Ok(())
     }
 
-    /// Complete a download, linking it to a managed file.
+    /// Record the verified output for one source, including sources sharing a file.
+    pub async fn set_download_output(
+        &self,
+        id: i64,
+        info_hash: &[u8],
+        path: &str,
+        file_id: i64,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE download_sources SET output_path = ?, file_id = ?
+             WHERE download_id = ? AND info_hash = ?",
+        )
+        .bind(path)
+        .bind(file_id)
+        .bind(id)
+        .bind(info_hash)
+        .execute(&mut *tx)
+        .await
+        .context("record download output")?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "missing source for download {id}"
+        );
+
+        // Preserve the verified mapping even when another output has the same size.
+        sqlx::query(
+            "INSERT INTO torrent_memberships (file_id, info_hash, file_index, path_in_torrent)
+             SELECT ds.file_id, ds.info_hash, ds.file_index, tf.path
+             FROM download_sources ds
+             JOIN torrent_files tf ON tf.info_hash = ds.info_hash AND tf.file_index = ds.file_index
+             WHERE ds.download_id = ? AND ds.info_hash = ?
+             ON CONFLICT (file_id, info_hash, file_index) DO NOTHING",
+        )
+        .bind(id)
+        .bind(info_hash)
+        .execute(&mut *tx)
+        .await?;
+
+        // Keep existing seed paths. Only advertise v1 pieces that can be
+        // read entirely from this file, including a short final piece.
+        let mapped = sqlx::query(
+            "UPDATE torrent_files SET disk_path = ?3
+             WHERE info_hash = ?2 AND COALESCE(disk_path, '') IN ('', ?3)
+               AND file_index = (SELECT file_index FROM download_sources
+                                 WHERE download_id = ?1 AND info_hash = ?2)",
+        )
+        .bind(id)
+        .bind(info_hash)
+        .bind(path)
+        .execute(&mut *tx)
+        .await?;
+        if mapped.rows_affected() == 1 {
+            sqlx::query(
+                "UPDATE torrent_pieces AS p SET have = 1
+                 FROM download_sources ds
+                 JOIN torrents t ON t.info_hash = ds.info_hash
+                 JOIN downloads d ON d.id = ds.download_id
+                 WHERE ds.download_id = ?1 AND ds.info_hash = ?2
+                   AND p.info_hash = ds.info_hash AND t.meta_version = 1
+                   AND p.piece_index * t.piece_length >= ds.file_offset_in_torrent
+                   AND MIN((p.piece_index + 1) * t.piece_length, t.total_size)
+                       <= ds.file_offset_in_torrent + d.target_size",
+            )
+            .bind(id)
+            .bind(info_hash)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Keep aggregate progress and link the download to its primary output.
     pub async fn complete_download(&self, download_id: i64, file_id: i64) -> Result<()> {
         sqlx::query(
-            "UPDATE downloads SET state = 'complete', file_id = ?2, completed_at = datetime('now'),
-                    bytes_verified = target_size
+            "UPDATE downloads SET state = 'complete', file_id = ?2, completed_at = datetime('now')
              WHERE id = ?1",
         )
         .bind(download_id)
@@ -1276,6 +1452,18 @@ impl OwnDb {
         .await
         .context("complete_download failed")?;
         Ok(())
+    }
+
+    /// Cancel a resumable record without changing terminal states.
+    pub async fn cancel_resumable_download(&self, id: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE downloads SET state = 'cancelled'
+             WHERE id = ? AND state IN ('pending', 'downloading')",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Update download state.
@@ -1289,7 +1477,7 @@ impl OwnDb {
         Ok(())
     }
 
-    /// Get all non-complete downloads.
+    /// Get downloads in every state, newest first.
     pub async fn get_active_downloads(&self) -> Result<Vec<DownloadRow>> {
         let rows = sqlx::query_as::<_, (i64, Option<i64>, String, i64, String, i64, i64)>(
             "SELECT id, file_id, target_path, target_size, state, bytes_downloaded, bytes_verified
@@ -1303,7 +1491,15 @@ impl OwnDb {
         Ok(rows
             .into_iter()
             .map(
-                |(id, file_id, target_path, target_size, state, bytes_downloaded, bytes_verified)| {
+                |(
+                    id,
+                    file_id,
+                    target_path,
+                    target_size,
+                    state,
+                    bytes_downloaded,
+                    bytes_verified,
+                )| {
                     DownloadRow {
                         id,
                         file_id,
@@ -1318,32 +1514,17 @@ impl OwnDb {
             .collect())
     }
 
-    /// Get download sources for a download.
+    /// Preserve request order across restarts. The first source owns the primary path.
     pub async fn get_download_sources(&self, download_id: i64) -> Result<Vec<DownloadSourceRow>> {
-        let rows = sqlx::query_as::<_, (i64, Vec<u8>, i32, i64, String, i64)>(
-            "SELECT id, info_hash, file_index, file_offset_in_torrent, state, bytes_from_source
-             FROM download_sources WHERE download_id = ?1",
+        sqlx::query_as(
+            "SELECT id, info_hash, file_index, file_offset_in_torrent, state, bytes_from_source, output_path,
+                    (SELECT content_sha256 FROM managed_files WHERE id = download_sources.file_id) AS output_digest, file_id
+             FROM download_sources WHERE download_id = ?1 ORDER BY id ASC",
         )
         .bind(download_id)
         .fetch_all(&self.pool)
         .await
-        .context("get_download_sources failed")?;
-
-        Ok(rows
-            .into_iter()
-            .map(
-                |(id, info_hash, file_index, file_offset_in_torrent, state, bytes_from_source)| {
-                    DownloadSourceRow {
-                        id,
-                        info_hash,
-                        file_index,
-                        file_offset_in_torrent,
-                        state,
-                        bytes_from_source,
-                    }
-                },
-            )
-            .collect())
+        .context("get_download_sources failed")
     }
 
     // ---- Torrent membership methods ----
@@ -1361,12 +1542,14 @@ impl OwnDb {
 
         Ok(rows
             .into_iter()
-            .map(|(id, info_hash, file_index, path_in_torrent)| MembershipRow {
-                id,
-                info_hash,
-                file_index,
-                path_in_torrent,
-            })
+            .map(
+                |(id, info_hash, file_index, path_in_torrent)| MembershipRow {
+                    id,
+                    info_hash,
+                    file_index,
+                    path_in_torrent,
+                },
+            )
             .collect())
     }
 
@@ -1455,10 +1638,7 @@ impl OwnDb {
     }
 
     /// Get all piece layers for a torrent, keyed by pieces_root.
-    pub async fn get_all_piece_layers(
-        &self,
-        info_hash: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub async fn get_all_piece_layers(&self, info_hash: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let rows = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
             "SELECT pieces_root, layer_hashes FROM torrent_piece_layers WHERE info_hash = ?1",
         )
@@ -1502,7 +1682,10 @@ impl OwnDb {
     }
 
     /// Get file entries with pieces_root for v2 verification reconstruction.
-    pub async fn get_torrent_files_with_pieces_root(&self, info_hash: &[u8]) -> Result<Vec<(i32, i64, Option<Vec<u8>>)>> {
+    pub async fn get_torrent_files_with_pieces_root(
+        &self,
+        info_hash: &[u8],
+    ) -> Result<Vec<(i32, i64, Option<Vec<u8>>)>> {
         let rows = sqlx::query_as::<_, (i32, i64, Option<Vec<u8>>)>(
             "SELECT file_index, size, pieces_root FROM torrent_files WHERE info_hash = ?1 ORDER BY file_index",
         )
@@ -1524,27 +1707,14 @@ impl OwnDb {
         .await
         .context("get_piece_hashes failed")?;
 
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(|(idx, hash)| {
-                let mut h = [0u8; 20];
-                if hash.len() >= 20 {
-                    h.copy_from_slice(&hash[..20]);
-                }
-                (idx, h)
+                let h = hash
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid SHA-1 length for piece {idx}"))?;
+                Ok((idx, h))
             })
-            .collect())
-    }
-
-    /// Update left_bytes for a torrent (used for leeching announces).
-    pub async fn update_torrent_left(&self, info_hash: &[u8], left: i64) -> Result<()> {
-        sqlx::query("UPDATE torrents SET left_bytes = ?2 WHERE info_hash = ?1")
-            .bind(info_hash)
-            .bind(left)
-            .execute(&self.pool)
-            .await
-            .context("update_torrent_left failed")?;
-        Ok(())
+            .collect()
     }
 
     /// Get the file layout for a torrent.
@@ -1553,7 +1723,12 @@ impl OwnDb {
     /// 1. `torrent_files.disk_path` (authoritative, maintained by insert/reroute/clear)
     /// 2. Membership join: `torrent_memberships` → `file_locations`
     /// 3. Empty PathBuf (file has no known disk location)
-    pub async fn get_torrent_layout(&self, info_hash: &[u8], meta_version: TorrentVersion, piece_length: i64) -> Result<Vec<TorrentFileLayout>> {
+    pub async fn get_torrent_layout(
+        &self,
+        info_hash: &[u8],
+        meta_version: TorrentVersion,
+        piece_length: i64,
+    ) -> Result<Vec<TorrentFileLayout>> {
         let rows = sqlx::query_as::<_, (i32, String, i64, Option<String>, bool)>(
             "SELECT tf.file_index, tf.path, tf.size, tf.disk_path, tf.is_padding
              FROM torrent_files tf
@@ -1618,9 +1793,8 @@ impl OwnDb {
 
         // Delete file_locations for the specified paths unconditionally.
         // Memberships and rerouting are handled by callers before this point.
-        let mut builder = QueryBuilder::<sqlx::Sqlite>::new(
-            "DELETE FROM file_locations WHERE path IN (",
-        );
+        let mut builder =
+            QueryBuilder::<sqlx::Sqlite>::new("DELETE FROM file_locations WHERE path IN (");
         {
             let mut sep = builder.separated(",");
             for p in disk_paths {
@@ -1653,7 +1827,10 @@ impl OwnDb {
 
     /// Get available files for a torrent: files described in torrent metadata that
     /// have no membership AND no active download in progress.
-    pub async fn get_torrent_inactive_files(&self, info_hash: &[u8]) -> Result<Vec<InactiveTorrentFile>> {
+    pub async fn get_torrent_inactive_files(
+        &self,
+        info_hash: &[u8],
+    ) -> Result<Vec<InactiveTorrentFile>> {
         let rows = sqlx::query_as::<_, (i32, String, i64)>(
             "SELECT tf.file_index, tf.path, tf.size
              FROM torrent_files tf
@@ -1682,10 +1859,14 @@ impl OwnDb {
     }
 
     /// Get files currently being downloaded for a torrent.
-    pub async fn get_torrent_downloading_files(&self, info_hash: &[u8]) -> Result<Vec<DownloadingTorrentFile>> {
-        let rows = sqlx::query_as::<_, (i32, String, i64, i64, i64, i64)>(
-            "SELECT tf.file_index, tf.path, tf.size,
-                    d.id, d.bytes_downloaded, d.bytes_verified
+    pub async fn get_torrent_downloading_files(
+        &self,
+        info_hash: &[u8],
+    ) -> Result<Vec<DownloadingTorrentFile>> {
+        sqlx::query_as(
+            "SELECT tf.file_index, tf.path AS path_in_torrent, tf.size,
+                    d.id AS download_id, d.bytes_downloaded, d.bytes_verified,
+                    d.target_size * (SELECT COUNT(*) FROM download_sources WHERE download_id = d.id) AS total_size
              FROM torrent_files tf
              JOIN download_sources ds
                ON ds.info_hash = tf.info_hash AND ds.file_index = tf.file_index
@@ -1697,32 +1878,16 @@ impl OwnDb {
         .bind(info_hash)
         .fetch_all(&self.pool)
         .await
-        .context("get_torrent_downloading_files failed")?;
-
-        Ok(rows
-            .into_iter()
-            .map(|(file_index, path_in_torrent, size, download_id, bytes_downloaded, bytes_verified)| {
-                DownloadingTorrentFile {
-                    file_index,
-                    path_in_torrent,
-                    size,
-                    download_id,
-                    bytes_downloaded,
-                    bytes_verified,
-                }
-            })
-            .collect())
+        .context("get_torrent_downloading_files failed")
     }
 
     /// Get a setting value by key.
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let row = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM settings WHERE key = ?1",
-        )
-        .bind(key)
-        .fetch_optional(&self.pool)
-        .await
-        .context("get_setting failed")?;
+        let row = sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .context("get_setting failed")?;
         Ok(row)
     }
 
@@ -1763,8 +1928,9 @@ pub struct InactiveTorrentFile {
     pub size: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DownloadingTorrentFile {
+    pub total_size: i64,
     pub file_index: i32,
     pub path_in_torrent: String,
     pub size: i64,
@@ -1821,7 +1987,7 @@ pub struct DownloadRow {
     pub bytes_verified: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DownloadSourceRow {
     pub id: i64,
     pub info_hash: Vec<u8>,
@@ -1829,6 +1995,9 @@ pub struct DownloadSourceRow {
     pub file_offset_in_torrent: i64,
     pub state: String,
     pub bytes_from_source: i64,
+    pub output_path: Option<String>,
+    pub output_digest: Option<Vec<u8>>,
+    pub file_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1872,6 +2041,41 @@ pub struct FileTorrentRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn piece_batches_preserve_indices_and_existing_availability() -> Result<()> {
+        let db = OwnDb::connect_in_memory().await?;
+        let hash = [42; 20];
+        db.upsert_torrent(
+            &hash,
+            "archive.iso",
+            16384,
+            601 * 16384,
+            &[],
+            &[1; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await?;
+        let pieces: Vec<_> = (0..601u32)
+            .map(|i| {
+                let mut value = [0; 20];
+                value[..4].copy_from_slice(&i.to_be_bytes());
+                value
+            })
+            .collect();
+        db.insert_torrent_pieces(&hash, &pieces).await?;
+        db.mark_pieces_have(&hash, &[299, 300, 600]).await?;
+        db.insert_torrent_pieces(&hash, &pieces).await?;
+        assert_eq!(db.get_have_piece_indices(&hash).await?, vec![299, 300, 600]);
+        assert_eq!(
+            db.get_piece_hashes(&hash).await?,
+            (0..).zip(pieces).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
 
     /// Helper: set up a single-file torrent scenario with one managed file,
     /// one file_location, one torrent (seeding), one torrent_file, pieces (all have),
@@ -1917,7 +2121,9 @@ mod tests {
             )
             .await
             .unwrap();
-            db.update_torrent_state(&info_hash, "seeding").await.unwrap();
+            db.update_torrent_state(&info_hash, "seeding")
+                .await
+                .unwrap();
 
             // torrent file
             db.insert_torrent_files(
@@ -1964,6 +2170,77 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn download_outputs_preserve_primary_and_aggregate_progress() -> Result<()> {
+        let fixture = TestFixture::single_file_torrent("/data/base.iso").await;
+        let db = fixture.db;
+        let size = fixture.file_size;
+        let hashes = [fixture.info_hash, [1; 20], [2; 20]];
+        for hash in &hashes[1..] {
+            db.upsert_torrent(
+                hash,
+                "release.iso",
+                fixture.piece_length,
+                size,
+                &[],
+                &[0; 20],
+                6881,
+                None,
+                None,
+                TorrentVersion::V1Only,
+            )
+            .await?;
+        }
+        let inputs = hashes.map(|info_hash| DownloadInput {
+            info_hash,
+            file_index: 0,
+            file_offset: 0,
+            torrent: None,
+        });
+        let id = db
+            .create_download(&fixture.disk_path, size, &inputs)
+            .await?;
+        let sources = db.get_download_sources(id).await?;
+        assert!(sources.iter().all(|s| s.output_path.is_none()));
+
+        let variant = db.upsert_managed_file(&[3; 32], size).await?;
+        let other_path = "/data/variant.iso";
+        db.set_download_output(id, &hashes[1], other_path, variant)
+            .await?;
+        for hash in [hashes[0], hashes[2]] {
+            db.set_download_output(id, &hash, &fixture.disk_path, fixture.file_id)
+                .await?;
+        }
+        assert!(
+            db.set_download_output(id, &[4; 20], other_path, variant)
+                .await
+                .is_err()
+        );
+        let sources = db.get_download_sources(id).await?;
+        assert_eq!(
+            sources
+                .iter()
+                .map(|s| (&s.info_hash[..], s.output_path.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (&hashes[0][..], Some(fixture.disk_path.as_str())),
+                (&hashes[1][..], Some(other_path)),
+                (&hashes[2][..], Some(fixture.disk_path.as_str()))
+            ]
+        );
+
+        db.update_download_progress(id, size + 16384, size * 3)
+            .await?;
+        let pending = db.get_torrent_downloading_files(&fixture.info_hash).await?;
+        assert_eq!((pending[0].size, pending[0].total_size), (size, size * 3));
+        db.complete_download(id, fixture.file_id).await?;
+        let rows = db.get_active_downloads().await?;
+        assert_eq!(rows[0].file_id, Some(fixture.file_id));
+        assert_eq!(rows[0].bytes_downloaded, size + 16384);
+        assert_eq!(rows[0].bytes_verified, size * 3);
+        Ok(())
+    }
+
     /// Simulate the DB operations that coordinator.detach_paths performs,
     /// without needing swarm management.
     async fn simulate_detach(db: &OwnDb, info_hash: &[u8; 20], paths: &[String]) -> (u64, u64) {
@@ -1990,10 +2267,16 @@ mod tests {
         // Piece invalidation: mirrors coordinator logic (without exists() check,
         // since test files aren't on disk)
         let torrent_row = db.get_torrent_info(info_hash).await.unwrap().unwrap();
-        let layout = db.get_torrent_layout(info_hash, torrent_row.meta_version, torrent_row.piece_length).await.unwrap();
-        let total_pieces =
-            ((torrent_row.total_size + torrent_row.piece_length - 1) / torrent_row.piece_length)
-                as u32;
+        let layout = db
+            .get_torrent_layout(
+                info_hash,
+                torrent_row.meta_version,
+                torrent_row.piece_length,
+            )
+            .await
+            .unwrap();
+        let total_pieces = ((torrent_row.total_size + torrent_row.piece_length - 1)
+            / torrent_row.piece_length) as u32;
         let mut invalidated: Vec<i32> = Vec::new();
         let piece_length = torrent_row.piece_length;
         for f in &layout {
@@ -2016,7 +2299,9 @@ mod tests {
             }
         }
         if !invalidated.is_empty() {
-            db.mark_pieces_not_have(info_hash, &invalidated).await.unwrap();
+            db.mark_pieces_not_have(info_hash, &invalidated)
+                .await
+                .unwrap();
         }
 
         let (pieces_have, _) = db.count_have_pieces(info_hash).await.unwrap();
@@ -2041,24 +2326,23 @@ mod tests {
         let matching = t.db.find_file_paths_matching(&paths).await.unwrap();
         assert_eq!(matching, vec![t.disk_path.clone()]);
 
-        let _rerouted = t
-            .db
-            .reroute_torrent_file_paths(&t.info_hash, &matching)
-            .await
-            .unwrap();
-        let removed = t
-            .db
-            .remove_memberships_by_paths(&t.info_hash, &matching)
-            .await
-            .unwrap();
+        let _rerouted =
+            t.db.reroute_torrent_file_paths(&t.info_hash, &matching)
+                .await
+                .unwrap();
+        let removed =
+            t.db.remove_memberships_by_paths(&t.info_hash, &matching)
+                .await
+                .unwrap();
         assert_eq!(removed, 1, "membership should be removed");
-        t.db
-            .clear_torrent_file_disk_paths(&t.info_hash, &matching)
+        t.db.clear_torrent_file_disk_paths(&t.info_hash, &matching)
             .await
             .unwrap();
 
         // Remove orphaned file_locations and managed_files
-        t.db.remove_file_locations_by_paths(&matching).await.unwrap();
+        t.db.remove_file_locations_by_paths(&matching)
+            .await
+            .unwrap();
         let files_after = t.db.list_managed_files().await.unwrap();
         let all_paths: Vec<&str> = files_after
             .iter()
@@ -2080,22 +2364,24 @@ mod tests {
         // Detach
         let paths = vec![t.disk_path.clone()];
         let matching = t.db.find_file_paths_matching(&paths).await.unwrap();
-        t.db
-            .reroute_torrent_file_paths(&t.info_hash, &matching)
+        t.db.reroute_torrent_file_paths(&t.info_hash, &matching)
             .await
             .unwrap();
-        t.db
-            .remove_memberships_by_paths(&t.info_hash, &matching)
+        t.db.remove_memberships_by_paths(&t.info_hash, &matching)
             .await
             .unwrap();
-        t.db
-            .clear_torrent_file_disk_paths(&t.info_hash, &matching)
+        t.db.clear_torrent_file_disk_paths(&t.info_hash, &matching)
             .await
             .unwrap();
 
         // Remove orphaned file_locations and managed_files
-        t.db.remove_file_locations_by_paths(&matching).await.unwrap();
-        let layout = t.db.get_torrent_layout(&t.info_hash, TorrentVersion::V1Only, t.piece_length).await.unwrap();
+        t.db.remove_file_locations_by_paths(&matching)
+            .await
+            .unwrap();
+        let layout =
+            t.db.get_torrent_layout(&t.info_hash, TorrentVersion::V1Only, t.piece_length)
+                .await
+                .unwrap();
         assert_eq!(layout.len(), 1);
         assert!(
             layout[0].disk_path.as_os_str().is_empty(),
@@ -2133,20 +2419,24 @@ mod tests {
     async fn simulate_detach_from_all(db: &OwnDb, paths: &[String]) -> (u32, usize) {
         let matching_paths = db.find_file_paths_matching(paths).await.unwrap();
 
-        let all_info_hashes_vec = db.find_torrents_by_file_paths(&matching_paths).await.unwrap();
+        let all_info_hashes_vec = db
+            .find_torrents_by_file_paths(&matching_paths)
+            .await
+            .unwrap();
         let all_info_hashes: std::collections::HashSet<Vec<u8>> =
             all_info_hashes_vec.into_iter().collect();
 
         let mut total_detached = 0u32;
         for ih_vec in &all_info_hashes {
             let info_hash: [u8; 20] = ih_vec.clone().try_into().unwrap();
-            let (files_detached, _pieces_have) =
-                simulate_detach(db, &info_hash, paths).await;
+            let (files_detached, _pieces_have) = simulate_detach(db, &info_hash, paths).await;
             total_detached += files_detached as u32;
         }
 
         // Clean up file_locations/managed_files for paths with no remaining memberships
-        db.remove_file_locations_by_paths(&matching_paths).await.unwrap();
+        db.remove_file_locations_by_paths(&matching_paths)
+            .await
+            .unwrap();
 
         // Check how many file_locations remain for the requested paths
         let remaining = db.find_file_paths_matching(paths).await.unwrap();
@@ -2218,10 +2508,23 @@ mod tests {
             .unwrap();
 
         // Torrent setup
-        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, TorrentVersion::V1Only)
+        db.upsert_torrent(
+            &info_hash,
+            "test.iso",
+            piece_length,
+            file_size,
+            &[],
+            &[0u8; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await
+        .unwrap();
+        db.update_torrent_state(&info_hash, "seeding")
             .await
             .unwrap();
-        db.update_torrent_state(&info_hash, "seeding").await.unwrap();
         db.insert_torrent_files(
             &info_hash,
             &[TorrentFileInsert {
@@ -2241,7 +2544,9 @@ mod tests {
                 h
             })
             .collect();
-        db.insert_torrent_pieces(&info_hash, &piece_hashes).await.unwrap();
+        db.insert_torrent_pieces(&info_hash, &piece_hashes)
+            .await
+            .unwrap();
         let all_indices: Vec<i32> = (0..num_pieces as i32).collect();
         db.mark_pieces_have(&info_hash, &all_indices).await.unwrap();
         db.insert_torrent_membership(file_id, &info_hash, 0, "test.iso")
@@ -2254,8 +2559,7 @@ mod tests {
 
         // Detach only copy-a (simulate detach_from_all_torrents flow)
         let detach_path = "/data/copy-a/test.iso".to_string();
-        let (_, _remaining_locations) =
-            simulate_detach_from_all(&db, &[detach_path.clone()]).await;
+        let (_, _remaining_locations) = simulate_detach_from_all(&db, &[detach_path.clone()]).await;
 
         // The detached path should be gone from file_locations
         let files_after = db.list_managed_files().await.unwrap();
@@ -2277,7 +2581,10 @@ mod tests {
         );
 
         // Torrent should have rerouted to copy-b and still be seeding
-        let layout = db.get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length).await.unwrap();
+        let layout = db
+            .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
+            .await
+            .unwrap();
         assert_eq!(layout.len(), 1);
         assert_eq!(
             layout[0].disk_path,
@@ -2286,11 +2593,17 @@ mod tests {
         );
 
         let (pieces_have, _) = db.count_have_pieces(&info_hash).await.unwrap();
-        assert_eq!(pieces_have, num_pieces as u32, "pieces should still be valid");
+        assert_eq!(
+            pieces_have, num_pieces as u32,
+            "pieces should still be valid"
+        );
 
         // Torrent state should remain "seeding" — no reason to stop
         let info = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
-        assert_eq!(info.state, "seeding", "torrent should remain seeding after reroute");
+        assert_eq!(
+            info.state, "seeding",
+            "torrent should remain seeding after reroute"
+        );
     }
 
     /// Detaching one of two paths should NOT invalidate any pieces when the torrent
@@ -2316,10 +2629,23 @@ mod tests {
             .unwrap();
 
         // Torrent setup: disk_path points to copy-a
-        db.upsert_torrent(&info_hash, "test.iso", piece_length, file_size, &[], &[0u8; 20], 6881, None, None, TorrentVersion::V1Only)
+        db.upsert_torrent(
+            &info_hash,
+            "test.iso",
+            piece_length,
+            file_size,
+            &[],
+            &[0u8; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await
+        .unwrap();
+        db.update_torrent_state(&info_hash, "seeding")
             .await
             .unwrap();
-        db.update_torrent_state(&info_hash, "seeding").await.unwrap();
         db.insert_torrent_files(
             &info_hash,
             &[TorrentFileInsert {
@@ -2339,7 +2665,9 @@ mod tests {
                 h
             })
             .collect();
-        db.insert_torrent_pieces(&info_hash, &piece_hashes).await.unwrap();
+        db.insert_torrent_pieces(&info_hash, &piece_hashes)
+            .await
+            .unwrap();
         let all_indices: Vec<i32> = (0..num_pieces as i32).collect();
         db.mark_pieces_have(&info_hash, &all_indices).await.unwrap();
         db.insert_torrent_membership(file_id, &info_hash, 0, "test.iso")
@@ -2350,17 +2678,30 @@ mod tests {
         let detach_paths = vec!["/data/copy-a/test.iso".to_string()];
         let matching_paths = db.find_file_paths_matching(&detach_paths).await.unwrap();
 
-        let rerouted = db.reroute_torrent_file_paths(&info_hash, &matching_paths).await.unwrap();
+        let rerouted = db
+            .reroute_torrent_file_paths(&info_hash, &matching_paths)
+            .await
+            .unwrap();
         assert_eq!(rerouted, 1, "should reroute to copy-b");
 
-        let files_detached = db.remove_memberships_by_paths(&info_hash, &matching_paths).await.unwrap();
+        let files_detached = db
+            .remove_memberships_by_paths(&info_hash, &matching_paths)
+            .await
+            .unwrap();
         assert_eq!(files_detached, 0, "membership should survive via copy-b");
 
-        db.clear_torrent_file_disk_paths(&info_hash, &matching_paths).await.unwrap();
-        db.remove_file_locations_by_paths(&matching_paths).await.unwrap();
+        db.clear_torrent_file_disk_paths(&info_hash, &matching_paths)
+            .await
+            .unwrap();
+        db.remove_file_locations_by_paths(&matching_paths)
+            .await
+            .unwrap();
 
         // After detach: layout should resolve to copy-b with a non-empty disk_path
-        let layout = db.get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length).await.unwrap();
+        let layout = db
+            .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
+            .await
+            .unwrap();
         assert_eq!(layout.len(), 1);
         assert!(
             !layout[0].disk_path.as_os_str().is_empty(),
@@ -2369,7 +2710,10 @@ mod tests {
 
         // No pieces should have been invalidated — the coordinator should NOT stop the swarm
         let (pieces_have, pieces_total) = db.count_have_pieces(&info_hash).await.unwrap();
-        assert_eq!(pieces_have, num_pieces as u32, "all pieces should remain valid after reroute");
+        assert_eq!(
+            pieces_have, num_pieces as u32,
+            "all pieces should remain valid after reroute"
+        );
         assert_eq!(pieces_total, num_pieces as u32);
 
         // State should still be seeding
@@ -2383,10 +2727,14 @@ mod tests {
 
     #[test]
     fn parse_tracker_urls_tiered_format() {
-        let json = r#"[["http://t1.example.com","http://t2.example.com"],["http://backup.example.com"]]"#;
+        let json =
+            r#"[["http://t1.example.com","http://t2.example.com"],["http://backup.example.com"]]"#;
         let tiers = parse_tracker_urls(json);
         assert_eq!(tiers.len(), 2);
-        assert_eq!(tiers[0], vec!["http://t1.example.com", "http://t2.example.com"]);
+        assert_eq!(
+            tiers[0],
+            vec!["http://t1.example.com", "http://t2.example.com"]
+        );
         assert_eq!(tiers[1], vec!["http://backup.example.com"]);
     }
 
@@ -2396,7 +2744,10 @@ mod tests {
         let json = r#"["http://t1.example.com","http://t2.example.com"]"#;
         let tiers = parse_tracker_urls(json);
         assert_eq!(tiers.len(), 1);
-        assert_eq!(tiers[0], vec!["http://t1.example.com", "http://t2.example.com"]);
+        assert_eq!(
+            tiers[0],
+            vec!["http://t1.example.com", "http://t2.example.com"]
+        );
     }
 
     #[test]
@@ -2422,7 +2773,10 @@ mod tests {
         let db = OwnDb::connect_in_memory().await.unwrap();
         let info_hash = [0xBBu8; 20];
         let tiers = vec![
-            vec!["http://t1.example.com".to_string(), "http://t2.example.com".to_string()],
+            vec![
+                "http://t1.example.com".to_string(),
+                "http://t2.example.com".to_string(),
+            ],
             vec!["http://backup.example.com".to_string()],
         ];
 
@@ -2443,7 +2797,10 @@ mod tests {
 
         let row = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
         assert_eq!(row.tracker_url_tiers.len(), 2);
-        assert_eq!(row.tracker_url_tiers[0], vec!["http://t1.example.com", "http://t2.example.com"]);
+        assert_eq!(
+            row.tracker_url_tiers[0],
+            vec!["http://t1.example.com", "http://t2.example.com"]
+        );
         assert_eq!(row.tracker_url_tiers[1], vec!["http://backup.example.com"]);
     }
 
@@ -2453,9 +2810,20 @@ mod tests {
         let info_hash = [0xCCu8; 20];
         let tiers: Vec<Vec<String>> = vec![];
 
-        db.upsert_torrent(&info_hash, "test", 262144, 1048576, &tiers, &[0u8; 20], 6881, None, None, TorrentVersion::V1Only)
-            .await
-            .unwrap();
+        db.upsert_torrent(
+            &info_hash,
+            "test",
+            262144,
+            1048576,
+            &tiers,
+            &[0u8; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await
+        .unwrap();
 
         let row = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
         assert!(row.tracker_url_tiers.is_empty());

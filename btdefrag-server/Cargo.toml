@@ -38,9 +38,9 @@ async-stream = "0.3"
 http-body-util = "0.1"
 hyper = "1.5"
 bluth = { git = "https://github.com/jasonrm/bluth", features = ["axum"] }
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]

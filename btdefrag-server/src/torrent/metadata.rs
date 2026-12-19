@@ -1,120 +1,267 @@
 use lava_torrent::torrent::v1::Torrent;
+use std::ops::Range;
 
-/// Interior piece hash information for a file within a torrent.
-#[derive(Debug, Clone)]
-pub struct FilePieceInfo {
+#[derive(Debug)]
+struct Interior {
+    /// File-relative offset of the first complete piece.
+    offset: u64,
+    pieces: Range<usize>,
+}
+
+/// Only hashes whose entire byte range belongs to one file are comparable.
+/// The torrent's last piece can be short, including before trailing empty files.
+fn layout(
+    piece_length: i64,
+    piece_count: usize,
+    sizes: impl Iterator<Item = i64>,
+) -> Option<Vec<Interior>> {
+    let length = u64::try_from(piece_length).ok().filter(|&n| n > 0)?;
+    let mut total = 0i64;
+    let mut ranges = Vec::new();
+    for size in sizes {
+        if size < 0 {
+            return None;
+        }
+        let start = total as u64;
+        total = total.checked_add(size)?;
+        ranges.push(start..total as u64);
+    }
+    let total = total as u64;
+    if total.div_ceil(length) != piece_count as u64 {
+        return None;
+    }
+
+    Some(
+        ranges
+            .into_iter()
+            .map(|range| {
+                let first = range.start.div_ceil(length);
+                let end = if range.end == total {
+                    piece_count as u64
+                } else {
+                    range.end / length
+                };
+                Interior {
+                    offset: first * length - range.start,
+                    pieces: first as usize..end.max(first) as usize,
+                }
+            })
+            .collect(),
+    )
+}
+
+pub struct FilePieceInfo<'a> {
     pub path: String,
     pub size: i64,
-    pub piece_length: i64,
-    /// SHA-1 hashes of pieces fully interior to this file.
-    pub interior_piece_hashes: Vec<[u8; 20]>,
+    piece_length: i64,
+    offset: u64,
+    hashes: &'a [Vec<u8>],
 }
 
-/// Compute interior piece info for all files in a torrent.
-/// A piece is "interior" when the file fully covers that piece.
-pub fn compute_file_piece_info(torrent: &Torrent) -> Vec<FilePieceInfo> {
-    let piece_length = torrent.piece_length;
-    let all_pieces: Vec<[u8; 20]> = torrent.pieces.iter().map(|p| unwrap_piece(p)).collect();
+pub fn compute_file_piece_info(torrent: &Torrent) -> Option<Vec<FilePieceInfo<'_>>> {
+    let files: Vec<_> = match &torrent.files {
+        Some(files) => files
+            .iter()
+            .map(|f| (f.path.to_string_lossy().into_owned(), f.length))
+            .collect(),
+        None => vec![(torrent.name.clone(), torrent.length)],
+    };
+    if torrent.pieces.iter().any(|p| p.len() != 20) {
+        return None;
+    }
+    let ranges = layout(
+        torrent.piece_length,
+        torrent.pieces.len(),
+        files.iter().map(|f| f.1),
+    )?;
+    Some(
+        files
+            .into_iter()
+            .zip(ranges)
+            .map(|((path, size), range)| FilePieceInfo {
+                path,
+                size,
+                piece_length: torrent.piece_length,
+                offset: range.offset,
+                hashes: &torrent.pieces[range.pieces],
+            })
+            .collect(),
+    )
+}
 
-    if let Some(ref files) = torrent.files {
-        let mut result = Vec::new();
-        let mut global_piece_idx = 0usize;
-        let mut file_offset = 0i64;
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Comparison {
+    pub matching: u32,
+    pub compared: u32,
+}
 
-        for file in files {
-            let mut interior_hashes = Vec::new();
+impl Comparison {
+    /// Keep incomparable candidates. Exclude only files with evidence
+    /// against every compared piece.
+    pub fn verification(&self) -> Option<&'static str> {
+        match (self.matching, self.compared) {
+            (_, 0) => Some("SIZE ONLY"),
+            (0, _) => None,
+            (matched, total) if matched == total => Some("VERIFIED"),
+            _ => Some("PARTIAL"),
+        }
+    }
+}
 
-            if file_offset >= file.length {
-                file_offset -= file.length;
+impl FilePieceInfo<'_> {
+    /// Compare every equal-size sibling independently. An incomplete layout
+    /// cannot establish offsets, so the caller retains the original size hits.
+    pub fn compare_candidates<'a>(
+        &self,
+        piece_length: i64,
+        blob: &[u8],
+        files: &'a [(i32, String, i64)],
+    ) -> Option<Vec<(i32, &'a str, Comparison)>> {
+        let (hashes, remainder) = blob.as_chunks::<20>();
+        if self.piece_length != piece_length
+            || !remainder.is_empty()
+            || files
+                .iter()
+                .enumerate()
+                .any(|(i, f)| usize::try_from(f.0) != Ok(i))
+        {
+            return None;
+        }
+        let ranges = layout(piece_length, hashes.len(), files.iter().map(|f| f.2))?;
+        let mut siblings = Vec::new();
+        for ((index, path, size), range) in files.iter().zip(ranges) {
+            if *size != self.size {
                 continue;
             }
-
-            // Consume interior pieces
-            while file.length - file_offset >= piece_length {
-                if global_piece_idx < all_pieces.len() {
-                    interior_hashes.push(all_pieces[global_piece_idx]);
-                    global_piece_idx += 1;
+            let mut result = Comparison::default();
+            if self.offset == range.offset {
+                for (source, candidate) in self.hashes.iter().zip(&hashes[range.pieces]) {
+                    result.compared += 1;
+                    if source.as_slice() == candidate {
+                        result.matching += 1;
+                    }
                 }
-                file_offset += piece_length;
             }
-
-            result.push(FilePieceInfo {
-                path: file.path.to_string_lossy().into_owned(),
-                size: file.length,
-                piece_length,
-                interior_piece_hashes: interior_hashes,
-            });
-
-            // Handle cross-file boundary piece
-            if file.length - file_offset > 0 {
-                file_offset = piece_length - (file.length - file_offset);
-                global_piece_idx += 1;
-            }
+            siblings.push((*index, path.as_str(), result));
         }
-        result
-    } else {
-        // Single file torrent -- all pieces are interior
-        vec![FilePieceInfo {
-            path: torrent.name.clone(),
-            size: torrent.length,
-            piece_length,
-            interior_piece_hashes: all_pieces,
-        }]
+        Some(siblings)
     }
 }
 
-/// Compute interior piece info for a candidate torrent from database data.
-/// `files` is sorted by index, `pieces_blob` is the concatenated SHA-1 hashes.
-pub fn compute_candidate_piece_info(
-    piece_length: i64,
-    pieces_blob: &[u8],
-    files: &[(i32, String, i64)], // (index, path, size)
-    target_path: &str,
-    target_size: i64,
-) -> Option<FilePieceInfo> {
-    let total_pieces = pieces_blob.len() / 20;
-    let mut global_piece_idx = 0usize;
-    let mut file_offset = 0i64;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for (_, path, size) in files {
-        let mut interior_hashes = Vec::new();
-
-        if file_offset >= *size {
-            file_offset -= *size;
-            continue;
-        }
-
-        while *size - file_offset >= piece_length {
-            if global_piece_idx < total_pieces {
-                let start = global_piece_idx * 20;
-                let mut hash = [0u8; 20];
-                hash.copy_from_slice(&pieces_blob[start..start + 20]);
-                interior_hashes.push(hash);
-                global_piece_idx += 1;
+    #[test]
+    fn interior_matches_byte_ownership() {
+        // Exhaustive small layouts include empty files, aligned boundaries,
+        // pieces spanning three files, and short final pieces.
+        for length in 1..=8 {
+            for a in 0..=10 {
+                for b in 0..=10 {
+                    for c in 0..=10 {
+                        let sizes = [a, b, c];
+                        let owners: Vec<_> = sizes
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(i, &size)| std::iter::repeat_n(i, size as usize))
+                            .collect();
+                        let chunks = owners.chunks(length);
+                        let ranges =
+                            layout(length as i64, chunks.len(), sizes.into_iter()).unwrap();
+                        assert_eq!(ranges.len(), sizes.len());
+                        for (i, range) in ranges.iter().enumerate() {
+                            let expected: Vec<_> = chunks
+                                .clone()
+                                .enumerate()
+                                .filter(|(_, chunk)| chunk.iter().all(|&owner| owner == i))
+                                .map(|(piece, _)| piece)
+                                .collect();
+                            assert_eq!(
+                                range.pieces.clone().collect::<Vec<_>>(),
+                                expected,
+                                "{sizes:?} @ {length}"
+                            );
+                            if let Some(first) = expected.first() {
+                                let offset = owners[..first * length]
+                                    .iter()
+                                    .filter(|&&owner| owner == i)
+                                    .count();
+                                assert_eq!(range.offset, offset as u64);
+                            }
+                        }
+                    }
+                }
             }
-            file_offset += piece_length;
-        }
-
-        if *size == target_size && path == target_path {
-            return Some(FilePieceInfo {
-                path: path.clone(),
-                size: *size,
-                piece_length,
-                interior_piece_hashes: interior_hashes,
-            });
-        }
-
-        // Cross-file boundary
-        if *size - file_offset > 0 {
-            file_offset = piece_length - (*size - file_offset);
-            global_piece_idx += 1;
         }
     }
-    None
-}
 
-fn unwrap_piece(piece: &[u8]) -> [u8; 20] {
-    let mut array = [0u8; 20];
-    array.copy_from_slice(&piece[..20]);
-    array
+    #[test]
+    fn full_and_partial_siblings_remain_distinct_from_misses_and_unknowns() {
+        let source = FilePieceInfo {
+            path: "source.flac".into(),
+            size: 12,
+            piece_length: 4,
+            offset: 0,
+            hashes: &[vec![1; 20], vec![2; 20], vec![3; 20]],
+        };
+        let files = [
+            (0, "partial.flac".into(), 12),
+            (1, "right.flac".into(), 12),
+            (2, "wrong.flac".into(), 12),
+        ];
+        let hashes = [
+            [1; 20], [4; 20], [3; 20], [1; 20], [2; 20], [3; 20], [3; 20], [4; 20], [5; 20],
+        ];
+        let results = source
+            .compare_candidates(4, hashes.as_flattened(), &files)
+            .unwrap();
+        assert_eq!(
+            results,
+            [
+                (
+                    0,
+                    "partial.flac",
+                    Comparison {
+                        matching: 2,
+                        compared: 3
+                    }
+                ),
+                (
+                    1,
+                    "right.flac",
+                    Comparison {
+                        matching: 3,
+                        compared: 3
+                    }
+                ),
+                (
+                    2,
+                    "wrong.flac",
+                    Comparison {
+                        matching: 0,
+                        compared: 3
+                    }
+                ),
+            ]
+        );
+        assert_eq!(results[0].2.verification(), Some("PARTIAL"));
+        assert_eq!(results[1].2.verification(), Some("VERIFIED"));
+        assert_eq!(results[2].2.verification(), None);
+        let shifted = [(0, "notes".into(), 1), (1, "shifted.flac".into(), 12)];
+        let results = source
+            .compare_candidates(4, hashes[..4].as_flattened(), &shifted)
+            .unwrap();
+        assert_eq!(results[0].2.verification(), Some("SIZE ONLY"));
+        assert!(
+            source
+                .compare_candidates(4, hashes[3..].as_flattened(), &files[1..])
+                .is_none()
+        );
+        assert!(
+            source
+                .compare_candidates(4, &hashes.as_flattened()[..179], &files)
+                .is_none()
+        );
+    }
 }

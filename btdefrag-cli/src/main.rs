@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
 use btdefrag_proto::btdefrag::bt_defrag_client::BtDefragClient;
@@ -24,6 +24,7 @@ enum Commands {
     /// Scan directories for files
     Scan {
         /// Directories to scan
+        #[arg(required = true)]
         directories: Vec<String>,
         /// Include dotfiles and dot-directories
         #[arg(long)]
@@ -34,9 +35,10 @@ enum Commands {
     Files,
 
     /// Unregister a managed file (does not delete from disk)
+    #[command(group(clap::ArgGroup::new("selector").args(["id", "path"]).required(true)))]
     Unregister {
         /// File ID to unregister
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         id: Option<i64>,
         /// Path to the file to unregister
         #[arg(long)]
@@ -47,6 +49,7 @@ enum Commands {
     Status,
 
     /// Search bitmagnet for files
+    #[command(group(clap::ArgGroup::new("query").args(["file_name", "file_size"]).required(true).multiple(true)))]
     Search {
         /// Search by file name (substring match)
         #[arg(long)]
@@ -117,6 +120,7 @@ enum Commands {
         /// Info hash (hex) of the torrent
         info_hash: String,
         /// File or directory paths to attach
+        #[arg(required = true)]
         paths: Vec<String>,
     },
 
@@ -126,22 +130,23 @@ enum Commands {
         #[arg(long)]
         info_hash: Option<String>,
         /// File or directory paths to detach
+        #[arg(required = true)]
         paths: Vec<String>,
     },
 
-    /// Download a file from one or more torrent sources
+    /// Download distinct versions separately, sharing verified pieces
     Download {
-        /// Output file path
+        /// Output for the first source. Other versions append .<full_info_hash> to the entire filename
         #[arg(long, required = true)]
         output: String,
         /// File size in bytes
-        #[arg(long, required = true)]
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         size: i64,
-        /// Source in format info_hash:file_index (can be repeated)
-        #[arg(long)]
-        source: Vec<String>,
+        /// INFO_HASH:FILE_INDEX (40 hex digits, zero-based index). Repeat for same-size sources
+        #[arg(long, required = true, value_parser = parse_source)]
+        source: Vec<(String, i32)>,
         /// Path to .torrent file for each source (same order as --source)
-        #[arg(long)]
+        #[arg(long, required = true)]
         torrent: Vec<String>,
     },
 
@@ -151,14 +156,68 @@ enum Commands {
     /// Cancel an active download
     CancelDownload {
         /// Download ID
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
         download_id: i64,
     },
+}
+
+fn additional_outputs(download: &DownloadInfo) -> impl Iterator<Item = &str> {
+    let mut seen = std::collections::HashSet::from([download.target_path.as_str()]);
+    download
+        .output_paths
+        .iter()
+        .map(String::as_str)
+        .filter(move |path| seen.insert(*path))
+}
+
+fn format_alternative(alt: &AlternativeMatch) -> String {
+    let source = match alt.file_index {
+        Some(index) => format!("--source {}:{index}", alt.info_hash),
+        None => alt.info_hash.clone(),
+    };
+    let mut label = format!(
+        "[{}] {}  {:?} — seeders: {}",
+        alt.verification, source, alt.torrent_name, alt.seeders
+    );
+    if alt.total_pieces > 0 {
+        let pct = alt.matching_pieces as f64 / alt.total_pieces as f64 * 100.0;
+        let mismatches = alt.total_pieces.saturating_sub(alt.matching_pieces);
+        label.push_str(&format!(
+            ", matched: {}/{} ({pct:.1}%), mismatches: {mismatches}",
+            alt.matching_pieces, alt.total_pieces
+        ));
+    }
+    label
+}
+
+fn parse_source(value: &str) -> Result<(String, i32)> {
+    let (hash, index) = value
+        .split_once(':')
+        .context("expected info_hash:file_index")?;
+    ensure!(
+        hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected a 40-digit hexadecimal info hash"
+    );
+    let index: i32 = index.parse().context("invalid file index")?;
+    ensure!(index >= 0, "file index must be nonnegative");
+    Ok((hash.to_owned(), index))
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::init();
     let cli = Cli::parse();
+    if let Commands::Download {
+        source, torrent, ..
+    } = &cli.command
+    {
+        ensure!(
+            source.len() == torrent.len(),
+            "each --source must have a matching --torrent ({} sources, {} torrents)",
+            source.len(),
+            torrent.len()
+        );
+    }
 
     let mut client = BtDefragClient::connect(cli.server.clone())
         .await
@@ -174,11 +233,18 @@ async fn main() -> Result<()> {
             println!("Server status: {}", r.status);
             println!("Database connected: {}", r.database_connected);
             println!("Bitmagnet connected: {}", r.bitmagnet_connected);
+            ensure!(r.database_connected, "server database unavailable");
         }
 
-        Commands::Scan { directories, include_dotfiles } => {
+        Commands::Scan {
+            directories,
+            include_dotfiles,
+        } => {
             let response = client
-                .scan(ScanRequest { directories, include_dotfiles })
+                .scan(ScanRequest {
+                    directories,
+                    include_dotfiles,
+                })
                 .await
                 .context("scan failed")?;
 
@@ -200,7 +266,10 @@ async fn main() -> Result<()> {
                             let pct = (msg.files_registered + msg.files_skipped) as f64
                                 / msg.files_total as f64
                                 * 100.0;
-                            let short_path = msg.current_path.rsplit('/').next()
+                            let short_path = msg
+                                .current_path
+                                .rsplit('/')
+                                .next()
                                 .unwrap_or(&msg.current_path);
                             eprint!(
                                 "\rRegistering files: {}/{} ({:.0}%) {}",
@@ -226,17 +295,28 @@ async fn main() -> Result<()> {
                         }
                         println!("Files found: {}", msg.files_found);
                         println!("Files registered: {}", msg.files_registered);
+                        if !msg.errors.is_empty() {
+                            bail!(
+                                "scan completed with {} errors:\n{}",
+                                msg.errors.len(),
+                                msg.errors.join("\n")
+                            );
+                        }
                     }
                     "error" => {
                         if !last_phase.is_empty() {
                             eprintln!();
                         }
-                        println!("Error: {}", msg.error);
+                        bail!("{}", msg.error);
                     }
                     _ => {}
                 }
                 last_phase = msg.phase;
             }
+            ensure!(
+                last_phase == "done",
+                "progress stream ended without a result"
+            );
         }
 
         Commands::Files => {
@@ -253,7 +333,12 @@ async fn main() -> Result<()> {
 
             for f in &r.files {
                 let size_display = format_size(f.size);
-                println!("[{}] {} ({})", f.file_id, &f.content_sha256[..16], size_display);
+                println!(
+                    "[{}] {} ({})",
+                    f.file_id,
+                    &f.content_sha256[..16],
+                    size_display
+                );
                 for path in &f.paths {
                     println!("  path: {}", path);
                 }
@@ -291,11 +376,8 @@ async fn main() -> Result<()> {
                 .context("unregister failed")?;
             let r = response.into_inner();
 
-            if r.success {
-                println!("{}", r.message);
-            } else {
-                println!("Failed: {}", r.message);
-            }
+            ensure!(r.success, "{}", r.message);
+            println!("{}", r.message);
         }
 
         Commands::Status => {
@@ -398,25 +480,9 @@ async fn main() -> Result<()> {
                 } else {
                     files_with_alternatives += 1;
                     for alt in &file.alternatives {
-                        if alt.verification == "VERIFIED" && alt.total_pieces > 0 {
-                            let pct =
-                                alt.matching_pieces as f64 / alt.total_pieces as f64 * 100.0;
-                            println!(
-                                "  [VERIFIED]  {}  {:?} — seeders: {}, pieces: {}/{} ({:.1}%)",
-                                &alt.info_hash[..16.min(alt.info_hash.len())],
-                                alt.torrent_name,
-                                alt.seeders,
-                                alt.matching_pieces,
-                                alt.total_pieces,
-                                pct
-                            );
-                        } else {
-                            println!(
-                                "  [SIZE ONLY] {}  {:?} — seeders: {}",
-                                &alt.info_hash[..16.min(alt.info_hash.len())],
-                                alt.torrent_name,
-                                alt.seeders
-                            );
+                        println!("  {}", format_alternative(alt));
+                        if !alt.file_path.is_empty() {
+                            println!("    {}", alt.file_path);
                         }
                     }
                 }
@@ -462,13 +528,15 @@ async fn main() -> Result<()> {
                     }
                     "inserting" => {
                         if last_phase != "inserting" {
-                            if !last_phase.is_empty() { eprintln!(" done"); }
+                            if !last_phase.is_empty() {
+                                eprintln!(" done");
+                            }
                             eprint!("Inserting {} pieces into DB...", msg.pieces_total);
                         }
                     }
                     "verifying" => {
-                        if last_phase != "verifying" {
-                            if !last_phase.is_empty() { eprintln!(" done"); }
+                        if last_phase != "verifying" && !last_phase.is_empty() {
+                            eprintln!(" done");
                         }
                         let pct = if msg.pieces_total > 0 {
                             msg.pieces_done as f64 / msg.pieces_total as f64 * 100.0
@@ -487,13 +555,19 @@ async fn main() -> Result<()> {
                         println!("State: {}", msg.state);
                     }
                     "error" => {
-                        if !last_phase.is_empty() { eprintln!(); }
-                        println!("Error: {}", msg.error);
+                        if !last_phase.is_empty() {
+                            eprintln!();
+                        }
+                        bail!("{}", msg.error);
                     }
                     _ => {}
                 }
                 last_phase = msg.phase;
             }
+            ensure!(
+                last_phase == "done",
+                "progress stream ended without a result"
+            );
         }
 
         Commands::Torrents { all } => {
@@ -503,7 +577,9 @@ async fn main() -> Result<()> {
                 .context("list torrents failed")?;
             let r = response.into_inner();
 
-            let visible: Vec<_> = r.torrents.iter()
+            let visible: Vec<_> = r
+                .torrents
+                .iter()
                 .filter(|t| all || t.state != "stopped")
                 .collect();
             let hidden = r.torrents.len() - visible.len();
@@ -526,7 +602,11 @@ async fn main() -> Result<()> {
                 );
             }
             if hidden > 0 {
-                println!("\n{} torrent(s), {} stopped (use --all to show)", visible.len(), hidden);
+                println!(
+                    "\n{} torrent(s), {} stopped (use --all to show)",
+                    visible.len(),
+                    hidden
+                );
             } else {
                 println!("\n{} torrent(s)", visible.len());
             }
@@ -539,11 +619,8 @@ async fn main() -> Result<()> {
                 .context("stop torrent failed")?;
             let r = response.into_inner();
 
-            if r.success {
-                println!("Stopped: {}", r.message);
-            } else {
-                println!("Failed: {}", r.message);
-            }
+            ensure!(r.success, "{}", r.message);
+            println!("Stopped: {}", r.message);
         }
 
         Commands::StopFile { file_path } => {
@@ -557,14 +634,11 @@ async fn main() -> Result<()> {
                 .context("stop file failed")?;
             let r = response.into_inner();
 
-            if !r.error.is_empty() {
-                println!("Error: {}", r.error);
-            } else {
-                for ih in &r.stopped_info_hashes {
-                    println!("Stopped: {}", ih);
-                }
-                println!("{} torrent(s) stopped", r.stopped_info_hashes.len());
+            ensure!(r.error.is_empty(), "{}", r.error);
+            for ih in &r.stopped_info_hashes {
+                println!("Stopped: {}", ih);
             }
+            println!("{} torrent(s) stopped", r.stopped_info_hashes.len());
         }
 
         Commands::RemoveFile { file_path } => {
@@ -578,14 +652,11 @@ async fn main() -> Result<()> {
                 .context("remove file failed")?;
             let r = response.into_inner();
 
-            if !r.error.is_empty() {
-                println!("Error: {}", r.error);
-            } else {
-                for ih in &r.removed_info_hashes {
-                    println!("Removed: {}", ih);
-                }
-                println!("{} torrent(s) removed", r.removed_info_hashes.len());
+            ensure!(r.error.is_empty(), "{}", r.error);
+            for ih in &r.removed_info_hashes {
+                println!("Removed: {}", ih);
             }
+            println!("{} torrent(s) removed", r.removed_info_hashes.len());
         }
 
         Commands::Attach { info_hash, paths } => {
@@ -607,20 +678,14 @@ async fn main() -> Result<()> {
                 .context("attach paths failed")?;
             let r = response.into_inner();
 
-            if !r.error.is_empty() {
-                println!("Error: {}", r.error);
-            } else {
-                println!(
-                    "Attached: {} files resolved, {}/{} pieces, state: {}",
-                    r.files_resolved, r.pieces_have, r.pieces_total, r.state
-                );
-            }
+            ensure!(r.error.is_empty(), "{}", r.error);
+            println!(
+                "Attached: {} files resolved, {}/{} pieces, state: {}",
+                r.files_resolved, r.pieces_have, r.pieces_total, r.state
+            );
         }
 
         Commands::Detach { info_hash, paths } => {
-            if paths.is_empty() {
-                anyhow::bail!("at least one path required");
-            }
             let resolved_paths: Vec<String> = paths
                 .iter()
                 .map(|p| {
@@ -640,17 +705,14 @@ async fn main() -> Result<()> {
             let r = response.into_inner();
 
             if !r.error.is_empty() {
-                println!("Error: {}", r.error);
+                bail!("{}", r.error);
             } else if r.pieces_total > 0 {
                 println!(
                     "Detached: {} files removed, {}/{} pieces remaining, state: {}",
                     r.files_detached, r.pieces_have, r.pieces_total, r.state
                 );
             } else {
-                println!(
-                    "Detached: {} files removed, {}",
-                    r.files_detached, r.state
-                );
+                println!("Detached: {} files removed, {}", r.files_detached, r.state);
             }
         }
 
@@ -660,24 +722,17 @@ async fn main() -> Result<()> {
             source,
             torrent,
         } => {
-            if source.len() != torrent.len() {
-                anyhow::bail!(
-                    "each --source must have a matching --torrent ({} sources, {} torrents)",
-                    source.len(),
-                    torrent.len()
-                );
-            }
-
             let output_path = std::path::Path::new(&output);
+            let name = output_path
+                .file_name()
+                .context("--output must include a file name")?;
             // Canonicalize parent dir if it exists, otherwise use as-is
             let output_path = if let Some(parent) = output_path.parent() {
                 if parent.exists() {
-                    let parent = std::fs::canonicalize(parent)
-                        .with_context(|| format!("failed to resolve output dir: {}", parent.display()))?;
-                    parent
-                        .join(output_path.file_name().unwrap())
-                        .to_string_lossy()
-                        .into_owned()
+                    let parent = std::fs::canonicalize(parent).with_context(|| {
+                        format!("failed to resolve output dir: {}", parent.display())
+                    })?;
+                    parent.join(name).to_string_lossy().into_owned()
                 } else {
                     output.clone()
                 }
@@ -686,21 +741,15 @@ async fn main() -> Result<()> {
             };
 
             let mut sources = Vec::new();
-            for (s, t) in source.iter().zip(torrent.iter()) {
-                let parts: Vec<&str> = s.splitn(2, ':').collect();
-                if parts.len() != 2 {
-                    anyhow::bail!("source must be in format info_hash:file_index, got: {s}");
-                }
+            for ((info_hash, file_index), t) in source.into_iter().zip(torrent.iter()) {
                 let torrent_path = std::fs::canonicalize(t)
                     .with_context(|| format!("failed to resolve torrent path: {t}"))?
                     .to_string_lossy()
                     .into_owned();
 
                 sources.push(DownloadSourceMsg {
-                    info_hash: parts[0].to_string(),
-                    file_index: parts[1]
-                        .parse()
-                        .with_context(|| format!("invalid file_index: {}", parts[1]))?,
+                    info_hash,
+                    file_index,
                     torrent_path,
                 });
             }
@@ -716,14 +765,11 @@ async fn main() -> Result<()> {
                 .context("download request failed")?;
             let r = response.into_inner();
 
-            if !r.error.is_empty() {
-                println!("Error: {}", r.error);
-            } else {
-                println!("Download started: id={}", r.download_id);
-                println!("Output: {}", output_path);
-                println!("Sources: {}", r.source_count);
-                println!("State: {}", r.state);
-            }
+            ensure!(r.error.is_empty(), "{}", r.error);
+            println!("Download started: id={}", r.download_id);
+            println!("Primary output: {}", output_path);
+            println!("Sources: {}", r.source_count);
+            println!("State: {}", r.state);
         }
 
         Commands::Downloads => {
@@ -740,9 +786,9 @@ async fn main() -> Result<()> {
 
             for d in &r.downloads {
                 let size_display = format_size(d.target_size);
-                let dl_display = format_size(d.bytes_downloaded);
+                let dl_display = format_size(d.bytes_verified);
                 println!(
-                    "#{} {} [{}] {}/{} ({:.1}%) sources:{} peers:{}",
+                    "#{} {} [{}] verified across sources: {}/{} ({:.1}%) sources:{} peers:{}",
                     d.download_id,
                     d.target_path,
                     d.state,
@@ -752,6 +798,9 @@ async fn main() -> Result<()> {
                     d.source_count,
                     d.peers_connected,
                 );
+                for path in additional_outputs(d) {
+                    println!("    Version: {path}");
+                }
             }
             println!("\n{} download(s)", r.downloads.len());
         }
@@ -763,11 +812,8 @@ async fn main() -> Result<()> {
                 .context("cancel download failed")?;
             let r = response.into_inner();
 
-            if r.success {
-                println!("Cancelled: {}", r.message);
-            } else {
-                println!("Failed: {}", r.message);
-            }
+            ensure!(r.success, "{}", r.message);
+            println!("Cancelled: {}", r.message);
         }
     }
 
@@ -781,5 +827,124 @@ fn format_size(bytes: i64) -> String {
     } else {
         let mb = bytes as f64 / (1024.0 * 1024.0);
         format!("{:.1} MB", mb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_paths_keep_source_order_without_repeating_primary_or_shared_outputs() {
+        let mut download = DownloadInfo {
+            target_path: "album.flac".into(),
+            ..Default::default()
+        };
+        // Legacy servers supply only the target.
+        assert_eq!(additional_outputs(&download).count(), 0);
+        download.output_paths = [
+            "album.flac",
+            "live.flac",
+            "album.flac",
+            "live.flac",
+            "edit.flac",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            additional_outputs(&download).collect::<Vec<_>>(),
+            ["live.flac", "edit.flac"]
+        );
+    }
+
+    #[test]
+    fn partial_match_shows_counts_and_reusable_source() {
+        let alt = AlternativeMatch {
+            info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            file_index: Some(0),
+            matching_pieces: 12,
+            total_pieces: 16,
+            mismatching_pieces: 4,
+            verification: "PARTIAL".into(),
+            ..Default::default()
+        };
+        let label = format_alternative(&alt);
+        assert!(label.contains("[PARTIAL]"));
+        assert!(label.contains("12/16 (75.0%), mismatches: 4"));
+        let value = label
+            .split_once("--source ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_eq!(parse_source(value).unwrap(), (alt.info_hash, 0));
+    }
+
+    #[test]
+    fn require_unambiguous_targets() {
+        for args in [
+            &["scan"][..],
+            &["attach", "1234"],
+            &["detach"],
+            &["search"],
+            &["unregister"],
+            &["unregister", "--id", "0"],
+            &["unregister", "--id", "9", "--path", "/data/distro.iso"],
+            &[
+                "download",
+                "--output",
+                "/data/distro.iso",
+                "--size",
+                "4294967296",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("btdefrag").chain(args.iter().copied()))
+                    .is_err(),
+                "{args:?}"
+            );
+        }
+        Cli::try_parse_from(["btdefrag", "unregister", "--path", "/data/distro.iso"]).unwrap();
+        Cli::try_parse_from(["btdefrag", "unregister", "--id", "9"]).unwrap();
+        Cli::try_parse_from([
+            "btdefrag",
+            "search",
+            "--file-name",
+            "distro.iso",
+            "--file-size",
+            "4294967296",
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn download_requires_full_hash_and_zero_based_file_index() {
+        let hash = "0123456789abcdef0123456789ABCDEF01234567";
+        let parse = |source: &str| {
+            Cli::try_parse_from([
+                "btdefrag",
+                "download",
+                "--output",
+                "distro.iso",
+                "--size",
+                "4294967296",
+                "--torrent",
+                "distro.torrent",
+                "--source",
+                source,
+            ])
+        };
+        parse(&format!("{hash}:0")).unwrap();
+        for invalid in [
+            format!("{hash}:-1"),
+            format!("{hash}:2147483648"),
+            format!("{hash}:1:2"),
+            hash.to_string(),
+            format!("z{}:0", &hash[1..]),
+            format!("{}:0", &hash[..16]),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
     }
 }

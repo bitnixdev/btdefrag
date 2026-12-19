@@ -389,21 +389,37 @@ struct StateBadge {
 
 fn state_badge(state: &str) -> String {
     let (class, text) = match state {
-        "seeding" => ("px-2 py-0.5 rounded text-xs font-medium bg-green-900/50 text-green-400", "seeding"),
-        "registered" => ("px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400", "registered"),
-        "verifying" => ("px-2 py-0.5 rounded text-xs font-medium bg-yellow-900/50 text-yellow-400", "verifying"),
-        "stopped" => ("px-2 py-0.5 rounded text-xs font-medium bg-red-900/50 text-red-400", "stopped"),
-        _ => ("px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400", "unknown"),
+        "seeding" => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-green-900/50 text-green-400",
+            "seeding",
+        ),
+        "registered" => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400",
+            "registered",
+        ),
+        "verifying" => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-yellow-900/50 text-yellow-400",
+            "verifying",
+        ),
+        "stopped" => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-red-900/50 text-red-400",
+            "stopped",
+        ),
+        _ => (
+            "px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400",
+            "unknown",
+        ),
     };
-    StateBadge { class: class.to_string(), text }.to_string()
+    StateBadge {
+        class: class.to_string(),
+        text,
+    }
+    .to_string()
 }
 
 // --- Page handler ---
 
-pub async fn torrent_detail(
-    State(state): State<AppState>,
-    Path(hash): Path<String>,
-) -> Response {
+pub async fn torrent_detail(State(state): State<AppState>, Path(hash): Path<String>) -> Response {
     let info_hash_bytes = match hex::decode(&hash) {
         Ok(b) if b.len() == 20 => b,
         _ => return (StatusCode::BAD_REQUEST, "invalid info_hash").into_response(),
@@ -417,11 +433,20 @@ pub async fn torrent_detail(
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "database error").into_response(),
     };
 
-    let (have, total) = db.count_have_pieces(&info_hash_bytes).await.unwrap_or((0, 0));
-    let contributing = db.get_torrent_contributing_files(&info_hash_bytes).await.unwrap_or_default();
+    let (have, total) = db
+        .count_have_pieces(&info_hash_bytes)
+        .await
+        .unwrap_or((0, 0));
+    let contributing = db
+        .get_torrent_contributing_files(&info_hash_bytes)
+        .await
+        .unwrap_or_default();
 
     // Get file sizes to compute offsets for piece range calculation
-    let file_sizes = db.get_torrent_file_sizes(&info_hash_bytes).await.unwrap_or_default();
+    let file_sizes = db
+        .get_torrent_file_sizes(&info_hash_bytes)
+        .await
+        .unwrap_or_default();
     let piece_length = torrent.piece_length;
     let has_v2 = torrent.meta_version.has_v2();
     let mut file_offsets: Vec<(i32, i64)> = Vec::new();
@@ -435,11 +460,19 @@ pub async fn torrent_detail(
         }
     }
 
-    let flat_tracker_urls: Vec<String> = torrent.tracker_url_tiers.iter().flatten().cloned().collect();
+    let flat_tracker_urls: Vec<String> = torrent
+        .tracker_url_tiers
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
     let tracker_urls: Vec<TrackerUrlDiv> = if flat_tracker_urls.is_empty() {
-        vec![TrackerUrlDiv { text: EmptyLabel { text: "none" }.to_string() }]
+        vec![TrackerUrlDiv {
+            text: EmptyLabel { text: "none" }.to_string(),
+        }]
     } else {
-        flat_tracker_urls.iter()
+        flat_tracker_urls
+            .iter()
             .map(|u| TrackerUrlDiv { text: u.clone() })
             .collect()
     };
@@ -447,7 +480,8 @@ pub async fn torrent_detail(
     let mut file_cards: Vec<FileCard> = Vec::new();
     for cf in &contributing {
         // Find offset for this file
-        let file_offset = file_offsets.iter()
+        let file_offset = file_offsets
+            .iter()
             .find(|(idx, _)| *idx == cf.file_index)
             .map(|(_, o)| *o)
             .unwrap_or(0);
@@ -464,30 +498,49 @@ pub async fn torrent_detail(
             .await
             .unwrap_or((0, 0));
 
-        let detail_label = |label: &'static str| -> String {
-            DetailLabel { text: label }.to_string()
-        };
+        let detail_label =
+            |label: &'static str| -> String { DetailLabel { text: label }.to_string() };
 
         let details = FileCardDetails {
             items: vec![
-                DetailItem { content: format!("{} {}", detail_label("Size"), format_bytes(cf.size)) },
-                DetailItem { content: format!("{} {}/{}", detail_label("Pieces"), file_have, file_total) },
-                DetailItem { content: format!("{} {}", detail_label("Piece Size"), format_bytes(piece_length)) },
+                DetailItem {
+                    content: format!("{} {}", detail_label("Size"), format_bytes(cf.size)),
+                },
+                DetailItem {
+                    content: format!("{} {}/{}", detail_label("Pieces"), file_have, file_total),
+                },
+                DetailItem {
+                    content: format!(
+                        "{} {}",
+                        detail_label("Piece Size"),
+                        format_bytes(piece_length)
+                    ),
+                },
             ],
         };
 
         let disk_paths: Vec<DiskPathDiv> = if cf.disk_paths.is_empty() {
-            vec![DiskPathDiv { text: EmptyLabel { text: "no disk path" }.to_string() }]
+            vec![DiskPathDiv {
+                text: EmptyLabel {
+                    text: "no disk path",
+                }
+                .to_string(),
+            }]
         } else {
-            cf.disk_paths.iter()
+            cf.disk_paths
+                .iter()
                 .map(|p| DiskPathDiv { text: p.clone() })
                 .collect()
         };
 
         file_cards.push(FileCard {
             header: FileCardHeader {
-                path: FileCardPath { text: cf.path_in_torrent.clone() },
-                index: FileCardIndex { text: format!("#{}", cf.file_index) },
+                path: FileCardPath {
+                    text: cf.path_in_torrent.clone(),
+                },
+                index: FileCardIndex {
+                    text: format!("#{}", cf.file_index),
+                },
             },
             details,
             disk_paths: FileCardDiskPaths {
@@ -496,7 +549,10 @@ pub async fn torrent_detail(
             },
             actions: FileCardActions {
                 detach: FileDetachButton {
-                    action: format!("@post('/api/torrents/{}/files/{}/detach')", hash, cf.file_id),
+                    action: format!(
+                        "@post('/api/torrents/{}/files/{}/detach')",
+                        hash, cf.file_id
+                    ),
                     text: "Detach",
                 },
                 unregister: FileUnregisterButton {
@@ -508,40 +564,61 @@ pub async fn torrent_detail(
     }
 
     let page = TorrentDetailPage {
-        back: BackLink { href: "/", text: "\u{2190} Dashboard" },
+        back: BackLink {
+            href: "/",
+            text: "\u{2190} Dashboard",
+        },
         header: TorrentHeader {
-            name: TorrentName { text: torrent.name.clone() },
+            name: TorrentName {
+                text: torrent.name.clone(),
+            },
             hash: TorrentHash { text: hash.clone() },
         },
         info: TorrentInfoGrid {
             cards: vec![
                 InfoCard {
                     label: InfoLabel { text: "State" },
-                    value: InfoValue { content: state_badge(&torrent.state) },
+                    value: InfoValue {
+                        content: state_badge(&torrent.state),
+                    },
                 },
                 InfoCard {
                     label: InfoLabel { text: "Pieces" },
-                    value: InfoValue { content: format!("{}/{}", have, total) },
+                    value: InfoValue {
+                        content: format!("{}/{}", have, total),
+                    },
                 },
                 InfoCard {
                     label: InfoLabel { text: "Uploaded" },
-                    value: InfoValue { content: format_bytes(torrent.uploaded) },
+                    value: InfoValue {
+                        content: format_bytes(torrent.uploaded),
+                    },
                 },
                 InfoCard {
                     label: InfoLabel { text: "Peers" },
-                    value: InfoValue { content: torrent.peer_count.to_string() },
+                    value: InfoValue {
+                        content: torrent.peer_count.to_string(),
+                    },
                 },
                 InfoCard {
                     label: InfoLabel { text: "Piece Size" },
-                    value: InfoValue { content: format_bytes(piece_length) },
+                    value: InfoValue {
+                        content: format_bytes(piece_length),
+                    },
                 },
                 InfoCard {
                     label: InfoLabel { text: "Total Size" },
-                    value: InfoValue { content: format_bytes(torrent.total_size) },
+                    value: InfoValue {
+                        content: format_bytes(torrent.total_size),
+                    },
                 },
                 InfoCard {
-                    label: InfoLabel { text: "Tracked Files" },
-                    value: InfoValue { content: contributing.len().to_string() },
+                    label: InfoLabel {
+                        text: "Tracked Files",
+                    },
+                    value: InfoValue {
+                        content: contributing.len().to_string(),
+                    },
                 },
             ],
         },
@@ -550,36 +627,68 @@ pub async fn torrent_detail(
             urls: tracker_urls,
         },
         files_section: FilesSection {
-            heading: SectionHeading { text: "Tracked Files" },
+            heading: SectionHeading {
+                text: "Tracked Files",
+            },
             cards: file_cards,
         },
         downloading_section: {
-            let downloading_files = db.get_torrent_downloading_files(&info_hash_bytes).await.unwrap_or_default();
+            let downloading_files = db
+                .get_torrent_downloading_files(&info_hash_bytes)
+                .await
+                .unwrap_or_default();
 
-            let detail_label = |label: &'static str| -> String {
-                DetailLabel { text: label }.to_string()
-            };
+            let detail_label =
+                |label: &'static str| -> String { DetailLabel { text: label }.to_string() };
 
             let downloading_cards: Vec<DownloadingFileCard> = downloading_files
                 .iter()
                 .map(|f| {
-                    let pct = if f.size > 0 {
-                        (f.bytes_verified as f64 / f.size as f64 * 100.0).min(100.0)
+                    let pct = if f.total_size > 0 {
+                        (f.bytes_verified as f64 / f.total_size as f64 * 100.0).min(100.0)
                     } else {
                         0.0
                     };
 
                     DownloadingFileCard {
                         header: FileCardHeader {
-                            path: FileCardPath { text: f.path_in_torrent.clone() },
-                            index: FileCardIndex { text: format!("#{}", f.file_index) },
+                            path: FileCardPath {
+                                text: f.path_in_torrent.clone(),
+                            },
+                            index: FileCardIndex {
+                                text: format!("#{}", f.file_index),
+                            },
                         },
                         details: FileCardDetails {
                             items: vec![
-                                DetailItem { content: format!("{} {}", detail_label("Size"), format_bytes(f.size)) },
-                                DetailItem { content: format!("{} {}", detail_label("Downloaded"), format_bytes(f.bytes_downloaded)) },
-                                DetailItem { content: format!("{} {}", detail_label("Verified"), format_bytes(f.bytes_verified)) },
-                                DetailItem { content: format!("{} {}", detail_label("Peers"), torrent.peer_count) },
+                                DetailItem {
+                                    content: format!(
+                                        "{} {}",
+                                        detail_label("Size"),
+                                        format_bytes(f.size)
+                                    ),
+                                },
+                                DetailItem {
+                                    content: format!(
+                                        "{} {}",
+                                        detail_label("Downloaded"),
+                                        format_bytes(f.bytes_downloaded)
+                                    ),
+                                },
+                                DetailItem {
+                                    content: format!(
+                                        "{} {}",
+                                        detail_label("Verified"),
+                                        format_bytes(f.bytes_verified)
+                                    ),
+                                },
+                                DetailItem {
+                                    content: format!(
+                                        "{} {}",
+                                        detail_label("Peers"),
+                                        torrent.peer_count
+                                    ),
+                                },
                             ],
                         },
                         progress: DownloadProgress {
@@ -591,7 +700,12 @@ pub async fn torrent_detail(
                                 },
                             },
                             label: ProgressLabel {
-                                text: format!("{:.1}% — {} / {}", pct, format_bytes(f.bytes_verified), format_bytes(f.size)),
+                                text: format!(
+                                    "{:.1}% — {} / {}",
+                                    pct,
+                                    format_bytes(f.bytes_verified),
+                                    format_bytes(f.total_size)
+                                ),
                             },
                         },
                     }
@@ -599,48 +713,61 @@ pub async fn torrent_detail(
                 .collect();
 
             DownloadingFilesSection {
-                heading: SectionHeading { text: "Downloading" },
+                heading: SectionHeading {
+                    text: "Downloading",
+                },
                 content: downloading_cards,
             }
         },
         inactive_section: {
-            let inactive_files = db.get_torrent_inactive_files(&info_hash_bytes).await.unwrap_or_default();
+            let inactive_files = db
+                .get_torrent_inactive_files(&info_hash_bytes)
+                .await
+                .unwrap_or_default();
 
-            let detail_label = |label: &'static str| -> String {
-                DetailLabel { text: label }.to_string()
-            };
+            let detail_label =
+                |label: &'static str| -> String { DetailLabel { text: label }.to_string() };
 
             let inactive_cards: Vec<InactiveFileCard> = inactive_files
                 .iter()
-                .map(|f| {
-                    InactiveFileCard {
-                        header: FileCardHeader {
-                            path: FileCardPath { text: f.path_in_torrent.clone() },
-                            index: FileCardIndex { text: format!("#{}", f.file_index) },
+                .map(|f| InactiveFileCard {
+                    header: FileCardHeader {
+                        path: FileCardPath {
+                            text: f.path_in_torrent.clone(),
                         },
-                        details: FileCardDetails {
-                            items: vec![
-                                DetailItem { content: format!("{} {}", detail_label("Size"), format_bytes(f.size)) },
-                            ],
+                        index: FileCardIndex {
+                            text: format!("#{}", f.file_index),
                         },
-                        actions: InactiveFileActions {
-                            button: DownloadButton {
-                                action: format!("@post('/api/torrents/{}/files/{}/download')", hash, f.file_index),
-                                text: "Download",
-                            },
+                    },
+                    details: FileCardDetails {
+                        items: vec![DetailItem {
+                            content: format!("{} {}", detail_label("Size"), format_bytes(f.size)),
+                        }],
+                    },
+                    actions: InactiveFileActions {
+                        button: DownloadButton {
+                            action: format!(
+                                "@post('/api/torrents/{}/files/{}/download')",
+                                hash, f.file_index
+                            ),
+                            text: "Download",
                         },
-                    }
+                    },
                 })
                 .collect();
 
             if inactive_cards.is_empty() {
                 InactiveFilesSection {
-                    heading: SectionHeading { text: "Available Files" },
+                    heading: SectionHeading {
+                        text: "Available Files",
+                    },
                     content: vec![],
                 }
             } else {
                 InactiveFilesSection {
-                    heading: SectionHeading { text: "Available Files" },
+                    heading: SectionHeading {
+                        text: "Available Files",
+                    },
                     content: inactive_cards,
                 }
             }

@@ -1,8 +1,6 @@
 # btdefrag
 
-A **content-addressed storage system** that uses BitTorrent as a transport protocol. Files are the primary entity — torrents are an implementation detail.
-
-> **btdefrag is not a torrent client.** Traditional clients are torrent-centric: one torrent, one data directory, one swarm. btdefrag is file-centric: files are identified by content hash, can live at multiple paths, and can be shared across any number of torrents simultaneously.
+btdefrag tracks files by SHA-256 and uses BitTorrent to transfer them. A single file can back multiple torrents, even when their directory layouts and piece sizes differ.
 
 ## The Problem
 
@@ -18,7 +16,7 @@ btdefrag inverts the model:
 
 2. **Torrents are views over files.** When you add a `.torrent`, btdefrag resolves each file entry to an already-registered managed file by matching content hashes. The same managed file can back file entries in many different torrents simultaneously. No data duplication.
 
-3. **Multi-source downloading across swarms.** When downloading a file, btdefrag finds _all_ torrents that contain it, joins every swarm at once, and pulls pieces from whichever has availability. Different torrents can have different `piece_length` values; btdefrag translates between them using file-relative byte ranges as the canonical coordinate system.
+3. **Multi-source downloading across swarms.** Supply one or more torrent sources for a file. btdefrag joins those swarms and requests pieces from available peers. Different torrents can have different `piece_length` values; btdefrag translates between them using file-relative byte ranges as the canonical coordinate system.
 
 4. **Partial seeding is first-class.** A torrent with 10 files where you only have 3 is fine. btdefrag verifies the pieces it can, seeds what it has, and tracks what's missing. Attach more paths later as files become available.
 
@@ -31,7 +29,8 @@ btdefrag-cli          gRPC client (scan, seed, download, list, attach/detach)
     v
 btdefrag-server       daemon process
     +-- api/           gRPC handlers
-    +-- db/            PostgreSQL (own DB for state, optional bitmagnet for discovery)
+    +-- db/            SQLite for state, optional PostgreSQL for Bitmagnet
+    +-- web/           web UI and live updates
     +-- storage/       content-addressed file store, piece reader/writer, scanner
     +-- swarm/         per-torrent swarm managers (seeding + leeching), coordinators
     +-- protocol/      peer wire protocol, peer connection state machine
@@ -55,7 +54,7 @@ scan /data → register files (SHA-256) → add .torrent →
 ```
 download --source hash1:0 --torrent a.torrent --source hash2:3 --torrent b.torrent →
   join both swarms → announce as leecher →
-    schedule pieces (rarest-first across swarms) →
+    request blocks from each swarm →
       verify each piece (SHA-1) → write file bytes → finalize (SHA-256)
 ```
 
@@ -81,13 +80,25 @@ Torrent A:    |--256KB--|--256KB--|--256KB--|  ...
 Torrent B:    |----1MB----|----1MB----|  ...
 ```
 
-btdefrag uses `file_byte_range_to_pieces()` to translate file byte ranges into per-torrent piece indices. Verification requires downloading complete torrent pieces (SHA-1 covers the whole piece), but only the bytes overlapping the target file get written to disk.
+btdefrag uses `file_byte_range_to_pieces()` to translate file byte ranges into per-torrent piece indices. Verification requires downloading complete torrent pieces (SHA-1 covers the whole piece), but only the bytes overlapping the target file get written to disk. Each source has separate verified ranges. The server reuses a range when it can verify the receiving piece, even across different piece sizes. Boundary pieces that include neighboring files may need their own swarm. Already verified pieces skip queued requests. In-flight requests can still overlap. After restart, the server checks published files against their stored SHA-256 digests and reuses their verified ranges. Unfinished files restart from the available verified data.
 
-## Usage
+## Quick start
+
+From the repository root, enter the development shell and build both binaries. The shell provides Rust, `protoc`, OpenSSL and pkg-config.
 
 ```sh
-# Start the server (requires PostgreSQL)
-btdefrag-server --db postgres://localhost/btdefrag --bt-listen [::]:6881
+nix develop
+cargo build --workspace --locked
+./target/debug/btdefrag-server
+```
+
+The server creates a SQLite database in the platform data directory under `btdefrag/btdefrag.db`. Use `--db /path/to/btdefrag.db` or `BTDEFRAG_DB` to choose another file. For Bitmagnet search and alternative lookup, set `BITMAGNET_DB` to a PostgreSQL connection string before starting the server.
+
+Open the [local web UI](http://[::1]:3000/) or use the CLI in a second terminal from the repository root. The CLI connects to `http://[::1]:50051` by default. Use `BTDEFRAG_SERVER` to override it. Both processes need access to the same file paths.
+
+```sh
+export PATH="$PWD/target/debug:$PATH"
+btdefrag health
 
 # Register local files
 btdefrag scan /data/media /data/isos
@@ -98,16 +109,27 @@ btdefrag seed my-torrent.torrent
 # List what's being seeded
 btdefrag torrents
 
-# Download a file from multiple sources
+btdefrag files
+```
+
+### Download from multiple swarms
+
+Pair each `--source` with a `--torrent` in the same order. Use the full 40-digit hexadecimal v1 info hash and zero-based file index. Use one source per torrent. All selected files must have the same byte size and can contain different versions. Replace the example hashes and paths below.
+
+```sh
 btdefrag download \
   --output /data/movie.mkv \
   --size 4294967296 \
-  --source abc123...def:0 --torrent source-a.torrent \
-  --source 789fed...012:3 --torrent source-b.torrent
+  --source 0123456789abcdef0123456789abcdef01234567:0 --torrent source-a.torrent \
+  --source fedcba9876543210fedcba9876543210fedcba98:3 --torrent source-b.torrent
 
 # Monitor downloads
 btdefrag downloads
 ```
+
+The first source owns `--output`. Additional versions get a sibling path such as `movie.mkv.<full-info-hash>`. The server stages each source in the output directory, so allow up to one file’s worth of space per source. Each version becomes available as soon as it verifies. The other swarms keep running. Identical versions share an output. If a sibling finishes before an identical primary, the server hard-links the primary name to that sibling. Existing files with different content are never overwritten. The CLI lists distinct paths and reports verified bytes across sources, including shared bytes.
+
+For example, two 4 GiB versions that differ in one piece count as 8 GiB of verified data. Each version needs its own differing piece. If a piece has no available peer, only the version that needs it waits. Cancelling leaves published versions intact.
 
 ## Status
 
@@ -116,7 +138,7 @@ btdefrag is under active development.
 - **Seeding**: functional. Content-based file resolution, partial piece verification, tracker announces, choking algorithm, multi-torrent concurrent seeding.
 - **Downloading**: implemented. Multi-source downloads across swarms with different piece sizes, in-memory block assembly, SHA-1 verification, SHA-256 finalization.
 - **DHT**: implemented. Kademlia routing, iterative lookups, peer/announce store. Not yet wired to swarm managers.
-- **Discovery**: planned. Bitmagnet integration for automatic torrent discovery.
+- **Discovery**: `search` and `find-alternatives` query Bitmagnet. A `VERIFIED` alternative matches the compared interior pieces. Boundary bytes can still differ. A `PARTIAL` result includes matching and mismatching piece counts. Files with zero matches among comparable pieces are omitted. A `SIZE ONLY` result has no comparable pieces.
 
 ## BEP Roadmap
 

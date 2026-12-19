@@ -30,9 +30,9 @@ async fn get_command_tx(
     state: &tokio::sync::RwLock<ServerState>,
 ) -> Result<mpsc::Sender<Command>, Status> {
     let s = state.read().await;
-    s.command_tx
-        .clone()
-        .ok_or_else(|| Status::unavailable("seeding not configured (requires --db and --bt-listen)"))
+    s.command_tx.clone().ok_or_else(|| {
+        Status::unavailable("seeding not configured (requires --db and --bt-listen)")
+    })
 }
 
 /// Helper to get the own_db from state.
@@ -258,28 +258,21 @@ impl BtDefrag for BtDefragService {
         let source_info_hash = hex::decode(&info_hash_hex)
             .map_err(|e| Status::internal(format!("invalid info_hash: {}", e)))?;
 
-        let file_infos = crate::torrent::metadata::compute_file_piece_info(&torrent);
-
-        let file_infos: Vec<_> = file_infos
-            .iter()
-            .filter(|f| {
-                if !filters.is_empty() {
-                    filters.iter().any(|flt| f.path.contains(flt))
-                } else {
-                    true
-                }
-            })
-            .filter(|f| f.size >= min_file_size)
-            .collect();
-
+        let file_infos = crate::torrent::metadata::compute_file_piece_info(&torrent)
+            .ok_or_else(|| Status::invalid_argument("invalid file sizes or piece data"))?;
         let mut file_alternatives = Vec::new();
 
-        for file_info in &file_infos {
-            let candidates = bm
+        for file_info in file_infos.into_iter().filter(|file| {
+            file.size >= min_file_size
+                && (filters.is_empty() || filters.iter().any(|flt| file.path.contains(flt)))
+        }) {
+            let mut candidates = bm
                 .find_size_matches(file_info.size, &source_info_hash)
                 .await
                 .map_err(|e| Status::internal(format!("size match query failed: {}", e)))?;
 
+            // Only advertise identifiers accepted by the download API.
+            candidates.retain(|c| c.info_hash.len() == 20 && c.file_index >= 0);
             if candidates.is_empty() {
                 if !matches_only {
                     file_alternatives.push(FileAlternatives {
@@ -291,11 +284,15 @@ impl BtDefrag for BtDefragService {
                 continue;
             }
 
-            let candidate_info: std::collections::HashMap<Vec<u8>, (String, i32)> = candidates
-                .iter()
-                .map(|c| (c.info_hash.clone(), (c.path.clone(), c.file_index)))
-                .collect();
-            let candidate_hashes: Vec<Vec<u8>> = candidate_info.keys().cloned().collect();
+            // Batch queries per torrent while retaining each equal-size file.
+            let mut candidate_info = std::collections::HashMap::new();
+            for candidate in candidates {
+                candidate_info
+                    .entry(candidate.info_hash)
+                    .or_insert_with(Vec::new)
+                    .push((candidate.file_index, candidate.path));
+            }
+            let candidate_hashes: Vec<_> = candidate_info.keys().cloned().collect();
 
             let seeder_map = bm
                 .get_seeders(&candidate_hashes, min_seeders)
@@ -335,67 +332,44 @@ impl BtDefrag for BtDefragService {
 
             let mut alternatives = Vec::new();
             let mut seeded_entries: Vec<_> = seeder_map.iter().collect();
-            seeded_entries.sort_by(|a, b| b.1.seeders.cmp(&a.1.seeders));
+            seeded_entries.sort_by_key(|(ih, si)| (std::cmp::Reverse(si.seeders), *ih));
 
-            for (ih, si) in &seeded_entries {
-                let ih_hex = hex::encode(ih);
-                let name = name_map
-                    .get(*ih)
-                    .cloned()
-                    .unwrap_or_else(|| "<unknown>".to_string());
-
-                let (cand_path, _) = match candidate_info.get(*ih) {
-                    Some(v) => v,
-                    None => continue,
+            for (ih, si) in seeded_entries {
+                let Some(siblings) = candidate_info.get(ih) else {
+                    continue;
                 };
-
-                let (verification, matching_pieces, total_pieces) =
-                    if let Some(pd) = piece_map.get(*ih) {
-                        if pd.piece_length == file_info.piece_length {
-                            if let Some(cand_files) = candidate_files.get(*ih) {
-                                if let Some(cand_info) =
-                                    crate::torrent::metadata::compute_candidate_piece_info(
-                                        pd.piece_length,
-                                        &pd.pieces,
-                                        cand_files,
-                                        cand_path,
-                                        file_info.size,
-                                    )
-                                {
-                                    let src = &file_info.interior_piece_hashes;
-                                    let cand = &cand_info.interior_piece_hashes;
-                                    let comparable = src.len().min(cand.len());
-                                    if comparable == 0 {
-                                        ("SIZE ONLY".to_string(), 0u32, 0u32)
-                                    } else {
-                                        let matching = src
-                                            .iter()
-                                            .zip(cand.iter())
-                                            .filter(|(a, b)| a == b)
-                                            .count();
-                                        ("VERIFIED".to_string(), matching as u32, comparable as u32)
-                                    }
-                                } else {
-                                    ("SIZE ONLY".to_string(), 0, 0)
-                                }
-                            } else {
-                                ("SIZE ONLY".to_string(), 0, 0)
-                            }
-                        } else {
-                            ("SIZE ONLY".to_string(), 0, 0)
-                        }
-                    } else {
-                        ("SIZE ONLY".to_string(), 0, 0)
-                    };
-
-                alternatives.push(AlternativeMatch {
-                    info_hash: ih_hex,
-                    torrent_name: name,
-                    seeders: si.seeders,
-                    verification,
-                    matching_pieces,
-                    total_pieces,
+                let compared = match (piece_map.get(ih), candidate_files.get(ih)) {
+                    (Some(pd), Some(files)) => {
+                        file_info.compare_candidates(pd.piece_length, &pd.pieces, files)
+                    }
+                    _ => None,
+                };
+                let mut matches = compared.unwrap_or_else(|| {
+                    siblings
+                        .iter()
+                        .map(|(index, path)| (*index, path.as_str(), Default::default()))
+                        .collect()
                 });
+                matches.sort_by_key(|(index, _, _)| *index);
+                for (index, path, comparison) in matches {
+                    let Some(verification) = comparison.verification() else {
+                        continue;
+                    };
+                    alternatives.push(AlternativeMatch {
+                        info_hash: hex::encode(ih),
+                        torrent_name: name_map
+                            .get(ih)
+                            .cloned()
+                            .unwrap_or_else(|| "<unknown>".to_string()),
+                        file_path: path.to_owned(),
+                        file_index: Some(index),
+                        seeders: si.seeders,
+                        verification: verification.to_owned(),
+                        matching_pieces: comparison.matching,
+                        total_pieces: comparison.compared,
+                        mismatching_pieces: comparison.compared - comparison.matching,
+                    });
+                }
             }
 
             if !alternatives.is_empty() || !matches_only {
@@ -548,11 +522,17 @@ impl BtDefrag for BtDefragService {
             .collect();
 
         let info_hash_hex = match matches.len() {
-            0 => return Err(Status::not_found(format!("no torrent matching prefix '{prefix}'"))),
+            0 => {
+                return Err(Status::not_found(format!(
+                    "no torrent matching prefix '{prefix}'"
+                )));
+            }
             1 => hex::encode(&matches[0].info_hash),
-            n => return Err(Status::invalid_argument(
-                format!("prefix '{prefix}' is ambiguous, matches {n} torrents — provide more characters"),
-            )),
+            n => {
+                return Err(Status::invalid_argument(format!(
+                    "prefix '{prefix}' is ambiguous, matches {n} torrents — provide more characters"
+                )));
+            }
         };
 
         let info_hash_bytes = hex::decode(&info_hash_hex)
@@ -733,14 +713,11 @@ impl BtDefrag for BtDefragService {
         let infos = downloads
             .into_iter()
             .map(|d| {
-                let progress_pct = if d.target_size > 0 {
-                    d.bytes_verified as f64 / d.target_size as f64 * 100.0
-                } else {
-                    0.0
-                };
+                let progress_pct = d.progress_pct();
                 DownloadInfo {
                     download_id: d.download_id,
                     target_path: d.target_path,
+                    output_paths: d.output_paths,
                     target_size: d.target_size,
                     state: d.state,
                     bytes_downloaded: d.bytes_downloaded,
@@ -771,12 +748,12 @@ impl BtDefrag for BtDefragService {
         match coord.cancel_download(req.download_id).await {
             Ok(was_active) => {
                 let msg = if was_active {
-                    format!("cancelled active download {}", req.download_id)
+                    format!("cancelled download {}", req.download_id)
                 } else {
-                    format!("marked download {} as cancelled", req.download_id)
+                    format!("download {} is not active", req.download_id)
                 };
                 Ok(Response::new(CancelDownloadResponse {
-                    success: true,
+                    success: was_active,
                     message: msg,
                 }))
             }

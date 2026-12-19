@@ -131,9 +131,12 @@ message AlternativeMatch {
   string info_hash = 1;
   string torrent_name = 2;
   int32 seeders = 3;
-  string verification = 4; // "VERIFIED", "SIZE ONLY"
+  string verification = 4; // "VERIFIED", "PARTIAL", "SIZE ONLY"
   uint32 matching_pieces = 5;
-  uint32 total_pieces = 6;
+  uint32 total_pieces = 6; // Comparable interior pieces only.
+  string file_path = 7; // Selected file within the alternative torrent.
+  optional int32 file_index = 8; // Zero-based. Older servers omit this.
+  uint32 mismatching_pieces = 9;
 }
 
 message FileAlternatives {
@@ -254,6 +257,7 @@ message DownloadInfo {
   double progress_pct = 7;
   int32 source_count = 8;
   int32 peers_connected = 9;
+  repeated string output_paths = 10; // Distinct versions, including the primary target.
 }
 
 message ListDownloadsResponse {

@@ -4,12 +4,15 @@
 // requests pieces rather than serving them.
 
 use log::{debug, info, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::interval;
+use tokio::time::{Instant, interval};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::own::OwnDb;
@@ -69,11 +72,16 @@ pub enum SwarmCommand {
     Shutdown,
 }
 
+struct InFlight {
+    block: (u32, u32, u32),
+    sent: Instant,
+}
+
 struct LeechingPeerHandle {
     cmd_tx: mpsc::Sender<ManagerCommand>,
     addr: SocketAddr,
     choking_us: bool,
-    inflight: usize,
+    inflight: Vec<InFlight>,
 }
 
 /// Registration message sent from outbound connection tasks back to the main loop.
@@ -83,7 +91,27 @@ struct OutboundPeerReady {
     cmd_tx: mpsc::Sender<ManagerCommand>,
 }
 
+/// Shared by the request producer and the peer dispatcher. A piece can
+/// become unnecessary while its blocks are buffered awaiting a peer.
+#[derive(Clone)]
+pub struct VerifiedPieces(Arc<[AtomicBool]>);
+
+impl VerifiedPieces {
+    fn new(count: u32) -> Self {
+        Self((0..count).map(|_| AtomicBool::new(false)).collect())
+    }
+    pub fn mark(&self, index: u32) {
+        self.0[index as usize].store(true, Ordering::Relaxed);
+    }
+    pub fn contains(&self, index: u32) -> bool {
+        self.0
+            .get(index as usize)
+            .is_some_and(|v| v.load(Ordering::Relaxed))
+    }
+}
+
 pub struct LeechingSwarmManager {
+    pub verified: VerifiedPieces,
     info_hash: [u8; 20],
     peer_id: [u8; 20],
     tracker_client: Arc<TrackerClient>,
@@ -112,7 +140,7 @@ pub struct LeechingSwarmManager {
     /// BEP 7: session-stable key for tracker correlation across address families.
     key: u32,
     /// Block requests that couldn't be dispatched (no eligible peer yet).
-    pending_requests: Vec<(u32, u32, u32)>,
+    pending_requests: VecDeque<(u32, u32, u32)>,
     /// BEP 11: PEX state machine for generating peer exchange messages.
     pex_state: PexState,
 }
@@ -149,6 +177,7 @@ impl LeechingSwarmManager {
             event_tx,
             event_rx,
             piece_count,
+            verified: VerifiedPieces::new(piece_count),
             peer_bitfields: HashMap::new(),
             peer_availability: HashMap::new(),
             swarm_event_tx,
@@ -162,7 +191,7 @@ impl LeechingSwarmManager {
             outbound_ready_rx,
             meta_version,
             key: rand::random(),
-            pending_requests: Vec::new(),
+            pending_requests: VecDeque::new(),
             pex_state: PexState::new(),
         }
     }
@@ -173,14 +202,21 @@ impl LeechingSwarmManager {
 
     /// Get peer availability count for a piece.
     pub fn piece_availability(&self, piece_index: u32) -> u16 {
-        self.peer_availability.get(&piece_index).copied().unwrap_or(0)
+        self.peer_availability
+            .get(&piece_index)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Run the leeching swarm manager loop. Blocks until cancelled or shutdown.
     pub async fn run(mut self) {
         let hash_hex = hex::encode(self.info_hash);
-        info!("leeching swarm starting for {} ({} trackers, {} pieces)",
-            hash_hex, self.announce_list.url_count(), self.piece_count);
+        info!(
+            "leeching swarm starting for {} ({} trackers, {} pieces)",
+            hash_hex,
+            self.announce_list.url_count(),
+            self.piece_count
+        );
 
         // Announce Started
         self.announce_all(AnnounceEvent::Started).await;
@@ -228,7 +264,9 @@ impl LeechingSwarmManager {
                     self.handle_incoming_peer(incoming).await;
                 }
                 _ = connect_timer.tick() => {
+                    self.expire_requests();
                     self.connect_to_new_peers().await;
+                    self.retry_pending_requests().await;
                 }
                 _ = announce_timer.tick() => {
                     self.announce_all(AnnounceEvent::None).await;
@@ -262,12 +300,16 @@ impl LeechingSwarmManager {
                 cmd_tx: ready.cmd_tx,
                 addr: ready.addr,
                 choking_us: true,
-                inflight: 0,
+                inflight: Vec::new(),
             },
         );
 
-        info!("outbound peer {} registered (peer_id={}), {} peers total",
-            ready.addr, hex::encode(ready.peer_id), self.peers.len());
+        info!(
+            "outbound peer {} registered (peer_id={}), {} peers total",
+            ready.addr,
+            hex::encode(ready.peer_id),
+            self.peers.len()
+        );
 
         self.update_peer_count_in_db();
 
@@ -308,14 +350,18 @@ impl LeechingSwarmManager {
                 cmd_tx: cmd_tx.clone(),
                 addr,
                 choking_us: true,
-                inflight: 0,
+                inflight: Vec::new(),
             },
         );
 
         self.connected_addrs.insert(addr);
 
-        info!("incoming peer {} connected (peer_id={}), {} peers total",
-            addr, hex::encode(remote_peer_id), self.peers.len());
+        info!(
+            "incoming peer {} connected (peer_id={}), {} peers total",
+            addr,
+            hex::encode(remote_peer_id),
+            self.peers.len()
+        );
 
         self.update_peer_count_in_db();
 
@@ -347,10 +393,17 @@ impl LeechingSwarmManager {
             PeerEvent::Interested { .. } | PeerEvent::NotInterested { .. } => {}
             PeerEvent::Disconnected { peer_id } => {
                 if let Some(handle) = self.peers.remove(&peer_id) {
-                    info!("peer {} disconnected, {} peers remain",
-                        handle.addr, self.peers.len());
+                    info!(
+                        "peer {} disconnected, {} peers remain",
+                        handle.addr,
+                        self.peers.len()
+                    );
+                    self.pending_requests
+                        .extend(handle.inflight.into_iter().map(|r| r.block));
+                    self.retry_pending_requests().await;
                     self.connected_addrs.remove(&handle.addr);
-                    self.pex_state.apply(PexEvent::PeerDisconnected { addr: handle.addr });
+                    self.pex_state
+                        .apply(PexEvent::PeerDisconnected { addr: handle.addr });
                     self.pex_state.unregister_pex_peer(&peer_id);
                     self.update_peer_count_in_db();
                     // Remove from bitfields and update availability
@@ -372,10 +425,22 @@ impl LeechingSwarmManager {
                 offset,
                 data,
             } => {
-                self.downloaded += data.len() as u64;
-                if let Some(handle) = self.peers.get_mut(&peer_id) {
-                    handle.inflight = handle.inflight.saturating_sub(1);
+                let Some(handle) = self.peers.get_mut(&peer_id) else {
+                    return;
+                };
+                let Some(pos) = handle
+                    .inflight
+                    .iter()
+                    .position(|r| r.block.0 == piece_index && r.block.1 == offset)
+                else {
+                    return;
+                };
+                let request = handle.inflight.swap_remove(pos).block;
+                if data.len() != request.2 as usize {
+                    self.pending_requests.push_back(request);
+                    return;
                 }
+                self.downloaded += data.len() as u64;
                 let _ = self
                     .swarm_event_tx
                     .send(SwarmEvent::BlockReceived {
@@ -390,8 +455,10 @@ impl LeechingSwarmManager {
             PeerEvent::PeerBitfield { peer_id, bitfield } => {
                 let have_count = count_bits(&bitfield);
                 if let Some(handle) = self.peers.get(&peer_id) {
-                    info!("peer {} sent bitfield: has {}/{} pieces",
-                        handle.addr, have_count, self.piece_count);
+                    info!(
+                        "peer {} sent bitfield: has {}/{} pieces",
+                        handle.addr, have_count, self.piece_count
+                    );
                 }
                 self.add_availability(&bitfield);
                 self.peer_bitfields.insert(peer_id, bitfield);
@@ -410,7 +477,7 @@ impl LeechingSwarmManager {
                     }
                 } else {
                     // Create bitfield if we didn't get one
-                    let num_bytes = ((self.piece_count as usize) + 7) / 8;
+                    let num_bytes = (self.piece_count as usize).div_ceil(8);
                     let mut bf = vec![0u8; num_bytes];
                     let byte_idx = piece_index as usize / 8;
                     let bit_idx = 7 - (piece_index as usize % 8);
@@ -434,7 +501,9 @@ impl LeechingSwarmManager {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
                     info!("peer {} choked us", handle.addr);
                     handle.choking_us = true;
-                    handle.inflight = 0;
+                    self.pending_requests
+                        .extend(handle.inflight.drain(..).map(|r| r.block));
+                    self.retry_pending_requests().await;
                 }
             }
             PeerEvent::PeerUnchoked { peer_id } => {
@@ -473,12 +542,15 @@ impl LeechingSwarmManager {
             // BEP 6 Fast Extension events — logged and ignored for now
             PeerEvent::PeerHaveAll { peer_id } => {
                 // Treat as having all pieces: create a full bitfield
-                let num_bytes = ((self.piece_count as usize) + 7) / 8;
+                let num_bytes = (self.piece_count as usize).div_ceil(8);
                 let bf = vec![0xFFu8; num_bytes];
                 self.add_availability(&bf);
                 self.peer_bitfields.insert(peer_id, bf);
                 if let Some(handle) = self.peers.get(&peer_id) {
-                    debug!("peer {} sent HaveAll ({} pieces)", handle.addr, self.piece_count);
+                    debug!(
+                        "peer {} sent HaveAll ({} pieces)",
+                        handle.addr, self.piece_count
+                    );
                 }
                 self.retry_pending_requests().await;
             }
@@ -487,26 +559,59 @@ impl LeechingSwarmManager {
                     debug!("peer {} sent HaveNone", handle.addr);
                 }
             }
-            PeerEvent::SuggestPiece { peer_id, piece_index } => {
+            PeerEvent::SuggestPiece {
+                peer_id,
+                piece_index,
+            } => {
                 if let Some(handle) = self.peers.get(&peer_id) {
-                    debug!("peer {} suggested piece {} (ignored)", handle.addr, piece_index);
+                    debug!(
+                        "peer {} suggested piece {} (ignored)",
+                        handle.addr, piece_index
+                    );
                 }
             }
-            PeerEvent::RequestRejected { peer_id, index, .. } => {
+            PeerEvent::RequestRejected {
+                peer_id,
+                index,
+                begin,
+                length,
+            } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
                     debug!("peer {} rejected request for piece {}", handle.addr, index);
-                    handle.inflight = handle.inflight.saturating_sub(1);
+                    if let Some(i) = handle
+                        .inflight
+                        .iter()
+                        .position(|r| r.block == (index, begin, length))
+                    {
+                        self.pending_requests
+                            .push_back(handle.inflight.swap_remove(i).block);
+                    }
                 }
             }
-            PeerEvent::PeerAllowedFast { peer_id, piece_index } => {
+            PeerEvent::PeerAllowedFast {
+                peer_id,
+                piece_index,
+            } => {
                 if let Some(handle) = self.peers.get(&peer_id) {
-                    debug!("peer {} allowed fast piece {} (ignored)", handle.addr, piece_index);
+                    debug!(
+                        "peer {} allowed fast piece {} (ignored)",
+                        handle.addr, piece_index
+                    );
                 }
             }
             // BEP 11 PEX — leeching manager uses PEX for peer discovery
-            PeerEvent::PexReceived { peer_id, added, dropped, .. } => {
-                debug!("peer {} sent PEX: {} added, {} dropped",
-                    hex::encode(peer_id), added.len(), dropped.len());
+            PeerEvent::PexReceived {
+                peer_id,
+                added,
+                dropped,
+                ..
+            } => {
+                debug!(
+                    "peer {} sent PEX: {} added, {} dropped",
+                    hex::encode(peer_id),
+                    added.len(),
+                    dropped.len()
+                );
                 for (addr, _flags) in added {
                     if !self.connected_addrs.contains(&addr) && !self.known_peers.contains(&addr) {
                         self.known_peers.push(addr);
@@ -518,29 +623,80 @@ impl LeechingSwarmManager {
             }
             // BEP 5 DHT port — logged and ignored for now
             PeerEvent::DhtPort { peer_id, port } => {
-                debug!("peer {} sent DHT port {} (ignored)", hex::encode(peer_id), port);
+                debug!(
+                    "peer {} sent DHT port {} (ignored)",
+                    hex::encode(peer_id),
+                    port
+                );
             }
             // BEP 9 ut_metadata events — logged and ignored for leeching manager
             // (metadata download state machine would be wired here in the future)
             PeerEvent::MetadataRequest { peer_id, piece } => {
-                debug!("peer {} requested metadata piece {} (handled by peer connection)", hex::encode(peer_id), piece);
+                debug!(
+                    "peer {} requested metadata piece {} (handled by peer connection)",
+                    hex::encode(peer_id),
+                    piece
+                );
             }
             PeerEvent::MetadataData { peer_id, piece, .. } => {
-                debug!("peer {} sent metadata piece {} (logged for future metadata download)", hex::encode(peer_id), piece);
+                debug!(
+                    "peer {} sent metadata piece {} (logged for future metadata download)",
+                    hex::encode(peer_id),
+                    piece
+                );
             }
             PeerEvent::MetadataRejected { peer_id, piece } => {
-                debug!("peer {} rejected metadata piece {} (logged for future metadata download)", hex::encode(peer_id), piece);
+                debug!(
+                    "peer {} rejected metadata piece {} (logged for future metadata download)",
+                    hex::encode(peer_id),
+                    piece
+                );
             }
             // BEP 52 v2 hash events — logged and ignored for now
             PeerEvent::HashRequestReceived { peer_id, .. } => {
-                debug!("peer {} sent hash request (ignored in leeching manager)", hex::encode(peer_id));
+                debug!(
+                    "peer {} sent hash request (ignored in leeching manager)",
+                    hex::encode(peer_id)
+                );
             }
             PeerEvent::HashesReceived { peer_id, .. } => {
-                debug!("peer {} sent hashes (logged for future v2 download)", hex::encode(peer_id));
+                debug!(
+                    "peer {} sent hashes (logged for future v2 download)",
+                    hex::encode(peer_id)
+                );
             }
             PeerEvent::HashRejectReceived { peer_id, .. } => {
-                debug!("peer {} sent hash reject (logged for future v2 download)", hex::encode(peer_id));
+                debug!(
+                    "peer {} sent hash reject (logged for future v2 download)",
+                    hex::encode(peer_id)
+                );
             }
+        }
+    }
+
+    /// Recover requests even when a connected peer silently stops replying.
+    fn expire_requests(&mut self) {
+        for peer in self.peers.values_mut() {
+            peer.inflight.retain(|request| {
+                if request.sent.elapsed() < Duration::from_secs(60) {
+                    return true;
+                }
+                let (index, begin, length) = request.block;
+                // Preserve wire order if the retry goes to this peer again.
+                // A full channel retains the request until the next tick.
+                if matches!(
+                    peer.cmd_tx.try_send(ManagerCommand::CancelBlock {
+                        index,
+                        begin,
+                        length
+                    }),
+                    Err(mpsc::error::TrySendError::Full(_))
+                ) {
+                    return true;
+                }
+                self.pending_requests.push_back(request.block);
+                false
+            });
         }
     }
 
@@ -559,26 +715,28 @@ impl LeechingSwarmManager {
             .peers
             .values()
             .filter(|h| !h.choking_us)
-            .map(|h| MAX_INFLIGHT_PER_PEER.saturating_sub(h.inflight))
+            .map(|h| MAX_INFLIGHT_PER_PEER.saturating_sub(h.inflight.len()))
             .sum();
 
         if available_capacity == 0 {
             return;
         }
 
-        // Only retry up to available_capacity requests — the rest stay buffered.
-        let retry_count = self.pending_requests.len().min(available_capacity);
-        let to_retry: Vec<_> = self.pending_requests.drain(..retry_count).collect();
-
-        debug!(
-            "retrying {} of {} buffered block requests ({} slots available)",
-            retry_count,
-            retry_count + self.pending_requests.len(),
-            available_capacity
-        );
-
-        for (piece_index, offset, length) in to_retry {
+        // Skip stale requests without consuming a peer slot. Bound attempts
+        // to the original queue length because dispatch can requeue a block.
+        let mut attempts = 0;
+        for _ in 0..self.pending_requests.len() {
+            let Some((piece_index, offset, length)) = self.pending_requests.pop_front() else {
+                break;
+            };
+            if self.verified.contains(piece_index) {
+                continue;
+            }
             self.dispatch_request(piece_index, offset, length).await;
+            attempts += 1;
+            if attempts == available_capacity {
+                break;
+            }
         }
     }
 
@@ -596,49 +754,63 @@ impl LeechingSwarmManager {
         for piece_idx in 0..self.piece_count {
             let byte_idx = piece_idx as usize / 8;
             let bit_idx = 7 - (piece_idx as usize % 8);
-            if byte_idx < bitfield.len() && (bitfield[byte_idx] & (1 << bit_idx)) != 0 {
-                if let Some(count) = self.peer_availability.get_mut(&piece_idx) {
-                    *count = count.saturating_sub(1);
-                }
+            if byte_idx < bitfield.len()
+                && (bitfield[byte_idx] & (1 << bit_idx)) != 0
+                && let Some(count) = self.peer_availability.get_mut(&piece_idx)
+            {
+                *count = count.saturating_sub(1);
             }
         }
     }
 
     /// Find an unchoked peer that has the given piece and dispatch a block request.
     async fn dispatch_request(&mut self, piece_index: u32, offset: u32, length: u32) {
+        if self.verified.contains(piece_index) {
+            return;
+        }
         // Find an unchoked peer with capacity
         let target_peer = self
             .peers
             .iter()
             .filter(|(pid, handle)| {
                 !handle.choking_us
-                    && handle.inflight < MAX_INFLIGHT_PER_PEER
+                    && handle.inflight.len() < MAX_INFLIGHT_PER_PEER
                     && self.peer_has_piece(pid, piece_index)
             })
-            .min_by_key(|(_, handle)| handle.inflight)
+            .min_by_key(|(_, handle)| handle.inflight.len())
             .map(|(pid, _)| *pid);
 
-        if let Some(pid) = target_peer {
-            if let Some(handle) = self.peers.get_mut(&pid) {
-                handle.inflight += 1;
-                let _ = handle
-                    .cmd_tx
-                    .send(ManagerCommand::RequestBlock {
-                        index: piece_index,
-                        begin: offset,
-                        length,
-                    })
-                    .await;
+        if let Some(handle) = target_peer.and_then(|pid| self.peers.get_mut(&pid)) {
+            if handle
+                .cmd_tx
+                .send(ManagerCommand::RequestBlock {
+                    index: piece_index,
+                    begin: offset,
+                    length,
+                })
+                .await
+                .is_ok()
+            {
+                handle.inflight.push(InFlight {
+                    block: (piece_index, offset, length),
+                    sent: Instant::now(),
+                });
+                return;
             }
-        } else {
-            // Buffer for retry when peer state changes
-            self.pending_requests.push((piece_index, offset, length));
+            handle.choking_us = true;
         }
+        self.pending_requests
+            .push_back((piece_index, offset, length));
     }
 
-    async fn dispatch_cancel(&self, piece_index: u32, offset: u32, length: u32) {
-        // Send cancel to all peers (we don't track which peer got which request)
-        for handle in self.peers.values() {
+    async fn dispatch_cancel(&mut self, piece_index: u32, offset: u32, length: u32) {
+        let request = (piece_index, offset, length);
+        self.pending_requests.retain(|r| *r != request);
+        for handle in self.peers.values_mut() {
+            let Some(i) = handle.inflight.iter().position(|r| r.block == request) else {
+                continue;
+            };
+            handle.inflight.swap_remove(i);
             let _ = handle
                 .cmd_tx
                 .send(ManagerCommand::CancelBlock {
@@ -674,8 +846,12 @@ impl LeechingSwarmManager {
             .collect();
 
         if !to_connect.is_empty() {
-            info!("connecting to {} new peers ({} known, {} connected)",
-                to_connect.len(), self.known_peers.len(), self.peers.len());
+            info!(
+                "connecting to {} new peers ({} known, {} connected)",
+                to_connect.len(),
+                self.known_peers.len(),
+                self.peers.len()
+            );
         }
 
         for addr in to_connect {
@@ -691,7 +867,9 @@ impl LeechingSwarmManager {
             let listen_port = self.listen_port;
             tokio::spawn(async move {
                 let connector = OutboundConnector::new(connector_peer_id, connector_info_hash)
-                    .with_v2_upgrade(connector_meta_version == crate::torrent::v2::TorrentVersion::Hybrid);
+                    .with_v2_upgrade(
+                        connector_meta_version == crate::torrent::v2::TorrentVersion::Hybrid,
+                    );
                 match connector.connect(addr, Duration::from_secs(10)).await {
                     Ok((stream, remote_peer_id, supports_extensions)) => {
                         let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);
@@ -745,7 +923,10 @@ impl LeechingSwarmManager {
         let with_pieces = self.peer_bitfields.len();
         info!(
             "swarm status: {} peers ({} unchoked, {} with bitfields), {} known addrs",
-            total, unchoked, with_pieces, self.known_peers.len()
+            total,
+            unchoked,
+            with_pieces,
+            self.known_peers.len()
         );
     }
 
@@ -774,7 +955,9 @@ impl LeechingSwarmManager {
 
             match self.tracker_client.announce(&req).await {
                 Ok(resp) => {
-                    let new_peers: Vec<_> = resp.peers.iter()
+                    let new_peers: Vec<_> = resp
+                        .peers
+                        .iter()
                         .filter(|addr| !self.known_peers.contains(addr))
                         .copied()
                         .collect();
@@ -787,9 +970,8 @@ impl LeechingSwarmManager {
                         new_peers.len(),
                         self.known_peers.len() + new_peers.len(),
                     );
-                    self.announce_list.apply(AnnounceOutcome::Success {
-                        url: tracker_url,
-                    });
+                    self.announce_list
+                        .apply(AnnounceOutcome::Success { url: tracker_url });
                     for peer_addr in new_peers {
                         self.known_peers.push(peer_addr);
                     }
@@ -799,10 +981,12 @@ impl LeechingSwarmManager {
                         .await;
                 }
                 Err(e) => {
-                    warn!("tracker announce to {} (tier {}) failed: {e}", tracker_url, tier_idx);
-                    self.announce_list.apply(AnnounceOutcome::Failure {
-                        url: tracker_url,
-                    });
+                    warn!(
+                        "tracker announce to {} (tier {}) failed: {e}",
+                        tracker_url, tier_idx
+                    );
+                    self.announce_list
+                        .apply(AnnounceOutcome::Failure { url: tracker_url });
                 }
             }
         }
@@ -817,7 +1001,10 @@ impl LeechingSwarmManager {
             match action {
                 PexAction::SendPex { peer_id, message } => {
                     if let Some(handle) = self.peers.get(&peer_id) {
-                        let _ = handle.cmd_tx.send(ManagerCommand::SendPex { message }).await;
+                        let _ = handle
+                            .cmd_tx
+                            .send(ManagerCommand::SendPex { message })
+                            .await;
                     }
                 }
             }
@@ -828,8 +1015,8 @@ impl LeechingSwarmManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracker::announce_list::AnnounceList;
     use crate::torrent::v2::TorrentVersion;
+    use crate::tracker::announce_list::AnnounceList;
 
     /// Build a minimal LeechingSwarmManager for unit testing.
     async fn test_manager() -> (
@@ -876,7 +1063,7 @@ mod tests {
                 cmd_tx,
                 addr: "127.0.0.1:6881".parse().unwrap(),
                 choking_us: false,
-                inflight: 0,
+                inflight: Vec::new(),
             },
         );
         // Bitfield with all 16 pieces set: 2 bytes, all bits on.
@@ -896,11 +1083,16 @@ mod tests {
         for i in 0..MAX_INFLIGHT_PER_PEER as u32 {
             mgr.dispatch_request(0, i * 16384, 16384).await;
         }
-        assert_eq!(mgr.peers[&peer_id].inflight, MAX_INFLIGHT_PER_PEER);
+        assert_eq!(mgr.peers[&peer_id].inflight.len(), MAX_INFLIGHT_PER_PEER);
 
         // Next request should be buffered because the peer is full.
-        mgr.dispatch_request(0, MAX_INFLIGHT_PER_PEER as u32 * 16384, 16384).await;
-        assert_eq!(mgr.pending_requests.len(), 1, "request should be buffered when peer is full");
+        mgr.dispatch_request(0, MAX_INFLIGHT_PER_PEER as u32 * 16384, 16384)
+            .await;
+        assert_eq!(
+            mgr.pending_requests.len(),
+            1,
+            "request should be buffered when peer is full"
+        );
 
         // Simulate receiving one block — must free a slot.
         mgr.handle_peer_event(PeerEvent::BlockDownloaded {
@@ -919,13 +1111,13 @@ mod tests {
             "pending request should be dispatched after inflight slot freed"
         );
         assert_eq!(
-            mgr.peers[&peer_id].inflight,
+            mgr.peers[&peer_id].inflight.len(),
             MAX_INFLIGHT_PER_PEER,
             "retried request should re-saturate the peer"
         );
 
-        // Drain all inflight by receiving blocks — inflight must reach 0.
-        for i in 0..MAX_INFLIGHT_PER_PEER as u32 {
+        // The first block already arrived. Include the extra queued block.
+        for i in 1..=MAX_INFLIGHT_PER_PEER as u32 {
             mgr.handle_peer_event(PeerEvent::BlockDownloaded {
                 peer_id,
                 piece_index: 0,
@@ -938,14 +1130,119 @@ mod tests {
         // MAX_INFLIGHT_PER_PEER blocks against MAX_INFLIGHT_PER_PEER inflight,
         // so inflight should now be 0.
         assert_eq!(
-            mgr.peers[&peer_id].inflight,
+            mgr.peers[&peer_id].inflight.len(),
             0,
             "inflight must reach 0 after all blocks received"
         );
 
         // New requests should dispatch successfully (not get buffered).
         mgr.dispatch_request(1, 0, 16384).await;
-        assert_eq!(mgr.peers[&peer_id].inflight, 1, "new request should dispatch after drain");
-        assert_eq!(mgr.pending_requests.len(), 0, "request should not be buffered");
+        assert_eq!(
+            mgr.peers[&peer_id].inflight.len(),
+            1,
+            "new request should dispatch after drain"
+        );
+        assert_eq!(
+            mgr.pending_requests.len(),
+            0,
+            "request should not be buffered"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_reassigns_only_outstanding_blocks() {
+        let (mut mgr, mut events, _commands) = test_manager().await;
+        let peer = [1; 20];
+        let _first = add_unchoked_peer(&mut mgr, peer);
+        mgr.dispatch_request(3, 0, 16384).await;
+        mgr.dispatch_request(3, 16384, 1024).await;
+        for _ in 0..2 {
+            mgr.handle_peer_event(PeerEvent::BlockDownloaded {
+                peer_id: peer,
+                piece_index: 3,
+                offset: 0,
+                data: vec![1; 16384],
+            })
+            .await;
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SwarmEvent::BlockReceived { offset: 0, .. })
+        ));
+        assert!(events.try_recv().is_err());
+        let mut second = add_unchoked_peer(&mut mgr, [2; 20]);
+        mgr.handle_peer_event(PeerEvent::Disconnected { peer_id: peer })
+            .await;
+        assert!(matches!(
+            second.try_recv(),
+            Ok(ManagerCommand::RequestBlock {
+                index: 3,
+                begin: 16384,
+                length: 1024
+            })
+        ));
+        assert!(second.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn silent_peer_releases_stale_requests_only() {
+        let (mut mgr, _events, _commands) = test_manager().await;
+        let peer = [7; 20];
+        let mut commands = add_unchoked_peer(&mut mgr, peer);
+        tokio::time::pause();
+        mgr.dispatch_request(3, 0, 16384).await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        mgr.dispatch_request(3, 16384, 1024).await;
+        mgr.expire_requests();
+        assert_eq!(mgr.pending_requests, [(3, 0, 16384)]);
+        assert_eq!(mgr.peers[&peer].inflight[0].block, (3, 16384, 1024));
+        mgr.retry_pending_requests().await;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ManagerCommand::RequestBlock { begin: 0, .. })
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ManagerCommand::RequestBlock { begin: 16384, .. })
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ManagerCommand::CancelBlock {
+                index: 3,
+                begin: 0,
+                length: 16384
+            })
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ManagerCommand::RequestBlock {
+                index: 3,
+                begin: 0,
+                length: 16384
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn verified_ranges_skip_buffered_and_new_requests_without_starving_later_pieces() {
+        let (mut mgr, _events, _commands) = test_manager().await;
+        for i in 0..20 {
+            mgr.dispatch_request(3, i * 16384, 16384).await;
+        }
+        mgr.dispatch_request(4, 0, 8192).await;
+        let verified = mgr.verified.clone();
+        verified.mark(3);
+        let mut commands = add_unchoked_peer(&mut mgr, [2; 20]);
+        mgr.retry_pending_requests().await;
+        mgr.dispatch_request(3, 0, 16384).await;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ManagerCommand::RequestBlock {
+                index: 4,
+                begin: 0,
+                length: 8192
+            })
+        ));
+        assert!(commands.try_recv().is_err());
     }
 }
