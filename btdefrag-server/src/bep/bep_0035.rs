@@ -5,6 +5,7 @@ mod command;
 mod trust;
 mod wire;
 
+pub(crate) use command::CertificateFile;
 pub use command::{Sign, Verify};
 
 use anyhow::{Result, ensure};

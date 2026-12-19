@@ -1,3 +1,6 @@
+mod publication;
+
+mod hints;
 use super::{Publication, Runtime, Subscription, Updates};
 use crate::{
     bep::{bep_0035::SigningIdentity, conformance},
@@ -433,3 +436,5 @@ async fn starting_the_daemon_checks_each_subscription_once() -> Result<()> {
     assert_eq!(runtime.db.get_active_downloads().await?.len(), 1);
     Ok(())
 }
+
+mod admission;

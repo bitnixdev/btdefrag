@@ -61,9 +61,7 @@ async fn seed(db: &OwnDb, root: &Path, metainfo: Value) -> Result<()> {
 async fn selected(db: &OwnDb, path: &Path, raw: &[u8], index: i32) -> Result<MultiSourceDownload> {
     let meta = Metainfo::parse(raw)?;
     let source = DownloadSource::select(&meta, index)?;
-    let input = source
-        .registration(index, Some(meta))
-        .including_envelope(raw);
+    let input = source.registration(index, Some(meta));
     let id = db
         .create_download(path.to_str().unwrap(), source.size, &[input])
         .await?;

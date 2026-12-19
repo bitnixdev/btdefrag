@@ -9,12 +9,18 @@ use crate::bep::bep_0052::metainfo::TorrentVersion;
 use crate::storage::layout::{TorrentFile, TorrentLayout};
 use crate::torrent::{Metainfo, Verification};
 
+mod updates;
+pub(crate) use updates::Admission;
+#[cfg(test)]
+mod admission_faults;
 mod web_seeds;
+
 /// btdefrag's own SQLite database for tracking managed files,
 /// locations, and torrent memberships.
 #[derive(Clone)]
 pub struct OwnDb {
     pool: SqlitePool,
+    publishers: updates::Publishers,
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +96,6 @@ fn torrent_row_from_db(
 }
 
 pub struct DownloadInput {
-    pub(crate) local_hints: crate::bep::bep_0038::FileHints,
     pub info_hash: [u8; 20],
     pub file_index: i32,
     pub file_offset: i64,
@@ -126,13 +131,19 @@ impl OwnDb {
             .await
             .context("failed to run database migrations")?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            publishers: Default::default(),
+        })
     }
 
     /// Create an OwnDb from an existing pool (for testing).
     #[cfg(test)]
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            publishers: Default::default(),
+        }
     }
 
     /// Connect to an in-memory SQLite database with migrations (for testing).
@@ -156,7 +167,10 @@ impl OwnDb {
             .await
             .context("failed to run database migrations")?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            publishers: Default::default(),
+        })
     }
 
     /// Check database connectivity.
@@ -1142,7 +1156,7 @@ impl OwnDb {
         inputs: &[DownloadInput],
     ) -> Result<i64> {
         let ids = self
-            .create_downloads(&[(target_path, target_size, inputs)])
+            .create_downloads(&[(target_path, target_size, inputs)], Admission::Direct)
             .await?;
         Ok(ids[0])
     }
@@ -1152,6 +1166,7 @@ impl OwnDb {
     pub(crate) async fn create_downloads(
         &self,
         files: &[(&str, i64, &[DownloadInput])],
+        admission: Admission<'_>,
     ) -> Result<Vec<i64>> {
         let mut tx = self.pool.begin().await?;
         let mut ids = Vec::with_capacity(files.len());
@@ -1190,7 +1205,7 @@ impl OwnDb {
                 .execute(&mut *tx)
                 .await?;
                     Self::save_web_seeds(&mut tx, t).await?;
-                    Self::insert_hints(&mut tx, &input.info_hash, &input.local_hints).await?;
+                    Self::insert_hints(&mut tx, &input.info_hash, &t.local_hints).await?;
                     for f in &t.file_metas {
                         sqlx::query(
                             "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding)
@@ -1246,6 +1261,9 @@ impl OwnDb {
             }
             ids.push(id);
         }
+        // The transaction includes every new file and the update decision.
+        // A superseding revision or cursor failure rolls back the whole batch.
+        admission.authorize(&mut tx).await?;
         tx.commit().await?;
         Ok(ids)
     }
@@ -1848,6 +1866,14 @@ impl OwnDb {
 
     /// Set a setting value (upsert).
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        Self::write_setting(&mut *self.pool.acquire().await?, key, value).await
+    }
+
+    async fn write_setting(
+        connection: &mut sqlx::SqliteConnection,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
         sqlx::query(
             "INSERT INTO settings (key, value, updated_at)
              VALUES (?1, ?2, datetime('now'))
@@ -1857,7 +1883,7 @@ impl OwnDb {
         )
         .bind(key)
         .bind(value)
-        .execute(&self.pool)
+        .execute(connection)
         .await
         .context("set_setting failed")?;
         Ok(())
@@ -2130,7 +2156,6 @@ mod tests {
             .await?;
         }
         let inputs = hashes.map(|info_hash| DownloadInput {
-            local_hints: Default::default(),
             info_hash,
             file_index: 0,
             file_offset: 0,

@@ -1,0 +1,74 @@
+// BEP 39/46/49. One selected file, a single URL successor and two mutable
+// entry points. A failing cursor write or superseding signed item at commit
+// must leave the old selection untouched. A previously selected successor
+// must still commit its new cursor without registering the file again.
+type Route = 0..=2; // HTTP subscription, mutable magnet, distributed feed
+
+struct Admission {
+    registered: 0..=1,
+    retired: Bool,
+    rejected: Bool,
+    route: Route,
+    interrupted: Bool,
+}
+
+impl Admission {
+    action init() -> Admission {
+        Self { registered: 0, retired: false, rejected: false, route: 0, interrupted: false }
+    }
+
+    action existing(self) -> Admission {
+        require self.registered == 0;
+        Self {
+            ..self,
+            registered: 1,
+            rejected: false,
+            interrupted: false,
+        }
+    }
+
+    action register(self, route: Route, interrupted: Bool) -> Admission {
+        require !self.retired;
+        Self {
+            registered: if interrupted { self.registered } else { 1 },
+            retired: !interrupted && route == 0,
+            rejected: interrupted,
+            route: route,
+            interrupted: interrupted,
+        }
+    }
+
+    // On restart the saved HTTP cursor has no successor to request.
+    action poll_retired(self) -> Admission {
+        require self.retired;
+        self
+    }
+
+    action next(self) -> Admission {
+        any {
+            self.existing(),
+            any route: Route,
+            interrupted: Bool {
+                self.register(route, interrupted)
+            },
+            self.poll_retired(),
+        }
+    }
+
+    fn durable(self) -> Bool {
+        (self.retired ==> self.registered == 1 && self.route == 0)
+        && self.rejected == self.interrupted
+    }
+
+    fn atomic(self, next: Admission) -> Bool {
+        self.registered <= next.registered
+        && (next.interrupted ==> self.registered == next.registered && self.retired == next.retired)
+    }
+}
+
+model bep_0039_admission {
+    init = Admission::init;
+    next = Admission::next;
+    invariants = [Admission::durable];
+    step_properties = [Admission::atomic];
+}

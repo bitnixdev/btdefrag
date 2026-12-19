@@ -1,0 +1,326 @@
+// BEP 46 consumes BEP 44 mutable items. One key and salt, two topics.
+// Model outcomes across restarts by reading the durable head after every
+// reply. Sequence zero is valid. Code 0 is a canonical item, 1 adds an
+// unknown field, 2 and 3 use a different key or salt, 4 mutates a signature,
+// 5 has no ih, 6 a short ih, 7 a non-string ih, 8 a long ih.
+type Code = 0..=8;
+
+type Sequence = 0..=2;
+
+type Topic = 1..=2;
+
+struct Head {
+    sequence: Int,
+    topic: Int,
+    changed: Bool,
+    authentic: Bool,
+    extended: Bool,
+    refused: Bool,
+}
+
+impl Head {
+    action init() -> Head {
+        Self {
+            sequence: -1,
+            topic: 0,
+            changed: false,
+            authentic: false,
+            extended: false,
+            refused: false,
+        }
+    }
+
+    action reply(self, sequence: Sequence, topic: Topic, code: Code) -> Head {
+        let authentic = code < 2;
+        let changed = authentic && sequence > self.sequence;
+        let equivocation = sequence == self.sequence
+        && (topic != self.topic || (code == 1) != self.extended);
+        Self {
+            sequence: if changed { sequence } else { self.sequence },
+            topic: if changed { topic } else { self.topic },
+            changed,
+            authentic,
+            extended: if changed { code == 1 } else { self.extended },
+            refused: !authentic || equivocation,
+        }
+    }
+
+    action next(self) -> Head {
+        any sequence: Sequence,
+        topic: Topic,
+        code: Code {
+            self.reply(sequence, topic, code)
+        }
+    }
+
+    fn valid(self) -> Bool {
+        (self.topic == 0) == (self.sequence == -1) && (self.changed ==> self.authentic)
+    }
+
+    fn ordered(self, next: Head) -> Bool {
+        next.sequence >= self.sequence
+        && (next.changed == (next.sequence > self.sequence))
+        && (!next.changed ==> (next.topic == self.topic && next.extended == self.extended))
+        && (next.refused ==> !next.changed)
+    }
+}
+
+model bep_0046 {
+    init = Head::init;
+    next = Head::next;
+    invariants = [Head::valid];
+    step_properties = [Head::ordered];
+}
+
+// BEP 46 magnet vectors and malformed variants. Key 0 exact, 1 percent-
+// encoded uppercase, 2 repeated identical, 3 conflict, 4 truncated,
+// 5 xt only, 6 other namespace. Salts 0 missing, 1 empty, 2 byte 0x6e,
+// 3 64 bytes, 4 too long, 5 invalid hex, 6 conflict. 0 rejected target,
+// 1 unsalted vector, 2 salted vector, 3 valid 64-byte boundary.
+type Key = 0..=6;
+
+type Salt = 0..=6;
+
+struct Source {
+    target: Int,
+}
+
+impl Source {
+    action init() -> Source {
+        Self { target: 0 }
+    }
+
+    action parse(self, key: Key, salt: Salt) -> Source {
+        let target = if key > 2 || salt > 3 { 0 } else if salt < 2 { 1 } else { salt };
+        Self { target }
+    }
+
+    action next(self) -> Source {
+        any key: Key,
+        salt: Salt {
+            self.parse(key, salt)
+        }
+    }
+
+    fn known(self) -> Bool {
+        self.target in {0, 1, 2, 3}
+    }
+}
+
+model bep_0046_source {
+    init = Source::init;
+    next = Source::next;
+    invariants = [Source::known];
+}
+
+// One hour has four 15-minute poll intervals. A consumer fetches
+// immediately, then at each poll, with a BEP 44 refresh every hour.
+// A publisher issues a put immediately and refreshes hourly. Extra pushes
+// and duplicates never accelerate a poll. An idle consumer has no item.
+struct Clock {
+    quarter: Int,
+    publisher: Bool,
+    active: Bool,
+    get: Bool,
+    put: Bool,
+    refresh: Bool,
+}
+
+impl Clock {
+    action init() -> Clock {
+        Self {
+            quarter: -1,
+            publisher: false,
+            active: false,
+            get: false,
+            put: false,
+            refresh: false,
+        }
+    }
+
+    action start(self, publisher: Bool) -> Clock {
+        require self.quarter < 0;
+        Self {
+            quarter: 0,
+            publisher,
+            active: publisher,
+            get: !publisher,
+            put: publisher,
+            refresh: false,
+        }
+    }
+
+    action push(self) -> Clock {
+        require self.quarter >= 0 && !self.publisher;
+        Self {
+            ..self,
+            active: true,
+            get: false,
+            put: false,
+            refresh: false,
+        }
+    }
+
+    action tick(self) -> Clock {
+        require self.quarter >= 0;
+        let due = self.quarter == 3;
+        Self {
+            ..self,
+            quarter: if due { 0 } else { self.quarter + 1 },
+            get: !self.publisher,
+            put: false,
+            refresh: due && self.active,
+        }
+    }
+
+    action next(self) -> Clock {
+        any { self.start(true), self.start(false), self.tick(), self.push() }
+    }
+
+    fn backs_off(self, next: Clock) -> Bool {
+        (next.refresh ==> (self.active && self.quarter == 3 && next.quarter == 0))
+        && (next.put ==> (self.quarter < 0 && next.publisher))
+        && (next.publisher ==> !next.get)
+    }
+}
+
+model bep_0046_clock {
+    init = Clock::init;
+    next = Clock::next;
+    step_properties = [Clock::backs_off];
+}
+
+// Two one-byte files on one peer. A public revision can select one or
+// both files. Neither private metadata nor an invalid range permits any
+// output. A repeated resolution joins already selected downloads.
+type Selection = 0..=3;
+
+struct Download {
+    selected: Set<Int>,
+    rejected: Bool,
+    created: Int,
+}
+
+impl Download {
+    action init() -> Download {
+        Self { selected: {}, rejected: false, created: 0 }
+    }
+
+    action resolve(self, private: Bool, requested: Selection) -> Download {
+        let permitted = !private && requested < 3;
+        let scope: Set<Int> = if requested == 2 { {0, 1} } else { {requested} };
+        let included: Set<Int> = if permitted { scope } else { {} };
+        Self {
+            selected: self.selected | included,
+            rejected: !permitted,
+            created: (included - self.selected).len(),
+        }
+    }
+
+    action next(self) -> Download {
+        any private: Bool,
+        requested: Selection {
+            self.resolve(private, requested)
+        }
+    }
+
+    fn preserve(self, next: Download) -> Bool {
+        self.selected <= next.selected
+        && next.selected.len() == self.selected.len() + next.created
+        && (next.rejected ==> next.created == 0)
+    }
+}
+
+model bep_0046_selection {
+    init = Download::init;
+    next = Download::next;
+    step_properties = [Download::preserve];
+}
+
+// One mutable source, sequences 0 through 2. A local candidate is separate
+// from the last confirmed item throughout lazy RPC setup and a pending put.
+// A remote signed update may arrive independently. Outcomes are 0 cancel,
+// 1 transport failure, 2 no storage acknowledgements, 3 at least one ack.
+type StorageResult = 0..=3;
+
+struct Publisher {
+    head: Int,
+    candidate: Int,
+    waiting: Bool,
+    sent: Bool,
+    reported: Bool,
+}
+
+impl Publisher {
+    action init() -> Publisher {
+        Self { head: -1, candidate: -1, waiting: false, sent: false, reported: false }
+    }
+
+    action prepare(self, sequence: Sequence) -> Publisher {
+        require self.candidate == -1 && sequence > self.head;
+        Self {
+            ..self,
+            candidate: sequence,
+            sent: false,
+            reported: false,
+        }
+    }
+
+    action begin(self) -> Publisher {
+        require self.candidate > self.head && !self.waiting;
+        Self {
+            ..self,
+            waiting: true,
+            sent: true,
+            reported: false,
+        }
+    }
+
+    action receive(self, sequence: Sequence) -> Publisher {
+        let head = if sequence > self.head { sequence } else { self.head };
+        Self {
+            ..self,
+            head,
+            sent: false,
+            reported: false,
+        }
+    }
+
+    action finish(self, result: StorageResult) -> Publisher {
+        require self.candidate >= 0 && (self.waiting || result == 0);
+        let reported = result == 3 && self.candidate >= self.head;
+        Self {
+            head: if reported { self.candidate } else { self.head },
+            candidate: -1,
+            waiting: false,
+            sent: false,
+            reported,
+        }
+    }
+
+    action next(self) -> Publisher {
+        any sequence: Sequence,
+        result: StorageResult {
+            self.prepare(sequence),
+            self.begin(),
+            self.receive(sequence),
+            self.finish(result),
+        }
+    }
+
+    fn confirmed(self, next: Publisher) -> Bool {
+        next.head >= self.head
+        && (next.reported ==> (self.waiting && next.head == self.candidate))
+        && (next.sent ==> (next.waiting && next.head == self.head))
+        && (
+            (self.candidate >= 0 && next.candidate == -1 && !next.reported)
+            ==> next.head == self.head
+        )
+    }
+}
+
+model bep_0046_publication {
+    init = Publisher::init;
+    next = Publisher::next;
+    step_properties = [Publisher::confirmed];
+}

@@ -2,7 +2,7 @@
 //! stream stops refreshing. Files already scheduled use normal persistence.
 mod http;
 mod rss;
-pub(crate) use http::FeedClient;
+pub(crate) use http::{FeedClient, FeedContacts};
 
 use crate::{
     swarm::download_coordinator::{DownloadCoordinator, MagnetDownload},
@@ -37,21 +37,10 @@ impl Link {
         destination: &Destination,
     ) -> Result<MagnetDownload> {
         if self.0.scheme() == "magnet" {
-            // A publisher cannot force a direct connection through x.pe.
-            // Keep the exact topics, selection and eligible tracker hints.
-            let mut url = self.0;
-            let retained = url
-                .query_pairs()
-                .into_owned()
-                .filter(|(name, value)| match name.as_str() {
-                    "xt" | "so" | "dn" => true,
-                    "tr" => client.permits_tracker(value),
-                    _ => false,
-                })
-                .collect::<Vec<_>>();
-            url.query_pairs_mut().clear().extend_pairs(retained);
+            let magnet = crate::bep::bep_0009::Magnet::try_from(self.0.as_str())?
+                .in_feed(|address| client.permits_tracker(address));
             let resolver = destination.downloads.lock().await.resolver();
-            return resolver.select(url.as_str()).await?.public();
+            return resolver.select_magnet(&magnet).await?.public();
         }
         let bytes = client.get(&self.0).await?;
         let mut meta = Metainfo::parse(&bytes)?;
@@ -147,11 +136,36 @@ impl Subscription {
         })
     }
 
+    fn retries(&self, failure: &anyhow::Error) -> bool {
+        // Fail the first request promptly. Only an established watch owns
+        // a refresh deadline and a set of acknowledgements worth retaining.
+        if !self.watch || self.deadline.is_none() {
+            return false;
+        }
+        let Some(error) = failure.downcast_ref::<reqwest::Error>() else {
+            return false;
+        };
+        match error.status() {
+            Some(code) => matches!(code.as_u16(), 408 | 429 | 500..=599),
+            None => {
+                error.is_timeout() || error.is_connect() || error.is_body() || error.is_request()
+            }
+        }
+    }
+
     async fn poll(&mut self, now: Instant) -> Result<Option<Feed>> {
         if self.deadline.is_some_and(|due| due > now) {
             return Ok(None);
         }
-        let bytes = self.client.read(&self.url, XML_LIMIT).await?;
+        let bytes = match self.client.read(&self.url, XML_LIMIT).await {
+            Ok(bytes) => bytes,
+            Err(error) if self.retries(&error) => {
+                self.deadline = Some(now + Duration::from_secs(60));
+                log::warn!("RSS refresh temporarily unavailable, retrying in one minute");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let mut feed = Feed::try_from(bytes.as_slice())?;
         self.deadline = Some(now + Duration::from_secs(feed.seconds.into()));
         let mut distinct = HashSet::new();

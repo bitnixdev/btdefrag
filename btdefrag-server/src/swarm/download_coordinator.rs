@@ -16,12 +16,13 @@ use tokio_util::sync::CancellationToken;
 use crate::bep::bep_0003::bencode::Bencoded;
 use crate::bep::bep_0027::Discovery;
 use crate::bep::bep_0052::metainfo::TorrentVersion;
-use crate::db::own::{DownloadInput, OwnDb};
+use crate::db::own::{Admission, DownloadInput, OwnDb};
 use crate::swarm::inbound::SwarmRoutes;
 use crate::swarm::multi_source::{DownloadOutcome, DownloadSource, MultiSourceDownload, SwarmPool};
 use crate::torrent::Metainfo;
 use crate::tracker::TrackerClient;
 
+mod distributed_feed;
 mod feed;
 mod stored;
 #[cfg(test)]
@@ -193,7 +194,7 @@ impl SourceResolver {
             file_index,
             torrent_path,
         } = membership;
-        let (meta, direct, envelope) = match TorrentReference::from(torrent_path.as_str()) {
+        let (meta, direct) = match TorrentReference::from(torrent_path.as_str()) {
             TorrentReference::Magnet(uri) => {
                 let link = self.select(uri).await?;
                 ensure!(
@@ -201,7 +202,7 @@ impl SourceResolver {
                         .permits(file_index, link.meta.file_metas.len())?,
                     "file excluded by magnet selection"
                 );
-                (link.meta, link.peers, None)
+                (link.meta, link.peers)
             }
             TorrentReference::File(path) => {
                 let bytes = tokio::fs::read(path)
@@ -214,7 +215,7 @@ impl SourceResolver {
                 }
                 let discovery = Discovery::try_from(meta.info_dict_bytes.as_slice())?;
                 self.routes.bootstrap(&bytes, discovery).await?;
-                (meta, None, Some(bytes))
+                (meta, None)
             }
         };
         ensure!(expected.authenticates(&meta), "info hash mismatch");
@@ -223,12 +224,7 @@ impl SourceResolver {
             source.file_length() == target_size,
             "source does not match the target size"
         );
-        let input = source.registration(file_index, Some(meta));
-        let input = match envelope {
-            Some(raw) => input.including_envelope(&raw),
-            None => input,
-        };
-        Ok((input, source))
+        Ok((source.registration(file_index, Some(meta)), source))
     }
 
     pub async fn prepare(
@@ -272,8 +268,12 @@ pub struct MagnetDownload {
 impl SourceResolver {
     pub async fn select(&self, text: &str) -> Result<MagnetDownload> {
         let magnet = Magnet::try_from(text)?;
-        let selection = FileSelection::try_from(&magnet)?;
-        Ok(self.magnet(&magnet).await?.selecting(selection))
+        self.select_magnet(&magnet).await
+    }
+
+    pub(crate) async fn select_magnet(&self, magnet: &Magnet) -> Result<MagnetDownload> {
+        let selection = FileSelection::try_from(magnet)?;
+        Ok(self.magnet(magnet).await?.selecting(selection))
     }
 }
 
@@ -294,6 +294,16 @@ impl MagnetDownload {
         self,
         coordinator: &mut DownloadCoordinator,
         directory: &std::path::Path,
+    ) -> Result<Vec<i64>> {
+        self.start_checked(coordinator, directory, Admission::Direct)
+            .await
+    }
+
+    async fn start_checked(
+        self,
+        coordinator: &mut DownloadCoordinator,
+        directory: &std::path::Path,
+        admission: Admission<'_>,
     ) -> Result<Vec<i64>> {
         let directory = tokio::fs::canonicalize(directory)
             .await
@@ -325,6 +335,9 @@ impl MagnetDownload {
             ));
         }
         if pending.is_empty() {
+            // A repeated selection still has to retire its old URL or
+            // check its publisher before supplementing existing contacts.
+            coordinator.db.create_downloads(&[], admission).await?;
             // Even an already-selected file can supply new public contacts.
             if let Some(&index) = active.iter().next() {
                 coordinator
@@ -349,7 +362,7 @@ impl MagnetDownload {
                 )
             })
             .collect();
-        let ids = coordinator.db.create_downloads(&files).await?;
+        let ids = coordinator.db.create_downloads(&files, admission).await?;
         coordinator.reap();
         for (&id, (_, path, source)) in ids.iter().zip(pending) {
             coordinator.launch(id, &path, source.file_length(), vec![source]);
@@ -666,7 +679,6 @@ mod tests {
             .parse_source(membership(hash, 1), 5)
             .await?;
         let invalid = DownloadInput {
-            local_hints: Default::default(),
             info_hash: [0; 20],
             file_index: 0,
             file_offset: 0,

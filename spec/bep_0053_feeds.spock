@@ -1,0 +1,72 @@
+// BEP 53 links in RSS enclosures (36), signed updates (46), and signed
+// distributed HEADs (46 + 49). Same authenticated five-file torrent.
+// Roots 0 and 2 and nested file 1 are empty, so their publication requires
+// no peers. Index 3 is padding, index 4 a symlink. BEP 49 lists only roots.
+// Choices 0,1,2 are individual indices. 3 requests the two synthetic files.
+// 4 is "0,5" (partially valid), 5 is an empty 'so=', 6 is overlapping
+// "0-2&so=1", 7 has no 'so', 8 is "1-3&so=2". Malformed 'so' cannot
+// silently fall back to an unrestricted RSS link for the same info hash.
+// 9 adds 0, then 1-2 for the same topic and, in RSS, the same GUID.
+// 10 combines a valid and malformed so across a long display name.
+type Delivery = 0..=2;
+
+type Choice = 0..=10;
+
+type Index = 0..=4;
+
+struct Files {
+    active: Set<Index>,
+    published: Set<Index>,
+    added: Nat,
+    rejected: Bool,
+}
+
+impl Files {
+    action init() -> Files {
+        Self { active: {}, published: {}, added: 0, rejected: false }
+    }
+
+    action admit(self, delivery: Delivery, choice: Choice) -> Files {
+        let legal = choice != 4 && choice != 5 && choice != 10;
+        let allowed = if delivery == 2 { {0, 2} } else { {0, 1, 2} };
+        let requested = {
+            i for i: Index if (choice <= 2 && i == choice)
+            || (choice == 3 && i >= 3)
+            || (choice == 4 && i == 0)
+            || (choice == 6 && i <= 2)
+            || (choice == 7 || choice == 9)
+            || (choice == 8 && i >= 1 && i <= 3)
+        };
+        let selected = if legal { requested & allowed } else { {} };
+        Self {
+            active: self.active | selected,
+            published: self.published | selected,
+            added: (selected - self.active).len(),
+            rejected: !legal,
+        }
+    }
+
+    action next(self) -> Files {
+        any delivery: Delivery,
+        choice: Choice {
+            self.admit(delivery, choice)
+        }
+    }
+
+    fn genuine(self) -> Bool {
+        self.active == self.published && self.active <= {0, 1, 2}
+    }
+
+    fn additive(self, next: Files) -> Bool {
+        self.active <= next.active
+        && next.added == (next.active - self.active).len()
+        && (next.rejected ==> (next.active == self.active && next.added == 0))
+    }
+}
+
+model bep_0053_feeds {
+    init = Files::init;
+    next = Files::next;
+    invariants = [Files::genuine];
+    step_properties = [Files::additive];
+}

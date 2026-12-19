@@ -45,9 +45,68 @@ async fn get_db(state: &tokio::sync::RwLock<ServerState>) -> Result<OwnDb, Statu
         .ok_or_else(|| Status::unavailable("btdefrag database not configured"))
 }
 
-#[tonic::async_trait]
+impl BtDefragService {
+    async fn torrent_updates(
+        &self,
+    ) -> Result<crate::bep::bep_0046::Updates<crate::bep::bep_0005::node::DhtHandle>, Status> {
+        let state = self.state.read().await;
+        Ok(crate::bep::bep_0046::Updates::new(
+            state
+                .dht
+                .clone()
+                .ok_or_else(|| Status::unavailable("BEP 46 requires a DHT listener"))?,
+            state
+                .own_db
+                .clone()
+                .ok_or_else(|| Status::unavailable("btdefrag database not configured"))?,
+            state
+                .download_coordinator
+                .clone()
+                .ok_or_else(|| Status::unavailable("downloading not configured"))?,
+        ))
+    }
+}
 
+#[tonic::async_trait]
 impl BtDefrag for BtDefragService {
+    type FollowUpdateStream = crate::bep::bep_0046::Subscription;
+    type PublishUpdateStream = crate::bep::bep_0046::Subscription;
+
+    async fn follow_update(
+        &self,
+        request: Request<FollowUpdateRequest>,
+    ) -> Result<Response<Self::FollowUpdateStream>, Status> {
+        let request = request.into_inner();
+        let source = crate::bep::bep_0046::UpdateSource::try_from(request.uri.as_str())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let stream = self
+            .torrent_updates()
+            .await?
+            .follow(source, request.output_directory.into())
+            .await
+            .map_err(|_| {
+                Status::invalid_argument("expected an existing BEP 46 output directory")
+            })?;
+        Ok(Response::new(stream))
+    }
+
+    async fn publish_update(
+        &self,
+        request: Request<PublishUpdateRequest>,
+    ) -> Result<Response<Self::PublishUpdateStream>, Status> {
+        let stream = self
+            .torrent_updates()
+            .await?
+            .publish(request.into_inner())
+            .await
+            .map_err(|_| {
+                Status::failed_precondition(
+                    "expected a signed, current revision of a registered public torrent",
+                )
+            })?;
+        Ok(Response::new(stream))
+    }
+
     async fn dht_scrape(
         &self,
         request: Request<DhtScrapeRequest>,
@@ -705,6 +764,33 @@ impl BtDefrag for BtDefragService {
         Ok(Response::new(Box::pin(feed.updates())))
     }
 
+    async fn distributed_feed(
+        &self,
+        request: Request<DistributedFeedRequest>,
+    ) -> Result<Response<DistributedFeedResponse>, Status> {
+        let (downloads, dht) = {
+            let state = self.state.read().await;
+            (
+                state
+                    .download_coordinator
+                    .clone()
+                    .ok_or_else(|| Status::unavailable("downloading not configured"))?,
+                state.dht.clone(),
+            )
+        };
+        let resolver = downloads.lock().await.resolver();
+        let selection = resolver
+            .prepare_feed(request.into_inner(), dht.as_ref())
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut coordinator = downloads.lock().await;
+        let report = selection
+            .apply(&mut coordinator)
+            .await
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        Ok(Response::new(report))
+    }
+
     async fn download_magnet(
         &self,
         request: Request<DownloadMagnetRequest>,
@@ -717,6 +803,19 @@ impl BtDefrag for BtDefragService {
             .clone()
             .ok_or_else(|| Status::unavailable("downloading not configured"))?;
         let req = request.into_inner();
+        if crate::bep::bep_0046::UpdateSource::recognizes(&req.uri) {
+            let source = crate::bep::bep_0046::UpdateSource::try_from(req.uri.as_str())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let download_ids = self
+                .torrent_updates()
+                .await?
+                .once(source, std::path::Path::new(&req.output_directory))
+                .await
+                .map_err(|_| {
+                    Status::failed_precondition("no usable public BEP 46 revision found")
+                })?;
+            return Ok(Response::new(DownloadMagnetResponse { download_ids }));
+        }
         let resolver = dl_coord.lock().await.resolver();
         let magnet = resolver
             .select(&req.uri)

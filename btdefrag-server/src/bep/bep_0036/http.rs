@@ -22,10 +22,65 @@ impl Resolve for PublicNames {
     }
 }
 
+/// The publisher may name public trackers after an explicit user opt-in.
+/// Metadata-only traversal has no need to resolve arbitrary tracker names.
+#[derive(Clone, Copy)]
+pub(crate) enum FeedContacts {
+    PublicIps,
+    TrustedNames,
+    #[cfg(test)]
+    Loopback,
+}
+
+impl FeedContacts {
+    fn check_host(&self, url: &Url) -> Result<()> {
+        ensure!(
+            url.username().is_empty() && url.password().is_none() && url.port() != Some(0),
+            "invalid feed URL"
+        );
+        // UDP is a non-special URL scheme. Parse its opaque authority with
+        // the same numeric and case normalization used for HTTP(S) hosts.
+        let host = Host::parse(url.host_str().context("missing feed host")?)?;
+        let addr: Option<std::net::IpAddr> = match host {
+            Host::Ipv4(v4) => Some(v4.into()),
+            Host::Ipv6(v6) => Some(v6.into()),
+            Host::Domain(name) => {
+                let host = name.trim_end_matches('.');
+                ensure!(
+                    !matches!(self, Self::PublicIps)
+                        && host.contains('.')
+                        && !host.ends_with(".localhost")
+                        && !host.ends_with(".local"),
+                    "non-public feed name"
+                );
+                None
+            }
+        };
+        if let Some(ip) = addr {
+            #[cfg(test)]
+            let local = matches!(self, Self::Loopback) && ip.is_loopback();
+            #[cfg(not(test))]
+            let local = false;
+            ensure!(
+                local || PublicAddress::try_from(ip).is_ok(),
+                "non-public feed address"
+            );
+        }
+        Ok(())
+    }
+
+    // Embedded metadata can supply tracker URLs. Never accept private literals, local
+    // hostnames or embedded credentials, even when links are trusted.
+    pub(crate) fn permits_tracker(&self, address: &str) -> bool {
+        Url::parse(address).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https" | "udp") && self.check_host(&url).is_ok()
+        })
+    }
+}
+
 pub(crate) struct FeedClient {
     http: Client,
-    #[cfg(test)]
-    allow_loopback: bool,
+    contacts: FeedContacts,
 }
 
 impl FeedClient {
@@ -43,15 +98,14 @@ impl FeedClient {
         };
         Ok(Self {
             http: tracker.route_http(builder)?.build()?,
-            #[cfg(test)]
-            allow_loopback: false,
+            contacts: FeedContacts::TrustedNames,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn loopback(self) -> Self {
         Self {
-            allow_loopback: true,
+            contacts: FeedContacts::Loopback,
             ..self
         }
     }
@@ -60,44 +114,8 @@ impl FeedClient {
         self.read(url, 16 * 1024 * 1024).await
     }
 
-    fn check_host(&self, url: &Url) -> Result<()> {
-        ensure!(
-            url.username().is_empty() && url.password().is_none() && url.port() != Some(0),
-            "invalid feed URL"
-        );
-        let addr: Option<std::net::IpAddr> = match url.host().context("missing feed host")? {
-            Host::Ipv4(v4) => Some(v4.into()),
-            Host::Ipv6(v6) => Some(v6.into()),
-            Host::Domain(name) => {
-                let host = name.trim_end_matches('.');
-                ensure!(
-                    host.contains('.')
-                        && !host.ends_with(".localhost")
-                        && !host.ends_with(".local"),
-                    "non-public feed name"
-                );
-                None
-            }
-        };
-        if let Some(ip) = addr {
-            #[cfg(test)]
-            let local = self.allow_loopback && ip.is_loopback();
-            #[cfg(not(test))]
-            let local = false;
-            ensure!(
-                local || PublicAddress::try_from(ip).is_ok(),
-                "non-public feed address"
-            );
-        }
-        Ok(())
-    }
-
-    // RSS can add tracker URLs. Never accept private literals, local
-    // hostnames or embedded credentials, even when links are trusted.
     pub(super) fn permits_tracker(&self, address: &str) -> bool {
-        Url::parse(address).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https" | "udp") && self.check_host(&url).is_ok()
-        })
+        self.contacts.permits_tracker(address)
     }
 
     pub(super) async fn read(&self, url: &Url, limit: usize) -> Result<Vec<u8>> {
@@ -105,12 +123,13 @@ impl FeedClient {
             matches!(url.scheme(), "http" | "https"),
             "expected HTTP(S) feed"
         );
-        self.check_host(url)?;
+        self.contacts.check_host(url)?;
         let mut response = self
             .http
             .get(url.clone())
             .send()
             .await
+            .and_then(reqwest::Response::error_for_status)
             .map_err(reqwest::Error::without_url)?;
         ensure!(
             response.status() == StatusCode::OK,

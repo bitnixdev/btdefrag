@@ -1,5 +1,7 @@
 //! Select the protocol identity and file layout used by the application.
 pub mod metadata;
+mod output;
+pub(crate) use output::TorrentOutput;
 
 use crate::bep::{
     bep_0003::metainfo::{FileEntry, V1Hashes, V1Metainfo},
@@ -18,6 +20,7 @@ pub enum Verification {
 }
 
 pub struct Metainfo {
+    pub(crate) local_hints: crate::bep::bep_0038::FileHints,
     pub web_seeds: crate::bep::bep_0019::WebSeeds,
     pub info_hash: [u8; 20],
     pub name: String,
@@ -31,7 +34,11 @@ pub struct Metainfo {
 impl Metainfo {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let meta = Self::envelope(bytes)?;
-        Ok(meta.with_web_seeds(crate::bep::bep_0019::WebSeeds::from_metainfo(bytes)))
+        Ok(Self {
+            local_hints: meta.local_hints.including(bytes),
+            web_seeds: crate::bep::bep_0019::WebSeeds::from_metainfo(bytes),
+            ..meta
+        })
     }
 
     pub(crate) fn with_web_seeds(self, web_seeds: crate::bep::bep_0019::WebSeeds) -> Self {
@@ -100,6 +107,7 @@ impl Metainfo {
             name: meta.name,
             piece_length: meta.piece_length,
             tracker_url_tiers: meta.tracker_tiers.into_tiers(),
+            local_hints: crate::bep::bep_0038::FileHints::default().including(&meta.info_dict),
             info_dict_bytes: meta.info_dict,
             web_seeds: Default::default(),
             verification,

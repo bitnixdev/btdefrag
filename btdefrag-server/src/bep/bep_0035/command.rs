@@ -1,21 +1,38 @@
 //! File operations are local, including passphrase input. No daemon,
 // RPC, default system roots, or network certificate discovery is involved.
 use super::{Identity, SigningIdentity, Trust, trust::Verdict};
+use crate::torrent::TorrentOutput;
 use anyhow::{Context, Result, ensure};
 use openssl::{pkey::PKey, x509::X509};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-struct CertificateFile(PathBuf);
+pub(crate) struct CertificateFile<'a>(&'a Path);
 
-impl CertificateFile {
+impl<'a> From<&'a Path> for CertificateFile<'a> {
+    fn from(path: &'a Path) -> Self {
+        Self(path)
+    }
+}
+
+impl CertificateFile<'_> {
+    /// A new BEP 39 publication embeds the originator as DER. Validate
+    /// the signer here, before these bytes become part of the info hash.
+    pub(crate) fn originator_der(&self) -> Result<Vec<u8>> {
+        let certificate = self.read()?;
+        Identity::for_certificate(&certificate)?.check_time(&certificate)?;
+        ensure!(
+            certificate.public_key()?.id() == openssl::pkey::Id::RSA,
+            "expected RSA originator certificate"
+        );
+        Ok(certificate.to_der()?)
+    }
+
     fn read(&self) -> Result<X509> {
-        let bytes = fs::read(&self.0)
+        let bytes = fs::read(self.0)
             .with_context(|| format!("reading certificate {}", self.0.display()))?;
         if bytes.starts_with(b"-----BEGIN CERTIFICATE-----") {
             let mut bundle = X509::stack_from_pem(&bytes)?;
@@ -72,7 +89,7 @@ impl Sign {
             Ok(pass.len())
         })
         .context("reading RSA key, specify --passphrase-file for an encrypted key")?;
-        SigningIdentity::new(CertificateFile(self.certificate.clone()).read()?, private)
+        SigningIdentity::new(CertificateFile(&self.certificate).read()?, private)
     }
 
     pub fn execute(self) -> Result<()> {
@@ -86,14 +103,8 @@ impl Sign {
             .context("reading signature info")?;
         let identity = self.identity()?;
         let signed = identity.sign(&bytes, info.as_deref(), !self.exclude_cert)?;
-        let parent = self
-            .output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut file = NamedTempFile::new_in(parent)?;
-        file.write_all(&signed)?;
-        file.persist_noclobber(&self.output)
+        TorrentOutput::new(self.output)
+            .publish(&signed)
             .context("publishing signed torrent to a new file")?;
         println!("Signed torrent info as {}", identity.publisher);
         Ok(())
@@ -117,7 +128,7 @@ impl Verify {
         let certs = self
             .trust
             .into_iter()
-            .map(|path| CertificateFile(path).read())
+            .map(|path| CertificateFile(&path).read())
             .collect::<Result<Vec<_>>>()?;
         let trust = Trust::new(certs)?;
         let bytes = fs::read(self.input).context("reading torrent")?;

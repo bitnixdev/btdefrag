@@ -61,7 +61,7 @@ scan /data → register files (SHA-256) → add .torrent →
 download --source hash1:0 --torrent a.torrent --source hash2:3 --torrent b.torrent →
   join both swarms → announce as leecher →
     request blocks from each swarm →
-      verify each piece (SHA-1) → write file bytes → finalize (SHA-256)
+      verify each piece against the torrent → write file bytes → finalize (SHA-256)
 ```
 
 ### Database Model
@@ -134,7 +134,7 @@ Each interface and address family sends up to 24 hashes once per minute with a t
 
 ### Proxying BitTorrent traffic
 
-Use `btdefrag-server --anonymous-proxy 127.0.0.1:9050` or set `BTDEFRAG_ANONYMOUS_PROXY` to a trusted SOCKS5 proxy's numeric IP and port. The server uses unauthenticated outbound CONNECT for peers, metadata and HTTP(S) trackers, including scrape requests. The proxy resolves names. No direct fallback is available. Incoming peer connections, UDP trackers, uTP, DHT, multicast, peer exchange, direct magnet peer hints and cache discovery are disabled. The server announces port zero, which some trackers reject. It cannot accept incoming seeding connections in this mode.
+Use `btdefrag-server --anonymous-proxy 127.0.0.1:9050` or set `BTDEFRAG_ANONYMOUS_PROXY` to a trusted SOCKS5 proxy's numeric IP and port. The server uses unauthenticated outbound CONNECT for peers, metadata, HTTP(S) trackers, scrape requests, webseeds and feed retrieval. The proxy resolves names. No direct fallback is available. Incoming peer connections, UDP trackers, uTP, DHT, multicast, peer exchange, direct magnet peer hints and cache discovery are disabled. The server announces port zero, which some trackers reject. It cannot accept incoming seeding connections in this mode.
 
 A proxy can see destinations. Tracker passkeys and application content can still identify you. Configure PostgreSQL, Bitmagnet, the web UI and gRPC separately. This option does not proxy those services.
 
@@ -184,7 +184,7 @@ Hints do not trigger network discovery or access to arbitrary paths. The server 
 
 Start the server with `--webseeds` or `BTDEFRAG_WEBSEEDS=true` to use public torrents' HTTP and HTTPS mirrors (BEP 19) and seed scripts (BEP 17). This defaults off. Mirrors see the requested paths and byte ranges. Scripts also receive the torrent's info hash. Webseeds can complete a transfer without peers. The server verifies every piece against the same hashes used for peer downloads.
 
-Keep the outer `url-list` or `httpseeds` entries in the original torrent. The catalog retains URLs, including query parameters, across restarts. Unknown protocols such as FTP stay inactive. Private torrents and BEP 30 Merkle torrents never use webseeds. Each list supports up to 1,024 distinct URLs of up to 8,192 bytes. Pieces over 64 MiB use peers.
+Keep the outer `url-list` or `httpseeds` entries in the original torrent. The catalog retains URLs, including query parameters, across restarts. Unsupported protocols such as FTP stay inactive. Private torrents and BEP 30 Merkle torrents never use webseeds. Each list supports up to 1,024 distinct URLs of up to 8,192 bytes. Pieces over 64 MiB use peers.
 
 The client rejects embedded credentials, redirects, local hostnames and non-public IP addresses, including loopback. With `--anonymous-proxy`, the proxy handles DNS and must enforce its own destination restrictions. An unreachable proxy stops the request.
 
@@ -226,7 +226,11 @@ btdefrag rss 'https://news.example/feed.xml' --watch --output /data/downloads
 
 Use `--output` only when you trust the feed, its links and their trackers. Replace `ENTRY_ID` with an ID from the preview. Without `--only`, all matching entries are eligible. Use an existing output directory accessible to the server. The server places regular files under each torrent digest, honors magnet file selection and skips private torrents. As with any magnet, metadata discovery can reveal a requested hash before its private flag is known.
 
-With `--watch`, keep the command connected to refresh at the feed’s positive `ttl` in seconds. Missing or unusable values default to 30 minutes. A watch remembers up to 8192 recent successful GUIDs or links and retries failed entries on the next refresh. Disconnecting stops refreshes and leaves scheduled files in the normal download queue. Feed and enclosure requests require public HTTP(S) endpoints without redirects or embedded credentials. Anonymous sessions delegate DNS to the SOCKS proxy.
+With `--watch`, keep the command connected to refresh at the feed’s positive `ttl` in seconds. Missing or unusable values default to 30 minutes. A watch remembers up to 8192 recent successful GUIDs or links and retries failed entries on the next refresh. Explicit `so` terms distinguish selections that share a GUID. A malformed selection never falls back to an unrestricted link. Disconnecting stops refreshes and leaves scheduled files in the normal download queue.
+
+After the first successful refresh, temporary network failures and HTTP 408, 429 or 5xx responses retry at one-minute intervals. An initial failure, malformed feed or permanent HTTP error ends the command. One-shot reads print every result and exit unsuccessfully if any requested download fails to start or an explicit `--only` ID is missing. A matching item already in the queue counts as a success.
+
+Feed and enclosure requests require public HTTP(S) endpoints without redirects or embedded credentials. Anonymous sessions delegate DNS to the SOCKS proxy.
 
 ### Follow updates from a trusted torrent
 
@@ -256,6 +260,57 @@ BEP 30 torrents carry a SHA-1 tree root in place of a flat piece list. A compati
 
 The server accepts up to 1,048,576 pieces, 64 MiB per piece, 1 KiB per proof and 16 KiB per block. The HTTP seed endpoint does not serve BEP 30 data. For supported versions the HTTP budget charges the larger of verified piece bytes and transmitted bytes, up to 64 MiB per request. Peer uploads reject changed content. The catalog refreshes stored availability during verification.
 
+### Follow a signed torrent source
+
+Enable `--dht-listen` on the server. Use a publisher's trusted BEP 46 magnet. Its `xs=urn:btpk:` value is the publisher's 64-digit hex public key. An optional `s` selects one of the publisher's feeds by hex salt. The examples use the public test key, so substitute a live source and an existing output directory.
+
+```sh
+source_uri='magnet:?xs=urn:btpk:8543d3e6115f0f98c944077a4493dcd543e49c739fd998550a1f614ab36ed63e&s=6e'
+btdefrag magnet "$source_uri" --output /data/downloads
+btdefrag follow-update "$source_uri&so=0,2-3" --output /data/downloads
+```
+
+`magnet` resolves once. `follow-update` checks immediately and every 15 minutes, and listens for BEP 50 notifications when available. Every accepted version uses its torrent digest as an output directory. File selection applies separately to each version. Existing downloads continue when you disconnect. The server remembers each key and salt's latest signed revision across restarts, rejects conflicting revisions at the same sequence, and skips private torrents. Discovering metadata can reveal the requested hash before the private flag is known.
+
+To publish, first register the public torrent on your server. Use its v1 info hash and a local Ed25519 seed file containing 32 raw bytes or 64 hex digits. Keep this file secret. The CLI signs locally and prints the shareable magnet after DHT storage succeeds.
+
+```sh
+btdefrag publish-update 0123456789abcdef0123456789abcdef01234567 --seed-file /secure/publisher.seed --sequence 1 --salt 6e
+```
+
+Increase `--sequence` for every new revision of that key and salt. Keep the command connected to maintain the publication. Both publishing and following check hourly whether active items need renewed DHT storage. Stopping a command ends its refreshes and leaves already published copies on the network.
+
+### Distributed torrent feeds
+
+A BEP 49 feed contains files such as complete .torrents. Give the offline publisher distinct local filenames in oldest-first order. It creates a new v1 .torrent and prints its magnet. Register and seed the original files separately.
+
+```sh
+btdefrag-server create-feed --name issues --output issues.torrent issue-1.torrent issue-2.torrent
+btdefrag feed issues.torrent
+btdefrag feed issues.torrent --item 0,1 --output /data/downloads
+```
+
+Local paths must be visible to the server. A feed source can also be an exact topic magnet or a BEP 46 publisher magnet. The latter needs DHT and checks the latest signed revision. Its lookup key takes precedence over any embedded update hint. Inspect again to check for updates.
+
+Use `--previous N` to follow earlier HEAD revisions, then `--archives N` for older archives. Both default to zero, with a combined limit of 32. Resolving an explicitly supplied magnet can contact its peers and trackers even during inspection. Printed `PREVIOUS` and `ARCHIVE_NEXT` links preserve exact topics and `so` file selections. They omit tracker URLs, credentials and peer addresses.
+
+Embedded archive and previous links cannot supply direct peers. During inspection their tracker hints must use public IP addresses. Passing `--output` also trusts the publisher's tracker hostnames and their DNS results. Only download from trusted publishers. Private address literals, local names and credentials in embedded links are filtered in both modes.
+
+Without `--output` the command only lists items. Select original zero-based indices in the destination edition with `--item` or omit it for all eligible root items. Magnet selections still apply. Each edition has a digest directory with index-prefixed filenames. SHA-1 hints never replace piece verification. Entries stay intact, including unknown file types and nested feeds. Older editions stay on disk.
+
+Publish a HEAD for signed HTTP updates by including the BEP 39 endpoint and originator when creating it. Use the same publisher certificate on each revision. The endpoint receives an `info_hash` query parameter from the client and returns the next signed .torrent with HTTP 200.
+
+```sh
+btdefrag-server create-feed --name issues --output draft.torrent \
+  --update-url https://updates.example/next --originator publisher.pem issue-1.torrent
+btdefrag-server sign draft.torrent issues.torrent --certificate publisher.pem \
+  --key private.pem --passphrase-file secret.txt
+```
+
+`--originator` accepts a PEM or DER certificate. The publisher embeds its DER bytes in `info` before hashing. Signing preserves this identity. A signed `update-url` in the originator's signature info takes precedence. Only share the published torrent after checking the legacy signing limitations above.
+
+Publishers can supply a previous HEAD magnet with `--previous`, an older archive magnet with `--archive-next` or an update magnet with `--bep46-source`. Use `--archive` for an archive edition, which permits only the older archive link.
+
 ### Download from multiple swarms
 
 Pair each `--source` with a `--torrent` in the same order. Use a 40-digit wire hash or a full 64-digit v2 hash in hexadecimal and a zero-based file index. Each `--torrent` accepts a path or a magnet URI. Use one source per torrent. All selected files must have the same byte size and can contain different versions. Replace the example hashes and paths below.
@@ -280,78 +335,76 @@ For example, two 4 GiB versions that differ in one piece count as 8 GiB of verif
 btdefrag is under active development.
 
 - **Seeding**: functional. Content-based file resolution, partial piece verification, tracker announces, choking algorithm, multi-torrent concurrent seeding.
-- **Downloading**: implemented. Multi-source downloads across swarms with different piece sizes, in-memory block assembly, SHA-1 verification, SHA-256 finalization.
+- **Downloading**: implemented. Multi-source downloads across swarms with different piece sizes, in-memory block assembly, v1 and v2 piece verification, SHA-256 finalization.
 - **DHT**: implemented. Use `--dht-listen 0.0.0.0:6881` for public swarm discovery. Private swarms stay tracker-only.
 - **Discovery**: `search` and `find-alternatives` query Bitmagnet. A `VERIFIED` alternative matches the compared interior pieces. Boundary bytes can still differ. A `PARTIAL` result includes matching and mismatching piece counts. Files with zero matches among comparable pieces are omitted. A `SIZE ONLY` result has no comparable pieces.
 
-## BEP Roadmap
+## Protocol support
 
-Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/leostera/spock) models under [spec](spec) and replay Rust observations. Spock also drives peer exchanges over a local in-memory stream and selects, removes and restores files against a loopback peer and a SQLite database. The Nix server package also runs these checks. Files may have unsorted outer dictionary keys. The hashed info dictionary must be canonical. Duplicate keys and invalid private flags are rejected.
+The table covers the 47 non-deferred protocol specifications in [bittorrent.org](bittorrent.org), including drafts. Follow the BEP number for the specification, the feature for its implementation and the Spock links for its models. The sections above describe opt-in features and interoperability limits.
 
-### Implemented
+Run `nix develop -c check-beps` to format-check and lint the [Spock](https://github.com/leostera/spock) models, run exact searches without cached results and replay Rust observations. The Nix server package also runs these checks. The workspace command includes the Spock tests that ordinary `cargo test` skips.
 
-| BEP                                           | Description             | Notes                                                                        |
-| --------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------- |
-| [3](btdefrag-server/src/bep/bep_0003/mod.rs)  | Core Protocol           | Peer wire, HTTP tracker, SHA-1 verification                                  |
-| [4](btdefrag-server/src/bep/bep_0004.rs) | Wire allocations | Capability negotiation and reserved bits |
-| [5](btdefrag-server/src/bep/bep_0005/mod.rs)  | DHT Protocol            | Opt-in `--dht-listen`, PORT, bootstrap contacts and bounded peer store                            |
-| [6](btdefrag-server/src/bep/bep_0006.rs)      | Fast Extension          | HaveAll/None, Reject, AllowedFast, Suggest                                   |
-| [7](btdefrag-server/src/bep/bep_0007.rs)      | IPv6 Tracker            | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP    |
-| [9](btdefrag-server/src/bep/bep_0009.rs)      | Metadata Transfer       | Authenticated magnets, metadata exchange and v2 layer retrieval                                     |
-| [10](btdefrag-server/src/bep/bep_0010.rs)     | Extension Protocol      | Directional IDs, additive updates, request limits                              |
-| [11](btdefrag-server/src/bep/bep_0011.rs)     | Peer Exchange (PEX)     | Batched differences, per-source limits and peer withdrawal                          |
-| [12](btdefrag-server/src/bep/bep_0012.rs)     | Multitracker            | Tiered announce, shuffle, success-to-front                                   |
-| [14](btdefrag-server/src/bep/bep_0014.rs) | Local service discovery | Opt-in public swarm announcements over IPv4 and IPv6 multicast |
-| [15](btdefrag-server/src/bep/bep_0015.rs)     | UDP Tracker             | Binary connect-announce, transparent dispatch                                |
-| [16](btdefrag-server/src/bep/bep_0016.rs) | Super-seeding | Selective announcements for initial distribution |
-| [17](btdefrag-server/src/bep/bep_0017.rs) | HTTP seeding | Opt-in piece requests and public seed endpoint |
-| [19](btdefrag-server/src/bep/bep_0019/mod.rs) | Webseeds | HTTP(S) file ranges and mirror fallback |
-| [20](btdefrag-server/src/bep/bep_0020.rs)     | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification                              |
-| [21](btdefrag-server/src/bep/bep_0021.rs)     | Partial Seeds           | upload_only handshake, paused announce event                                 |
-| [23](btdefrag-server/src/bep/bep_0023.rs) | Tracker peer lists | Compact IPv4 and IPv6, expanded peers and handshake identity checks |
-| [24](btdefrag-server/src/bep/bep_0024.rs) | External address | Tracker and peer consensus per address family |
-| [25](btdefrag-server/src/bep/bep_0025.rs) | Cache discovery | Optional ISP tracker for confirmed public swarms |
-| [27](btdefrag-server/src/bep/bep_0027.rs) | Private torrents | Tracker-only discovery, per-swarm tracker selection and peer revocation |
-| [29](btdefrag-server/src/bep/bep_0029/mod.rs) | uTP | Optional UDP transport, delay-based congestion control and TCP fallback |
-| [30](btdefrag-server/src/bep/bep_0030.rs) | Merkle hash torrents | Root-only v1 metadata, hashpiece exchange and proof persistence |
-| [31](btdefrag-server/src/bep/bep_0031.rs) | Failure retry | Timed backoff and persisted tracker refusals |
-| [32](btdefrag-server/src/bep/bep_0032.rs) | IPv6 DHT | Separate tables, dual-family bootstrap, compact contacts and address-specific PORT |
-| [33](btdefrag-server/src/bep/bep_0033.rs) | DHT scrape | Estimate public swarm sizes when tracker data is unavailable |
-| [34](btdefrag-server/src/bep/bep_0034.rs) | DNS tracker preferences | TXT endpoint selection for eligible public trackers |
-| [36](btdefrag-server/src/bep/bep_0036/mod.rs) | Torrent RSS feeds | Preview, selected downloads and subscription refresh |
-| [37](btdefrag-server/src/bep/bep_0037/mod.rs) | Anonymous BitTorrent | Outbound SOCKS5, proxy-side DNS and restricted discovery |
-| [38](btdefrag-server/src/bep/bep_0038.rs) | Local data hints | Find verified copies in the local file catalog |
-| [35](btdefrag-server/src/bep/bep_0035.rs) | Torrent signing | Offline RSA signing, multiple publishers and explicit X.509 trust |
-| [39](btdefrag-server/src/bep/bep_0039/mod.rs) | Torrent updates | Manual fetch and automatic subscriptions pinned to a BEP 35 publisher |
-| [40](btdefrag-server/src/bep/bep_0040.rs) | Canonical peer priority | Address consensus, dial order and peer replacement |
-| [41](btdefrag-server/src/bep/bep_0041.rs) | UDP tracker options | Announce URL path and query |
-| [42](btdefrag-server/src/bep/bep_0042/mod.rs) | DHT security extension | Address-bound node IDs and storage token checks |
-| [43](btdefrag-server/src/bep/bep_0043.rs) | Read-only DHT | Query without offering routing service |
-| [44](btdefrag-server/src/bep/bep_0044/mod.rs) | DHT data store | Immutable and signed mutable items, conditional reads and compare-and-swap |
-| [45](btdefrag-server/src/bep/bep_0045.rs) | Multiple DHT addresses | Independent IDs, source-specific replies and tokens, staggered lookups |
-| [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
-| [48](btdefrag-server/src/bep/bep_0048.rs) | Tracker scrape | HTTP and UDP statistics for selected hashes |
-| [50](btdefrag-server/src/bep/bep_0050/mod.rs) | DHT publish/subscribe | Best-effort signed updates on a separate topic network |
-| [51](btdefrag-server/src/bep/bep_0051.rs) | DHT sampling | Live peer-store sampling and explicit requests |
-| [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade |
-| [53](btdefrag-server/src/bep/bep_0053.rs) | Magnet file selection | Combined ranges, zero-length files and repeated links |
-| [54](btdefrag-server/src/bep/bep_0054.rs) | Piece withdrawal | Negotiated lt_donthave, FAST rejection and live detach |
-| [55](btdefrag-server/src/bep/bep_0055.rs) | Holepunch | Negotiated uTP introductions between public peers |
+The models explore bounded state spaces. The BEP 5 progress property checks all continuations of the lookup model. The lookup replay exercises the same transitions against the Rust implementation. Driver tests choose actions against real Rust code using local transports, files and SQLite. Other tests record how the implementation responds to inputs and use `spock trace` to compare the observations with the model. These checks do not establish live routing, NAT traversal or interoperability with every client.
 
-### Phase 8: Advanced DHT
+Metainfo can have unsorted outer dictionary keys. The hashed info dictionary must be canonical. Duplicate keys and invalid private flags are rejected.
 
-| BEP | Description             | Depends on                    |
-| --- | ----------------------- | ----------------------------- |
-| 46  | Torrent Updates via DHT | BEP 44                        |
+| BEP | Implementation | Behavior | Spock models |
+| --- | --- | --- | --- |
+| [3](bittorrent.org/bep_0003.rst) | [Core Protocol](btdefrag-server/src/bep/bep_0003/mod.rs) | Peer wire, HTTP tracker, SHA-1 verification | [main](spec/bep_0003.spock), [announce](spec/bep_0003_announce.spock), [progress](spec/bep_0003_progress.spock), [upload](spec/bep_0003_upload.spock), [web progress](spec/bep_0003_web_progress.spock) |
+| [4](bittorrent.org/bep_0004.rst) | [Wire allocations](btdefrag-server/src/bep/bep_0004.rs) | Capability negotiation and reserved bits | [main](spec/bep_0004.spock) |
+| [5](bittorrent.org/bep_0005.rst) | [DHT Protocol](btdefrag-server/src/bep/bep_0005/mod.rs) | Opt-in `--dht-listen`, PORT, bootstrap contacts and bounded peer store | [main](spec/bep_0005.spock) |
+| [6](bittorrent.org/bep_0006.rst) | [Fast Extension](btdefrag-server/src/bep/bep_0006.rs) | HaveAll/None, Reject, AllowedFast, Suggest | [main](spec/bep_0006.spock) |
+| [7](bittorrent.org/bep_0007.rst) | [IPv6 Tracker](btdefrag-server/src/bep/bep_0007.rs) | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP | [main](spec/bep_0007.spock) |
+| [9](bittorrent.org/bep_0009.rst) | [Metadata Transfer](btdefrag-server/src/bep/bep_0009.rs) | Authenticated magnets, metadata exchange and v2 layer retrieval | [main](spec/bep_0009.spock), [budget](spec/bep_0009_budget.spock), [discovery](spec/bep_0009_discovery.spock), [route](spec/bep_0009_route.spock) |
+| [10](bittorrent.org/bep_0010.rst) | [Extension Protocol](btdefrag-server/src/bep/bep_0010.rs) | Directional IDs, additive updates, request limits | [main](spec/bep_0010.spock), [allocations](spec/bep_0010_allocations.spock) |
+| [11](bittorrent.org/bep_0011.rst) | [Peer Exchange (PEX)](btdefrag-server/src/bep/bep_0011.rs) | Batched differences, per-source limits and peer withdrawal | [main](spec/bep_0011.spock), [route](spec/bep_0011_route.spock) |
+| [12](bittorrent.org/bep_0012.rst) | [Multitracker](btdefrag-server/src/bep/bep_0012.rs) | Tiered announce, shuffle, success-to-front | [main](spec/bep_0012.spock), [selection](spec/bep_0012_selection.spock) |
+| [14](bittorrent.org/bep_0014.rst) | [Local service discovery](btdefrag-server/src/bep/bep_0014.rs) | Opt-in public swarm announcements over IPv4 and IPv6 multicast | [main](spec/bep_0014.spock) |
+| [15](bittorrent.org/bep_0015.rst) | [UDP Tracker](btdefrag-server/src/bep/bep_0015.rs) | Binary connect-announce, transparent dispatch | [main](spec/bep_0015.spock), [registration](spec/bep_0015_registration.spock) |
+| [16](bittorrent.org/bep_0016.rst) | [Super-seeding](btdefrag-server/src/bep/bep_0016.rs) | Selective announcements for initial distribution | [main](spec/bep_0016.spock), [inventory](spec/bep_0016_inventory.spock), [reassign](spec/bep_0016_reassign.spock) |
+| [17](bittorrent.org/bep_0017.rst) | [HTTP seeding](btdefrag-server/src/bep/bep_0017.rs) | Opt-in piece requests and public seed endpoint | [main](spec/bep_0017.spock), [publication](spec/bep_0017_publication.spock) |
+| [19](bittorrent.org/bep_0019.rst) | [Webseeds](btdefrag-server/src/bep/bep_0019/mod.rs) | HTTP(S) file ranges and mirror fallback | [main](spec/bep_0019.spock), [leases](spec/bep_0019_leases.spock) |
+| [20](bittorrent.org/bep_0020.rst) | [Peer ID Conventions](btdefrag-server/src/bep/bep_0020.rs) | Azureus-style `-BD0010-`, client identification | [main](spec/bep_0020.spock) |
+| [21](bittorrent.org/bep_0021.rst) | [Partial Seeds](btdefrag-server/src/bep/bep_0021.rs) | upload_only handshake, paused announce event | [main](spec/bep_0021.spock) |
+| [23](bittorrent.org/bep_0023.rst) | [Tracker peer lists](btdefrag-server/src/bep/bep_0023.rs) | Compact IPv4 and IPv6, expanded peers and handshake identity checks | [main](spec/bep_0023.spock), [refresh](spec/bep_0023_refresh.spock) |
+| [24](bittorrent.org/bep_0024.rst) | [External address](btdefrag-server/src/bep/bep_0024.rs) | Tracker and peer consensus per address family | [main](spec/bep_0024.spock), [priority](spec/bep_0024_priority.spock) |
+| [25](bittorrent.org/bep_0025.rst) | [Cache discovery](btdefrag-server/src/bep/bep_0025.rs) | Optional ISP tracker for confirmed public swarms | [main](spec/bep_0025.spock) |
+| [27](bittorrent.org/bep_0027.rst) | [Private torrents](btdefrag-server/src/bep/bep_0027.rs) | Tracker-only discovery, per-swarm tracker selection and peer revocation | [main](spec/bep_0027.spock), [queue](spec/bep_0027_queue.spock) |
+| [29](bittorrent.org/bep_0029.rst) | [uTP](btdefrag-server/src/bep/bep_0029/mod.rs) | Optional UDP transport, delay-based congestion control and TCP fallback | [main](spec/bep_0029.spock), [handoff](spec/bep_0029_handoff.spock), [loss](spec/bep_0029_loss.spock), [magnet](spec/bep_0029_magnet.spock), [open](spec/bep_0029_open.spock) |
+| [30](bittorrent.org/bep_0030.rst) | [Merkle hash torrents](btdefrag-server/src/bep/bep_0030.rs) | Root-only v1 metadata, hashpiece exchange and proof persistence | [main](spec/bep_0030.spock) |
+| [31](bittorrent.org/bep_0031.rst) | [Failure retry](btdefrag-server/src/bep/bep_0031.rs) | Timed backoff and persisted tracker refusals | [main](spec/bep_0031.spock) |
+| [32](bittorrent.org/bep_0032.rst) | [IPv6 DHT](btdefrag-server/src/bep/bep_0032.rs) | Separate tables, dual-family bootstrap, compact contacts and address-specific PORT | [main](spec/bep_0032.spock), [envelope](spec/bep_0032_envelope.spock) |
+| [33](bittorrent.org/bep_0033.rst) | [DHT scrape](btdefrag-server/src/bep/bep_0033.rs) | Estimate public swarm sizes when tracker data is unavailable | [main](spec/bep_0033.spock) |
+| [34](bittorrent.org/bep_0034.rst) | [DNS tracker preferences](btdefrag-server/src/bep/bep_0034.rs) | TXT endpoint selection for eligible public trackers | [main](spec/bep_0034.spock) |
+| [35](bittorrent.org/bep_0035.rst) | [Torrent signing](btdefrag-server/src/bep/bep_0035.rs) | Offline RSA signing, multiple publishers and explicit X.509 trust | [main](spec/bep_0035.spock) |
+| [36](bittorrent.org/bep_0036.rst) | [Torrent RSS feeds](btdefrag-server/src/bep/bep_0036/mod.rs) | Preview, selected downloads and subscription refresh | [main](spec/bep_0036.spock), [refresh](spec/bep_0036_refresh.spock), [trackers](spec/bep_0036_trackers.spock) |
+| [37](bittorrent.org/bep_0037.rst) | [Anonymous BitTorrent](btdefrag-server/src/bep/bep_0037/mod.rs) | Outbound SOCKS5, proxy-side DNS and restricted discovery | [main](spec/bep_0037.spock), [targets](spec/bep_0037_targets.spock), [web](spec/bep_0037_web.spock) |
+| [38](bittorrent.org/bep_0038.rst) | [Local data hints](btdefrag-server/src/bep/bep_0038.rs) | Find verified copies in the local file catalog | [main](spec/bep_0038.spock), [feeds](spec/bep_0038_feeds.spock), [progress](spec/bep_0038_progress.spock) |
+| [39](bittorrent.org/bep_0039.rst) | [Torrent updates](btdefrag-server/src/bep/bep_0039/mod.rs) | Manual fetch and automatic subscriptions pinned to a BEP 35 publisher | [main](spec/bep_0039.spock), [admission](spec/bep_0039_admission.spock), [publication](spec/bep_0039_publication.spock) |
+| [40](bittorrent.org/bep_0040.rst) | [Canonical peer priority](btdefrag-server/src/bep/bep_0040.rs) | Address consensus, dial order and peer replacement | [main](spec/bep_0040.spock) |
+| [41](bittorrent.org/bep_0041.rst) | [UDP tracker options](btdefrag-server/src/bep/bep_0041.rs) | Announce URL path and query | [main](spec/bep_0041.spock) |
+| [42](bittorrent.org/bep_0042.rst) | [DHT security extension](btdefrag-server/src/bep/bep_0042/mod.rs) | Address-bound node IDs and storage token checks | [main](spec/bep_0042.spock) |
+| [43](bittorrent.org/bep_0043.rst) | [Read-only DHT](btdefrag-server/src/bep/bep_0043.rs) | Query without offering routing service | [main](spec/bep_0043.spock), [extensions](spec/bep_0043_extensions.spock) |
+| [44](bittorrent.org/bep_0044.rst) | [DHT data store](btdefrag-server/src/bep/bep_0044/mod.rs) | Immutable and signed mutable items, conditional reads and compare-and-swap | [main](spec/bep_0044.spock), [listeners](spec/bep_0044_listeners.spock) |
+| [45](bittorrent.org/bep_0045.rst) | [Multiple DHT addresses](btdefrag-server/src/bep/bep_0045.rs) | Independent IDs, source-specific replies and tokens, staggered lookups | [main](spec/bep_0045.spock), [restart](spec/bep_0045_restart.spock) |
+| [46](bittorrent.org/bep_0046.rst) | [Signed torrent updates](btdefrag-server/src/bep/bep_0046.rs) | Publish, poll and select public revisions with durable sequence checks | [main](spec/bep_0046.spock) |
+| [47](bittorrent.org/bep_0047.rst) | [Padding/File Attributes](btdefrag-server/src/bep/bep_0047.rs) | Padding detection, attr field parsing | [main](spec/bep_0047.spock) |
+| [48](bittorrent.org/bep_0048.rst) | [Tracker scrape](btdefrag-server/src/bep/bep_0048.rs) | HTTP and UDP statistics for selected hashes | [main](spec/bep_0048.spock) |
+| [49](bittorrent.org/bep_0049.rst) | [Distributed torrent feeds](btdefrag-server/src/bep/bep_0049.rs) | Create, inspect and retrieve HEAD and archive items | [main](spec/bep_0049.spock) |
+| [50](bittorrent.org/bep_0050.rst) | [DHT publish/subscribe](btdefrag-server/src/bep/bep_0050/mod.rs) | Best-effort signed updates on a separate topic network | [main](spec/bep_0050.spock), [port](spec/bep_0050_port.spock) |
+| [51](bittorrent.org/bep_0051.rst) | [DHT sampling](btdefrag-server/src/bep/bep_0051.rs) | Live peer-store sampling and explicit requests | [main](spec/bep_0051.spock) |
+| [52](bittorrent.org/bep_0052.rst) | [Protocol v2](btdefrag-server/src/bep/bep_0052/mod.rs) | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade | [main](spec/bep_0052.spock), [expansion](spec/bep_0052_expansion.spock) |
+| [53](bittorrent.org/bep_0053.rst) | [Magnet file selection](btdefrag-server/src/bep/bep_0053.rs) | Combined ranges, zero-length files and repeated links | [main](spec/bep_0053.spock), [catalog](spec/bep_0053_catalog.spock), [feeds](spec/bep_0053_feeds.spock), [resume](spec/bep_0053_resume.spock), [windows](spec/bep_0053_windows.spock) |
+| [54](bittorrent.org/bep_0054.rst) | [Piece withdrawal](btdefrag-server/src/bep/bep_0054.rs) | Negotiated lt_donthave, FAST rejection and live detach | [main](spec/bep_0054.spock), [detach](spec/bep_0054_detach.spock), [reroute](spec/bep_0054_reroute.spock), [window](spec/bep_0054_window.spock) |
+| [55](bittorrent.org/bep_0055.rst) | [Holepunch](btdefrag-server/src/bep/bep_0055.rs) | Negotiated uTP introductions between public peers | [main](spec/bep_0055.spock), [identity](spec/bep_0055_identity.spock), [reservations](spec/bep_0055_reservations.spock), [shared](spec/bep_0055_shared.spock) |
 
-### Deferred / Niche
+### Deferred by the specification
 
 | BEP | Description                    | Reason                                |
 | --- | ------------------------------ | ------------------------------------- |
-| 8   | Tracker Peer Obfuscation       | Deferred in spec                      |
-| 18  | Search Engine Specification    | Deferred in spec                      |
-| 22  | Local Tracker Discovery        | Deferred in spec                      |
-| 26  | Zeroconf Peer Advertising      | Deferred in spec                      |
-| 28  | Tracker Exchange               | Deferred in spec                      |
-| 35  | Torrent Signing                | No ecosystem adoption                 |
-| 49  | Distributed Torrent Feeds      | Niche, minimal client support         |
+| [8](bittorrent.org/bep_0008.rst) | Tracker Peer Obfuscation       | Deferred in spec                      |
+| [18](bittorrent.org/bep_0018.rst) | Search Engine Specification    | Deferred in spec                      |
+| [22](bittorrent.org/bep_0022.rst) | Local Tracker Discovery        | Deferred in spec                      |
+| [26](bittorrent.org/bep_0026.rst) | Zeroconf Peer Advertising      | Deferred in spec                      |
+| [28](bittorrent.org/bep_0028.rst) | Tracker Exchange               | Deferred in spec                      |

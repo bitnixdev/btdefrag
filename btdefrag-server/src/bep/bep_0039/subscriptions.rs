@@ -5,6 +5,7 @@ use crate::{
     bep::{bep_0007::AnnounceSources, bep_0036::FeedClient, bep_0037::AnonymousProxy},
     db::own::OwnDb,
     swarm::download_coordinator::{DownloadCoordinator, MagnetDownload},
+    torrent::TorrentOutput,
     tracker::TrackerClient,
 };
 use anyhow::{Result, ensure};
@@ -56,23 +57,13 @@ impl Updates {
     /// Explicitly save a validated torrent for inspection, including unsigned
     /// publications. Never start peer traffic or grant future authority.
     pub async fn fetch(&self, source: &Path, destination: &Path) -> Result<()> {
-        use std::io::Write;
         let current = Publication::read(source).await?;
         let bytes = self.0.get(&current.initial()?).await?;
         let next = Publication::try_from(bytes)?;
         ensure!(next.topic() != current.topic(), "no newer torrent");
-        let destination = destination.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let parent = destination
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            file.write_all(&next.encoded)?;
-            file.persist_noclobber(destination)?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await?
+        let output = TorrentOutput::new(destination);
+        tokio::task::spawn_blocking(move || output.publish(&next.encoded)).await??;
+        Ok(())
     }
 
     /// The daemon alone holds the subscription list. Removing a source on
@@ -85,21 +76,21 @@ impl Updates {
         downloads: Arc<Mutex<DownloadCoordinator>>,
     ) -> Result<()> {
         ensure!(paths.len() <= 64, "at most 64 update subscriptions");
-        let mut registered = HashSet::new();
-        let mut subscriptions = Vec::new();
-        for path in paths {
-            let feed = Subscription::from_source(Publication::read(&path).await?)?;
-            if registered.insert(feed.key.clone()) {
-                subscriptions.push(feed.resume(&db).await?);
-            }
-        }
-        tokio::fs::create_dir_all(&directory).await?;
         let runtime = Runtime {
             updates: self,
             db,
             downloads,
             directory,
         };
+        let mut registered = HashSet::new();
+        let mut subscriptions = Vec::new();
+        for path in paths {
+            let feed = Subscription::from_source(Publication::read(&path).await?)?;
+            if registered.insert(feed.key.clone()) {
+                subscriptions.push(feed.resume(&runtime.db).await?);
+            }
+        }
+        tokio::fs::create_dir_all(&runtime.directory).await?;
         tokio::spawn(runtime.run(subscriptions));
         Ok(())
     }
@@ -133,13 +124,16 @@ impl Runtime {
         let Some((meta, next)) = feed.successor(received)? else {
             return Ok(());
         };
+        let admission = crate::db::own::Admission::Retire {
+            key: &feed.key,
+            cursor: serde_json::to_string(&next)?,
+        };
         let ids = MagnetDownload::from_metainfo(meta)
-            .start_in(&mut *self.downloads.lock().await, &self.directory)
-            .await?;
-        // Registration deduplicates selected files if a crash occurs before
-        // this durable write. A failed registration leaves the source active.
-        self.db
-            .set_setting(&feed.key, &serde_json::to_string(&next)?)
+            .admit_in(
+                &mut *self.downloads.lock().await,
+                &self.directory,
+                admission,
+            )
             .await?;
         feed.cursor = next;
         log::info!("BEP 39 accepted update, queued {} files", ids.len());

@@ -11,6 +11,42 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use url::Url;
 
+/// A publisher-supplied HTTP(S) endpoint. Only the subscriber can add
+/// the current info hash, exactly once and after the existing query.
+pub(crate) struct UpdateUrl(Url);
+
+impl TryFrom<&[u8]> for UpdateUrl {
+    type Error = anyhow::Error;
+    fn try_from(raw: &[u8]) -> Result<Self> {
+        ensure!(raw.len() <= 8192, "update URL too long");
+        let mut url = Url::parse(std::str::from_utf8(raw)?)?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port() != Some(0)
+                && !url
+                    .query_pairs()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("info_hash")),
+            "invalid or ambiguous update URL"
+        );
+        url.set_fragment(None);
+        Ok(Self(url))
+    }
+}
+
+impl UpdateUrl {
+    fn for_topic(mut self, topic: &str) -> Url {
+        self.0.query_pairs_mut().append_pair("info_hash", topic);
+        self.0
+    }
+
+    pub(crate) fn encode(self) -> Vec<u8> {
+        String::from(self.0).into_bytes()
+    }
+}
+
 /// A real torrent, with the complete envelope retained for signature checks.
 struct Publication {
     encoded: Vec<u8>,
@@ -61,23 +97,7 @@ impl Publication {
                 None => return Ok(None),
             },
         };
-        ensure!(raw.len() <= 8192, "update URL too long");
-        let mut url = Url::parse(std::str::from_utf8(raw)?)?;
-        ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && url.has_host()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.port() != Some(0)
-                && !url
-                    .query_pairs()
-                    .any(|(key, _)| key.eq_ignore_ascii_case("info_hash")),
-            "invalid or ambiguous update URL"
-        );
-        url.set_fragment(None);
-        url.query_pairs_mut()
-            .append_pair("info_hash", &self.topic());
-        Ok(Some(url))
+        Ok(Some(UpdateUrl::try_from(raw)?.for_topic(&self.topic())))
     }
 
     /// An explicitly selected file can supply an ordinary feed URL even
@@ -106,7 +126,12 @@ impl Publication {
             tier.retain(|url| authorized.contains(url));
         }
         tiers.retain(|tier| !tier.is_empty());
-        Metainfo::restore(&self.meta.info_dict_bytes, layers, tiers)
+        // Parsed local hints can only select candidates for piece verification.
+        // Keep the original envelope's unsigned network destinations out.
+        Ok(Metainfo {
+            local_hints: self.meta.local_hints,
+            ..Metainfo::restore(&self.meta.info_dict_bytes, layers, tiers)?
+        })
     }
 }
 

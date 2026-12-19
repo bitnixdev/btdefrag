@@ -810,10 +810,9 @@ impl SeedingCoordinator {
             .await?;
 
         self.db.remember_web_seeds(&meta).await?;
-        let hints = crate::bep::bep_0038::FileHints::default()
-            .including(&meta.info_dict_bytes)
-            .including(&raw_torrent_bytes);
-        self.db.record_hints(&meta.info_hash, &hints).await?;
+        self.db
+            .record_hints(&meta.info_hash, &meta.local_hints)
+            .await?;
         let hinted = self.db.seed_candidates(&meta.info_hash).await?;
 
         // Resolve each torrent file to a disk path via content-addressed lookup.

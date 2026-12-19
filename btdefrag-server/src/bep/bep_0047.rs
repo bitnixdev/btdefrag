@@ -17,6 +17,11 @@ pub struct FileProperties {
 }
 
 impl FileProperties {
+    pub(crate) fn require_sha1_hint(&self) -> Result<[u8; 20]> {
+        self.hint
+            .context("BEP 49 root items require a 20-byte sha1 hint")
+    }
+
     /// Determine length together with the attributes. Only a symlink may
     /// omit its length, and must still contribute zero bytes.
     pub fn read(fields: &Fields) -> Result<(i64, Self)> {

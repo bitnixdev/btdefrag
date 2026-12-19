@@ -46,6 +46,10 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
+    pub(crate) fn require_sha1_hint(&self) -> Result<[u8; 20]> {
+        self.properties.require_sha1_hint()
+    }
+
     pub fn new(file_index: i32, path: String, size: i64, properties: FileProperties) -> Self {
         Self {
             file_index,

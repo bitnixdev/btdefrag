@@ -1,6 +1,6 @@
 //! The local catalog persists both BEP 38 hint locations. Previously seen
 //! outer hints survive tracker changes and metadata restoration from info.
-use super::{DownloadInput, OwnDb, detach::RegisteredFile};
+use super::{OwnDb, detach::RegisteredFile};
 use crate::bep::bep_0038::{FileHints, Hint};
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 use crate::storage::layout::{TorrentFile, TorrentLayout};
@@ -12,15 +12,6 @@ use std::{
 };
 
 type Topic = [u8; 20];
-
-impl DownloadInput {
-    pub(crate) fn including_envelope(self, raw: &[u8]) -> Self {
-        Self {
-            local_hints: self.local_hints.including(raw),
-            ..self
-        }
-    }
-}
 
 impl OwnDb {
     pub(crate) async fn record_hints(&self, topic: &Topic, hints: &FileHints) -> Result<()> {

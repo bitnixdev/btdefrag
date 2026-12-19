@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+mod updates;
 
 use btdefrag_proto::btdefrag::bt_defrag_client::BtDefragClient;
 use btdefrag_proto::btdefrag::*;
+
+mod feed;
 
 #[derive(Parser, Debug)]
 #[command(name = "btdefrag")]
@@ -18,6 +21,15 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Inspect or retrieve a distributed torrent feed.
+    Feed(feed::Feed),
+
+    /// Follow a signed BEP 46 torrent source and download selected revisions until stopped
+    FollowUpdate(updates::Following),
+
+    /// Sign and publish a BEP 46 torrent update and keep it available until stopped
+    PublishUpdate(updates::Publication),
+
     /// Request a single BEP 51 sample from a public DHT node
     DhtSample {
         /// Numeric address including UDP port
@@ -249,6 +261,33 @@ fn parse_source(value: &str) -> Result<(String, i32)> {
     Ok((hash.to_owned(), index))
 }
 
+/// Keep reporting every item even after one download fails.
+#[derive(Default)]
+enum RssReport {
+    #[default]
+    Empty,
+    Received,
+    Failed,
+}
+
+impl RssReport {
+    fn include(self, entry: &RssEntry) -> Self {
+        if entry.failed || matches!(self, Self::Failed) {
+            Self::Failed
+        } else {
+            Self::Received
+        }
+    }
+
+    fn finish(self, requested_id: bool) -> Result<()> {
+        match self {
+            Self::Empty if requested_id => bail!("requested RSS entry was not found"),
+            Self::Failed => bail!("one or more RSS downloads could not be scheduled"),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::init();
@@ -270,6 +309,7 @@ async fn main() -> Result<()> {
         .context(format!("failed to connect to server at {}", cli.server))?;
 
     match cli.command {
+        Commands::Feed(feed) => feed.read(&mut client).await?,
         Commands::DhtScrape { info_hash } => {
             use dht_scrape_response::Source;
             let reply = client
@@ -841,6 +881,8 @@ async fn main() -> Result<()> {
                         .map_err(|_| anyhow::anyhow!("invalid output path"))
                 })
                 .transpose()?;
+            let requested_id = only.is_some();
+            let mut report = RssReport::default();
             let mut entries = client
                 .read_rss(ReadRssRequest {
                     url,
@@ -851,6 +893,7 @@ async fn main() -> Result<()> {
                 .await?
                 .into_inner();
             while let Some(entry) = entries.message().await? {
+                report = report.include(&entry);
                 println!(
                     "{} {:?} {:?}  refresh={}s",
                     entry.id, entry.title, entry.description, entry.refresh_seconds
@@ -868,6 +911,21 @@ async fn main() -> Result<()> {
                     eprintln!("  download unavailable, private or invalid");
                 }
             }
+            if !watch {
+                report.finish(requested_id)?;
+            }
+        }
+        Commands::FollowUpdate(command) => {
+            let stream = client
+                .follow_update(FollowUpdateRequest::try_from(command)?)
+                .await?;
+            updates::Notices::from(stream.into_inner()).print().await?;
+        }
+        Commands::PublishUpdate(command) => {
+            let stream = client
+                .publish_update(PublishUpdateRequest::try_from(command)?)
+                .await?;
+            updates::Notices::from(stream.into_inner()).print().await?;
         }
         Commands::Magnet { uri, output } => {
             let directory = std::fs::canonicalize(output).context("magnet output directory")?;
@@ -1035,6 +1093,31 @@ mod tests {
         };
         assert_eq!(node.port(), 6881);
         assert_eq!(target, Some("ab".repeat(20)));
+    }
+
+    #[test]
+    fn rss_one_shot_rejects_misses_and_preserves_earlier_failures() {
+        let success = RssEntry::default(); // Already selected, no new IDs.
+        let failure = RssEntry {
+            failed: true,
+            ..Default::default()
+        };
+        assert!(RssReport::default().finish(false).is_ok());
+        assert!(RssReport::default().finish(true).is_err());
+        assert!(RssReport::default().include(&success).finish(true).is_ok());
+        assert!(
+            RssReport::default()
+                .include(&failure)
+                .finish(false)
+                .is_err()
+        );
+        assert!(
+            RssReport::default()
+                .include(&failure)
+                .include(&success)
+                .finish(false)
+                .is_err()
+        );
     }
 
     #[test]

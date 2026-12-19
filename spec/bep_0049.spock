@@ -1,0 +1,387 @@
+// BEP 49 HEAD and archive links. Classify each link as absent (0),
+// syntactically valid for its BEP (1), or a wrong-kind magnet (2).
+// Role 0 is a HEAD, 1 is an archive, and 2 is an invalid flag.
+// A BEP 46 lookup supplies the actual subscription identity, distinct
+// from an optional source in the authenticated metadata.
+type Link = 0..=2;
+
+struct Publication {
+    accepted: Bool,
+    archive: Bool,
+    older: Bool,
+    previous: Bool,
+    source: 0..=2,
+}
+
+impl Publication {
+    action init() -> Publication {
+        Self { accepted: false, archive: false, older: false, previous: false, source: 0 }
+    }
+
+    action inspect(
+        self,
+        role: Link,
+        previous: Link,
+        older: Link,
+        embedded: Link,
+        from_dht: Bool
+    ) -> Publication {
+        let archive = role == 1;
+        let valid = role != 2
+        && previous != 2
+        && older != 2
+        && embedded != 2
+        && (!archive || (previous == 0 && embedded == 0));
+        let source = if from_dht { 2 } else { embedded };
+        Self {
+            accepted: valid,
+            archive: valid && archive,
+            older: valid && older == 1,
+            previous: valid && previous == 1,
+            source: if valid && !archive { source } else { 0 },
+        }
+    }
+
+    action next(self) -> Publication {
+        any role: Link,
+        previous: Link,
+        older: Link,
+        embedded: Link,
+        from_dht: Bool {
+            self.inspect(role, previous, older, embedded, from_dht)
+        }
+    }
+
+    fn no_links_on_error(self) -> Bool {
+        !self.accepted ==> (!self.older && !self.previous && !self.archive && self.source == 0)
+    }
+
+    fn archives_only_point_older(self) -> Bool {
+        self.archive ==> (!self.previous && self.source == 0)
+    }
+}
+
+model bep_0049 {
+    init = Publication::init;
+    next = Publication::next;
+    invariants = [
+        Publication::no_links_on_error,
+        Publication::archives_only_point_older,
+    ];
+}
+
+// Root items 0 and 2 have the same basename but different bytes.
+// Index 1 is nested feed metadata, and 3 is synthetic padding.
+// Markers 0/1/2 are absent/valid/wrong type. Hints are missing,
+// 20 bytes or 19 bytes. A single-file torrent can never be a feed.
+struct Catalog {
+    accepted: Bool,
+    items: Seq<Int>,
+}
+
+impl Catalog {
+    action init() -> Catalog {
+        Self { accepted: false, items: [] }
+    }
+
+    action index(
+        self,
+        marker: Link,
+        multi: Bool,
+        first: Link,
+        second: Link,
+        nested: Link
+    ) -> Catalog {
+        let ok = marker == 1 && multi && first == 1 && second == 1;
+        Self { accepted: ok, items: if ok { [0, 2] } else { [] } }
+    }
+
+    action next(self) -> Catalog {
+        any marker: Link,
+        multi: Bool,
+        first: Link,
+        second: Link,
+        nested: Link {
+            self.index(marker, multi, first, second, nested)
+        }
+    }
+
+    fn names_are_hints(self) -> Bool {
+        self.accepted ==> (self.items.len() == 2 && self.items[0] != self.items[1])
+    }
+
+    fn fail_closed(self) -> Bool {
+        !self.accepted ==> self.items.len() == 0
+    }
+}
+
+model bep_0049_items {
+    init = Catalog::init;
+    next = Catalog::next;
+    invariants = [
+        Catalog::names_are_hints,
+        Catalog::fail_closed,
+    ];
+}
+
+// Two root entries share a basename. Index 1 is nested feed metadata.
+// A URI may constrain selection to the first or last item via BEP 53.
+// An invalid or excluded explicit index may never start another download.
+type Entry = 0..3;
+
+struct Subscriber {
+    active: Set<Entry>,
+    added: Nat,
+    displayed: Set<Entry>,
+    rejected: Bool,
+}
+
+impl Subscriber {
+    action init() -> Subscriber {
+        Self { active: {}, added: 0, displayed: {}, rejected: false }
+    }
+
+    action select(
+        self,
+        restrict_first: Bool,
+        explicit: Bool,
+        requested: Entry,
+        download: Bool
+    ) -> Subscriber {
+        let reject = explicit && (requested == 1 || (restrict_first && requested == 2));
+        let eligible = if restrict_first { {0} } else { {0, 2} };
+        let displayed = if reject { {} } else if explicit { {requested} } else { eligible };
+        let start = if download { displayed } else { {} };
+        Self {
+            active: self.active | start,
+            added: (start - self.active).len(),
+            displayed,
+            rejected: reject,
+        }
+    }
+
+    action next(self) -> Subscriber {
+        any restrict_first: Bool,
+        explicit: Bool,
+        requested: Entry,
+        download: Bool {
+            self.select(restrict_first, explicit, requested, download)
+        }
+    }
+
+    fn only_items(self) -> Bool {
+        !(1 in self.active) && !(1 in self.displayed)
+    }
+
+    fn preserve_content(self, next: Subscriber) -> Bool {
+        self.active <= next.active
+        && next.added == (next.active - self.active).len()
+        && (next.rejected ==> next.active == self.active)
+    }
+}
+
+model bep_0049_transfer {
+    init = Subscriber::init;
+    next = Subscriber::next;
+    invariants = [Subscriber::only_items];
+    step_properties = [Subscriber::preserve_content];
+}
+
+// A signed HEAD can refer to one previous HEAD and two archives.
+// Both HEADs share the same archive tail. An incorrect role swaps the
+// HEAD's two targets. A newer signed reply during resolution invalidates
+// the prepared result, even for a linked edition.
+type Depth = 0..=3;
+
+struct History {
+    edition: 0..=4,
+    publisher: Bool,
+    archive: Bool,
+}
+
+impl History {
+    action init() -> History {
+        Self { edition: 0, publisher: false, archive: false }
+    }
+
+    action resolve(self, previous: Bool, archives: Depth, swapped: Bool, stale: Bool) -> History {
+        let linked = previous || archives > 0;
+        let reject = stale || archives > 2 || (linked && swapped);
+        let head = if previous { 2 } else { 1 };
+        let target = if archives > 0 { 2 + archives } else { head };
+        Self {
+            edition: if reject { 0 } else { target },
+            publisher: !reject && archives == 0,
+            archive: !reject && archives > 0,
+        }
+    }
+
+    action next(self) -> History {
+        any previous: Bool,
+        archives: Depth,
+        swapped: Bool,
+        stale: Bool {
+            self.resolve(previous, archives, swapped, stale)
+        }
+    }
+
+    fn keep_authority(self) -> Bool {
+        (self.publisher == (self.edition == 1 || self.edition == 2))
+        && (self.archive == (self.edition > 2))
+    }
+}
+
+model bep_0049_history {
+    init = History::init;
+    next = History::next;
+    invariants = [History::keep_authority];
+}
+
+// Contact hints in embedded BEP 9 links have a different trust boundary
+// from a user-supplied link. Source 0 is direct, 1 a previous HEAD, 2 an
+// archive. Hint 0 is a peer, 1 a loopback tracker, 2 malformed selection.
+// The metadata responder is deliberately absent in every cold lookup.
+type Source = 0..=2;
+
+struct Contacts {
+    dialed: Bool,
+    accepted: Bool,
+    selected: Seq<Int>,
+}
+
+impl Contacts {
+    action init() -> Contacts {
+        Self { dialed: false, accepted: false, selected: [] }
+    }
+
+    action inspect(self, source: Source, hint: Source, cached: Bool) -> Contacts {
+        let eligible = hint != 2;
+        let available = cached && eligible;
+        Self {
+            dialed: source == 0 && eligible && !cached,
+            accepted: available,
+            selected: if available { [2] } else { [] },
+        }
+    }
+
+    action next(self) -> Contacts {
+        any source: Source,
+        hint: Source,
+        cached: Bool {
+            self.inspect(source, hint, cached)
+        }
+    }
+
+    fn no_fallback(self) -> Bool {
+        self.accepted == (self.selected == [2]) && (self.dialed ==> !self.accepted)
+    }
+}
+
+model bep_0049_contacts {
+    init = Contacts::init;
+    next = Contacts::next;
+    invariants = [Contacts::no_fallback];
+}
+
+// No network I/O in this matrix. Inspect the contacts retained for a link.
+// Hosts 0 and 1 are public IPv4 and IPv6 literals. Host 2 is an external
+// name. Hosts 3..8 cover local and special-use addresses, credentials and
+// private hostnames. The three tracker protocols use the same host policy.
+type Location = 0..=8;
+
+struct TrackerHints {
+    trackers: Nat,
+    peers: Nat,
+    eligible: Seq<Int>,
+    exact: Bool,
+}
+
+impl TrackerHints {
+    action init() -> TrackerHints {
+        Self { trackers: 0, peers: 0, eligible: [], exact: false }
+    }
+
+    action follow(self, protocol: Source, host: Location, trust: Bool) -> TrackerHints {
+        let allowed = host < 2 || (host == 2 && trust);
+        Self { trackers: if allowed { 1 } else { 0 }, peers: 0, eligible: [0, 2], exact: true }
+    }
+
+    action next(self) -> TrackerHints {
+        any protocol: Source,
+        host: Location,
+        trust: Bool {
+            self.follow(protocol, host, trust)
+        }
+    }
+
+    fn keep_selection(self) -> Bool {
+        self.peers == 0 && (self.exact ==> self.eligible == [0, 2])
+    }
+}
+
+model bep_0049_tracker_hints {
+    init = TrackerHints::init;
+    next = TrackerHints::next;
+    invariants = [TrackerHints::keep_selection];
+}
+
+// A subscriber may copy PREVIOUS or ARCHIVE_NEXT into a new request.
+// Identity 0/1/2 covers v1, v2 and hybrid. Choices are no restriction,
+// one index, an inclusive range, repeated parameters, escaped commas,
+// an out-of-bounds index, reversed bounds, a hidden parameter injection,
+// an empty value and a repeated overlapping range. The target has four
+// positions, including nested metadata and padding. Check the original
+// positions before the additional BEP 49 root-file filter.
+type Choice = 0..=9;
+
+struct Printed {
+    accepted: Bool,
+    leaked: Bool,
+    exact: Bool,
+    followed: Seq<Int>,
+    copied: Seq<Int>,
+}
+
+impl Printed {
+    action init() -> Printed {
+        Self { accepted: false, leaked: false, exact: false, followed: [], copied: [] }
+    }
+
+    action read(self, identity: Link, archive: Bool, choice: Choice) -> Printed {
+        let valid = choice < 6 || choice == 9;
+        let files = if choice == 0 {
+            [0, 1, 2, 3]
+        } else if choice == 1 {
+            [2]
+        } else if choice == 2 {
+            [1, 2]
+        } else if choice == 3 {
+            [0, 2]
+        } else if choice == 4 {
+            [0, 2, 3]
+        } else if choice == 9 {
+            [0, 1, 2]
+        } else {
+            []
+        };
+        Self { accepted: valid, leaked: false, exact: valid, followed: files, copied: files }
+    }
+
+    action next(self) -> Printed {
+        any identity: Link,
+        archive: Bool,
+        choice: Choice {
+            self.read(identity, archive, choice)
+        }
+    }
+
+    fn no_widening(self) -> Bool {
+        self.followed == self.copied && self.exact == self.accepted && !self.leaked
+    }
+}
+
+model bep_0049_printed {
+    init = Printed::init;
+    next = Printed::next;
+    invariants = [Printed::no_widening];
+}

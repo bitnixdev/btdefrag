@@ -1,0 +1,54 @@
+// A watch established by a valid RSS feed retains its acknowledgements.
+// All steps run at the current deadline. Responses are a feed containing
+// A (0), A+B (1), HTTP 503 (2), 404 (3), invalid XML (4), 408 (5),
+// 429 (6), or an empty feed (7).
+// A good feed says ttl=2. Temporary network failure after the first feed
+// gets another chance after a local 60 s delay. Permanent failures stop.
+type Reply = 0..=7;
+
+type Item = 1..=2;
+
+struct Reader {
+    known: Nat,
+    listed: Set<Item>,
+    wait: Nat,
+    failed: Bool,
+}
+
+impl Reader {
+    action init() -> Reader {
+        Self { known: 0, listed: {}, wait: 0, failed: false }
+    }
+
+    action fetch(self, reply: Reply) -> Reader {
+        require !self.failed;
+        let valid = reply <= 1 || reply == 7;
+        let count = if reply == 7 { 0 } else if reply == 0 { 1 } else { 2 };
+        let retry = self.wait > 0 && (reply == 2 || reply == 5 || reply == 6);
+        Self {
+            known: if valid && count > self.known { count } else { self.known },
+            listed: {i for i: Item if valid && i > self.known && i <= count},
+            wait: if valid { 2 } else if retry { 60 } else { 0 },
+            failed: !valid && !retry,
+        }
+    }
+
+    action next(self) -> Reader {
+        any reply: Reply {
+            self.fetch(reply)
+        }
+    }
+
+    fn durable(self, next: Reader) -> Bool {
+        next.known == self.known + next.listed.len()
+        && (next.wait == 60 ==> (next.listed.len() == 0 && !next.failed))
+        && (next.failed ==> next.wait == 0)
+    }
+}
+
+model bep_0036_refresh {
+    init = Reader::init;
+    next = Reader::next;
+    step_properties = [Reader::durable];
+    deadlock = false;
+}

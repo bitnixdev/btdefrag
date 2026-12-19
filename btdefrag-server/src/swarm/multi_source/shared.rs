@@ -695,6 +695,7 @@ async fn spock_bep_0053_windows_admission() -> Result<()> {
     use serde_json::json;
     let source = |id| {
         let meta = Metainfo {
+            local_hints: Default::default(),
             web_seeds: Default::default(),
             info_hash: [id; 20],
             name: "file".into(),
@@ -751,6 +752,7 @@ async fn busy_swarm_receives_new_public_contacts_once_in_join_order() -> Result<
     use futures::FutureExt;
     let source = |port: u16| {
         let meta = Metainfo {
+            local_hints: Default::default(),
             web_seeds: Default::default(),
             info_hash: [42; 20],
             name: "file".into(),

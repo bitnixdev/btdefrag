@@ -277,11 +277,7 @@ impl DownloadSource {
     }
 
     pub(super) fn registration(&self, index: i32, torrent: Option<Metainfo>) -> DownloadInput {
-        let local_hints = torrent.as_ref().map_or_else(Default::default, |meta| {
-            crate::bep::bep_0038::FileHints::default().including(&meta.info_dict_bytes)
-        });
         DownloadInput {
-            local_hints,
             info_hash: self.info_hash,
             file_index: index,
             file_offset: self.file_offset,

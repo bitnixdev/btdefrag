@@ -183,6 +183,15 @@ fn metainfo(private: bool) -> Vec<u8> {
     bytes
 }
 
+impl Subscription {
+    pub(crate) fn loopback(self) -> Self {
+        Self {
+            client: self.client.loopback(),
+            ..self
+        }
+    }
+}
+
 struct Publisher {
     base: String,
     feeds: Arc<AtomicUsize>,
@@ -236,10 +245,7 @@ impl Publisher {
             only,
         };
         let sub = Subscription::new(request, &TrackerClient::new(), downloads)?;
-        Ok(Subscription {
-            client: sub.client.loopback(),
-            ..sub
-        })
+        Ok(sub.loopback())
     }
 }
 impl Drop for Publisher {
@@ -538,3 +544,6 @@ async fn anonymous_feed_and_enclosure_require_socks_name_resolution() -> Result<
         .await?;
     Ok(())
 }
+
+mod refresh;
+mod trackers;

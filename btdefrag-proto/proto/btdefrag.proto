@@ -44,8 +44,15 @@ service BtDefrag {
   // List torrent feed entries or explicitly subscribe to downloads.
   rpc ReadRss(ReadRssRequest) returns (stream RssEntry);
 
+  // Long-lived BEP 46 subscriptions. Disconnecting stops polling and refreshes.
+  rpc FollowUpdate(FollowUpdateRequest) returns (stream TorrentUpdate);
+  rpc PublishUpdate(PublishUpdateRequest) returns (stream TorrentUpdate);
+
   // Start downloading a file from multiple torrent sources
   rpc DownloadMagnet(DownloadMagnetRequest) returns (DownloadMagnetResponse);
+
+  // Inspect an edition and optionally select BEP 49 root files.
+  rpc DistributedFeed(DistributedFeedRequest) returns (DistributedFeedResponse);
   rpc DownloadFile(DownloadFileRequest) returns (DownloadFileResponse);
 
   // List active and completed downloads
@@ -308,6 +315,36 @@ message RssEntry {
   bool failed = 8;
 }
 
+// BEP 49. A caller chooses whether to inspect or to download.
+// The topic and SHA-1 hints do not authorize any file contents.
+message DistributedFeedRequest {
+  oneof reference {
+    string magnet = 1;
+    string torrent_path = 2;
+  }
+  optional string output_directory = 3;
+  repeated int32 file_indices = 4;
+  uint32 previous = 5;
+  uint32 archives = 6;
+}
+
+message DistributedFeedItem {
+  int32 file_index = 1;
+  string name = 2;
+  uint64 length = 3;
+  string sha1_hint = 4;
+}
+
+message DistributedFeedResponse {
+  string info_hash = 1;
+  bool archive = 2;
+  optional string previous = 3;
+  optional string archive_next = 4;
+  optional string update_source = 5;
+  repeated DistributedFeedItem items = 6;
+  repeated int64 download_ids = 7;
+}
+
 // Resolve metadata and download missing selected files.
 message DownloadMagnetRequest {
   string uri = 1;
@@ -454,4 +491,27 @@ message FillFileResponse {
   bool file_registered = 5;
   int64 file_id = 6;
   string error = 7;
+}
+
+// Keep the subscription active while the client is listening.
+message FollowUpdateRequest {
+  string uri = 1;  // magnet:?xs=urn:btpk:... and optional salt, selection and hints
+  string output_directory = 2;
+}
+
+// Only public, signed fields cross the RPC boundary.
+message PublishUpdateRequest {
+  string uri = 1;  // public key and optional salt
+  int64 sequence = 2;
+  bytes value = 3; // canonical BEP 46 dictionary
+  bytes signature = 4;
+}
+
+message TorrentUpdate {
+  string uri = 1;  // source identity with subscriber-specific hints removed
+  int64 sequence = 2;
+  string info_hash = 3;
+  repeated int64 download_ids = 4;
+  optional uint64 storage_replies = 5;
+  string warning = 6;
 }

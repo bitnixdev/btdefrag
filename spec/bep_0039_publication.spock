@@ -1,0 +1,108 @@
+// BEP 49 HEAD with two opaque files and terminal padding. Each delivery
+// starts with a fresh local subscription to an older HEAD. First try
+// automatic BEP 39, then explicitly select that same BEP 36 enclosure.
+// 0 owner signed override. 1 reordered wrapper with outer URL.
+// 2 extra endorser with a different URL. 3 no owner override.
+// 4 only an unrelated endorser. 5 damaged owner override.
+// The signed info dictionary of this torrent never changes.
+type Wrapper = 0..=5;
+
+type Index = 0..=2;
+
+struct EditionDelivery {
+    issued: Bool,
+    received: Bool,
+    wrapper: Wrapper,
+    embedded: Bool,
+    auto_files: Set<Index>,
+    all_files: Set<Index>,
+    rss_added: 0..=2,
+    approved: Bool,
+    next_url: 0..=3,
+    exact_info: Bool,
+    enclosure: Bool,
+}
+
+impl EditionDelivery {
+    action init() -> EditionDelivery {
+        Self {
+            issued: false,
+            received: false,
+            wrapper: 0,
+            embedded: false,
+            auto_files: {},
+            all_files: {},
+            rss_added: 0,
+            approved: false,
+            next_url: 0,
+            exact_info: false,
+            enclosure: false,
+        }
+    }
+
+    action publish(self) -> EditionDelivery {
+        require !self.issued;
+        Self {
+            ..self,
+            issued: true,
+        }
+    }
+
+    action deliver(self, wrapper: Wrapper, embedded: Bool) -> EditionDelivery {
+        require self.issued;
+        let authentic = wrapper < 4;
+        Self {
+            ..self,
+            received: true,
+            wrapper,
+            embedded,
+            auto_files: if authentic { {0, 1} } else { {} },
+            all_files: {0, 1},
+            rss_added: if authentic { 0 } else { 2 },
+            approved: authentic,
+            next_url: if authentic { if wrapper == 3 { 1 } else { 2 } } else { 0 },
+            exact_info: true,
+            enclosure: true,
+        }
+    }
+
+    action next(self) -> EditionDelivery {
+        any {
+            self.publish(),
+            any wrapper: Wrapper,
+            embedded: Bool {
+                self.deliver(wrapper, embedded)
+            },
+        }
+    }
+
+    fn trust(self) -> Bool {
+        self.received
+        ==> (
+            (self.approved == (self.next_url != 0))
+            && ((self.next_url != 0) == (self.auto_files.len() > 0))
+            && (self.wrapper >= 4 ==> self.next_url == 0)
+            && self.next_url != 3
+        )
+    }
+
+    fn files(self) -> Bool {
+        self.received
+        ==> (
+            self.exact_info
+            && self.enclosure
+            && self.auto_files <= self.all_files
+            && !(2 in self.all_files)
+            && self.rss_added + self.auto_files.len() == self.all_files.len()
+        )
+    }
+}
+
+model bep_0039_publication {
+    init = EditionDelivery::init;
+    next = EditionDelivery::next;
+    invariants = [
+        EditionDelivery::trust,
+        EditionDelivery::files,
+    ];
+}

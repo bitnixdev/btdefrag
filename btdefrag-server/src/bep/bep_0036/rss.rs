@@ -11,6 +11,7 @@ const MEDIA: &str = "http://search.yahoo.com/mrss/";
 const EZRSS: &str = "http://xmlns.ezrss.it/0.1/";
 const ATOM: &str = "http://www.w3.org/2005/Atom";
 const MIME: &str = "application/x-bittorrent";
+const LINK_LIMIT: usize = 16_384;
 pub(super) const DEFAULT_TTL: u32 = 1800;
 pub(super) const XML_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -181,7 +182,7 @@ impl<'a, 'xml> Article<'a, 'xml> {
                 && matches!(url.scheme(), "udp" | "http" | "https")
                 && url.has_host()
                 && tracker.len() <= 2048
-                && uri.0.as_str().len() + 4 + url.as_str().len() * 3 <= 16_384
+                && uri.0.as_str().len() + 4 + url.as_str().len() * 3 <= LINK_LIMIT
             {
                 uri.0.query_pairs_mut().append_pair("tr", url.as_str());
             }
@@ -203,17 +204,15 @@ impl<'a, 'xml> Article<'a, 'xml> {
             .or_else(|| self.simple("link").and_then(Link::parse))
             .or_else(|| self.simple("guid").and_then(Link::parse))
             .or_else(|| self.hash_link())
-            .and_then(|uri| self.with_trackers(uri))
     }
 
     fn entry(&self) -> Option<Entry> {
         let (link, torrent_bytes) = self
             .enclosure()
             .or_else(|| self.fallback().map(|url| (url, None)))?;
-        let guid = self
-            .simple("guid")
-            .or_else(|| self.simple("id"))
-            .unwrap_or(link.0.as_str());
+        let link = self.with_trackers(link)?;
+        let guid = self.simple("guid").or_else(|| self.simple("id"));
+        let id = link.delivery_id(guid)?;
         let content_bytes = self
             .extra("contentlength")
             .and_then(|s| s.parse().ok())
@@ -226,7 +225,7 @@ impl<'a, 'xml> Article<'a, 'xml> {
                 })
             });
         Some(Entry {
-            id: Sha256::digest(guid.as_bytes()).into(),
+            id,
             title: self
                 .simple("title")
                 .or_else(|| self.extra("filename"))
@@ -246,10 +245,27 @@ impl<'a, 'xml> Article<'a, 'xml> {
 
 pub(super) struct Link(pub(super) Url);
 impl Link {
-    fn parse(text: &str) -> Option<Self> {
-        if text.len() > 16_384 {
+    /// Two entries may share an info-hash GUID while requesting different
+    /// subsets. Scope preview IDs and acknowledgements to the requested files.
+    fn delivery_id(&self, guid: Option<&str>) -> Option<[u8; 32]> {
+        if self.0.as_str().len() > LINK_LIMIT {
             return None;
         }
+        let mut digest = Sha256::new();
+        digest.update(guid.unwrap_or(self.0.as_str()));
+        if self.0.scheme() == "magnet" {
+            let magnet = Magnet::try_from(self.0.as_str()).ok()?;
+            FileSelection::try_from(&magnet).ok()?;
+            for selection in magnet.parameters("so") {
+                // Neither XML text nor a valid BEP 53 range can contain NUL.
+                digest.update([0]);
+                digest.update(selection);
+            }
+        }
+        Some(digest.finalize().into())
+    }
+
+    fn parse(text: &str) -> Option<Self> {
         let url = Url::parse(text.trim()).ok()?;
         match url.scheme() {
             "http" | "https"
@@ -258,8 +274,13 @@ impl Link {
                 Some(Self(url))
             }
             "magnet" => {
-                let magnet = Magnet::try_from(url.as_str()).ok()?;
-                FileSelection::try_from(&magnet).ok()?;
+                // Defer rejection of oversized or selection-bearing links
+                // until after precedence. A fallback could request every file.
+                if url.as_str().len() <= LINK_LIMIT
+                    && !url.query_pairs().any(|(key, _)| key == "so")
+                {
+                    Magnet::try_from(url.as_str()).ok()?;
+                }
                 Some(Self(url))
             }
             _ => None,

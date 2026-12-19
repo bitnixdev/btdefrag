@@ -474,6 +474,8 @@ impl From<Box<V2TorrentInfo>> for Metainfo {
                 .collect(),
             tracker_url_tiers: torrent.tracker_tiers.clone().into_tiers(),
             web_seeds: Default::default(),
+            local_hints: crate::bep::bep_0038::FileHints::default()
+                .including(&torrent.info_dict_bytes),
             info_dict_bytes: torrent.info_dict_bytes.clone(),
             verification: Verification::V2(torrent),
         }

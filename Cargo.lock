@@ -304,9 +304,11 @@ dependencies = [
  "btdefrag-proto",
  "clap",
  "env_logger",
+ "hex",
  "log",
  "tokio",
  "tonic",
+ "zeroize",
 ]
 
 [[package]]

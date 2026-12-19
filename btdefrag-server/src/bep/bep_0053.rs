@@ -48,6 +48,21 @@ impl TryFrom<&Magnet> for FileSelection {
 }
 
 impl FileSelection {
+    /// A feed already has its original indices in file order. Empty would
+    /// mean unrestricted selection, which must never widen a feed request.
+    pub(crate) fn only(indices: impl IntoIterator<Item = i32>) -> Result<Self> {
+        let mut ranges: Vec<RangeInclusive<i32>> = Vec::new();
+        for index in indices {
+            ensure!(
+                index >= 0 && ranges.last().is_none_or(|prev| *prev.end() < index),
+                "expected original file order"
+            );
+            ranges.push(index..=index);
+        }
+        ensure!(!ranges.is_empty(), "empty file selection");
+        Ok(Self(ranges))
+    }
+
     /// Check even the last endpoint before allowing any file to start.
     fn ranges(&self, file_count: usize) -> Result<impl Iterator<Item = RangeInclusive<i32>> + '_> {
         let count = i32::try_from(file_count).context("too many files for BEP 53 selection")?;

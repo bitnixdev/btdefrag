@@ -379,6 +379,7 @@ async fn three_versions() -> Result<()> {
             .map(|piece| Sha1::digest(piece).into())
             .collect();
         let meta = Metainfo {
+            local_hints: Default::default(),
             web_seeds: Default::default(),
             info_hash: [id; 20],
             name: "image.iso".into(),
@@ -517,6 +518,7 @@ async fn spock_bep_0053_windows() -> Result<()> {
     for id in [2, 3] {
         let hash = [id; 20];
         let meta = Metainfo {
+            local_hints: Default::default(),
             web_seeds: Default::default(),
             info_hash: hash,
             name: "set".into(),

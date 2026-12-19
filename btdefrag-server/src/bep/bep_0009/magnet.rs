@@ -55,6 +55,24 @@ pub struct Magnet {
 }
 
 impl Magnet {
+    /// An embedded link can constrain the exact topic and file selection.
+    /// Only the user can supply direct peers or other discovery overrides.
+    pub(crate) fn in_feed(&self, permits_tracker: impl Fn(&str) -> bool) -> Self {
+        Self {
+            identity: self.identity,
+            parameters: self
+                .parameters
+                .iter()
+                .filter(|(name, value)| match name.as_str() {
+                    "xt" | "so" | "dn" => true,
+                    "tr" => permits_tracker(value),
+                    _ => false,
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
     pub fn identity(&self) -> MetadataIdentity {
         self.identity
     }

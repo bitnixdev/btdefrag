@@ -148,14 +148,14 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - Verify public metainfo before sending a DHT scrape. Merge filters for estimates and distinguish seed announcements from leechers.
 - **BEP 34** — `bep/bep_0034`
   - `TrackerPreferences` may repair an eligible public endpoint. Never migrate private, tokenized or authenticated requests.
+- **BEP 35** — `bep/bep_0035`
+  - Offline `Sign` and `Verify` preserve the raw torrent and signature info. `Trust` allows configured certificates and their direct children. `PinnedOriginator` requires the exact prior certificate before exposing signed update fields. Regular imports still accept unsigned torrents.
 - **BEP 36** — `bep/bep_0036`
   - `Subscription` previews a feed or queues public files with explicit output. Keep refresh ownership in the RPC stream. `FeedClient` shares the tracker’s SOCKS policy.
 - **BEP 37** — `bep/bep_0037`
   - Route peer, metadata and HTTP(S) tracker traffic through `AnonymousProxy`. Keep UDP, listening sockets for peers and discovery services off. Control services are independently configured.
 - **BEP 38** — `bep/bep_0038`
   - Treat `similar` and `collections` as candidate hints. Verify the bytes in the requested layout before linking or copying. Never fetch a hinted swarm merely because it is referenced.
-- **BEP 35** — `bep/bep_0035`
-  - Offline `Sign` and `Verify` preserve the raw torrent and signature info. `Trust` allows configured certificates and their direct children. `PinnedOriginator` requires the exact prior certificate before exposing signed update fields. Regular imports still accept unsigned torrents.
 - **BEP 39** — `bep/bep_0039`
   - `Updates` checks explicit local subscriptions through BEP 36 HTTP. Keep the original BEP 35 pin across revisions and persist retirement only after file registration. Reject private torrents before contacting a feed or adding downloads. Keep untrusted outer tracker and web seed URLs out of the queue.
 - **BEP 40** — `bep/bep_0040`
@@ -170,10 +170,15 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - `DhtHandle` handles retrieval, storage and refresh. Sign standard data locally with `Signable` and verify before accepting updates. Respect the value limit as well as the datagram budget.
 - **BEP 45** — `bep/bep_0045`
   - `ListenerSet` excludes overlapping DHT sockets. Each address owns its ID, table, transactions and tokens. Stagger matching lookups across addresses. Keep the negotiated local interface for PORT.
+- **BEP 46** — `bep/bep_0046`
+  - `UpdateSource` authenticates the signed BEP 44 item before advancing the stored sequence for a key and salt. `Updates` owns polling, BEP 50 notifications and hourly refreshes for the lifetime of the RPC. Only public revisions enter the normal magnet selection path. The CLI keeps the Ed25519 seed local.
 - **BEP 47** — `bep/bep_0047`
   - `FileProperties` parses file flags, relative symlink targets and SHA-1 hints. Padded ranges contribute known zeros to the v1 digest.
 - **BEP 48** — `bep/bep_0048`
   - `Scrape` queries explicit hash sets without announcing. Validate optional BEP 21 counts before reporting partial seeds.
+- **BEP 49** — `bep/bep_0049`
+  - `CreateFeed` writes the BEP 39 originator and endpoint into the immutable info dictionary. BEP 35 signs that exact dictionary later. RSS registration remains explicit and only adds missing files.
+  - `Edition` checks root hints, links and roles. The lookup key takes precedence over embedded update hints. Keep feed items opaque, verify the containing pieces and isolate editions by digest.
 - **BEP 50** — `bep/bep_0050`
   - Keep tagged packets in their own routing table and transaction space. Subscribe to the signed key and salt. Poll BEP 44 for missed updates.
 - **BEP 51** — `bep/bep_0051`
@@ -181,10 +186,8 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 - **BEP 52** — `bep/bep_0052`
   - Types: `MerkleVerification`, `V2TorrentInfo`, `TorrentVersion`, `VerificationPlan`, `HashRequest`/`Hashes`/`HashReject`
   - Hybrids can upgrade the handshake and verify both digests. A disagreement aborts the download. V2 requires correlated replies even without FAST. Pure v2 downloads restore verified layers and aligned piece grids. DHT lookups use 20-byte wire hashes.
-
 - **BEP 53** — `bep/bep_0053`
   - `FileSelection` coalesces ranges before expansion. `MagnetDownload` registers pending regular files in one transaction. Preserve original indices when filtering synthetic entries. `Resumption` authenticates and shares one layout per torrent on restart. `SwarmPool` shares a peer session per route. Each output reserves every participating session in a stable order. `Pieces` processes the final block and any later withdrawal in order.
-
 - **BEP 54** — `bep/bep_0054`
   - Each connection watches the current `SeedView`. On detach, revoke availability or retire the connection. Reject reads crossing revisions before returning data from an old path.
 - **BEP 55** — `bep/bep_0055`

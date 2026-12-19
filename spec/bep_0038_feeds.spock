@@ -1,0 +1,80 @@
+// BEP 38 crosses three feed ingestion paths. The outer dictionary
+// supplies a similar hash (0), an opaque collection (1), or invalid
+// hints (2). One old file has two independently registered locations.
+// If the preferred bytes changed, only copy 2 can authenticate.
+// A signed successor receives forged network endpoints in its outer
+// envelope. None of the three paths should register a new endpoint.
+type Route = 0..=2;
+
+type Hint = 0..=2;
+
+type Copy = 0..=2;
+
+struct Ingestion {
+    route: Route,
+    related: Bool,
+    published: Bool,
+    available: Bool,
+    donor: Copy,
+    network: Nat,
+    unsafe_endpoint: Bool,
+    changed: Bool,
+}
+
+impl Ingestion {
+    action init() -> Ingestion {
+        Self {
+            route: 0,
+            related: false,
+            published: false,
+            available: false,
+            donor: 0,
+            network: 0,
+            unsafe_endpoint: false,
+            changed: false,
+        }
+    }
+
+    action admit(self, route: Route, hint: Hint, changed: Bool) -> Ingestion {
+        let related = hint != 2;
+        let donor = if !related { 0 } else if changed { 2 } else { 1 };
+        Self {
+            route,
+            related,
+            published: related,
+            available: related,
+            donor,
+            network: 0,
+            unsafe_endpoint: false,
+            changed,
+        }
+    }
+
+    action next(self) -> Ingestion {
+        any route: Route,
+        hint: Hint,
+        changed: Bool {
+            self.admit(route, hint, changed)
+        }
+    }
+
+    fn verified_only(self) -> Bool {
+        self.available == self.published
+        && self.available == (self.donor != 0)
+        && (self.changed ==> self.donor != 1)
+        && (self.available ==> self.related)
+    }
+
+    fn local_only(self) -> Bool {
+        self.network == 0 && !self.unsafe_endpoint
+    }
+}
+
+model bep_0038_feeds {
+    init = Ingestion::init;
+    next = Ingestion::next;
+    invariants = [
+        Ingestion::verified_only,
+        Ingestion::local_only,
+    ];
+}

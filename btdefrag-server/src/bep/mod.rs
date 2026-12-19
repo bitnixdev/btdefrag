@@ -75,10 +75,14 @@ pub mod bep_0043;
 pub mod bep_0044;
 /// Multiple-address DHT operation.
 pub mod bep_0045;
+/// Torrent updates via DHT mutable items.
+pub mod bep_0046;
 /// File attributes.
 pub mod bep_0047;
 /// HTTP and UDP tracker statistics.
 pub mod bep_0048;
+/// Distributed torrent feeds.
+pub mod bep_0049;
 /// Publish/subscribe for BEP 44 mutable items.
 pub mod bep_0050;
 /// A bounded sample of public DHT peer-store keys.

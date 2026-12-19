@@ -30,6 +30,8 @@ enum Offline {
     Sign(crate::bep::bep_0035::Sign),
     /// Check BEP 35 signatures against explicitly trusted certificates.
     Verify(crate::bep::bep_0035::Verify),
+    /// Create BEP 49 metainfo from local items, in publication order.
+    CreateFeed(crate::bep::bep_0049::CreateFeed),
 }
 
 #[derive(Parser, Debug)]
@@ -274,6 +276,7 @@ async fn main() -> Result<()> {
         return match command {
             Offline::Sign(sign) => sign.execute(),
             Offline::Verify(verify) => verify.execute(),
+            Offline::CreateFeed(command) => command.execute(),
         };
     }
 

@@ -30,6 +30,16 @@ impl MagnetDownload {
         coordinator: &mut DownloadCoordinator,
         directory: &Path,
     ) -> Result<Vec<i64>> {
+        self.admit_in(coordinator, directory, super::Admission::Direct)
+            .await
+    }
+
+    pub(crate) async fn admit_in(
+        self,
+        coordinator: &mut DownloadCoordinator,
+        directory: &Path,
+        admission: super::Admission<'_>,
+    ) -> Result<Vec<i64>> {
         let parent = fs::canonicalize(directory).await?;
         ensure!(parent.is_dir(), "feed output must be a directory");
         let digest = self
@@ -46,6 +56,6 @@ impl MagnetDownload {
                 && fs::canonicalize(&child).await? == child,
             "unsafe feed output directory"
         );
-        self.start(coordinator, &child).await
+        self.start_checked(coordinator, &child, admission).await
     }
 }

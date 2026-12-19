@@ -1,0 +1,61 @@
+// BEP 36, lines 140–146, 194–198 and 240–277. A torrent extension
+// complements the winning magnet without replacing its topic or so terms.
+// 0 = legacy magnet, 1 = valid magnet enclosure, 2 = HTTP enclosure,
+// 3 = wrong MIME, 4 = malformed selection. Every item has a legacy link.
+// Tracker 1 is embedded in the selected magnet. Extras are absent (0),
+// HTTPS (1), a blocked private literal (2), or UDP (3).
+type Enclosure = 0..=4;
+
+type Extra = 0..=3;
+
+type File = 0..=1;
+
+type Tracker = 1..=3;
+
+struct Contacts {
+    topic: Nat,
+    selected: Set<File>,
+    length: Nat,
+    trackers: Set<Tracker>,
+}
+
+impl Contacts {
+    action init() -> Contacts {
+        Self { topic: 0, selected: {}, length: 0, trackers: {} }
+    }
+
+    action read(self, kind: Enclosure, embedded: Bool, extra: Extra) -> Contacts {
+        let magnet = kind != 2 && kind != 4;
+        let original = {i for i: Tracker if magnet && embedded && i == 1};
+        let supplemental = {
+            i for i: Tracker if magnet && ((extra == 1 && i == 2) || (extra == 3 && i == 3))
+        };
+        Self {
+            topic: if kind == 4 { 0 } else if kind == 2 { 3 } else if kind == 1 { 1 } else { 2 },
+            selected: {i for i: File if magnet && ((kind == 1) == (i == 1))},
+            length: if kind == 1 || kind == 2 { 21 } else { 0 },
+            trackers: original | supplemental,
+        }
+    }
+
+    action next(self) -> Contacts {
+        any kind: Enclosure,
+        embedded: Bool,
+        extra: Extra {
+            self.read(kind, embedded, extra)
+        }
+    }
+
+    fn scoped(self) -> Bool {
+        (self.topic == 1 ==> (self.selected == {1} && self.length == 21))
+        && (self.topic == 2 ==> (self.selected == {0} && self.length == 0))
+        && (self.selected.len() == 0 ==> self.trackers.len() == 0)
+        && self.trackers.len() <= 2
+    }
+}
+
+model bep_0036_trackers {
+    init = Contacts::init;
+    next = Contacts::next;
+    invariants = [Contacts::scoped];
+}
