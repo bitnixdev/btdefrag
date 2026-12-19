@@ -19,8 +19,9 @@ use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
 use crate::storage::layout::{TorrentFile, TorrentLayout};
 use crate::storage::scan::DirectoryScan;
-use crate::swarm::inbound::SwarmRoutes;
-use crate::swarm::seeding::{IncomingPeer, SeedingSwarm};
+use crate::swarm::inbound::{IncomingPeer, SwarmRoutes};
+use crate::swarm::network::SwarmIdentity;
+use crate::swarm::seeding::SeedingSwarm;
 use crate::torrent::{Metainfo, Verification};
 use crate::tracker::TrackerClient;
 
@@ -85,7 +86,40 @@ impl SeedingCoordinator {
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
 
-            let piece_layers = self.load_piece_layers_for_torrent(&info_hash).await;
+            let version = if t.meta_version == TorrentVersion::Hybrid {
+                match self
+                    .resume_hybrid(
+                        info_hash,
+                        t.info_dict.as_deref(),
+                        t.info_hash_v2.as_deref(),
+                        t.piece_length,
+                    )
+                    .await
+                {
+                    Ok(Some(version)) => version,
+                    Ok(None) => {
+                        self.db
+                            .update_torrent_state(&info_hash, "registered")
+                            .await?;
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!(
+                            "failed to authenticate restored hybrid {}: {error}",
+                            hex::encode(info_hash)
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                t.meta_version
+            };
+            let piece_layers = if version.has_v2() {
+                self.load_piece_layers_for_torrent(&info_hash, t.piece_length)
+                    .await
+            } else {
+                PieceLayers::default()
+            };
             match self
                 .start_swarm(
                     info_hash,
@@ -93,7 +127,7 @@ impl SeedingCoordinator {
                     t.piece_length,
                     t.tracker_url_tiers,
                     t.info_dict,
-                    t.meta_version,
+                    version,
                     piece_layers,
                 )
                 .await
@@ -107,6 +141,62 @@ impl SeedingCoordinator {
         self.check_inactive_torrents().await?;
 
         Ok(())
+    }
+
+    /// Older have bits may reflect SHA-1 alone, even when v2 roots were
+    /// persisted. Reconstruct the original file tree before advertising v2.
+    async fn resume_hybrid(
+        &self,
+        hash: [u8; 20],
+        info: Option<&[u8]>,
+        full_hash: Option<&[u8]>,
+        length: i64,
+    ) -> Result<Option<TorrentVersion>> {
+        let bytes = info.context("missing hybrid info dictionary")?;
+        let records = self.db.get_torrent_files_with_pieces_root(&hash).await?;
+        if full_hash.is_none() || !records.iter().any(|(_, _, root)| root.is_some()) {
+            return Ok(Some(TorrentVersion::V1Only));
+        }
+        let meta = Metainfo::restore(
+            bytes,
+            self.db.get_all_piece_layers(&hash).await?,
+            Vec::new(),
+        )?;
+        let Verification::Hybrid { hashes, v2 } = &meta.verification else {
+            bail!("expected hybrid metainfo")
+        };
+        let layout = self
+            .db
+            .get_torrent_layout(&hash, TorrentVersion::Hybrid, length)
+            .await?;
+        anyhow::ensure!(
+            meta.info_hash == hash
+                && Some(v2.identity_bytes()) == full_hash
+                && meta.piece_length == length
+                && meta.file_metas.len() == layout.files.len()
+                && meta
+                    .file_metas
+                    .iter()
+                    .zip(layout.files.iter())
+                    .all(|(a, b)| a.file_index == b.file_index
+                        && a.size == b.size
+                        && a.is_padding() == b.is_padding)
+                && meta.rooted_files().all(|(i, root, _)| records
+                    .get(i as usize)
+                    .and_then(|(_, _, r)| r.as_deref())
+                    == Some(root.as_slice())),
+            "inconsistent restored hybrid metadata"
+        );
+        let (progress, _) = mpsc::channel(1);
+        let verified = self
+            .verify_pieces_v2(
+                &layout,
+                &VerificationPlan::from_metainfo(v2),
+                Some(hashes),
+                &progress,
+            )
+            .await?;
+        Ok((verified != 0).then_some(TorrentVersion::Hybrid))
     }
 
     /// Re-check inactive torrents (registered, stopped, etc.) for newly available files.
@@ -349,7 +439,7 @@ impl SeedingCoordinator {
 
         let pieces_have = if meta_version == TorrentVersion::V2Only {
             let v2_info = self.load_v2_verify_info(&info_hash, piece_length).await?;
-            self.verify_pieces_v2(&layout, &v2_info, &progress_tx)
+            self.verify_pieces_v2(&layout, &v2_info, None, &progress_tx)
                 .await
                 .context("v2 piece verification failed")?
         } else {
@@ -364,14 +454,16 @@ impl SeedingCoordinator {
                     .await?;
                 return Ok(false);
             }
-            self.verify_pieces(&layout, &expected, &progress_tx)
+            self.verify_stored_pieces(&layout, piece_length, meta_version, &expected, &progress_tx)
                 .await
                 .context("piece verification failed")?
         };
 
         if pieces_have > 0 {
             self.db.update_torrent_state(&info_hash, "seeding").await?;
-            let piece_layers = self.load_piece_layers_for_torrent(&info_hash).await;
+            let piece_layers = self
+                .load_piece_layers_for_torrent(&info_hash, piece_length)
+                .await;
             self.start_swarm(
                 info_hash,
                 name,
@@ -473,7 +565,7 @@ impl SeedingCoordinator {
                 .await?;
             let tp = v2_info.piece_count();
             let ph = self
-                .verify_pieces_v2(&layout, &v2_info, &progress_tx)
+                .verify_pieces_v2(&layout, &v2_info, None, &progress_tx)
                 .await
                 .context("v2 piece verification failed")?;
             (ph, tp)
@@ -489,9 +581,15 @@ impl SeedingCoordinator {
                 .into_hashes();
             let tp = expected.len() as u32;
             let ph = if !expected.is_empty() {
-                self.verify_pieces(&layout, &expected, &progress_tx)
-                    .await
-                    .context("piece verification failed")?
+                self.verify_stored_pieces(
+                    &layout,
+                    torrent_info.piece_length,
+                    torrent_info.meta_version,
+                    &expected,
+                    &progress_tx,
+                )
+                .await
+                .context("piece verification failed")?
             } else {
                 0
             };
@@ -500,7 +598,9 @@ impl SeedingCoordinator {
 
         let state = if pieces_have > 0 {
             self.db.update_torrent_state(info_hash, "seeding").await?;
-            let piece_layers = self.load_piece_layers_for_torrent(info_hash).await;
+            let piece_layers = self
+                .load_piece_layers_for_torrent(info_hash, torrent_info.piece_length)
+                .await;
             self.start_swarm(
                 *info_hash,
                 &torrent_info.name,
@@ -649,7 +749,9 @@ impl SeedingCoordinator {
                 torrent_info.name,
                 hex::encode(info_hash)
             );
-            let piece_layers = self.load_piece_layers_for_torrent(info_hash).await;
+            let piece_layers = self
+                .load_piece_layers_for_torrent(info_hash, torrent_info.piece_length)
+                .await;
             self.start_swarm(
                 *info_hash,
                 &torrent_info.name,
@@ -715,6 +817,8 @@ impl SeedingCoordinator {
             bail!("torrent already seeding");
         }
 
+        let discovery = crate::bep::bep_0027::Discovery::try_from(meta.info_dict_bytes.as_slice())?;
+        self.routes.bootstrap(&raw_torrent_bytes, discovery).await?;
         let total_pieces = meta.piece_count();
         let _ = progress_tx
             .send(AddTorrentProgress {
@@ -737,9 +841,9 @@ impl SeedingCoordinator {
         let mut memberships: Vec<(i32, i64, String)> = Vec::new();
 
         for fm in &meta.file_metas {
-            if fm.is_padding {
+            if fm.is_padding() || fm.is_symlink() {
                 debug!(
-                    "padding file {:?} (size={}) — skipping resolution",
+                    "synthetic entry {:?} (size={}) — skipping resolution",
                     fm.path, fm.size
                 );
                 torrent_files.push(TorrentFile {
@@ -747,7 +851,7 @@ impl SeedingCoordinator {
                     path: fm.path.clone(),
                     size: fm.size,
                     disk_path: String::new(),
-                    is_padding: true,
+                    is_padding: fm.is_padding(),
                 });
                 continue;
             }
@@ -820,7 +924,7 @@ impl SeedingCoordinator {
             .await;
 
         // Insert torrent into DB
-        let info_hash_v2_ref = meta.v2().map(|v2| v2.info_hash_v2.as_slice());
+        let info_hash_v2_ref = meta.v2().map(|v2| v2.identity_bytes());
         self.db
             .upsert_torrent(
                 &meta.info_hash,
@@ -908,13 +1012,24 @@ impl SeedingCoordinator {
             );
             match &meta.verification {
                 Verification::V2(v2) => self
-                    .verify_pieces_v2(&layout, &VerificationPlan::from_metainfo(v2), &progress_tx)
+                    .verify_pieces_v2(
+                        &layout,
+                        &VerificationPlan::from_metainfo(v2),
+                        None,
+                        &progress_tx,
+                    )
                     .await
                     .context("v2 piece verification failed")?,
-                Verification::V1(v1_pieces)
-                | Verification::Hybrid {
-                    hashes: v1_pieces, ..
-                } => self
+                Verification::Hybrid { hashes, v2 } => self
+                    .verify_pieces_v2(
+                        &layout,
+                        &VerificationPlan::from_metainfo(v2),
+                        Some(hashes),
+                        &progress_tx,
+                    )
+                    .await
+                    .context("hybrid piece verification failed")?,
+                Verification::V1(v1_pieces) => self
                     .verify_pieces(&layout, v1_pieces, &progress_tx)
                     .await
                     .context("piece verification failed")?,
@@ -932,10 +1047,7 @@ impl SeedingCoordinator {
                 .update_torrent_state(&meta.info_hash, "seeding")
                 .await?;
 
-            let piece_layers = meta
-                .v2()
-                .map(|v2| v2.piece_layers.clone())
-                .unwrap_or_default();
+            let piece_layers = meta.v2().map(PieceLayers::from).unwrap_or_default();
             self.start_swarm(
                 meta.info_hash,
                 &meta.name,
@@ -963,6 +1075,46 @@ impl SeedingCoordinator {
             pieces_have,
             state: state.to_string(),
         })
+    }
+
+    async fn verify_stored_pieces(
+        &self,
+        layout: &TorrentLayout,
+        piece_length: i64,
+        version: TorrentVersion,
+        hashes: &[[u8; 20]],
+        progress_tx: &mpsc::Sender<AddTorrentProgress>,
+    ) -> Result<u32> {
+        if version == TorrentVersion::Hybrid {
+            let rows = self
+                .db
+                .get_torrent_files_with_pieces_root(&layout.info_hash)
+                .await?;
+            anyhow::ensure!(
+                rows.len() == layout.files.len(),
+                "hybrid file count mismatch"
+            );
+            let files: Vec<_> = rows
+                .into_iter()
+                .zip(layout.files.iter())
+                .filter_map(|(row, file)| (!file.is_padding).then_some(row))
+                .collect();
+            // Pre-v2 registrations can restore only the original v1 swarm.
+            if files
+                .iter()
+                .all(|(_, bytes, root)| *bytes == 0 || root.is_some())
+            {
+                let layers = PieceLayers::from_rows(
+                    piece_length as u64,
+                    self.db.get_all_piece_layers(&layout.info_hash).await?,
+                );
+                let plan = VerificationPlan::from_rows(piece_length as u64, files, layers);
+                return self
+                    .verify_pieces_v2(layout, &plan, Some(hashes), progress_tx)
+                    .await;
+            }
+        }
+        self.verify_pieces(layout, hashes, progress_tx).await
     }
 
     async fn verify_pieces(
@@ -1044,12 +1196,18 @@ impl SeedingCoordinator {
         &self,
         layout: &TorrentLayout,
         plan: &VerificationPlan<'_>,
+        hybrid: Option<&[[u8; 20]]>,
         progress_tx: &mpsc::Sender<AddTorrentProgress>,
     ) -> Result<u32> {
         let mut have = 0u32;
         let mut verified_indices = Vec::new();
         let total_pieces = plan.piece_count();
-        for (file_index, global_piece_offset, mut verification) in plan.files() {
+        anyhow::ensure!(
+            total_pieces == layout.total_pieces
+                && hybrid.is_none_or(|hashes| hashes.len() == total_pieces as usize),
+            "v2 piece layout mismatch"
+        );
+        for (file_index, global_piece_offset, verification) in plan.files() {
             if !verification.has_piece_hashes() {
                 debug!("no piece hashes for file {file_index} — skipping verification");
                 continue;
@@ -1080,7 +1238,15 @@ impl SeedingCoordinator {
                     }
                 };
 
-                if verification.verify_piece(file_local_idx, &data) {
+                let valid = match hybrid {
+                    Some(hashes) => verification.verify_hybrid_piece(
+                        file_local_idx,
+                        &data,
+                        hashes[global_idx as usize],
+                    ),
+                    None => verification.verify_piece(file_local_idx, &data),
+                };
+                if valid {
                     have += 1;
                     verified_indices.push(global_idx as i32);
                 } else {
@@ -1105,7 +1271,9 @@ impl SeedingCoordinator {
             }
         }
 
-        // Batch update all verified pieces
+        // A v1-only verification from an older registration is insufficient
+        // evidence for a new v2 advertisement.
+        self.db.reset_pieces_have(&layout.info_hash).await?;
         self.db
             .mark_pieces_have(&layout.info_hash, &verified_indices)
             .await?;
@@ -1126,7 +1294,10 @@ impl SeedingCoordinator {
             .db
             .get_torrent_files_with_pieces_root(info_hash)
             .await?;
-        let layers = PieceLayers::from_rows(self.db.get_all_piece_layers(info_hash).await?);
+        let layers = PieceLayers::from_rows(
+            piece_length as u64,
+            self.db.get_all_piece_layers(info_hash).await?,
+        );
         Ok(VerificationPlan::from_rows(
             piece_length as u64,
             files,
@@ -1134,8 +1305,13 @@ impl SeedingCoordinator {
         ))
     }
 
-    async fn load_piece_layers_for_torrent(&self, info_hash: &[u8]) -> PieceLayers {
+    async fn load_piece_layers_for_torrent(
+        &self,
+        info_hash: &[u8],
+        piece_length: i64,
+    ) -> PieceLayers {
         PieceLayers::from_rows(
+            piece_length as u64,
             self.db
                 .get_all_piece_layers(info_hash)
                 .await
@@ -1170,7 +1346,25 @@ impl SeedingCoordinator {
         let cancel = CancellationToken::new();
         let (incoming_tx, incoming_rx) = mpsc::channel(64);
 
-        let info_metadata = info_dict.map(|v| Arc::new(v));
+        let roots = if meta_version.has_v2() {
+            self.db
+                .get_torrent_files_with_pieces_root(&info_hash)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let hashes = crate::bep::bep_0052::hashes::HashSource::new(
+            piece_length as u64,
+            piece_layers,
+            &layout,
+            roots,
+        );
+        let network = self.routes.network(SwarmIdentity::from_info(
+            info_hash,
+            hashes.seeding_version(meta_version),
+            info_dict.as_deref(),
+        )?);
+        let info_metadata = info_dict.map(Arc::new);
 
         let swarm = SeedingSwarm::new(
             info_hash,
@@ -1185,14 +1379,11 @@ impl SeedingCoordinator {
             have_bitfield,
             left,
             info_metadata,
-            piece_layers,
+            hashes,
+            network.clone(),
         );
 
-        // Register route for incoming connections
-        {
-            let mut routes = self.routes.write().await;
-            routes.insert(info_hash, incoming_tx.clone());
-        }
+        self.routes.register(&network, &incoming_tx, true).await;
 
         self.active_swarms.insert(
             info_hash,
@@ -1216,8 +1407,7 @@ impl SeedingCoordinator {
         if let Some(swarm) = self.active_swarms.remove(info_hash) {
             swarm.cancel.cancel();
             // Remove route
-            let mut routes = self.routes.write().await;
-            routes.remove(info_hash);
+            self.routes.unregister(&swarm.incoming_tx).await;
             self.db.update_torrent_state(info_hash, "stopped").await?;
             info!("stopped seeding {}", hex::encode(info_hash));
         } else {
@@ -1577,7 +1767,7 @@ mod tests {
     /// Build a SeedingCoordinator backed by an in-memory DB (no real networking).
     async fn test_coordinator() -> SeedingCoordinator {
         let db = OwnDb::connect_in_memory().await.unwrap();
-        let routes: SwarmRoutes = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        let routes = SwarmRoutes::default();
         SeedingCoordinator::new(db, routes, [0u8; 20], 0)
     }
 
@@ -1659,6 +1849,75 @@ mod tests {
         coord.check_inactive_torrents().await?;
         assert_eq!(coord.db.get_have_piece_indices(&hash).await?, [0, 1]);
         coord.stop_torrent(&hash).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_have_bits_cannot_authorize_inconsistent_hybrid_content() -> Result<()> {
+        use serde_bencode::value::Value::{Bytes, Dict, Int};
+        use sha2::{Digest, Sha256};
+        let tmp = TempDir::new()?;
+        let data = b"hybrid bytes";
+        let path = tmp.path().join("sample");
+        std::fs::write(&path, data)?;
+        for expected in [data.as_slice(), b"different v2"] {
+            let mut coord = test_coordinator().await;
+            let size = data.len() as i64;
+            let info = serde_bencode::to_bytes(&Dict(
+                [
+                    (b"name".to_vec(), Bytes(b"sample".to_vec())),
+                    (b"meta version".to_vec(), Int(2)),
+                    (b"length".to_vec(), Int(size)),
+                    (b"piece length".to_vec(), Int(16384)),
+                    (b"pieces".to_vec(), Bytes(sha1_hash(data).to_vec())),
+                    (
+                        b"file tree".to_vec(),
+                        Dict([(b"sample".to_vec(), v2_leaf(expected))].into()),
+                    ),
+                ]
+                .into(),
+            ))?;
+            let hash = sha1_hash(&info);
+            let db = coord.db.clone();
+            db.upsert_torrent(
+                &hash,
+                "sample",
+                16384,
+                size,
+                &[],
+                &[0; 20],
+                0,
+                Some(&info),
+                Some(&Sha256::digest(&info)),
+                TorrentVersion::Hybrid,
+            )
+            .await?;
+            db.insert_torrent_files(
+                &hash,
+                &[TorrentFile {
+                    file_index: 0,
+                    path: "sample".into(),
+                    size,
+                    disk_path: path.to_string_lossy().into_owned(),
+                    is_padding: false,
+                }],
+            )
+            .await?;
+            db.update_torrent_file_pieces_root(&hash, 0, &Sha256::digest(expected))
+                .await?;
+            db.insert_torrent_pieces(&hash, &[sha1_hash(data)]).await?;
+            db.mark_pieces_have(&hash, &[0]).await?;
+            db.update_torrent_state(&hash, "seeding").await?;
+            coord.resume_seeding().await?;
+            assert_eq!(coord.active_swarms.contains_key(&hash), expected == data);
+            assert_eq!(
+                db.get_have_piece_indices(&hash).await? == [0],
+                expected == data
+            );
+            if expected == data {
+                coord.stop_torrent(&hash).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1823,7 +2082,7 @@ mod tests {
         let request = HashRequest::new(root, 0, 0, 2, 0);
         assert_eq!(
             coord
-                .load_piece_layers_for_torrent(&hash)
+                .load_piece_layers_for_torrent(&hash, 16384)
                 .await
                 .answer(request),
             HashResponse::Hashes {

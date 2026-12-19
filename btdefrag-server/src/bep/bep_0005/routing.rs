@@ -15,7 +15,7 @@
 // the replacement cache. When a node is removed from a bucket (too many failures),
 // the most recently seen replacement is promoted.
 
-use crate::bep::bep_0005::node_id::NodeId;
+use crate::bep::bep_0005::{BootstrapNodes, node_id::NodeId};
 use rand::Rng;
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
@@ -23,16 +23,16 @@ use std::time::{Duration, Instant};
 /// Maximum number of nodes per bucket (k in Kademlia).
 pub const K: usize = 8;
 
-/// Number of buckets (one per bit of the 160-bit address space).
-const NUM_BUCKETS: usize = 160;
+/// Number of bits in an identifier.
+const ID_BITS: usize = 160;
 
 /// A node entry in a k-bucket.
 #[derive(Debug, Clone)]
-pub struct NodeEntry {
-    pub id: NodeId,
-    pub addr: SocketAddrV4,
-    pub last_seen: Instant,
-    pub fail_count: u32,
+struct NodeEntry {
+    id: NodeId,
+    addr: SocketAddrV4,
+    last_seen: Instant,
+    fail_count: u32,
 }
 
 impl NodeEntry {
@@ -60,10 +60,12 @@ pub enum NodeStatus {
 /// Events that update routing table state.
 #[derive(Debug, Clone)]
 pub enum RoutingEvent {
-    /// A node responded to one of our queries (or sent us a query).
+    /// A query can refresh an existing, previously verified contact.
+    NodeQueried { id: NodeId, addr: SocketAddrV4 },
+    /// This endpoint responded to one of our queries.
     NodeResponded { id: NodeId, addr: SocketAddrV4 },
-    /// A query to a node timed out or failed.
-    NodeFailed { id: NodeId },
+    /// The query timed out at this address, which may be an unverified referral.
+    NodeFailed { id: NodeId, addr: SocketAddrV4 },
 }
 
 /// Actions the caller should take in response to a routing event.
@@ -98,40 +100,34 @@ impl KBucket {
         self.nodes.iter().position(|n| n.id == *id)
     }
 
+    fn verified_contact(&self, id: NodeId, addr: SocketAddrV4) -> Option<usize> {
+        self.nodes.iter().position(|n| n.id == id && n.addr == addr)
+    }
+
     fn find_replacement(&self, id: &NodeId) -> Option<usize> {
         self.replacements.iter().position(|n| n.id == *id)
     }
 
-    /// Add or update a node in the replacement cache. Keeps most-recently-seen at the end.
-    fn add_replacement(&mut self, id: NodeId, addr: SocketAddrV4, now: Instant) {
-        if let Some(pos) = self.find_replacement(&id) {
-            self.replacements[pos].last_seen = now;
-            self.replacements[pos].addr = addr;
-            self.replacements[pos].fail_count = 0;
-            let entry = self.replacements.remove(pos);
-            self.replacements.push(entry);
-        } else {
-            if self.replacements.len() >= K {
-                self.replacements.remove(0); // evict oldest
-            }
-            self.replacements.push(NodeEntry {
-                id,
-                addr,
-                last_seen: now,
-                fail_count: 0,
-            });
+    fn remember(&mut self, candidate: NodeEntry) {
+        if self.replacements.len() == K {
+            self.replacements.remove(0);
         }
+        self.replacements.push(candidate);
     }
 
-    /// Promote the most recently seen replacement into the bucket.
-    fn promote_replacement(&mut self, now: Instant) -> bool {
-        if let Some(entry) = self.replacements.pop() {
-            self.nodes.push(entry);
-            self.touch(now);
-            true
-        } else {
-            false
+    fn probe(&self, now: Instant) -> Vec<RoutingAction> {
+        if !self.replacements.is_empty()
+            && let Some(node) = self
+                .nodes
+                .iter()
+                .find(|node| node.status(now) == NodeStatus::Questionable)
+        {
+            return vec![RoutingAction::PingNode {
+                id: node.id,
+                addr: node.addr,
+            }];
         }
+        Vec::new()
     }
 }
 
@@ -143,33 +139,34 @@ pub struct RoutingTable {
 
 impl RoutingTable {
     pub fn new(own_id: NodeId) -> Self {
-        let now = Instant::now();
-        let buckets = (0..NUM_BUCKETS).map(|_| KBucket::new(now)).collect();
-        Self { own_id, buckets }
+        Self::new_with_time(own_id, Instant::now())
     }
 
-    #[cfg(test)]
     fn new_with_time(own_id: NodeId, now: Instant) -> Self {
-        let buckets = (0..NUM_BUCKETS).map(|_| KBucket::new(now)).collect();
-        Self { own_id, buckets }
-    }
-
-    /// Return our own node ID.
-    pub fn own_id(&self) -> &NodeId {
-        &self.own_id
-    }
-
-    /// Return the bucket index for a given node ID (based on XOR distance).
-    fn bucket_index(&self, id: &NodeId) -> usize {
-        let dist = self.own_id.distance(id);
-        let lz = dist.leading_zeros() as usize;
-        // Bucket 0 = farthest (leading_zeros = 0), bucket 159 = closest
-        // Clamp: if distance is 0 (self), use bucket 159
-        if lz >= NUM_BUCKETS {
-            NUM_BUCKETS - 1
-        } else {
-            NUM_BUCKETS - 1 - lz
+        Self {
+            own_id,
+            buckets: vec![KBucket::new(now)],
         }
+    }
+
+    /// Bucket i shares i prefix bits with this node. The final bucket includes
+    /// all longer matches and is the only one that can split.
+    fn bucket_index(&self, id: &NodeId) -> usize {
+        (self.own_id.distance(id).leading_zeros() as usize).min(self.buckets.len() - 1)
+    }
+
+    fn split_last(&mut self, now: Instant) {
+        let prefix = self.buckets.len() - 1;
+        let bucket = &mut self.buckets[prefix];
+        let mut closer = KBucket::new(now);
+        for node in std::mem::take(&mut bucket.nodes) {
+            if self.own_id.distance(&node.id).leading_zeros() as usize > prefix {
+                closer.nodes.push(node);
+            } else {
+                bucket.nodes.push(node);
+            }
+        }
+        self.buckets.push(closer);
     }
 
     /// Apply a routing event and return any actions the caller should take.
@@ -179,106 +176,131 @@ impl RoutingTable {
 
     fn apply_at(&mut self, event: RoutingEvent, now: Instant) -> Vec<RoutingAction> {
         match event {
+            RoutingEvent::NodeQueried { id, addr } => {
+                let idx = self.bucket_index(&id);
+                let bucket = &mut self.buckets[idx];
+                if let Some(pos) = bucket.verified_contact(id, addr)
+                    && bucket.nodes[pos].status(now) != NodeStatus::Bad
+                {
+                    let mut node = bucket.nodes.remove(pos);
+                    node.last_seen = now;
+                    bucket.nodes.push(node);
+                    bucket.touch(now);
+                }
+                Vec::new()
+            }
             RoutingEvent::NodeResponded { id, addr } => {
                 if id == self.own_id {
-                    return vec![];
+                    return Vec::new();
                 }
-                let idx = self.bucket_index(&id);
-                let bucket = &mut self.buckets[idx];
-                bucket.touch(now);
-
-                // Also update replacement cache if present there
-                if let Some(rpos) = bucket.find_replacement(&id) {
-                    bucket.replacements[rpos].last_seen = now;
-                    bucket.replacements[rpos].addr = addr;
-                    bucket.replacements[rpos].fail_count = 0;
-                }
-
-                if let Some(pos) = bucket.find_node(&id) {
-                    // Known node: update last_seen, move to end (most recently seen)
-                    bucket.nodes[pos].last_seen = now;
-                    bucket.nodes[pos].addr = addr;
-                    bucket.nodes[pos].fail_count = 0;
-                    let node = bucket.nodes.remove(pos);
-                    bucket.nodes.push(node);
-                    vec![]
-                } else if bucket.nodes.len() < K {
-                    // Bucket not full: insert
-                    bucket.nodes.push(NodeEntry {
-                        id,
-                        addr,
-                        last_seen: now,
-                        fail_count: 0,
-                    });
-                    vec![]
-                } else {
-                    // Bucket full: find the first bad node to replace
-                    let bad_pos = bucket
+                let fresh = NodeEntry {
+                    id,
+                    addr,
+                    last_seen: now,
+                    fail_count: 0,
+                };
+                loop {
+                    let idx = self.bucket_index(&id);
+                    let can_split = idx + 1 == self.buckets.len() && self.buckets.len() < ID_BITS;
+                    let bucket = &mut self.buckets[idx];
+                    if let Some(pos) = bucket.find_replacement(&id) {
+                        bucket.replacements.remove(pos);
+                    }
+                    if let Some(pos) = bucket.find_node(&id) {
+                        bucket.nodes.remove(pos);
+                    } else if let Some(pos) = bucket
                         .nodes
                         .iter()
-                        .position(|n| n.status(now) == NodeStatus::Bad);
-
-                    if let Some(pos) = bad_pos {
-                        // Replace bad node with new good node
+                        .position(|entry| entry.status(now) == NodeStatus::Bad)
+                    {
                         bucket.nodes.remove(pos);
-                        bucket.nodes.push(NodeEntry {
-                            id,
-                            addr,
-                            last_seen: now,
-                            fail_count: 0,
-                        });
-                        vec![]
-                    } else {
-                        // No bad nodes. Find least-recently-seen questionable node to ping.
-                        let questionable_pos = bucket
-                            .nodes
-                            .iter()
-                            .position(|n| n.status(now) == NodeStatus::Questionable);
-
-                        // Store candidate in replacement cache regardless
-                        bucket.add_replacement(id, addr, now);
-
-                        if let Some(pos) = questionable_pos {
-                            // Ping the questionable node; if it fails, it becomes bad
-                            // and will be replaced on the next insertion attempt
-                            vec![RoutingAction::PingNode {
-                                id: bucket.nodes[pos].id,
-                                addr: bucket.nodes[pos].addr,
-                            }]
-                        } else {
-                            // All nodes are good — just keep in replacement cache
-                            vec![]
+                    } else if bucket.nodes.len() == K {
+                        if can_split {
+                            self.split_last(now);
+                            continue;
                         }
+                        bucket.remember(fresh);
+                        return bucket.probe(now);
                     }
+                    bucket.nodes.push(fresh);
+                    bucket.touch(now);
+                    return bucket.probe(now);
                 }
             }
-            RoutingEvent::NodeFailed { id } => {
-                if id == self.own_id {
-                    return vec![];
-                }
+            RoutingEvent::NodeFailed { id, addr } => {
                 let idx = self.bucket_index(&id);
                 let bucket = &mut self.buckets[idx];
-                if let Some(pos) = bucket.find_node(&id) {
-                    bucket.nodes[pos].fail_count += 1;
-                    // Remove after multiple failures (>= 3 gives "try once more" semantics)
-                    if bucket.nodes[pos].fail_count >= 3 {
-                        bucket.nodes.remove(pos);
-                        // Promote a replacement if available
-                        bucket.promote_replacement(now);
+                let Some(pos) = bucket.verified_contact(id, addr) else {
+                    return Vec::new();
+                };
+                let node = &mut bucket.nodes[pos];
+                node.fail_count += 1;
+                if node.fail_count >= 3
+                    || (node.status(now) == NodeStatus::Bad && !bucket.replacements.is_empty())
+                {
+                    bucket.nodes.remove(pos);
+                    if let Some(replacement) = bucket.replacements.pop() {
+                        bucket.nodes.push(replacement);
                     }
+                    bucket.touch(now);
                 }
-                vec![]
+                bucket.probe(now)
             }
         }
     }
 
-    /// Return the K closest nodes to the target by XOR distance.
-    pub fn closest_nodes(&self, target: &NodeId, count: usize) -> Vec<NodeEntry> {
-        let mut all_nodes: Vec<&NodeEntry> =
-            self.buckets.iter().flat_map(|b| b.nodes.iter()).collect();
+    fn nearest(&self, target: &NodeId, include_questionable: bool) -> Vec<&NodeEntry> {
+        let now = Instant::now();
+        let mut nodes: Vec<_> = self
+            .buckets
+            .iter()
+            .flat_map(|bucket| bucket.nodes.iter())
+            .filter(|node| match node.status(now) {
+                NodeStatus::Good => true,
+                NodeStatus::Questionable => include_questionable,
+                NodeStatus::Bad => false,
+            })
+            .collect();
+        nodes.sort_by_key(|node| node.id.distance(target));
+        nodes
+    }
 
-        all_nodes.sort_by_key(|n| n.id.distance(target));
-        all_nodes.into_iter().take(count).cloned().collect()
+    pub fn bootstrap_contacts(&self) -> BootstrapNodes {
+        BootstrapNodes(
+            self.nearest(&self.own_id, false)
+                .into_iter()
+                .take(K)
+                .map(|node| (node.addr.ip().to_string(), node.addr.port()))
+                .collect(),
+        )
+    }
+
+    /// Only fresh, verified endpoints are eligible to be returned to other nodes.
+    fn closest_nodes(&self, target: &NodeId, count: usize) -> Vec<NodeEntry> {
+        self.nearest(target, false)
+            .into_iter()
+            .take(count)
+            .cloned()
+            .collect()
+    }
+
+    pub fn referrals(&self, target: &NodeId) -> Vec<super::rpc::CompactNodeInfo> {
+        self.closest_nodes(target, K)
+            .into_iter()
+            .map(|n| super::rpc::CompactNodeInfo {
+                id: n.id,
+                addr: n.addr,
+            })
+            .collect()
+    }
+
+    /// Our own refresh lookups can still probe previously verified idle nodes.
+    pub fn lookup_seeds(&self, target: &NodeId) -> Vec<(NodeId, SocketAddrV4)> {
+        self.nearest(target, true)
+            .into_iter()
+            .take(K)
+            .map(|n| (n.id, n.addr))
+            .collect()
     }
 
     /// Return bucket indices that haven't been updated within the given threshold.
@@ -308,43 +330,19 @@ impl RoutingTable {
     /// Generate a random NodeId that falls within the specified bucket's distance range.
     /// Used for bucket refresh: do a find_node with a random target in the stale bucket's range.
     pub fn random_id_in_bucket(&self, bucket_idx: usize) -> NodeId {
-        // Bucket `i` corresponds to XOR distances with `NUM_BUCKETS - 1 - i` leading zeros.
-        let leading_zeros = NUM_BUCKETS - 1 - bucket_idx;
-
-        let mut rng = rand::rng();
-        let mut dist = [0u8; 20];
-
-        // Fill with random bytes
-        rng.fill(&mut dist);
-
-        if leading_zeros >= 160 {
-            // Distance would be 0 — return own ID (shouldn't happen in practice)
-            return self.own_id;
-        }
-
-        let byte_idx = leading_zeros / 8;
-        let bit_idx = 7 - (leading_zeros % 8);
-
-        // Zero out the prefix bytes
-        for b in dist.iter_mut().take(byte_idx) {
-            *b = 0;
-        }
-
-        // Set the target bit and keep only random bits below it
-        let lower_mask = if bit_idx == 0 {
-            0u8
+        let mut bits = *self.own_id.as_bytes();
+        let byte = bucket_idx / 8;
+        let mask = 0x80 >> (bucket_idx % 8);
+        let mut entropy = [0_u8; 20];
+        rand::rng().fill(&mut entropy);
+        bits[byte] ^= entropy[byte] & (mask - 1);
+        if bucket_idx + 1 < self.buckets.len() {
+            bits[byte] ^= mask;
         } else {
-            (1u8 << bit_idx) - 1
-        };
-        dist[byte_idx] = (1u8 << bit_idx) | (dist[byte_idx] & lower_mask);
-
-        // XOR with own_id to get actual node ID at that distance
-        let own = self.own_id.as_bytes();
-        let mut result = [0u8; 20];
-        for i in 0..20 {
-            result[i] = own[i] ^ dist[i];
+            bits[byte] ^= entropy[byte] & mask;
         }
-        NodeId::from(result)
+        bits[byte + 1..].copy_from_slice(&entropy[byte + 1..]);
+        NodeId::from(bits)
     }
 
     /// Get all nodes in a specific bucket.
@@ -579,9 +577,21 @@ mod tests {
         }
 
         // Mark the first node as bad (fail >= 2 times makes it bad with new thresholds)
-        let first_node_id = rt.bucket_nodes(159).first().unwrap().id;
-        rt.apply_at(RoutingEvent::NodeFailed { id: first_node_id }, now);
-        rt.apply_at(RoutingEvent::NodeFailed { id: first_node_id }, now);
+        let first_node_id = rt.bucket_nodes(0).first().unwrap().id;
+        rt.apply_at(
+            RoutingEvent::NodeFailed {
+                id: first_node_id,
+                addr: make_addr(6881),
+            },
+            now,
+        );
+        rt.apply_at(
+            RoutingEvent::NodeFailed {
+                id: first_node_id,
+                addr: make_addr(6881),
+            },
+            now,
+        );
 
         // Now try to insert a new node — the bad node should be replaced
         let mut new_dist = [0u8; 20];
@@ -603,7 +613,7 @@ mod tests {
         assert!(actions.is_empty());
         assert_eq!(rt.len(), K);
         // New node should be in the table
-        assert!(rt.bucket_nodes(159).iter().any(|n| n.id == new_id));
+        assert!(rt.bucket_nodes(0).iter().any(|n| n.id == new_id));
     }
 
     #[test]
@@ -617,13 +627,22 @@ mod tests {
             addr: make_addr(6881),
         });
 
-        rt.apply(RoutingEvent::NodeFailed { id: node_id });
+        rt.apply(RoutingEvent::NodeFailed {
+            id: node_id,
+            addr: make_addr(6881),
+        });
         assert_eq!(rt.len(), 1); // Still there after 1 failure
 
-        rt.apply(RoutingEvent::NodeFailed { id: node_id });
+        rt.apply(RoutingEvent::NodeFailed {
+            id: node_id,
+            addr: make_addr(6881),
+        });
         assert_eq!(rt.len(), 1); // Still there after 2 failures
 
-        rt.apply(RoutingEvent::NodeFailed { id: node_id });
+        rt.apply(RoutingEvent::NodeFailed {
+            id: node_id,
+            addr: make_addr(6881),
+        });
         assert_eq!(rt.len(), 0); // Removed after 3 failures
     }
 
@@ -689,7 +708,7 @@ mod tests {
         // All buckets should need refresh since they were created 20 min ago
         let now = Instant::now();
         let stale = rt.buckets_needing_refresh_at(Duration::from_secs(15 * 60), now);
-        assert_eq!(stale.len(), NUM_BUCKETS);
+        assert_eq!(stale, [0]);
 
         // Touch one bucket by inserting a node
         let node_id = id_at_distance(&own_id, 0);
@@ -702,7 +721,7 @@ mod tests {
         );
 
         let stale = rt.buckets_needing_refresh_at(Duration::from_secs(15 * 60), now);
-        assert_eq!(stale.len(), NUM_BUCKETS - 1);
+        assert!(stale.is_empty());
     }
 
     #[test]
@@ -739,8 +758,14 @@ mod tests {
         });
 
         // Fail twice
-        rt.apply(RoutingEvent::NodeFailed { id: node_id });
-        rt.apply(RoutingEvent::NodeFailed { id: node_id });
+        rt.apply(RoutingEvent::NodeFailed {
+            id: node_id,
+            addr: make_addr(6881),
+        });
+        rt.apply(RoutingEvent::NodeFailed {
+            id: node_id,
+            addr: make_addr(6881),
+        });
         assert_eq!(rt.len(), 1);
 
         // Response resets fail count
@@ -750,8 +775,14 @@ mod tests {
         });
 
         // Fail twice more — should still be there since count was reset
-        rt.apply(RoutingEvent::NodeFailed { id: node_id });
-        rt.apply(RoutingEvent::NodeFailed { id: node_id });
+        rt.apply(RoutingEvent::NodeFailed {
+            id: node_id,
+            addr: make_addr(6881),
+        });
+        rt.apply(RoutingEvent::NodeFailed {
+            id: node_id,
+            addr: make_addr(6881),
+        });
         assert_eq!(rt.len(), 1);
     }
 
@@ -807,7 +838,13 @@ mod tests {
 
         // Kill the first node (3 failures)
         for _ in 0..3 {
-            rt.apply_at(RoutingEvent::NodeFailed { id: node_ids[0] }, now);
+            rt.apply_at(
+                RoutingEvent::NodeFailed {
+                    id: node_ids[0],
+                    addr: make_addr(6881),
+                },
+                now,
+            );
         }
 
         // Replacement should have been promoted
@@ -925,30 +962,103 @@ mod tests {
     // -- random_id_in_bucket tests --
 
     #[test]
-    fn random_id_in_bucket_lands_in_correct_bucket() {
-        let own_id = NodeId::from([0x42; 20]);
-        let rt = RoutingTable::new(own_id);
-
-        // Test several bucket indices
-        for bucket_idx in [0, 1, 50, 100, 158, 159] {
-            let target = rt.random_id_in_bucket(bucket_idx);
-            let actual_idx = rt.bucket_index(&target);
-            assert_eq!(
-                actual_idx, bucket_idx,
-                "random_id_in_bucket({}) produced ID in bucket {}",
-                bucket_idx, actual_idx
-            );
+    fn splits_follow_our_prefix_and_refresh_ids_fall_in_their_bucket() {
+        let own = NodeId::from([0; 20]);
+        let mut rt = RoutingTable::new(own);
+        for n in 0..=K {
+            let mut bytes = [0; 20];
+            bytes[0] = 0b0001_0000;
+            bytes[19] = n as u8;
+            rt.apply(RoutingEvent::NodeResponded {
+                id: NodeId::from(bytes),
+                addr: make_addr(6881 + n as u16),
+            });
+        }
+        assert_eq!(rt.buckets.len(), 5);
+        assert_eq!(rt.bucket_nodes(3).len(), K);
+        assert_eq!(rt.bucket_replacements(3).len(), 1);
+        for idx in 0..rt.buckets.len() {
+            assert_eq!(rt.bucket_index(&rt.random_id_in_bucket(idx)), idx);
         }
     }
 
     #[test]
-    fn random_id_in_bucket_is_not_deterministic() {
-        let own_id = NodeId::from([0x00; 20]);
-        let rt = RoutingTable::new(own_id);
+    fn no_referral_without_a_recent_exchange_at_the_verified_endpoint() {
+        let own = NodeId::from([0; 20]);
+        let id = NodeId::from([0xa5; 20]);
+        let addr = make_addr(4040);
+        let mut rt = RoutingTable::new(own);
+        let then = Instant::now() - Duration::from_secs(16 * 60);
+        rt.apply_at(RoutingEvent::NodeResponded { id, addr }, then);
+        rt.apply(RoutingEvent::NodeQueried {
+            id,
+            addr: make_addr(4041),
+        });
+        assert!(rt.closest_nodes(&id, K).is_empty());
+        assert_eq!(rt.lookup_seeds(&id), [(id, addr)]);
+        rt.apply(RoutingEvent::NodeQueried { id, addr });
+        assert_eq!(rt.closest_nodes(&id, K)[0].addr, addr);
+        rt.apply(RoutingEvent::NodeFailed { id, addr });
+        rt.apply(RoutingEvent::NodeFailed { id, addr });
+        assert!(rt.lookup_seeds(&id).is_empty());
+        assert!(rt.closest_nodes(&id, K).is_empty());
+    }
 
-        let a = rt.random_id_in_bucket(80);
-        let b = rt.random_id_in_bucket(80);
-        // Extremely unlikely to be equal with random lower bits
-        assert_ne!(a, b);
+    #[test]
+    #[ignore = "requires spock"]
+    fn spock_bep_0005_bucket() {
+        use serde_json::json;
+        let own = NodeId::from([0; 20]);
+        let contact = |n: u8| NodeId::from([if n == 0 { 1 } else { 0x80 | n }; 20]);
+        let response = |n: u8| RoutingEvent::NodeResponded {
+            id: contact(n),
+            addr: make_addr(6881 + u16::from(n)),
+        };
+        let observe = |table: &RoutingTable| {
+            let good: Vec<_> = table
+                .closest_nodes(&own, 10)
+                .into_iter()
+                .map(|entry| entry.addr.port() - 6881)
+                .collect();
+            json!({"split":table.buckets.len() == 2, "spare":!table.bucket_replacements(0).is_empty(),
+                "suspect":good.len() < table.len(), "good":good})
+        };
+        for steps in [
+            &[
+                "query",
+                "challenge",
+                "miss",
+                "recover",
+                "miss",
+                "miss",
+                "near",
+            ][..],
+            &["near", "challenge", "miss", "miss"],
+        ] {
+            let mut table = RoutingTable::new(own);
+            for n in 1..=8 {
+                table.apply(response(n));
+            }
+            let mut trace = vec![json!({"state":observe(&table)})];
+            for step in steps {
+                let event = match *step {
+                    "query" => RoutingEvent::NodeQueried {
+                        id: contact(9),
+                        addr: make_addr(6890),
+                    },
+                    "near" => response(0),
+                    "challenge" => response(9),
+                    "miss" => RoutingEvent::NodeFailed {
+                        id: contact(1),
+                        addr: make_addr(6882),
+                    },
+                    "recover" => response(1),
+                    _ => unreachable!(),
+                };
+                table.apply(event);
+                trace.push(json!({"action":step,"state":observe(&table)}));
+            }
+            crate::bep::conformance::trace_model("bep_0005_bucket", 5, trace);
+        }
     }
 }

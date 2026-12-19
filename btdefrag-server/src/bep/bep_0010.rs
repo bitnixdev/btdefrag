@@ -277,6 +277,12 @@ impl Default for LocalExtensionMap {
 }
 
 impl LocalExtensionMap {
+    /// Suppress negotiation and inbound PEX dispatch on private torrents.
+    pub fn tracker_only(mut self) -> Self {
+        self.id_to_name.remove(&UT_PEX_ID);
+        self
+    }
+
     /// Look up the extension name for a message ID we assigned.
     pub fn name_for(&self, id: u8) -> Option<&str> {
         self.id_to_name.get(&id).map(|s| s.as_str())

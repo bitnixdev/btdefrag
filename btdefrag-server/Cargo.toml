@@ -10,7 +10,6 @@ anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
 hex.workspace = true
-lava_torrent.workspace = true
 log.workspace = true
 prost.workspace = true
 serde.workspace = true
@@ -46,3 +45,8 @@ tokio = { version = "1", features = ["test-util"] }
 encre-css = "0.20"
 minifier = { version = "0.3", default-features = false }
 reqwest = { version = "0.12", features = ["blocking", "rustls-tls"], default-features = false }
+
+[[test]]
+name = "spock"
+path = "tests/spock/main.rs"
+harness = false

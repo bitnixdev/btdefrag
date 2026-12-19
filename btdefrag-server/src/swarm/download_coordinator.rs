@@ -11,12 +11,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::bep::bep_0003::metainfo::{PieceHashes, V1Metainfo};
+use crate::bep::bep_0003::bencode::Bencoded;
+use crate::bep::bep_0027::Discovery;
 use crate::bep::bep_0052::metainfo::TorrentVersion;
-use crate::db::own::{DownloadInput, NewTorrent, OwnDb};
-use crate::storage::layout::TorrentFile;
+use crate::db::own::{DownloadInput, OwnDb};
 use crate::swarm::inbound::SwarmRoutes;
 use crate::swarm::multi_source::{DownloadOutcome, DownloadSource, MultiSourceDownload};
+use crate::torrent::Metainfo;
 use crate::tracker::TrackerClient;
 
 struct ActiveDownload {
@@ -80,7 +81,11 @@ impl DownloadCoordinator {
         }
     }
 
-    async fn parse_source(membership: SourceMembership, target_size: i64) -> Result<DownloadInput> {
+    async fn parse_source(
+        &self,
+        membership: SourceMembership,
+        target_size: i64,
+    ) -> Result<(DownloadInput, DownloadSource)> {
         let SourceMembership {
             info_hash,
             file_index,
@@ -89,58 +94,19 @@ impl DownloadCoordinator {
         let bytes = tokio::fs::read(&torrent_path)
             .await
             .with_context(|| format!("read {torrent_path}"))?;
-        let source = V1Metainfo::parse(&bytes)?;
+        let meta = Metainfo::parse(&bytes)?;
         ensure!(
-            source.matches(&info_hash),
+            meta.info_hash == info_hash,
             "info hash mismatch for {torrent_path}"
         );
-        let tracker_tiers = source.announce_list().to_tiers();
-        let files: Vec<_> = source
-            .files()
-            .into_iter()
-            .map(|f| TorrentFile {
-                file_index: f.file_index,
-                path: f.path,
-                size: f.size,
-                disk_path: String::new(),
-                is_padding: f.is_padding,
-            })
-            .collect();
-        let index = usize::try_from(file_index)?;
-        let file = files.get(index).context("invalid source file index")?;
+        let source = DownloadSource::select(&meta, file_index)?;
         ensure!(
-            !file.is_padding && file.size == target_size,
-            "source must be a non-padding file matching the target size"
+            source.file_length() == target_size,
+            "source does not match the target size"
         );
-        let mut total_size = 0i64;
-        let mut file_offset = 0;
-        for f in &files {
-            ensure!(f.size >= 0, "negative file size");
-            if f.file_index == file_index {
-                file_offset = total_size;
-            }
-            total_size = total_size
-                .checked_add(f.size)
-                .context("torrent too large")?;
-        }
-        let torrent = source.into_metadata()?;
-        let hashes =
-            PieceHashes::new(torrent.hashes).for_download(torrent.piece_length, total_size)?;
-        let info_dict = torrent.info_dict;
-        Ok(DownloadInput {
-            info_hash,
-            file_index,
-            file_offset,
-            torrent: Some(NewTorrent {
-                name: torrent.name,
-                piece_length: torrent.piece_length,
-                total_size,
-                tracker_tiers,
-                info_dict,
-                files,
-                hashes,
-            }),
-        })
+        let discovery = Discovery::try_from(meta.info_dict_bytes.as_slice())?;
+        self.routes.bootstrap(&bytes, discovery).await?;
+        Ok((source.registration(file_index, Some(meta)), source))
     }
 
     pub async fn start_download(
@@ -157,34 +123,21 @@ impl DownloadCoordinator {
             .checked_mul(i64::try_from(memberships.len())?)
             .context("combined download size overflow")?;
         let mut inputs = Vec::new();
+        let mut sources = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for membership in memberships {
             ensure!(
                 seen.insert(membership.info_hash),
                 "duplicate torrent source"
             );
-            inputs.push(Self::parse_source(membership, target_size).await?);
+            let (input, source) = self.parse_source(membership, target_size).await?;
+            inputs.push(input);
+            sources.push(source);
         }
         let id = self
             .db
             .create_download(target_path, target_size, &inputs)
             .await?;
-        let sources = inputs
-            .into_iter()
-            .map(|input| {
-                let t = input.torrent.expect("freshly parsed torrent");
-                DownloadSource {
-                    info_hash: input.info_hash,
-                    piece_length: t.piece_length,
-                    total_size: t.total_size,
-                    file_offset_in_torrent: input.file_offset,
-                    file_size: target_size,
-                    tracker_url_tiers: t.tracker_tiers,
-                    piece_hashes: t.hashes,
-                    meta_version: TorrentVersion::V1Only,
-                }
-            })
-            .collect();
         self.launch(id, target_path, target_size, sources);
         Ok(id)
     }
@@ -195,15 +148,58 @@ impl DownloadCoordinator {
             .get_torrent_info(&info_hash)
             .await?
             .context("unknown torrent")?;
-        ensure!(
-            torrent.meta_version.has_v1(),
-            "download requires v1 piece hashes"
-        );
-
-        let (file_offset_in_torrent, file_size, total) =
-            self.db.download_file_range(&info_hash, file_index).await?;
+        let (offset, size, total) = self.db.download_file_range(&info_hash, file_index).await?;
         ensure!(total == torrent.total_size, "inconsistent torrent layout");
-        let piece_hashes = self
+        if torrent.meta_version == TorrentVersion::V1Only
+            && let Some(info) = torrent.info_dict.as_deref()
+        {
+            let restored = Metainfo::restore(info, vec![], torrent.tracker_url_tiers)?;
+            ensure!(
+                restored.info_hash == info_hash
+                    && restored.version() == TorrentVersion::V1Only
+                    && restored.total_size() == total
+                    && restored.piece_length == torrent.piece_length,
+                "persisted v1 metainfo mismatch"
+            );
+            let source = DownloadSource::select(&restored, file_index)?;
+            ensure!(
+                source.matches_layout(size, offset),
+                "stored v1 layout mismatch"
+            );
+            return Ok(source);
+        }
+        if torrent.meta_version.has_v2() {
+            let info = torrent
+                .info_dict
+                .as_deref()
+                .context("missing v2 info dictionary")?;
+            if Bencoded::new(info)
+                .dictionary_value(b"meta version")?
+                .is_some()
+            {
+                // Re-validate the original dictionary and all referenced layer
+                // hashes just as on import. Never trust v2 placeholder SHA-1s.
+                let rows = self.db.get_all_piece_layers(&info_hash).await?;
+                let restored = Metainfo::restore(info, rows, torrent.tracker_url_tiers)?;
+                ensure!(
+                    restored.info_hash == info_hash
+                        && restored.version() == torrent.meta_version
+                        && restored.total_size() == total
+                        && restored.piece_length == torrent.piece_length
+                        && restored.v2().map(|v| v.identity_bytes())
+                            == torrent.info_hash_v2.as_deref(),
+                    "persisted v2 metainfo mismatch"
+                );
+                let source = DownloadSource::select(&restored, file_index)?;
+                ensure!(source.file_length() == size, "stored file size mismatch");
+                return Ok(source);
+            }
+            ensure!(
+                torrent.meta_version == TorrentVersion::Hybrid,
+                "missing v2 tree"
+            );
+        }
+        let hashes = self
             .db
             .wire_hashes(
                 &info_hash,
@@ -212,16 +208,7 @@ impl DownloadCoordinator {
             )
             .await?
             .for_download(torrent.piece_length, total)?;
-        Ok(DownloadSource {
-            info_hash,
-            piece_length: torrent.piece_length,
-            total_size: torrent.total_size,
-            file_offset_in_torrent,
-            file_size,
-            tracker_url_tiers: torrent.tracker_url_tiers,
-            piece_hashes,
-            meta_version: torrent.meta_version,
-        })
+        DownloadSource::legacy(info_hash, torrent, offset, size, hashes)
     }
 
     pub async fn start_download_from_db(
@@ -231,17 +218,12 @@ impl DownloadCoordinator {
         target_path: &str,
     ) -> Result<i64> {
         let source = self.stored_source(*info_hash, file_index).await?;
-        let input = DownloadInput {
-            info_hash: *info_hash,
-            file_index,
-            file_offset: source.file_offset_in_torrent,
-            torrent: None,
-        };
+        let input = source.registration(file_index, None);
         let id = self
             .db
-            .create_download(target_path, source.file_size, &[input])
+            .create_download(target_path, source.file_length(), &[input])
             .await?;
-        self.launch(id, target_path, source.file_size, vec![source]);
+        self.launch(id, target_path, source.file_length(), vec![source]);
         Ok(id)
     }
 
@@ -260,8 +242,7 @@ impl DownloadCoordinator {
                 };
                 match self.stored_source(hash, input.file_index).await {
                     Ok(source)
-                        if source.file_size == row.target_size
-                            && source.file_offset_in_torrent == input.file_offset_in_torrent =>
+                        if source.matches_layout(row.target_size, input.file_offset_in_torrent) =>
                     {
                         sources.push(source)
                     }
@@ -400,7 +381,7 @@ mod tests {
                     .is_err()
             );
         }
-        let input = DownloadCoordinator::parse_source(membership(hash, 1), 5).await?;
+        let (input, _) = coordinator.parse_source(membership(hash, 1), 5).await?;
         let invalid = DownloadInput {
             info_hash: [0; 20],
             file_index: 0,
@@ -415,7 +396,7 @@ mod tests {
         assert!(db.get_active_downloads().await?.is_empty());
         assert!(db.get_torrent_info(&hash).await?.is_none());
 
-        let input = DownloadCoordinator::parse_source(membership(hash, 1), 5).await?;
+        let (input, _) = coordinator.parse_source(membership(hash, 1), 5).await?;
         let paused = db
             .create_download(target, 5, std::slice::from_ref(&input))
             .await?;
@@ -435,11 +416,11 @@ mod tests {
         db.set_download_output(id, &hash, target, file_id).await?;
         // Bytes 3..8 cover the whole second piece but only one byte of the first.
         assert_eq!(db.get_have_piece_indices(&hash).await?, vec![1]);
-        assert_eq!(
-            (restored.file_offset_in_torrent, restored.file_size),
-            (3, 5)
+        assert!(
+            restored.matches_layout(5, 3)
+                && restored.verifies(1, b"efgh")
+                && !restored.verifies(1, b"eFgh")
         );
-        assert_eq!(restored.piece_hashes, hashes);
         db.upsert_torrent(
             &hash,
             "set",
@@ -453,9 +434,11 @@ mod tests {
             TorrentVersion::Hybrid,
         )
         .await?;
-        assert_eq!(
-            coordinator.stored_source(hash, 1).await?.piece_hashes,
-            hashes
+        assert!(
+            coordinator
+                .stored_source(hash, 1)
+                .await?
+                .verifies(0, b"abcd")
         );
         assert_eq!(coordinator.resume_downloads().await?, 1);
         assert_eq!(coordinator.resume_downloads().await?, 0);
@@ -471,3 +454,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod v2;

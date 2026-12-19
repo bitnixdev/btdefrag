@@ -143,17 +143,20 @@ btdefrag is under active development.
 
 - **Seeding**: functional. Content-based file resolution, partial piece verification, tracker announces, choking algorithm, multi-torrent concurrent seeding.
 - **Downloading**: implemented. Multi-source downloads across swarms with different piece sizes, in-memory block assembly, SHA-1 verification, SHA-256 finalization.
-- **DHT**: implemented. Kademlia routing, iterative lookups, peer/announce store. Not yet wired to swarms.
+- **DHT**: implemented. Use `--dht-listen 0.0.0.0:6881` for public swarm discovery. Private swarms stay tracker-only.
 - **Discovery**: `search` and `find-alternatives` query Bitmagnet. A `VERIFIED` alternative matches the compared interior pieces. Boundary bytes can still differ. A `PARTIAL` result includes matching and mismatching piece counts. Files with zero matches among comparable pieces are omitted. A `SIZE ONLY` result has no comparable pieces.
 
 ## BEP Roadmap
+
+Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/leostera/spock) models under [spec](spec) and replay Rust observations. Spock also drives real peer exchanges over a local in-memory stream, choosing the wire version, FAST capability and message sequence. The Nix server package also runs these checks. Files may have unsorted outer dictionary keys. The hashed info dictionary must be canonical. Duplicate keys and invalid private flags are rejected.
 
 ### Implemented
 
 | BEP                                           | Description             | Notes                                                                        |
 | --------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------- |
 | [3](btdefrag-server/src/bep/bep_0003/mod.rs)  | Core Protocol           | Peer wire, HTTP tracker, SHA-1 verification                                  |
-| [5](btdefrag-server/src/bep/bep_0005/mod.rs)  | DHT Protocol            | KRPC, routing table, iterative lookup, peer store                            |
+| [4](btdefrag-server/src/bep/bep_0004.rs) | Wire allocations | Capability negotiation and reserved bits |
+| [5](btdefrag-server/src/bep/bep_0005/mod.rs)  | DHT Protocol            | Opt-in `--dht-listen`, PORT, bootstrap contacts and bounded peer store                            |
 | [6](btdefrag-server/src/bep/bep_0006.rs)      | Fast Extension          | HaveAll/None, Reject, AllowedFast, Suggest                                   |
 | [7](btdefrag-server/src/bep/bep_0007.rs)      | IPv6 Tracker            | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP    |
 | [9](btdefrag-server/src/bep/bep_0009.rs)      | Metadata Transfer       | ut_metadata, CQRS download state machine                                     |
@@ -165,8 +168,9 @@ btdefrag is under active development.
 | [21](btdefrag-server/src/bep/bep_0021.rs)     | Partial Seeds           | upload_only handshake, paused announce event                                 |
 | [23](btdefrag-server/src/bep/bep_0023.rs)     | Compact Peer Lists      | 6-byte format with dictionary fallback                                       |
 | [24](btdefrag-server/src/bep/bep_0024.rs)     | External IP             | Packed IP parsing and consensus from IP reports                              |
+| [27](btdefrag-server/src/bep/bep_0027.rs) | Private torrents | Tracker-only discovery, per-swarm tracker selection and peer revocation |
 | [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
-| [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2/hybrid torrent parsing, merkle verification, hash serving, v2 upgrade bit |
+| [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade |
 
 ### Phase 4: Swarm Intelligence — all dependencies satisfied
 
@@ -176,11 +180,10 @@ btdefrag is under active development.
 | 40  | Canonical Peer Priority | Connection fairness, DDoS resistance                                 |
 | 48  | Tracker Scrape          | Monitoring, BEP 21 `downloaders` field                               |
 
-### Phase 5: Private & Secure — BEP 27 needs BEP 11
+### Phase 5: Secure discovery
 
 | BEP | Description                                              |
 | --- | -------------------------------------------------------- |
-| 27  | Private Torrents — disables DHT/PEX/LSD for private flag |
 | 42  | DHT Security Extension — node ID restrictions            |
 | 43  | Read-only DHT Nodes                                      |
 

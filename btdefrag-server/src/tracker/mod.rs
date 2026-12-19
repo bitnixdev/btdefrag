@@ -2,6 +2,7 @@
 use crate::bep::bep_0003::http::HttpTrackerClient;
 use crate::bep::bep_0012::{AnnounceList, AnnounceOutcome};
 use crate::bep::bep_0015::UdpTrackerClient;
+use crate::bep::bep_0027::{PeerScope, TrackerAccess};
 use anyhow::Result;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -42,10 +43,21 @@ pub struct AnnounceResponse {
     pub external_ip: Option<IpAddr>,
 }
 
+/// A private change is delivered before the new tracker is contacted.
+pub enum Announcement {
+    TrackerChanged,
+    Response {
+        tier: usize,
+        response: AnnounceResponse,
+    },
+}
+
 /// One torrent's tracker identity and tier order, shared across announce rounds.
 pub struct TrackerSession {
     client: Arc<TrackerClient>,
     list: AnnounceList,
+    access: TrackerAccess,
+    peers: PeerScope,
     info_hash: [u8; 20],
     peer_id: [u8; 20],
     port: u16,
@@ -58,6 +70,7 @@ impl TrackerSession {
     pub fn new(
         client: Arc<TrackerClient>,
         list: AnnounceList,
+        access: TrackerAccess,
         info_hash: [u8; 20],
         peer_id: [u8; 20],
         port: u16,
@@ -66,6 +79,8 @@ impl TrackerSession {
         Self {
             client,
             list,
+            access,
+            peers: PeerScope::default(),
             info_hash,
             peer_id,
             port,
@@ -78,15 +93,39 @@ impl TrackerSession {
         self.list.url_count()
     }
 
+    pub fn peer_task<F: Future>(
+        &self,
+        task: F,
+    ) -> impl Future<Output = Option<F::Output>> + use<F> {
+        let peers = self.peers.clone();
+        async move { peers.run(task).await }
+    }
+
+    pub async fn tracker_changed(&self) {
+        self.peers.changed().await;
+    }
+
     /// Apply each response to the swarm before contacting the next tracker.
     pub fn announce(
         &mut self,
         event: AnnounceEvent,
         uploaded: u64,
         downloaded: u64,
-    ) -> impl futures::Stream<Item = (usize, String, AnnounceResponse)> + '_ {
+    ) -> impl futures::Stream<Item = Announcement> + '_ {
         async_stream::stream! {
-            for (tier, tracker_url) in self.list.round() {
+            let mut round = self.access.begin().await;
+            let changed_elsewhere = round.participate(&mut self.peers);
+            if changed_elsewhere {
+                yield Announcement::TrackerChanged;
+            }
+            // A concurrent seed or download just exhausted its candidates.
+            // Avoid a cycle of immediate cross-swarm failovers if all are down.
+            let current_only = changed_elsewhere || event == AnnounceEvent::Stopped;
+            for (tier, tracker_url) in round.candidates(self.list.round(), current_only) {
+                round.select(&tracker_url).await;
+                if round.participate(&mut self.peers) {
+                    yield Announcement::TrackerChanged;
+                }
                 let request = AnnounceRequest {
                     tracker_url,
                     info_hash: self.info_hash,
@@ -100,19 +139,19 @@ impl TrackerSession {
                     key: self.key,
                     numwant: Some(200),
                 };
-                match self.client.announce(&request).await {
+                match self.client.announce(&request, round.is_private()).await {
                     Ok(response) => {
                         self.list.apply(AnnounceOutcome::Success {
                             url: request.tracker_url.clone(),
                         });
-                        yield (tier, request.tracker_url, response);
+                        yield Announcement::Response { tier, response };
+                        if round.is_private() {
+                            break;
+                        }
                     }
-                    Err(e) => {
-                        log::warn!(
-                            "tracker announce to {} (tier {}) failed: {e}",
-                            request.tracker_url,
-                            tier
-                        );
+                    Err(_) => {
+                        // Tracker URLs often contain an account passkey. Never log them.
+                        log::warn!("tracker announce (tier {tier}) failed");
                         self.list.apply(AnnounceOutcome::Failure {
                             url: request.tracker_url,
                         });
@@ -125,6 +164,7 @@ impl TrackerSession {
 
 pub struct TrackerClient {
     http: HttpTrackerClient,
+    private_http: std::sync::OnceLock<HttpTrackerClient>,
     udp_client: tokio::sync::OnceCell<UdpTrackerClient>,
 }
 
@@ -132,11 +172,12 @@ impl TrackerClient {
     pub fn new() -> Self {
         Self {
             http: HttpTrackerClient::new(),
+            private_http: std::sync::OnceLock::new(),
             udp_client: tokio::sync::OnceCell::new(),
         }
     }
 
-    pub async fn announce(&self, req: &AnnounceRequest) -> Result<AnnounceResponse> {
+    async fn announce(&self, req: &AnnounceRequest, private: bool) -> Result<AnnounceResponse> {
         if req.tracker_url.starts_with("udp://") {
             let udp: &UdpTrackerClient = self
                 .udp_client
@@ -144,6 +185,11 @@ impl TrackerClient {
                 .await?;
             return udp.announce(req).await;
         }
-        self.http.announce(req).await
+        let http = if private {
+            self.private_http.get_or_init(HttpTrackerClient::private)
+        } else {
+            &self.http
+        };
+        http.announce(req).await
     }
 }

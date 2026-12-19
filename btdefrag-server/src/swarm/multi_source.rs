@@ -4,7 +4,13 @@
 // pieces from whichever swarm has availability. Handles piece-length
 // mismatches between different torrents via file-relative byte ranges.
 
-use anyhow::{Context, Result};
+#[cfg(test)]
+use crate::bep::bep_0027::Discovery;
+use crate::bep::bep_0052::{merkle::MerkleVerification, metainfo::TorrentVersion};
+use crate::db::own::{DownloadInput, TorrentRow};
+use crate::swarm::network::SwarmIdentity;
+use crate::torrent::{Metainfo, Verification};
+use anyhow::{Context, Result, ensure};
 use log::{info, warn};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -24,17 +30,45 @@ use crate::tracker::TrackerClient;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Describes a torrent source for a file download.
-#[derive(Debug, Clone)]
+/// A file selected from a validated torrent. Keep its wire piece grid distinct
+/// from its contribution to the tracker's byte counters.
 pub struct DownloadSource {
-    pub info_hash: [u8; 20],
-    pub piece_length: i64,
-    pub total_size: i64,
-    pub file_offset_in_torrent: i64,
-    pub file_size: i64,
-    pub tracker_url_tiers: Vec<Vec<String>>,
-    pub piece_hashes: Vec<[u8; 20]>,
-    pub meta_version: crate::bep::bep_0052::metainfo::TorrentVersion,
+    info_hash: [u8; 20],
+    total_size: i64,
+    file_offset: i64,
+    size: i64,
+    map: PieceMap,
+    tracker_url_tiers: Vec<Vec<String>>,
+    identity: SwarmIdentity,
+    proof: PieceProof,
+}
+
+enum PieceProof {
+    V1(Vec<[u8; 20]>),
+    V2 {
+        count: u32,
+        file: MerkleVerification,
+    },
+    Hybrid {
+        hashes: Vec<[u8; 20]>,
+        file: MerkleVerification,
+    },
+}
+
+impl PieceProof {
+    fn count(&self) -> u32 {
+        match self {
+            Self::V1(hashes) | Self::Hybrid { hashes, .. } => hashes.len() as u32,
+            Self::V2 { count, .. } => *count,
+        }
+    }
+
+    fn v1_hash(&self, piece: u32) -> Option<[u8; 20]> {
+        match self {
+            Self::V1(hashes) | Self::Hybrid { hashes, .. } => hashes.get(piece as usize).copied(),
+            Self::V2 { .. } => None,
+        }
+    }
 }
 
 /// Key for a piece from a specific source.
@@ -71,13 +105,173 @@ pub struct MultiSourceDownload {
 }
 
 impl DownloadSource {
+    pub(super) fn select(meta: &Metainfo, file_index: i32) -> Result<Self> {
+        let i = usize::try_from(file_index)?;
+        let file = meta
+            .file_metas
+            .get(i)
+            .context("invalid source file index")?;
+        ensure!(
+            !file.is_padding() && file.size > 0,
+            "empty or padding source file"
+        );
+        let length = meta.piece_length;
+        let version = meta.version();
+        let alignment = version.implicit_alignment(length);
+        let mut file_offset = 0_i64;
+        for preceding in &meta.file_metas[..i] {
+            let end = file_offset
+                .checked_add(preceding.size)
+                .context("invalid file offset")?;
+            file_offset = alignment.map_or(end, |grid| grid.aligned_end(end));
+        }
+        let total_size = meta.total_size();
+        let end = file_offset
+            .checked_add(file.size)
+            .context("invalid file size")?;
+        let gap = (length - end % length) % length;
+        // V1 files may share a piece with a neighbour. Only omit the tail
+        // when the entire gap is explicit zero padding (BEP 47).
+        let padded = gap > 0
+            && meta.file_metas[i + 1..]
+                .iter()
+                .find(|f| f.size > 0)
+                .is_some_and(|f| f.is_padding() && f.size == gap.min(total_size - end));
+        let wire_end = if version.has_v2() || padded {
+            end
+        } else {
+            total_size
+        };
+        let proof = match &meta.verification {
+            Verification::V1(hashes) => PieceProof::V1(hashes.clone()),
+            Verification::V2(v2) => PieceProof::V2 {
+                count: meta.piece_count(),
+                file: v2.verification_for(file_index, &meta.file_metas)?,
+            },
+            Verification::Hybrid { v2, hashes } => PieceProof::Hybrid {
+                hashes: hashes.clone(),
+                file: v2.verification_for(file_index, &meta.file_metas)?,
+            },
+        };
+        let map = PieceMap::new(length, wire_end, file_offset, file.size);
+        ensure!(
+            *map.pieces().end() < proof.count(),
+            "invalid source piece grid"
+        );
+        Ok(Self {
+            info_hash: meta.info_hash,
+            total_size,
+            file_offset,
+            size: file.size,
+            map,
+            tracker_url_tiers: meta.tracker_url_tiers.clone(),
+            proof,
+            identity: SwarmIdentity::from_info(
+                meta.info_hash,
+                version,
+                Some(&meta.info_dict_bytes),
+            )?,
+        })
+    }
+
+    /// Compatibility for v1 records predating persisted metainfo, and legacy
+    /// hybrids whose original info dictionary contains only v1 hashes.
+    pub(super) fn legacy(
+        hash: [u8; 20],
+        row: TorrentRow,
+        offset: i64,
+        size: i64,
+        hashes: Vec<[u8; 20]>,
+    ) -> Result<Self> {
+        Ok(Self {
+            info_hash: hash,
+            total_size: row.total_size,
+            size,
+            file_offset: offset,
+            map: PieceMap::new(row.piece_length, row.total_size, offset, size),
+            tracker_url_tiers: row.tracker_url_tiers,
+            identity: SwarmIdentity::from_info(
+                hash,
+                TorrentVersion::V1Only,
+                row.info_dict.as_deref(),
+            )?,
+            proof: PieceProof::V1(hashes),
+        })
+    }
+
+    pub(super) fn registration(&self, index: i32, torrent: Option<Metainfo>) -> DownloadInput {
+        DownloadInput {
+            info_hash: self.info_hash,
+            file_index: index,
+            file_offset: self.file_offset,
+            torrent,
+        }
+    }
+
+    pub(super) fn matches_layout(&self, size: i64, offset: i64) -> bool {
+        self.size == size && self.file_offset == offset
+    }
+
+    pub(super) fn file_length(&self) -> i64 {
+        self.size
+    }
+
     fn piece_map(&self) -> PieceMap {
-        PieceMap::new(
-            self.piece_length,
-            self.total_size,
-            self.file_offset_in_torrent,
-            self.file_size,
-        )
+        self.map
+    }
+
+    #[cfg(test)]
+    pub(super) fn verifies(&self, index: u32, bytes: &[u8]) -> bool {
+        self.authenticate(index, bytes).unwrap_or(false)
+    }
+
+    /// A failure under both digests can be retried with another peer.
+    /// Success under only one proves the two identities disagree.
+    fn authenticate(&self, index: u32, bytes: &[u8]) -> Result<bool> {
+        if !self.map.pieces().contains(&index) || bytes.len() != self.map.piece_size(index) as usize
+        {
+            return Ok(false);
+        }
+        let relative = index - self.map.pieces().start();
+        let v1 = || {
+            self.proof.v1_hash(index).is_some_and(|hash| {
+                PieceHash::from(hash)
+                    .matches_padded(bytes, self.map.piece_size_in(index, self.total_size))
+            })
+        };
+        Ok(match &self.proof {
+            PieceProof::V1(_) => v1(),
+            PieceProof::V2 { file, .. } => file.verify_piece(relative, bytes),
+            PieceProof::Hybrid { file, .. } => {
+                let matches_v1 = v1();
+                ensure!(
+                    file.verify_piece(relative, bytes) == matches_v1,
+                    "inconsistent hybrid piece {index}"
+                );
+                matches_v1
+            }
+        })
+    }
+
+    /// A boundary fragment is reusable only when the complete original piece
+    /// was verified under the same v1 digest, with the same byte placement.
+    /// A v2 target always verifies its own Merkle path.
+    fn accepts_range(
+        &self,
+        piece: u32,
+        bytes: &[u8],
+        donor: &Self,
+        donor_piece: u32,
+    ) -> Result<bool> {
+        if self.authenticate(piece, bytes)? {
+            return Ok(true);
+        }
+        let (range, begin) = self.map.file_slice(piece);
+        Ok(matches!(self.proof, PieceProof::V1(_))
+            && bytes.len() < self.map.piece_size(piece) as usize
+            && donor.map.file_slice(donor_piece) == (range, begin)
+            && self.map.piece_size(piece) == donor.map.piece_size(donor_piece)
+            && self.proof.v1_hash(piece) == donor.proof.v1_hash(donor_piece))
     }
 
     async fn write_piece(&self, index: u32, data: &[u8], output: &mut OutputFile) -> Result<()> {
@@ -146,9 +340,10 @@ impl MultiSourceDownload {
             let routes_clone = routes.clone();
             let info_hash = source.info_hash;
 
-            let piece_count = source.piece_hashes.len() as u32;
+            let piece_count = source.proof.count();
             let left = source.total_size as u64;
 
+            let network = routes.network(source.identity.clone());
             let swarm = LeechingSwarm::new(
                 source.info_hash,
                 peer_id,
@@ -162,24 +357,14 @@ impl MultiSourceDownload {
                 left,
                 swarm_event_tx.clone(),
                 cmd_rx,
-                source.meta_version,
+                network.clone(),
             );
 
             verified.insert(info_hash, swarm.verified.clone());
             tokio::spawn(async move {
-                routes_clone
-                    .write()
-                    .await
-                    .entry(info_hash)
-                    .or_insert_with(|| incoming_tx.clone());
+                routes_clone.register(&network, &incoming_tx, false).await;
                 swarm.run().await;
-                let mut routes = routes_clone.write().await;
-                if routes
-                    .get(&info_hash)
-                    .is_some_and(|tx| tx.same_channel(&incoming_tx))
-                {
-                    routes.remove(&info_hash);
-                }
+                routes_clone.unregister(&incoming_tx).await;
             });
         }
 
@@ -240,6 +425,8 @@ impl MultiSourceDownload {
         }
         loop {
             tokio::select! {
+                // Cancellation also drops the swarm's last event sender.
+                biased;
                 _ = self.cancel.cancelled() => {
                     self.db.update_download_state(self.download_id, "cancelled").await?;
                     return Ok(DownloadOutcome::Cancelled);
@@ -298,7 +485,8 @@ impl MultiSourceDownload {
             .partial_pieces
             .remove(&key)
             .context("missing partial")?;
-        let Some(piece) = partial.finish(&source.piece_hashes[piece_index as usize]) else {
+        let Some(piece) = partial.verified_by(|data| source.authenticate(piece_index, data))?
+        else {
             warn!(
                 "download {}: retrying piece {piece_index} after hash mismatch",
                 self.download_id
@@ -331,7 +519,7 @@ impl MultiSourceDownload {
         let mut ready = VecDeque::from([(origin, index)]);
         while let Some((donor, index)) = ready.pop_front() {
             let source = &self.sources[donor];
-            let (changed, offset) = source.piece_map().file_slice(index);
+            let (changed, _) = source.piece_map().file_slice(index);
             for (dest, target) in self.sources.iter().enumerate() {
                 if dest == donor {
                     continue;
@@ -341,28 +529,12 @@ impl MultiSourceDownload {
                     if verified.contains(piece) {
                         continue;
                     }
-                    let (range, begin) = target.piece_map().file_slice(piece);
+                    let (range, _) = target.piece_map().file_slice(piece);
                     if !files[donor].covers(range.clone()) {
                         continue;
                     }
-                    let expected = target.piece_hashes[piece as usize];
-                    // A piece spanning a neighboring file can only reuse an
-                    // identical full piece with the same target slice.
-                    let same_extent = range == changed
-                        && begin == offset
-                        && target.piece_map().piece_size(piece)
-                            == source.piece_map().piece_size(index);
-                    if same_extent {
-                        if expected != source.piece_hashes[index as usize] {
-                            continue;
-                        }
-                    } else if range.end - range.start
-                        != u64::from(target.piece_map().piece_size(piece))
-                    {
-                        continue;
-                    }
                     let data = files[donor].read(range.clone()).await?;
-                    if !same_extent && !PieceHash::from(expected).matches(&data) {
+                    if !target.accepts_range(piece, &data, source, index)? {
                         continue;
                     }
                     files[dest].write(range.start, &data).await?;
@@ -508,6 +680,69 @@ mod tests {
     use sha1::{Digest, Sha1};
 
     #[tokio::test]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0052_hybrid() -> Result<()> {
+        use serde_json::json;
+        use sha2::Sha256;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("a");
+        let mut run = Vec::new();
+        for (v1, v2) in [(true, true), (false, false), (true, false), (false, true)] {
+            let leaf = Sha256::digest(if v2 { b"a" } else { b"b" });
+            let piece = Sha1::digest(if v1 { b"a" } else { b"b" });
+            let info = [
+                b"d9:file treed1:ad0:d6:lengthi1e11:pieces root32:".as_slice(),
+                &leaf,
+                b"eee6:lengthi1e12:meta versioni2e4:name1:a12:piece lengthi16384e6:pieces20:",
+                &piece,
+                b"e",
+            ]
+            .concat();
+            let meta = Metainfo::restore(&info, vec![], vec![])?;
+            let source = DownloadSource::select(&meta, 0)?;
+            let hash = meta.info_hash;
+            let stop = CancellationToken::new();
+            let mut download = MultiSourceDownload::new(
+                1,
+                path.clone(),
+                1,
+                OwnDb::connect_in_memory().await?,
+                stop.clone(),
+                vec![source],
+                Arc::new(TrackerClient::new()),
+                SwarmRoutes::default(),
+                [0; 20],
+                6881,
+            );
+            let mut outputs = [OutputFile::temporary(&path, 1).await?];
+            if run.is_empty() {
+                run.push(json!({"state":{"written":outputs[0].bytes_verified>0}}));
+            }
+            let result = download
+                .handle_event(
+                    SwarmEvent::BlockReceived {
+                        info_hash: hash,
+                        piece_index: 0,
+                        offset: 0,
+                        data: vec![b'a'],
+                    },
+                    &mut outputs,
+                )
+                .await;
+            stop.cancel();
+            let pending = download.partial_pieces.contains_key(&SourcePieceKey {
+                info_hash: hash,
+                piece_index: 0,
+            });
+            run.push(json!({"action":"verify","args":[v1,v2],"state":{
+                "failed":result.is_err(),"retry":pending,"written":outputs[0].bytes_verified>0
+            }}));
+        }
+        crate::bep::conformance::trace_model("bep_0052_hybrid", 52, run);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn different_piece_boundaries_verify_only_the_target_bytes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("payload");
@@ -517,16 +752,18 @@ mod tests {
         ];
         let source = |id: u8, bytes: &[u8], offset, length: usize| DownloadSource {
             info_hash: [id; 20],
-            piece_length: length as i64,
             total_size: bytes.len() as i64,
-            file_offset_in_torrent: offset,
-            file_size: 8,
+            file_offset: offset,
+            size: 8,
+            map: PieceMap::new(length as i64, bytes.len() as i64, offset, 8),
             tracker_url_tiers: vec![],
-            piece_hashes: bytes
-                .chunks(length)
-                .map(|chunk| Sha1::digest(chunk).into())
-                .collect(),
-            meta_version: crate::bep::bep_0052::metainfo::TorrentVersion::V1Only,
+            proof: PieceProof::V1(
+                bytes
+                    .chunks(length)
+                    .map(|chunk| Sha1::digest(chunk).into())
+                    .collect(),
+            ),
+            identity: SwarmIdentity::new([id; 20], Discovery::Public),
         };
         let sources = vec![
             source(1, b"xxabcdefghyy", 2, 4),
@@ -574,9 +811,7 @@ mod tests {
 
     #[tokio::test]
     async fn three_swarms_share_verified_bytes_and_publish_two_versions() -> Result<()> {
-        use crate::bep::bep_0052::metainfo::TorrentVersion;
-        use crate::db::own::{DownloadInput, NewTorrent};
-        use crate::storage::layout::TorrentFile;
+        use crate::bep::bep_0003::metainfo::FileEntry;
         let dir = tempfile::tempdir()?;
         let primary = dir.path().join("image.iso");
         let db = OwnDb::connect_in_memory().await?;
@@ -591,36 +826,18 @@ mod tests {
                 .chunks(length)
                 .map(|piece| Sha1::digest(piece).into())
                 .collect();
-            sources.push(DownloadSource {
+            let meta = Metainfo {
                 info_hash: [id; 20],
+                name: "image.iso".into(),
                 piece_length: length as i64,
-                total_size: 8,
-                file_offset_in_torrent: 0,
-                file_size: 8,
                 tracker_url_tiers: vec![],
-                piece_hashes: hashes.clone(),
-                meta_version: TorrentVersion::V1Only,
-            });
-            inputs.push(DownloadInput {
-                info_hash: [id; 20],
-                file_index: 0,
-                file_offset: 0,
-                torrent: Some(NewTorrent {
-                    name: "image.iso".into(),
-                    piece_length: length as i64,
-                    total_size: 8,
-                    tracker_tiers: vec![],
-                    info_dict: vec![],
-                    files: vec![TorrentFile {
-                        file_index: 0,
-                        path: "image.iso".into(),
-                        size: 8,
-                        disk_path: String::new(),
-                        is_padding: false,
-                    }],
-                    hashes,
-                }),
-            });
+                info_dict_bytes: b"de".to_vec(),
+                file_metas: vec![FileEntry::new(0, "image.iso".into(), 8, Default::default())],
+                verification: Verification::V1(hashes),
+            };
+            let source = DownloadSource::select(&meta, 0)?;
+            inputs.push(source.registration(0, Some(meta)));
+            sources.push(source);
         }
         let id = db
             .create_download(primary.to_str().unwrap(), 8, &inputs)

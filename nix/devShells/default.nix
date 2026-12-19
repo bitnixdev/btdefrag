@@ -35,6 +35,16 @@ in {
         pkg-config
         postgresql
         udpt
+        (pkgs.callPackage ../packages/spock.nix {})
+        (pkgs.writeShellApplication {
+          name = "check-beps";
+          text = ''
+            spock fmt --check spec
+            spock lint spec
+            spock check spec --exact --no-cache
+            cargo test --workspace --locked -- --include-ignored
+          '';
+        })
       ];
     };
     programs.rust.enable = true;

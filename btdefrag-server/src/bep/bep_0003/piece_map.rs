@@ -39,7 +39,13 @@ impl PieceMap {
         )
     }
     pub fn piece_size(&self, index: u32) -> u32 {
-        (self.total_size - i64::from(index) * self.piece_length).min(self.piece_length) as u32
+        self.piece_size_in(index, self.total_size)
+    }
+
+    /// The v1 stream can include deterministic zeroes beyond the bytes
+    /// requested from the peer. Its last piece may itself be short.
+    pub fn piece_size_in(&self, index: u32, end: i64) -> u32 {
+        (end - i64::from(index) * self.piece_length).min(self.piece_length) as u32
     }
     /// File-relative extent and starting byte in the full piece.
     pub fn file_slice(&self, index: u32) -> (std::ops::Range<u64>, usize) {

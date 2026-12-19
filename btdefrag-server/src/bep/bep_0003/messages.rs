@@ -82,41 +82,64 @@ pub enum PeerMessage {
     HashReject(HashRequest),
 }
 
-pub struct PeerCodec;
+#[derive(Default)]
+pub struct PeerCodec {
+    bitfield_limit: u32,
+}
+
+impl PeerCodec {
+    pub fn for_pieces(pieces: u32) -> Self {
+        Self {
+            bitfield_limit: 1 + pieces.div_ceil(8),
+        }
+    }
+}
 
 impl Decoder for PeerCodec {
     type Item = PeerMessage;
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < 4 {
-            return Ok(None);
-        }
-
-        let length = u32::from_be_bytes([src[0], src[1], src[2], src[3]]);
-
-        if length > MAX_MESSAGE_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("message too large: {length}"),
-            ));
-        }
-
-        if length == 0 {
+        // A skipped extension may already be followed by a complete frame.
+        // Returning None would ask Framed to wait for an unnecessary read.
+        while src.len() >= 4 {
+            let length = (&src[..]).get_u32();
+            // Only a bitfield may legitimately exceed the data message
+            // limit. Wait for its opcode before reserving any large buffer.
+            if length > MAX_MESSAGE_LEN && length <= self.bitfield_limit && src.len() == 4 {
+                return Ok(None);
+            }
+            if length > MAX_MESSAGE_LEN
+                && (length > self.bitfield_limit || src.get(4) != Some(&MSG_BITFIELD))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("message too large: {length}"),
+                ));
+            }
+            let total = 4 + length as usize;
+            if src.len() < total {
+                src.reserve((total - src.len()).min(65536));
+                return Ok(None);
+            }
             src.advance(4);
-            return Ok(Some(PeerMessage::KeepAlive));
+            if length == 0 {
+                return Ok(Some(PeerMessage::KeepAlive));
+            }
+            // A decoder cannot consume from or leak into a neighboring frame.
+            let mut frame = src.split_to(length as usize);
+            if let Some(message) = PeerMessage::decode_frame(&mut frame)? {
+                return Ok(Some(message));
+            }
         }
+        Ok(None)
+    }
+}
 
-        let total = 4 + length as usize;
-        if src.len() < total {
-            src.reserve(total - src.len());
-            return Ok(None);
-        }
-
-        src.advance(4);
-        let msg_id = src[0];
-        src.advance(1);
-        let payload_len = (length - 1) as usize;
+impl PeerMessage {
+    fn decode_frame(src: &mut BytesMut) -> io::Result<Option<Self>> {
+        let msg_id = src.get_u8();
+        let payload_len = src.len();
 
         let msg = match msg_id {
             MSG_CHOKE => PeerMessage::Choke,
@@ -152,10 +175,16 @@ impl Decoder for PeerCodec {
                 }
             }
             MSG_PIECE => {
-                if payload_len < 8 {
+                if payload_len <= 8 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "piece too short",
+                    ));
+                }
+                if payload_len - 8 > super::piece::BLOCK_SIZE as usize {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "piece block larger than 16 KiB",
                     ));
                 }
                 let index = src.get_u32();
@@ -210,13 +239,15 @@ impl Decoder for PeerCodec {
             hashes::MSG_HASH_REQUEST | hashes::MSG_HASHES | hashes::MSG_HASH_REJECT => {
                 PeerMessage::decode_hash(msg_id, src, payload_len)?
             }
-            _ => {
-                // Unknown message — skip payload
-                src.advance(payload_len);
-                return Ok(None);
-            }
+            _ => return Ok(None),
         };
 
+        if !src.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected trailing bytes for peer message {msg_id}"),
+            ));
+        }
         Ok(Some(msg))
     }
 }
@@ -314,12 +345,12 @@ pub(in crate::bep) mod wire_test {
 
     pub fn encode(msg: PeerMessage) -> BytesMut {
         let mut buf = BytesMut::new();
-        PeerCodec.encode(msg, &mut buf).unwrap();
+        PeerCodec::default().encode(msg, &mut buf).unwrap();
         buf
     }
 
     pub fn decode(buf: &mut BytesMut) -> Option<PeerMessage> {
-        PeerCodec.decode(buf).unwrap()
+        PeerCodec::default().decode(buf).unwrap()
     }
 
     pub fn roundtrip(msg: PeerMessage) -> PeerMessage {
@@ -332,6 +363,29 @@ pub(in crate::bep) mod wire_test {
 mod tests {
     use super::wire_test::{decode, encode, roundtrip};
     use super::*;
+
+    #[test]
+    fn fragmented_bitfields_are_limited_by_the_known_swarm_size() {
+        let report = PeerMessage::Bitfield {
+            bitfield: vec![0x55; 18750],
+        };
+        let frame = encode(report.clone());
+        let mut codec = PeerCodec::for_pieces(150000);
+        let mut input = BytesMut::from(&frame[..4]);
+        assert!(codec.decode(&mut input).unwrap().is_none());
+        input.extend_from_slice(&frame[4..10]);
+        assert!(codec.decode(&mut input).unwrap().is_none());
+        input.extend_from_slice(&frame[10..]);
+        assert_eq!(codec.decode(&mut input).unwrap(), Some(report));
+        assert!(
+            PeerCodec::for_pieces(149992)
+                .decode(&mut frame.clone())
+                .is_err()
+        );
+        let mut wrong = frame;
+        wrong[4] = MSG_EXTENDED;
+        assert!(codec.decode(&mut wrong).is_err());
+    }
 
     #[test]
     fn keepalive_encode() {
@@ -450,7 +504,7 @@ mod tests {
         buf.put_u8(0); // msg_id
         buf.extend_from_slice(&vec![0u8; fake_len as usize - 1]);
 
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too large"));
     }
@@ -463,9 +517,57 @@ mod tests {
         buf.put_u8(99); // unknown msg_id
         buf.extend_from_slice(&payload);
 
-        let result = PeerCodec.decode(&mut buf).unwrap();
+        let result = PeerCodec::default().decode(&mut buf).unwrap();
         assert_eq!(result, None);
         assert!(buf.is_empty()); // payload consumed
+    }
+
+    #[test]
+    fn buffered_frames_do_not_wait_for_more_io_after_unknown_ids() {
+        let mut wire = BytesMut::new();
+        for _ in 0..8 {
+            wire.extend_from_slice(&[0, 0, 0, 3, 99, 0, 0]);
+        }
+        let have = PeerMessage::Have { piece_index: 1337 };
+        wire.extend_from_slice(&encode(have.clone()));
+        for split in 0..=wire.len() {
+            let mut buffer = BytesMut::from(&wire[..split]);
+            if split < wire.len() {
+                assert_eq!(decode(&mut buffer), None);
+                buffer.extend_from_slice(&wire[split..]);
+            }
+            assert_eq!(decode(&mut buffer), Some(have.clone()), "split {split}");
+            assert!(buffer.is_empty());
+        }
+    }
+
+    #[test]
+    fn fixed_size_frames_must_consume_their_declared_length() {
+        for (id, required) in [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 4),
+            (6, 12),
+            (8, 12),
+            (9, 2),
+        ] {
+            for len in 0..=16 {
+                let mut wire = BytesMut::new();
+                wire.put_u32(1 + len);
+                wire.put_u8(id);
+                wire.put_bytes(0, len as usize);
+                wire.extend_from_slice(&encode(PeerMessage::Unchoke));
+                let result = PeerCodec::default().decode(&mut wire);
+                assert_eq!(
+                    matches!(result, Ok(Some(_))),
+                    len == required,
+                    "id {id} payload {len}"
+                );
+                assert_eq!(decode(&mut wire), Some(PeerMessage::Unchoke));
+            }
+        }
     }
 
     #[test]
@@ -475,7 +577,7 @@ mod tests {
         buf.put_u8(MSG_HAVE);
         buf.extend_from_slice(&[0, 0, 0]); // only 3 bytes
 
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
     }
@@ -487,7 +589,7 @@ mod tests {
         buf.put_u8(MSG_REQUEST);
         buf.extend_from_slice(&[0u8; 8]);
 
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
     }
@@ -499,9 +601,24 @@ mod tests {
         buf.put_u8(MSG_PIECE);
         buf.extend_from_slice(&[0u8; 7]);
 
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
+    }
+
+    #[test]
+    fn peer_piece_must_fit_a_nonempty_requested_block() {
+        for size in [0, 1, 16_383, 16_384, 16_385] {
+            let mut wire = encode(PeerMessage::Piece {
+                index: 0,
+                begin: 16_384,
+                data: vec![0x87; size],
+            });
+            assert_eq!(
+                matches!(PeerCodec::default().decode(&mut wire), Ok(Some(_))),
+                (1..=16_384).contains(&size)
+            );
+        }
     }
 
     #[test]
@@ -511,7 +628,7 @@ mod tests {
         buf.put_u8(MSG_CANCEL);
         buf.extend_from_slice(&[0u8; 8]);
 
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
     }
@@ -547,7 +664,7 @@ mod tests {
         buf.put_u32(1); // length = 1 (only msg_id, no ext_id)
         buf.put_u8(20); // MSG_EXTENDED
 
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
     }
@@ -604,7 +721,7 @@ mod tests {
         buf.put_u32(2); // length=2: 1 byte id + 1 byte (need 2)
         buf.put_u8(MSG_PORT);
         buf.extend_from_slice(&[0]);
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
     }
@@ -616,12 +733,12 @@ mod tests {
 
         let mut buf = BytesMut::from(&full[..mid]);
         // First decode: not enough data
-        assert_eq!(PeerCodec.decode(&mut buf).unwrap(), None);
+        assert_eq!(PeerCodec::default().decode(&mut buf).unwrap(), None);
 
         // Append rest
         buf.extend_from_slice(&full[mid..]);
         assert_eq!(
-            PeerCodec.decode(&mut buf).unwrap(),
+            PeerCodec::default().decode(&mut buf).unwrap(),
             Some(PeerMessage::Have { piece_index: 7 })
         );
     }

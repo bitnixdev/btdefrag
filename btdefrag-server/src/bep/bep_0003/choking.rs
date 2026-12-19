@@ -1,84 +1,181 @@
-// Seed-only choking algorithm: unchoke top N peers by upload rate + 1 optimistic.
+//! BEP 3 seed-side choking. The optimistic peer counts toward the upload cap.
 
-use rand::prelude::IndexedRandom;
-use std::time::Instant;
+use rand::{Rng, prelude::IndexedRandom};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
+const ROTATION: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy)]
 pub struct PeerStats {
-    pub peer_id: [u8; 20],
-    pub interested: bool,
-    pub uploaded_since_last_round: u64,
-    pub connected_at: Instant,
+    peer_id: [u8; 20],
+    interested: bool,
+    uploaded: u64,
+    connected_at: Instant,
 }
 
-pub struct UploadSlots {
-    regular_slots: usize,
-    optimistic_peer: Option<[u8; 20]>,
-    last_optimistic_rotation: Instant,
-}
-
-impl UploadSlots {
-    pub fn new(regular_slots: usize) -> Self {
+impl PeerStats {
+    pub fn connected(peer_id: [u8; 20], connected_at: Instant) -> Self {
         Self {
-            regular_slots,
-            optimistic_peer: None,
-            last_optimistic_rotation: Instant::now(),
+            peer_id,
+            interested: false,
+            uploaded: 0,
+            connected_at,
         }
     }
 
-    /// Select which peers to unchoke. Returns peer_ids of peers that should be unchoked.
-    /// Called every 10 seconds.
-    pub fn select_unchoked(&mut self, peers: &mut [PeerStats]) -> Vec<[u8; 20]> {
-        let mut unchoked = Vec::new();
+    pub fn became_interested(self) -> Self {
+        Self {
+            interested: true,
+            ..self
+        }
+    }
 
-        // Only consider interested peers for regular slots
-        let mut interested: Vec<&PeerStats> = peers.iter().filter(|p| p.interested).collect();
+    pub fn lost_interest(self) -> Self {
+        Self {
+            interested: false,
+            ..self
+        }
+    }
 
-        // Sort by upload rate descending (seed-only: reward fastest downloaders from us)
-        interested.sort_by(|a, b| {
-            b.uploaded_since_last_round
-                .cmp(&a.uploaded_since_last_round)
+    pub fn uploaded(self, bytes: u32) -> Self {
+        Self {
+            uploaded: self.uploaded + u64::from(bytes),
+            ..self
+        }
+    }
+
+    pub fn next_round(self) -> Self {
+        Self {
+            uploaded: 0,
+            ..self
+        }
+    }
+
+    fn trial_weight(&self, now: Instant) -> u64 {
+        if now.duration_since(self.connected_at) < ROTATION {
+            3
+        } else {
+            1
+        }
+    }
+}
+
+/// Selection for one ten-second round. The optimistic slot can span rounds.
+pub struct UploadSlots {
+    limit: usize,
+    optimistic: Option<([u8; 20], Instant)>,
+    selected: Vec<[u8; 20]>,
+}
+
+impl UploadSlots {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            optimistic: None,
+            selected: Vec::new(),
+        }
+    }
+
+    pub fn serves(&self, peer_id: &[u8; 20]) -> bool {
+        self.selected.contains(peer_id)
+    }
+
+    pub fn next_round(
+        &self,
+        peers: impl Iterator<Item = PeerStats>,
+        now: Instant,
+        rng: &mut impl Rng,
+    ) -> Self {
+        let mut ranked: Vec<_> = peers.filter(|p| p.interested).collect();
+        ranked.sort_by_key(|peer| std::cmp::Reverse(peer.uploaded));
+        let mut next = Self::new(self.limit);
+        if self.limit == 0 {
+            return next;
+        }
+        if ranked.len() <= self.limit {
+            next.selected.extend(ranked.iter().map(|peer| peer.peer_id));
+            return next;
+        }
+
+        let (fastest, candidates) = ranked.split_at(self.limit - 1);
+        next.selected
+            .extend(fastest.iter().map(|peer| peer.peer_id));
+        let retained = self.optimistic.filter(|(id, started)| {
+            now.duration_since(*started) < ROTATION && candidates.iter().any(|p| p.peer_id == *id)
         });
+        let trial = retained.unwrap_or_else(|| {
+            // There are at least two candidates. Rotate away from the last
+            // optimistic peer and give new connections three times the weight.
+            let chosen = candidates
+                .choose_weighted(rng, |peer| {
+                    if self.optimistic.is_some_and(|(id, _)| peer.peer_id == id) {
+                        0
+                    } else {
+                        peer.trial_weight(now)
+                    }
+                })
+                .expect("at least one other interested peer");
+            (chosen.peer_id, now)
+        });
+        next.optimistic = Some(trial);
+        next.selected.push(trial.0);
+        next
+    }
+}
 
-        // Top N regular slots
-        for peer in interested.iter().take(self.regular_slots) {
-            unchoked.push(peer.peer_id);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{SeedableRng, rngs::StdRng};
 
-        // Optimistic unchoke: rotate every 30 seconds
-        let should_rotate = self.last_optimistic_rotation.elapsed().as_secs() >= 30
-            || self.optimistic_peer.is_none();
-
-        if should_rotate {
-            // Pick a random interested peer not already unchoked
-            let candidates: Vec<&PeerStats> = interested
-                .iter()
-                .filter(|p| !unchoked.contains(&p.peer_id))
-                .copied()
-                .collect();
-
-            if let Some(peer) = candidates.choose(&mut rand::rng()) {
-                self.optimistic_peer = Some(peer.peer_id);
-                self.last_optimistic_rotation = Instant::now();
+    #[test]
+    fn the_optimistic_peer_never_exceeds_the_interested_peer_cap() {
+        let mut rng = StdRng::seed_from_u64(0x3000);
+        let now = Instant::now();
+        for count in 0..20u8 {
+            for limit in [0, 1, 4, 8] {
+                let interested = (0..count).map(|id| {
+                    PeerStats::connected([id; 20], now)
+                        .became_interested()
+                        .uploaded(u32::from(count - id) * 16_384)
+                });
+                let idle = PeerStats::connected([255; 20], now)
+                    .became_interested()
+                    .uploaded(1_000_000)
+                    .lost_interest();
+                let slots =
+                    UploadSlots::new(limit).next_round(interested.chain([idle]), now, &mut rng);
+                assert!(!slots.serves(&[255; 20]));
+                assert_eq!(
+                    (0..count).filter(|&id| slots.serves(&[id; 20])).count(),
+                    limit.min(count as usize)
+                );
+                for id in 0..count.min(limit.saturating_sub(1) as u8) {
+                    assert!(slots.serves(&[id; 20]));
+                }
             }
         }
+    }
 
-        if let Some(optimistic) = self.optimistic_peer {
-            // Only include if peer is still interested
-            if peers
-                .iter()
-                .any(|p| p.peer_id == optimistic && p.interested)
-                && !unchoked.contains(&optimistic)
-            {
-                unchoked.push(optimistic);
-            }
-        }
-
-        // Reset upload counters for next round
-        for peer in peers.iter_mut() {
-            peer.uploaded_since_last_round = 0;
-        }
-
-        unchoked
+    #[test]
+    fn trials_rotate_at_thirty_seconds_and_replace_departed_peers_immediately() {
+        let mut rng = StdRng::seed_from_u64(0x3001);
+        let now = Instant::now();
+        let peers = [0, 1, 2].map(|id| {
+            PeerStats::connected([id; 20], now)
+                .became_interested()
+                .uploaded(100 - u32::from(id))
+        });
+        let initial = UploadSlots::new(2).next_round(peers.into_iter(), now, &mut rng);
+        let early = initial.next_round(peers.into_iter(), now + Duration::from_secs(20), &mut rng);
+        let rotated = early.next_round(peers.into_iter(), now + ROTATION, &mut rng);
+        assert_eq!(initial.serves(&[1; 20]), early.serves(&[1; 20]));
+        assert_ne!(initial.serves(&[1; 20]), rotated.serves(&[1; 20]));
+        let available = peers
+            .into_iter()
+            .filter(|p| p.peer_id == [0; 20] || !initial.serves(&p.peer_id));
+        let replacement = initial.next_round(available, now + Duration::from_secs(10), &mut rng);
+        assert!(replacement.serves(&[0; 20]));
+        assert_eq!(replacement.serves(&[1; 20]), rotated.serves(&[1; 20]));
     }
 }

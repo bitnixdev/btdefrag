@@ -250,15 +250,15 @@ impl BtDefrag for BtDefragService {
         let filters = &req.filters;
         let matches_only = req.matches_only;
 
-        // Parse the torrent file
-        let torrent = lava_torrent::torrent::v1::Torrent::read_from_file(torrent_path)
-            .map_err(|e| Status::invalid_argument(format!("failed to read torrent: {}", e)))?;
-
-        let info_hash_hex = torrent.info_hash();
-        let source_info_hash = hex::decode(&info_hash_hex)
-            .map_err(|e| Status::internal(format!("invalid info_hash: {}", e)))?;
-
-        let file_infos = crate::torrent::metadata::compute_file_piece_info(&torrent)
+        let bytes = tokio::fs::read(torrent_path)
+            .await
+            .map_err(|e| Status::invalid_argument(format!("failed to read torrent: {e}")))?;
+        let torrent = crate::torrent::Metainfo::parse(&bytes)
+            .map_err(|e| Status::invalid_argument(format!("invalid torrent: {e}")))?;
+        let source_info_hash = torrent.info_hash;
+        let info_hash_hex = hex::encode(source_info_hash);
+        let file_infos = torrent
+            .comparable_files()
             .ok_or_else(|| Status::invalid_argument("invalid file sizes or piece data"))?;
         let mut file_alternatives = Vec::new();
 

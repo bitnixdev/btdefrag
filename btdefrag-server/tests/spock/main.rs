@@ -1,0 +1,53 @@
+//! Cargo builds this driver in the same profile as the tests. Spock chooses
+//! the actions and checks each observed result against the corresponding model.
+mod peer_wire;
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, BufRead, Write},
+    path::Path,
+    process::Command,
+};
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1);
+    if args.next().as_deref() == Some("--drive") {
+        let name = args.next().context("missing driver name")?;
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(drive(&name));
+    }
+    let requested = env::args().skip(1).collect::<Vec<_>>();
+    if !requested
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--include-ignored" | "--ignored"))
+    {
+        return Ok(());
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut cmd = Command::new("spock");
+    cmd.current_dir(root)
+        .args(["test", "spec", "--entry-bin"])
+        .arg(format!("btdefrag-spock={}", env::current_exe()?.display()));
+    assert!(cmd.status()?.success(), "Spock model-driven tests failed");
+    Ok(())
+}
+
+async fn drive(name: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let msg: Value = serde_json::from_str(&line?)?;
+        if msg["op"] == "quit" {
+            break;
+        }
+        let observation = match name {
+            "peer_wire" => peer_wire::observe(&msg).await?,
+            _ => anyhow::bail!("unknown test {name}"),
+        };
+        writeln!(out, "{}", json!({"state":observation}))?;
+        out.flush()?;
+    }
+    Ok(())
+}

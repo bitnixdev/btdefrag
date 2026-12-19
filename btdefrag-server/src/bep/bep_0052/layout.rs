@@ -38,16 +38,6 @@ impl super::metainfo::TorrentVersion {
     }
 }
 
-impl V2TorrentInfo {
-    pub fn piece_count(&self) -> u32 {
-        let alignment = PieceAlignment::new(self.piece_length);
-        self.files
-            .iter()
-            .map(|file| alignment.piece_count(file.length))
-            .sum()
-    }
-}
-
 /// The same per-file verification schedule for an import and a restored swarm.
 pub struct VerificationPlan<'a> {
     piece_length: u64,
@@ -57,15 +47,18 @@ pub struct VerificationPlan<'a> {
 
 impl<'a> VerificationPlan<'a> {
     pub fn from_metainfo(info: &'a V2TorrentInfo) -> Self {
+        info.verification_plan()
+    }
+
+    pub(super) fn new(
+        piece_length: u64,
+        files: Vec<(i32, u64, Option<Hash256>)>,
+        layers: &'a PieceLayers,
+    ) -> Self {
         Self {
-            piece_length: info.piece_length,
-            files: info
-                .files
-                .iter()
-                .enumerate()
-                .map(|(i, f)| (i as i32, f.length, f.pieces_root))
-                .collect(),
-            layers: Cow::Borrowed(&info.piece_layers),
+            piece_length,
+            files,
+            layers: Cow::Borrowed(layers),
         }
     }
 

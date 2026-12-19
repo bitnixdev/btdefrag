@@ -33,38 +33,50 @@ impl Metainfo {
             return Self::v1(bytes, None);
         }
         let v2 = Box::new(V2TorrentInfo::parse(bytes).context("failed to parse v2 torrent")?);
-        v2.validate_piece_layers()
-            .context("v2 piece layer validation failed")?;
         // Hybrid swarms retain the v1 wire identity and file ordering.
         if version == TorrentVersion::Hybrid {
             return Self::v1(bytes, Some(v2));
         }
-        Ok(Self {
-            info_hash: v2.info_hash_v2_truncated,
-            name: v2.name.clone(),
-            piece_length: v2.piece_length as i64,
-            file_metas: v2
-                .files
-                .iter()
-                .enumerate()
-                .map(|(i, f)| FileEntry {
-                    file_index: i as i32,
-                    path: f.path.join(std::path::MAIN_SEPARATOR_STR),
-                    size: f.length as i64,
-                    is_padding: f.attributes.is_padding(),
-                })
+        Ok(v2.into())
+    }
+
+    /// Preserve the identity-defining bytes exactly. The outer dictionary
+    /// contains only the additional hashes needed for BEP 52 verification.
+    pub fn restore(
+        info: &[u8],
+        layers: Vec<(Vec<u8>, Vec<u8>)>,
+        tracker_url_tiers: Vec<Vec<String>>,
+    ) -> Result<Self> {
+        use serde_bencode::value::Value;
+        let dict = Value::Dict(
+            layers
+                .into_iter()
+                .map(|(key, bytes)| (key, Value::Bytes(bytes)))
                 .collect(),
-            tracker_url_tiers: v2.tracker_tiers.clone().into_tiers(),
-            info_dict_bytes: v2.info_dict_bytes.clone(),
-            verification: Verification::V2(v2),
+        );
+        let layer_bytes = serde_bencode::to_bytes(&dict)?;
+        let bytes = [
+            b"d4:info".as_slice(),
+            info,
+            b"12:piece layers",
+            &layer_bytes,
+            b"e",
+        ]
+        .concat();
+        let meta = Self::parse(&bytes)?;
+        Ok(Self {
+            tracker_url_tiers,
+            ..meta
         })
     }
 
     fn v1(bytes: &[u8], v2: Option<Box<V2TorrentInfo>>) -> Result<Self> {
         let v1 = V1Metainfo::parse(bytes)?;
-        let info_hash = v1.info_hash()?;
-        let file_metas = v1.files();
-        let meta = v1.into_metadata()?;
+        let info_hash = v1.info_hash();
+        let (file_metas, meta) = v1.into_parts();
+        if let Some(info) = &v2 {
+            info.validate_hybrid(&file_metas, info_hash, &meta.hashes)?;
+        }
         Ok(Self {
             info_hash,
             file_metas,
@@ -85,22 +97,9 @@ impl Metainfo {
     /// Map v2 roots onto persisted file indices. Hybrid file lists also contain
     /// explicit padding entries, which have no corresponding v2 file tree leaf.
     pub fn rooted_files(&self) -> impl Iterator<Item = (i32, [u8; 32], Option<&[u8]>)> {
-        self.v2().into_iter().flat_map(move |v2| {
-            let files = self
-                .file_metas
-                .iter()
-                .filter(move |f| v2.version != TorrentVersion::Hybrid || !f.is_padding);
-            files.zip(&v2.files).filter_map(move |(file, entry)| {
-                let root = entry.pieces_root?;
-                Some((
-                    file.file_index,
-                    root,
-                    v2.piece_layers
-                        .hashes(&root)
-                        .map(|layer| layer.as_flattened()),
-                ))
-            })
-        })
+        self.v2()
+            .into_iter()
+            .flat_map(move |v2| v2.rooted_files(&self.file_metas))
     }
 
     pub fn piece_count(&self) -> u32 {
@@ -136,6 +135,28 @@ mod tests {
     use sha2::Sha256;
 
     #[test]
+    fn unsorted_tracker_envelope_preserves_hash_and_rejects_double_announce() -> Result<()> {
+        let digest = Sha1::digest(b"actual data");
+        let info = [
+            b"d6:lengthi11e4:name4:data12:piece lengthi16384e6:pieces20:".as_slice(),
+            &digest,
+            b"e",
+        ]
+        .concat();
+        let tracker = b"8:announce23:http://tracker/announce";
+        let bytes = [b"d4:info".as_slice(), &info, tracker, b"e"].concat();
+        let meta = Metainfo::parse(&bytes)?;
+        assert_eq!(meta.info_dict_bytes, info);
+        assert_eq!(meta.info_hash[..], Sha1::digest(&info)[..]);
+        assert_eq!(meta.tracker_url_tiers, [["http://tracker/announce"]]);
+        assert!(
+            Metainfo::parse(&[b"d4:info".as_slice(), &info, tracker, tracker, b"e"].concat())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn registration_selects_the_wire_identity_and_preserves_the_info_dictionary() {
         let data = b"swarm";
         for version in [
@@ -169,7 +190,12 @@ mod tests {
                 info.insert(b"meta version".to_vec(), Int(2));
             }
             let raw = serde_bencode::to_bytes(&Dict(info)).unwrap();
-            let bytes = [b"d8:announce12:https://seed4:info".as_slice(), &raw, b"e"].concat();
+            let tail = if version.has_v2() {
+                b"12:piece layersdee".as_slice()
+            } else {
+                b"e"
+            };
+            let bytes = [b"d8:announce12:https://seed4:info".as_slice(), &raw, tail].concat();
             let meta = Metainfo::parse(&bytes).unwrap();
             let expected: [u8; 20] = if version.has_v1() {
                 Sha1::digest(&raw).into()
@@ -184,7 +210,7 @@ mod tests {
             assert_eq!(meta.tracker_url_tiers, [vec!["https://seed"]]);
             if version.has_v2() {
                 assert_eq!(
-                    meta.v2().unwrap().info_hash_v2.as_slice(),
+                    meta.v2().unwrap().identity_bytes(),
                     Sha256::digest(&raw).as_slice()
                 );
             }

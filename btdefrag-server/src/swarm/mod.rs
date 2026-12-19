@@ -1,9 +1,11 @@
 pub mod command_loop;
 pub mod commands;
 pub mod coordinator;
+pub mod dht;
 pub mod download_coordinator;
 pub mod inbound;
 pub mod leeching;
 pub mod multi_source;
+pub mod network;
 pub mod outbound;
 pub mod seeding;

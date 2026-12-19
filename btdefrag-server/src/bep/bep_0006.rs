@@ -1,12 +1,15 @@
 //! BEP 6 FAST messages and allowed piece sets.
 
-use crate::bep::bep_0003::messages::PeerMessage;
+use crate::bep::bep_0003::{bitfield::Bitfield, messages::PeerMessage};
+use crate::bep::bep_0004::{Capabilities, PeerProtocol};
+use anyhow::{Result, ensure};
 use bytes::{Buf, BufMut, BytesMut};
 use sha1::{Digest, Sha1};
 use std::io;
 use std::net::Ipv4Addr;
 
 /// Deterministic set of piece indices a peer may request while choked.
+#[derive(Debug, Default)]
 pub struct AllowedFastSet {
     pieces: Vec<u32>,
 }
@@ -63,6 +66,7 @@ impl AllowedFastSet {
         Self { pieces }
     }
 
+    #[cfg(test)]
     pub fn pieces(&self) -> &[u32] {
         &self.pieces
     }
@@ -71,12 +75,176 @@ impl AllowedFastSet {
         self.pieces.contains(&piece)
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.pieces.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.pieces.is_empty()
+    }
+}
+
+/// The local offer and the outstanding replies on one negotiated connection.
+/// Requests are counted individually. A retry after CANCEL can have the same
+/// coordinates as its predecessor, which is still owed one terminal response.
+#[derive(Default)]
+pub struct FastExtension {
+    phase: Phase,
+    correlated: bool,
+    offered: AllowedFastSet,
+    pending: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Default, Copy, Clone, Eq, PartialEq)]
+enum Phase {
+    #[default]
+    WithoutFast,
+    ExpectAvailability,
+    Active,
+}
+
+impl From<Capabilities> for FastExtension {
+    fn from(negotiated: Capabilities) -> Self {
+        Self::from(PeerProtocol::from(negotiated))
+    }
+}
+
+impl From<PeerProtocol> for FastExtension {
+    fn from(negotiated: PeerProtocol) -> Self {
+        Self {
+            correlated: negotiated.tracks_replies(),
+            phase: if negotiated.fast() {
+                Phase::ExpectAvailability
+            } else {
+                Phase::WithoutFast
+            },
+            ..Self::default()
+        }
+    }
+}
+
+impl FastExtension {
+    pub fn offering(self, pieces: AllowedFastSet) -> Self {
+        if self.phase == Phase::WithoutFast {
+            return self;
+        }
+        Self {
+            offered: pieces,
+            ..self
+        }
+    }
+
+    pub fn grants(&self) -> impl Iterator<Item = PeerMessage> + '_ {
+        self.offered
+            .pieces
+            .iter()
+            .map(|&piece_index| PeerMessage::AllowedFast { piece_index })
+    }
+
+    pub fn permits(&self, index: u32) -> bool {
+        self.offered.contains(index)
+    }
+
+    pub fn initial(&self, bits: &Bitfield) -> Option<PeerMessage> {
+        match self.phase {
+            Phase::WithoutFast if bits.is_empty() => None,
+            Phase::WithoutFast => Some(PeerMessage::Bitfield {
+                bitfield: bits.as_bytes().to_vec(),
+            }),
+            _ if bits.count_ones() == 0 => Some(PeerMessage::HaveNone),
+            _ if !bits.is_partial() => Some(PeerMessage::HaveAll),
+            _ => Some(PeerMessage::Bitfield {
+                bitfield: bits.as_bytes().to_vec(),
+            }),
+        }
+    }
+
+    pub fn reject(&self, index: u32, begin: u32, length: u32) -> Option<PeerMessage> {
+        self.correlated.then_some(PeerMessage::RejectRequest {
+            index,
+            begin,
+            length,
+        })
+    }
+
+    pub fn suggestion(&self, piece_index: u32) -> Option<PeerMessage> {
+        (self.phase != Phase::WithoutFast).then_some(PeerMessage::SuggestPiece { piece_index })
+    }
+
+    pub fn sent(mut self, message: &PeerMessage) -> Result<Self> {
+        if self.correlated
+            && let PeerMessage::Request {
+                index,
+                begin,
+                length,
+            } = *message
+        {
+            // A silent peer cannot accumulate unbounded cancelled requests.
+            ensure!(self.pending.len() < 128, "too many unanswered requests");
+            self.pending.push((index, begin, length));
+        }
+        Ok(self)
+    }
+
+    /// A rejection can acknowledge the CANCEL of an earlier identical request.
+    /// The scheduler still has work in flight until the final response arrives.
+    pub fn awaits(&self, index: u32, begin: u32, length: u32) -> bool {
+        self.pending.contains(&(index, begin, length))
+    }
+
+    pub fn received(mut self, message: &PeerMessage) -> Result<Self> {
+        use PeerMessage::*;
+        if self.phase == Phase::WithoutFast {
+            ensure!(
+                !matches!(
+                    message,
+                    HaveAll | HaveNone | AllowedFast { .. } | SuggestPiece { .. }
+                ),
+                "FAST message without negotiation"
+            );
+            if !self.correlated {
+                ensure!(
+                    !matches!(message, RejectRequest { .. }),
+                    "unnegotiated reject"
+                );
+                return Ok(self);
+            }
+        } else {
+            // Control preambles neither supply availability nor settle a request.
+            if matches!(
+                message,
+                Extended { ext_id: 0, .. } | Port { .. } | KeepAlive
+            ) {
+                return Ok(self);
+            }
+            let availability = matches!(message, Bitfield { .. } | HaveAll | HaveNone);
+            ensure!(
+                availability == (self.phase == Phase::ExpectAvailability),
+                "expected exactly one initial FAST availability report"
+            );
+            self.phase = Phase::Active;
+        }
+        let block = match *message {
+            Piece {
+                index,
+                begin,
+                ref data,
+            } => (index, begin, u32::try_from(data.len())?),
+            RejectRequest {
+                index,
+                begin,
+                length,
+            } => (index, begin, length),
+            // Choke and cancel do not discharge the response obligation.
+            _ => return Ok(self),
+        };
+        let Some(position) = self.pending.iter().position(|&b| b == block) else {
+            anyhow::bail!("unsolicited block or rejection");
+        };
+        self.pending.swap_remove(position);
+        Ok(self)
     }
 }
 
@@ -87,19 +255,6 @@ pub(in crate::bep) const MSG_REJECT_REQUEST: u8 = 0x10;
 pub(in crate::bep) const MSG_ALLOWED_FAST: u8 = 0x11;
 
 impl PeerMessage {
-    /// Select the initial message once FAST has been negotiated.
-    pub fn initial_availability(bitfield: &[u8]) -> Self {
-        if bitfield.iter().all(|&b| b == 0) {
-            Self::HaveNone
-        } else if bitfield.iter().all(|&b| b == 0xff) {
-            Self::HaveAll
-        } else {
-            Self::Bitfield {
-                bitfield: bitfield.to_vec(),
-            }
-        }
-    }
-
     pub(in crate::bep) fn decode_fast(
         msg_id: u8,
         src: &mut BytesMut,
@@ -205,18 +360,154 @@ mod tests {
     use tokio_util::codec::Decoder;
 
     #[test]
-    fn partial_final_byte_preserves_the_bitfield() {
-        let bits = [0xff, 0xe0];
-        assert_eq!(
-            PeerMessage::initial_availability(&bits),
-            PeerMessage::Bitfield {
-                bitfield: bits.to_vec()
+    fn spare_bits_are_never_treated_as_missing_pieces() {
+        let fast = FastExtension::from(Capabilities::BASE);
+        for total in 1..=65 {
+            assert_eq!(
+                fast.initial(&Bitfield::complete(total)),
+                Some(PeerMessage::HaveAll)
+            );
+            assert_eq!(
+                fast.initial(&Bitfield::empty(total)),
+                Some(PeerMessage::HaveNone)
+            );
+            if total > 1 {
+                let bits = Bitfield::from_indices(total, &[0]);
+                assert_eq!(
+                    fast.initial(&bits),
+                    Some(PeerMessage::Bitfield {
+                        bitfield: bits.as_bytes().to_vec()
+                    })
+                );
             }
-        );
-        assert_eq!(
-            PeerMessage::initial_availability(&[]),
-            PeerMessage::HaveNone
-        );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires spock"]
+    fn spock_bep_0006() {
+        use PeerMessage::*;
+        use serde_json::json;
+
+        fn observation(session: &Result<FastExtension>) -> serde_json::Value {
+            match session {
+                Ok(fast) => {
+                    let due = [0, 1].map(|index| {
+                        let count = fast.pending.iter().filter(|b| b.0 == index).count();
+                        (index, count)
+                    });
+                    json!({"ready": fast.phase == Phase::Active, "closed":false,"due":due})
+                }
+                Err(_) => json!({"closed":true}),
+            }
+        }
+
+        let request = |index| Request {
+            index,
+            begin: 16384,
+            length: 8192,
+        };
+        let reject = |index| RejectRequest {
+            index,
+            begin: 16384,
+            length: 8192,
+        };
+        let piece = |index| Piece {
+            index,
+            begin: 16384,
+            data: vec![0x43; 8192],
+        };
+        let cancel = Cancel {
+            index: 0,
+            begin: 16384,
+            length: 8192,
+        };
+        for sequence in [
+            vec![
+                HaveAll,
+                request(0),
+                cancel,
+                Choke,
+                request(0),
+                reject(0),
+                piece(0),
+                reject(0),
+            ],
+            vec![
+                Bitfield {
+                    bitfield: vec![0xc0],
+                },
+                request(0),
+                request(1),
+                piece(1),
+                Choke,
+                reject(0),
+            ],
+            vec![
+                KeepAlive,
+                Port { port: 6881 },
+                Extended {
+                    ext_id: 0,
+                    payload: b"de".to_vec(),
+                },
+                HaveNone,
+                HaveAll,
+            ],
+            vec![HaveNone, HaveAll],
+            vec![Choke],
+            vec![HaveAll, request(0), piece(1)],
+        ] {
+            let mut session = Ok(FastExtension::from(Capabilities::BASE));
+            let mut trace = vec![json!({"state":observation(&session)})];
+            for message in sequence {
+                let (action, args) = match message {
+                    Request { index, .. } => ("request", vec![index]),
+                    Cancel { index, .. } => ("cancel", vec![index]),
+                    Piece { index, .. } => ("piece", vec![index]),
+                    RejectRequest { index, .. } => ("reject", vec![index]),
+                    Choke => ("choke", vec![]),
+                    KeepAlive | Port { .. } | Extended { .. } => ("control", vec![]),
+                    HaveAll | HaveNone | Bitfield { .. } => ("availability", vec![]),
+                    _ => unreachable!(),
+                };
+                let fast = session.unwrap();
+                session = match message {
+                    Request { .. } | Cancel { .. } => fast.sent(&message),
+                    _ => fast.received(&message),
+                };
+                trace.push(json!({"action":action,"args":args,"state":observation(&session)}));
+            }
+            crate::bep::conformance::trace(6, trace);
+        }
+    }
+
+    #[test]
+    fn replies_must_match_every_coordinate_of_the_request() {
+        for (index, begin, length) in [(0, 16384, 8192), (1, 0, 8192), (1, 16384, 8191)] {
+            for response in [
+                PeerMessage::Piece {
+                    index,
+                    begin,
+                    data: vec![7; length as usize],
+                },
+                PeerMessage::RejectRequest {
+                    index,
+                    begin,
+                    length,
+                },
+            ] {
+                let session = FastExtension::from(Capabilities::BASE)
+                    .received(&PeerMessage::HaveAll)
+                    .unwrap()
+                    .sent(&PeerMessage::Request {
+                        index: 1,
+                        begin: 16384,
+                        length: 8192,
+                    })
+                    .unwrap();
+                assert!(session.received(&response).is_err());
+            }
+        }
     }
 
     #[test]
@@ -272,7 +563,7 @@ mod tests {
         buf.put_u32(4); // length=4: 1 byte id + 3 bytes (need 4)
         buf.put_u8(MSG_SUGGEST_PIECE);
         buf.extend_from_slice(&[0, 0, 0]);
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
     }
@@ -283,7 +574,7 @@ mod tests {
         buf.put_u32(9); // length=9: 1 byte id + 8 bytes (need 12)
         buf.put_u8(MSG_REJECT_REQUEST);
         buf.extend_from_slice(&[0u8; 8]);
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
     }
@@ -294,9 +585,29 @@ mod tests {
         buf.put_u32(4); // length=4: 1 byte id + 3 bytes (need 4)
         buf.put_u8(MSG_ALLOWED_FAST);
         buf.extend_from_slice(&[0, 0, 0]);
-        let result = PeerCodec.decode(&mut buf);
+        let result = PeerCodec::default().decode(&mut buf);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too short"));
+    }
+
+    #[test]
+    fn hybrid_upgrade_uses_the_response_hash_and_canonical_ipv4() {
+        use crate::bep::bep_0003::handshake::Handshake;
+        let request =
+            Handshake::new([0x11; 20], [1; 20]).advertising(Capabilities::BASE.with_upgrade());
+        let (response, _, _) = request
+            .response([2; 20], Capabilities::BASE, Some([0xaa; 20]))
+            .unwrap();
+        let offer = response.fast_grants("::ffff:80.4.4.200".parse().unwrap(), 1313);
+        assert_eq!(
+            &offer.pieces()[..9],
+            &[1059, 431, 808, 1217, 287, 376, 1188, 353, 508]
+        );
+        assert!(
+            response
+                .fast_grants("2001:db8::1".parse().unwrap(), 1313)
+                .is_empty()
+        );
     }
 
     #[test]

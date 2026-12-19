@@ -15,14 +15,14 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
 use tokio_util::sync::CancellationToken;
 
+use super::{inbound::IncomingPeer, network::SwarmNetwork};
 use crate::bep::bep_0003::bitfield::Bitfield;
 use crate::bep::bep_0011::{PexAction, PexEvent, PexState};
 use crate::bep::bep_0012::AnnounceList;
 use crate::db::own::OwnDb;
 use crate::protocol::peer::{PeerCommand, PeerConnection, PeerEvent};
 use crate::swarm::outbound::OutboundHandshake;
-use crate::swarm::seeding::IncomingPeer;
-use crate::tracker::{AnnounceEvent, TrackerClient, TrackerSession};
+use crate::tracker::{AnnounceEvent, Announcement, TrackerClient, TrackerSession};
 
 const PEER_CHANNEL_SIZE: usize = 64;
 const MAX_PEERS: usize = 30;
@@ -76,14 +76,35 @@ struct LeechingPeerHandle {
     cmd_tx: mpsc::Sender<PeerCommand>,
     addr: SocketAddr,
     choking_us: bool,
+    // V2 and FAST both keep requests across CHOKE. Only FAST can receive grants.
+    allowed_fast: Option<Bitfield>,
+    suggested: Option<u32>,
     inflight: Vec<InFlight>,
 }
 
-/// Registration message sent from outbound connection tasks back to the main loop.
-struct OutboundPeerReady {
-    peer_id: [u8; 20],
-    addr: SocketAddr,
-    cmd_tx: mpsc::Sender<PeerCommand>,
+impl LeechingPeerHandle {
+    fn permits(&self, index: u32) -> bool {
+        !self.choking_us
+            || self
+                .allowed_fast
+                .as_ref()
+                .is_some_and(|set| set.contains(index))
+    }
+
+    fn choke(&mut self, retry: &mut VecDeque<(u32, u32, u32)>) {
+        self.choking_us = true;
+        if self.allowed_fast.is_none() {
+            retry.extend(self.inflight.drain(..).map(|r| r.block));
+        }
+    }
+
+    fn reject(&mut self, block: (u32, u32, u32)) -> Option<(u32, u32, u32)> {
+        let position = self.inflight.iter().position(|r| r.block == block)?;
+        if let Some(grants) = &mut self.allowed_fast {
+            grants.clear(block.0);
+        }
+        Some(self.inflight.swap_remove(position).block)
+    }
 }
 
 /// Shared by the request producer and the peer dispatcher. A piece can
@@ -105,6 +126,52 @@ impl VerifiedPieces {
     }
 }
 
+/// Keep the v2 dial identity in the same queue entry as its endpoint.
+#[derive(Default)]
+struct DialQueue(Vec<(SocketAddr, Option<[u8; 20]>)>);
+
+impl DialQueue {
+    fn learn(&mut self, addr: SocketAddr, secondary: Option<[u8; 20]>) -> bool {
+        if let Some((_, known)) = self.0.iter_mut().find(|(peer, _)| *peer == addr) {
+            *known = secondary.or(*known);
+            return false;
+        }
+        if self.0.len() >= 4096 {
+            return false;
+        }
+        self.0.push((addr, secondary));
+        true
+    }
+    fn withdraw(&mut self, addr: SocketAddr) {
+        self.0.retain(|(peer, _)| *peer != addr);
+    }
+    fn via(&self, addr: SocketAddr) -> Option<[u8; 20]> {
+        self.0
+            .iter()
+            .find(|(peer, _)| *peer == addr)
+            .and_then(|(_, secondary)| *secondary)
+    }
+    fn iter(&self) -> impl Iterator<Item = &SocketAddr> {
+        self.0.iter().map(|(peer, _)| peer)
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn attempted(&mut self, batch: &[SocketAddr]) {
+        if let Some(last) = batch
+            .iter()
+            .rev()
+            .find_map(|peer| self.iter().position(|known| known == peer))
+        {
+            self.0.rotate_left(last + 1);
+        }
+    }
+}
+
 pub struct LeechingSwarm {
     pub verified: VerifiedPieces,
     info_hash: [u8; 20],
@@ -121,14 +188,12 @@ pub struct LeechingSwarm {
     peer_bitfields: HashMap<[u8; 20], Bitfield>,
     swarm_event_tx: mpsc::Sender<SwarmEvent>,
     swarm_command_rx: mpsc::Receiver<SwarmCommand>,
-    known_peers: Vec<SocketAddr>,
+    known_peers: DialQueue,
     connected_addrs: std::collections::HashSet<SocketAddr>,
     uploaded: u64,
     downloaded: u64,
-    outbound_ready_tx: mpsc::Sender<OutboundPeerReady>,
-    outbound_ready_rx: mpsc::Receiver<OutboundPeerReady>,
-    /// BEP 52: torrent version — determines v2 upgrade bit in outgoing handshakes.
-    meta_version: crate::bep::bep_0052::metainfo::TorrentVersion,
+    connections: tokio::task::JoinSet<(SocketAddr, anyhow::Result<IncomingPeer>)>,
+    network: SwarmNetwork,
     /// Block requests that couldn't be dispatched (no eligible peer yet).
     pending_requests: VecDeque<(u32, u32, u32)>,
     /// BEP 11: PEX state machine for generating peer exchange messages.
@@ -150,16 +215,16 @@ impl LeechingSwarm {
         left: u64,
         swarm_event_tx: mpsc::Sender<SwarmEvent>,
         swarm_command_rx: mpsc::Receiver<SwarmCommand>,
-        meta_version: crate::bep::bep_0052::metainfo::TorrentVersion,
+        network: SwarmNetwork,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
-        let (outbound_ready_tx, outbound_ready_rx) = mpsc::channel(64);
         Self {
             info_hash,
             peer_id,
             trackers: TrackerSession::new(
                 tracker_client,
                 announce_list,
+                network.join_trackers(),
                 info_hash,
                 peer_id,
                 listen_port,
@@ -177,13 +242,12 @@ impl LeechingSwarm {
             peer_bitfields: HashMap::new(),
             swarm_event_tx,
             swarm_command_rx,
-            known_peers: Vec::new(),
+            known_peers: DialQueue::default(),
             connected_addrs: std::collections::HashSet::new(),
             uploaded: 0,
             downloaded: 0,
-            outbound_ready_tx,
-            outbound_ready_rx,
-            meta_version,
+            connections: tokio::task::JoinSet::new(),
+            network,
             pending_requests: VecDeque::new(),
             pex_state: PexState::new(),
         }
@@ -211,6 +275,7 @@ impl LeechingSwarm {
             self.piece_count
         );
 
+        let mut discovered = self.network.discover(self.listen_port, self.cancel.clone());
         // Announce Started
         self.announce_all(AnnounceEvent::Started).await;
 
@@ -233,8 +298,19 @@ impl LeechingSwarm {
                     info!("leeching swarm shutting down for {}", hash_hex);
                     break;
                 }
-                Some(ready) = self.outbound_ready_rx.recv() => {
-                    self.register_outbound_peer(ready).await;
+                Some(result) = self.connections.join_next(), if !self.connections.is_empty() => {
+                    if let Ok((addr, result)) = result {
+                        self.connected_addrs.remove(&addr);
+                        match result {
+                            Ok(incoming) => self.handle_incoming_peer(incoming).await,
+                            Err(e) => debug!("outbound connection to {addr} failed: {e}"),
+                        }
+                    }
+                }
+                Some((addr,hash)) = discovered.recv(), if self.network.allows_exchange() => {
+                    if self.discovered(addr,hash) {
+                        self.connect_to_new_peers().await;
+                    }
                 }
                 Some(event) = self.event_rx.recv() => {
                     self.handle_peer_event(event).await;
@@ -264,7 +340,10 @@ impl LeechingSwarm {
                 _ = announce_timer.tick() => {
                     self.announce_all(AnnounceEvent::None).await;
                 }
-                _ = pex_timer.tick() => {
+                _ = self.trackers.tracker_changed() => {
+                    self.announce_all(AnnounceEvent::None).await;
+                }
+                _ = pex_timer.tick(), if self.network.allows_exchange() => {
                     let actions = self.pex_state.apply(PexEvent::Tick);
                     self.execute_pex_actions(actions).await;
                 }
@@ -280,51 +359,10 @@ impl LeechingSwarm {
         }
     }
 
-    /// Register an outbound peer that connected successfully from a spawned task.
-    async fn register_outbound_peer(&mut self, ready: OutboundPeerReady) {
-        if self.peers.contains_key(&ready.peer_id) {
-            info!("outbound peer {} already registered, skipping", ready.addr);
-            return;
-        }
-
-        self.peers.insert(
-            ready.peer_id,
-            LeechingPeerHandle {
-                cmd_tx: ready.cmd_tx,
-                addr: ready.addr,
-                choking_us: true,
-                inflight: Vec::new(),
-            },
-        );
-
-        info!(
-            "outbound peer {} registered (peer_id={}), {} peers total",
-            ready.addr,
-            hex::encode(ready.peer_id),
-            self.peers.len()
-        );
-
-        self.update_peer_count_in_db();
-
-        let _ = self
-            .swarm_event_tx
-            .send(SwarmEvent::PeerConnected {
-                info_hash: self.info_hash,
-            })
-            .await;
-    }
-
     async fn handle_incoming_peer(&mut self, incoming: IncomingPeer) {
-        let IncomingPeer {
-            stream,
-            addr,
-            peer_id: remote_peer_id,
-            supports_extensions,
-        } = incoming;
-
-        if self.peers.contains_key(&remote_peer_id) {
+        let Some((stream, addr, remote_peer_id, negotiated)) = incoming.admit(&self.peers) else {
             return;
-        }
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);
         let peer_conn = PeerConnection::new_leeching(
@@ -333,8 +371,10 @@ impl LeechingSwarm {
             stream,
             self.event_tx.clone(),
             cmd_rx,
-            supports_extensions,
+            negotiated,
+            &self.network,
             Some(self.listen_port),
+            self.piece_count,
         );
 
         self.peers.insert(
@@ -343,6 +383,10 @@ impl LeechingSwarm {
                 cmd_tx: cmd_tx.clone(),
                 addr,
                 choking_us: true,
+                allowed_fast: negotiated
+                    .tracks_replies()
+                    .then(|| Bitfield::empty(self.piece_count)),
+                suggested: None,
                 inflight: Vec::new(),
             },
         );
@@ -358,11 +402,11 @@ impl LeechingSwarm {
 
         self.update_peer_count_in_db();
 
-        tokio::spawn(async move {
+        tokio::spawn(self.trackers.peer_task(async move {
             if let Err(e) = peer_conn.run().await {
                 debug!("leeching peer error for {addr}: {e}");
             }
-        });
+        }));
 
         // Send Interested to new peer
         let _ = cmd_tx.send(PeerCommand::SendInterested).await;
@@ -481,9 +525,7 @@ impl LeechingSwarm {
             PeerEvent::PeerChoked { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
                     info!("peer {} choked us", handle.addr);
-                    handle.choking_us = true;
-                    self.pending_requests
-                        .extend(handle.inflight.drain(..).map(|r| r.block));
+                    handle.choke(&mut self.pending_requests);
                     self.retry_pending_requests().await;
                 }
             }
@@ -506,7 +548,9 @@ impl LeechingSwarm {
                         "peer {} extension handshake: v={:?}, ext={:?}",
                         handle.addr, client_version, extensions
                     );
-                    if extensions.contains_key(crate::bep::bep_0011::EXTENSION_NAME) {
+                    if self.network.allows_exchange()
+                        && extensions.contains_key(crate::bep::bep_0011::EXTENSION_NAME)
+                    {
                         self.pex_state.register_pex_peer(peer_id);
                     }
                     if upload_only == Some(true) {
@@ -542,11 +586,10 @@ impl LeechingSwarm {
                 peer_id,
                 piece_index,
             } => {
-                if let Some(handle) = self.peers.get(&peer_id) {
-                    debug!(
-                        "peer {} suggested piece {} (ignored)",
-                        handle.addr, piece_index
-                    );
+                if piece_index < self.piece_count
+                    && let Some(handle) = self.peers.get_mut(&peer_id)
+                {
+                    handle.suggested = Some(piece_index);
                 }
             }
             PeerEvent::RequestRejected {
@@ -555,15 +598,14 @@ impl LeechingSwarm {
                 begin,
                 length,
             } => {
-                if let Some(handle) = self.peers.get_mut(&peer_id) {
-                    debug!("peer {} rejected request for piece {}", handle.addr, index);
-                    if let Some(i) = handle
-                        .inflight
-                        .iter()
-                        .position(|r| r.block == (index, begin, length))
-                    {
-                        self.pending_requests
-                            .push_back(handle.inflight.swap_remove(i).block);
+                if let Some(handle) = self.peers.get_mut(&peer_id)
+                    && let Some(block) = handle.reject((index, begin, length))
+                {
+                    self.pending_requests.push_back(block);
+                    // A choked peer lost this grant, so another peer may serve it.
+                    // Never retry synchronously against the peer that just refused.
+                    if handle.choking_us {
+                        self.retry_pending_requests().await;
                     }
                 }
             }
@@ -571,11 +613,14 @@ impl LeechingSwarm {
                 peer_id,
                 piece_index,
             } => {
-                if let Some(handle) = self.peers.get(&peer_id) {
-                    debug!(
-                        "peer {} allowed fast piece {} (ignored)",
-                        handle.addr, piece_index
-                    );
+                if let Some(grants) = self
+                    .peers
+                    .get_mut(&peer_id)
+                    .and_then(|h| h.allowed_fast.as_mut())
+                    && grants.mark(piece_index)
+                    && self.peer_has_piece(&peer_id, piece_index)
+                {
+                    self.retry_pending_requests().await;
                 }
             }
             // BEP 11 PEX — leeching swarm uses PEX for peer discovery
@@ -585,6 +630,9 @@ impl LeechingSwarm {
                 dropped,
                 ..
             } => {
+                if !self.network.allows_exchange() {
+                    return;
+                }
                 debug!(
                     "peer {} sent PEX: {} added, {} dropped",
                     hex::encode(peer_id),
@@ -592,21 +640,18 @@ impl LeechingSwarm {
                     dropped.len()
                 );
                 for (addr, _flags) in added {
-                    if !self.connected_addrs.contains(&addr) && !self.known_peers.contains(&addr) {
-                        self.known_peers.push(addr);
+                    if !self.connected_addrs.contains(&addr) {
+                        self.known_peers.learn(addr, None);
                     }
                 }
                 for addr in dropped {
-                    self.known_peers.retain(|a| a != &addr);
+                    self.known_peers.withdraw(addr);
                 }
             }
-            // BEP 5 DHT port — logged and ignored for now
             PeerEvent::DhtPort { peer_id, port } => {
-                debug!(
-                    "peer {} sent DHT port {} (ignored)",
-                    hex::encode(peer_id),
-                    port
-                );
+                if let Some(peer) = self.peers.get(&peer_id) {
+                    self.network.contact(peer.addr, port).await;
+                }
             }
             // BEP 9 ut_metadata events — logged and ignored for leeching swarm
             // (metadata download state machine would be wired here in the future)
@@ -631,12 +676,15 @@ impl LeechingSwarm {
                     piece
                 );
             }
-            // BEP 52 v2 hash events — logged and ignored for now
-            PeerEvent::HashRequestReceived { peer_id, .. } => {
-                debug!(
-                    "peer {} sent hash request (ignored in leeching swarm)",
-                    hex::encode(peer_id)
-                );
+            PeerEvent::HashRequestReceived { peer_id, request } => {
+                if let Some(peer) = self.peers.get(&peer_id) {
+                    let _ = peer
+                        .cmd_tx
+                        .send(PeerCommand::SendHashResponse(
+                            crate::bep::bep_0052::hashes::HashResponse::Reject(request),
+                        ))
+                        .await;
+                }
             }
             PeerEvent::HashesReceived { peer_id, .. } => {
                 debug!(
@@ -681,7 +729,7 @@ impl LeechingSwarm {
 
     /// Retry buffered requests that couldn't be dispatched earlier.
     ///
-    /// Capacity-aware: computes available slots across all unchoked peers and
+    /// Capacity-aware: computes available slots across eligible peers and
     /// only retries that many requests. The rest stay buffered, avoiding O(n)
     /// iteration over potentially hundreds of thousands of pending requests.
     async fn retry_pending_requests(&mut self) {
@@ -689,11 +737,11 @@ impl LeechingSwarm {
             return;
         }
 
-        // Compute total available slots across all unchoked peers.
+        // Choked FAST peers can serve only the pieces they explicitly grant.
         let available_capacity: usize = self
             .peers
             .values()
-            .filter(|h| !h.choking_us)
+            .filter(|h| !h.choking_us || h.allowed_fast.is_some())
             .map(|h| MAX_INFLIGHT_PER_PEER.saturating_sub(h.inflight.len()))
             .sum();
 
@@ -719,21 +767,22 @@ impl LeechingSwarm {
         }
     }
 
-    /// Find an unchoked peer that has the given piece and dispatch a block request.
+    /// A grant or suggestion is distinct from an availability report.
     async fn dispatch_request(&mut self, piece_index: u32, offset: u32, length: u32) {
         if self.verified.contains(piece_index) {
             return;
         }
-        // Find an unchoked peer with capacity
         let target_peer = self
             .peers
             .iter()
             .filter(|(pid, handle)| {
-                !handle.choking_us
+                handle.permits(piece_index)
                     && handle.inflight.len() < MAX_INFLIGHT_PER_PEER
                     && self.peer_has_piece(pid, piece_index)
             })
-            .min_by_key(|(_, handle)| handle.inflight.len())
+            .min_by_key(|(_, handle)| {
+                (handle.inflight.len(), handle.suggested != Some(piece_index))
+            })
             .map(|(pid, _)| *pid);
 
         if let Some(handle) = target_peer.and_then(|pid| self.peers.get_mut(&pid)) {
@@ -784,8 +833,14 @@ impl LeechingSwarm {
             .is_some_and(|bf| bf.contains(piece_index))
     }
 
+    fn discovered(&mut self, addr: SocketAddr, hash: [u8; 20]) -> bool {
+        self.known_peers
+            .learn(addr, (hash != self.info_hash).then_some(hash))
+    }
+
     async fn connect_to_new_peers(&mut self) {
-        if self.peers.len() >= MAX_PEERS {
+        let occupied = self.peers.len() + self.connections.len();
+        if occupied >= MAX_PEERS {
             return;
         }
 
@@ -793,7 +848,7 @@ impl LeechingSwarm {
             .known_peers
             .iter()
             .filter(|addr| !self.connected_addrs.contains(addr))
-            .take(MAX_PEERS - self.peers.len())
+            .take(MAX_PEERS - occupied)
             .copied()
             .collect();
 
@@ -806,57 +861,22 @@ impl LeechingSwarm {
             );
         }
 
+        // Let unseen contacts take the next batch even if an entire prefix
+        // repeatedly refuses connections. Keep live peers out of the dial set.
+        self.known_peers.attempted(&to_connect);
         for addr in to_connect {
-            let connector_peer_id = self.peer_id;
-            let connector_info_hash = self.info_hash;
-            let connector_meta_version = self.meta_version;
-            let event_tx = self.event_tx.clone();
-            let outbound_ready_tx = self.outbound_ready_tx.clone();
-
-            // Track the address so we don't try again while connecting
+            let network = self.network.clone().via(self.known_peers.via(addr));
+            let connector = OutboundHandshake::new(self.peer_id, network);
             self.connected_addrs.insert(addr);
-
-            let listen_port = self.listen_port;
-            tokio::spawn(async move {
-                let connector = OutboundHandshake::new(connector_peer_id, connector_info_hash)
-                    .with_v2_upgrade(
-                        connector_meta_version
-                            == crate::bep::bep_0052::metainfo::TorrentVersion::Hybrid,
-                    );
-                match connector.connect(addr, Duration::from_secs(10)).await {
-                    Ok((stream, remote_peer_id, supports_extensions)) => {
-                        let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);
-                        let peer_conn = PeerConnection::new_leeching(
-                            remote_peer_id,
-                            addr,
-                            stream,
-                            event_tx,
-                            cmd_rx,
-                            supports_extensions,
-                            Some(listen_port),
-                        );
-
-                        // Send Interested immediately
-                        let _ = cmd_tx.send(PeerCommand::SendInterested).await;
-
-                        // Register the peer handle in the main loop so dispatch_request can use it
-                        let _ = outbound_ready_tx
-                            .send(OutboundPeerReady {
-                                peer_id: remote_peer_id,
-                                addr,
-                                cmd_tx,
-                            })
-                            .await;
-
-                        // Run the peer connection (blocks until disconnect)
-                        if let Err(e) = peer_conn.run().await {
-                            debug!("outbound peer error for {addr}: {e}");
-                        }
-                    }
-                    Err(e) => {
-                        info!("outbound connect to {addr} failed: {e}");
-                    }
-                }
+            let dial = self
+                .trackers
+                .peer_task(async move { connector.connect(addr, Duration::from_secs(10)).await });
+            self.connections.spawn(async move {
+                (
+                    addr,
+                    dial.await
+                        .unwrap_or_else(|| anyhow::bail!("private tracker changed")),
+                )
             });
         }
     }
@@ -890,21 +910,49 @@ impl LeechingSwarm {
                 .trackers
                 .announce(event, self.uploaded, self.downloaded);
             tokio::pin!(responses);
-            while let Some((tier_idx, tracker_url, resp)) = responses.next().await {
-                let new_peers: Vec<_> = resp
+            while let Some(announcement) = responses.next().await {
+                let Announcement::Response {
+                    tier,
+                    response: resp,
+                } = announcement
+                else {
+                    // The private scope has already closed every peer socket.
+                    // Drop completed handshakes, stale reports and dial targets
+                    // before the next tracker is allowed to provide peers.
+                    self.connections.shutdown().await;
+                    self.known_peers = DialQueue::default();
+                    self.connected_addrs.clear();
+                    self.peer_bitfields.clear();
+                    self.pex_state = PexState::new();
+                    while self.event_rx.try_recv().is_ok() {}
+                    for _ in 0..self.incoming_rx.len() {
+                        let _ = self.incoming_rx.try_recv();
+                    }
+                    for (_, peer) in self.peers.drain() {
+                        self.pending_requests
+                            .extend(peer.inflight.into_iter().map(|r| r.block));
+                        let _ = self
+                            .swarm_event_tx
+                            .send(SwarmEvent::PeerDisconnected {
+                                info_hash: self.info_hash,
+                            })
+                            .await;
+                    }
+                    let _ = self.db.update_peer_count(&self.info_hash, 0).await;
+                    continue;
+                };
+                let new_peers = resp
                     .peers
                     .iter()
-                    .filter(|addr| !self.known_peers.contains(addr))
-                    .copied()
-                    .collect();
+                    .filter(|addr| self.known_peers.learn(**addr, None))
+                    .count();
                 info!(
-                    "tracker {tracker_url} (tier {tier_idx}) responded: interval={}s, {} peers ({} new), {} known total",
+                    "tracker tier {tier} responded: interval={}s, {} peers ({} new), {} known total",
                     resp.interval,
                     resp.peers.len(),
-                    new_peers.len(),
-                    self.known_peers.len() + new_peers.len(),
+                    new_peers,
+                    self.known_peers.len(),
                 );
-                self.known_peers.extend(new_peers);
                 let _ = self
                     .db
                     .update_torrent_announce(&self.info_hash, resp.interval as i32)
@@ -934,7 +982,7 @@ impl LeechingSwarm {
 mod tests {
     use super::*;
     use crate::bep::bep_0012::AnnounceList;
-    use crate::bep::bep_0052::metainfo::TorrentVersion;
+    use crate::bep::bep_0027::Discovery;
 
     /// Build a minimal LeechingSwarm for unit testing.
     async fn test_swarm() -> (
@@ -963,10 +1011,163 @@ mod tests {
             1_000_000,
             swarm_event_tx,
             swarm_command_rx,
-            TorrentVersion::V1Only,
+            crate::swarm::network::SwarmIdentity::new([0xAA; 20], Discovery::Public).on(None),
         );
 
         (swarm, swarm_event_rx, swarm_command_tx)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0005_cache() {
+        use serde_json::json;
+        let (mut swarm, _events, _commands) = test_swarm().await;
+        let remote = |port| SocketAddr::from(([10, 0, 0, 1], port));
+        let observe = |swarm: &LeechingSwarm| {
+            json!({
+                "extra":swarm.known_peers.len()-4095,
+                "alternate":swarm.known_peers.via(remote(4096)).is_some()
+            })
+        };
+        for port in 1..4096 {
+            swarm.discovered(remote(port), swarm.info_hash);
+        }
+        let mut run = vec![json!({"state":observe(&swarm)})];
+        swarm.discovered(remote(4096), [7; 20]);
+        run.push(json!({"action":"discover","args":[true],"state":observe(&swarm)}));
+        swarm
+            .handle_peer_event(PeerEvent::PexReceived {
+                peer_id: [1; 20],
+                added: vec![(remote(4097), Default::default())],
+                dropped: vec![],
+            })
+            .await;
+        run.push(json!({"action":"advertise","args":[],"state":observe(&swarm)}));
+        swarm
+            .handle_peer_event(PeerEvent::PexReceived {
+                peer_id: [1; 20],
+                added: vec![],
+                dropped: vec![remote(4096)],
+            })
+            .await;
+        run.push(json!({"action":"withdraw","args":[],"state":observe(&swarm)}));
+        swarm.discovered(remote(4096), swarm.info_hash);
+        run.push(json!({"action":"discover","args":[false],"state":observe(&swarm)}));
+        crate::bep::conformance::trace_model("bep_0005_cache", 5, run);
+    }
+
+    #[tokio::test]
+    async fn v2_contact_after_a_full_failed_batch_gets_a_direct_v2_handshake() -> anyhow::Result<()>
+    {
+        use crate::bep::bep_0003::handshake::Handshake;
+        use crate::bep::bep_0052::metainfo::TorrentVersion;
+        use crate::swarm::network::SwarmIdentity;
+        use tokio::net::TcpListener;
+        let (mut swarm, _events, _commands) = test_swarm().await;
+        swarm.network =
+            SwarmIdentity::from_info(swarm.info_hash, TorrentVersion::Hybrid, Some(b"de"))?
+                .on(None);
+        let secondary = swarm.network.wire_hashes().nth(1).unwrap();
+        let mut failures = Vec::new();
+        for _ in 0..MAX_PEERS {
+            let socket = TcpListener::bind("127.0.0.1:0").await?;
+            swarm.discovered(socket.local_addr()?, swarm.info_hash);
+            failures.push(tokio::spawn(async move {
+                let _ = socket.accept().await.unwrap();
+            }));
+        }
+        let socket = TcpListener::bind("127.0.0.1:0").await?;
+        let success = socket.local_addr()?;
+        swarm.discovered(success, secondary);
+        swarm.connect_to_new_peers().await;
+        assert!(!swarm.connected_addrs.contains(&success));
+        while let Some(dial) = swarm.connections.join_next().await {
+            let (addr, result) = dial?;
+            assert!(result.is_err());
+            swarm.connected_addrs.remove(&addr);
+        }
+        for task in failures {
+            task.await?;
+        }
+        swarm.connect_to_new_peers().await;
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), socket.accept()).await??;
+        let request = Handshake::read(&mut peer).await?;
+        let only_v2 = Handshake::new(secondary, [0x5a; 20]);
+        only_v2.accept(&request, None)?;
+        only_v2.write(&mut peer).await?;
+        let mut connected = false;
+        while let Some(dial) = swarm.connections.join_next().await {
+            let (addr, result) = dial?;
+            if addr == success {
+                result?;
+                connected = true;
+            }
+        }
+        assert!(connected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_failover_drops_stale_peers_and_preserves_unfinished_work() {
+        let (mut swarm, mut events, _commands) = test_swarm().await;
+        swarm.network =
+            crate::swarm::network::SwarmIdentity::new(swarm.info_hash, Discovery::TrackerOnly)
+                .on(None);
+        let other = swarm.network.join_trackers();
+        swarm.trackers = TrackerSession::new(
+            Arc::new(TrackerClient::new()),
+            AnnounceList::from_tiers_unshuffled(vec![]),
+            swarm.network.join_trackers(),
+            swarm.info_hash,
+            swarm.peer_id,
+            6881,
+            1_000_000,
+        );
+        other
+            .begin()
+            .await
+            .select("https://a.invalid/announce")
+            .await;
+        swarm.announce_all(AnnounceEvent::Started).await;
+        let id = [0x79; 20];
+        let mut cmds = add_unchoked_peer(&mut swarm, id);
+        let old = swarm.peers[&id].addr;
+        swarm.known_peers.learn(old, None);
+        swarm.connected_addrs.insert(old);
+        swarm.dispatch_request(1, 16384, 4096).await;
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(PeerCommand::RequestBlock { .. })
+        ));
+        swarm
+            .handle_peer_event(PeerEvent::PexReceived {
+                peer_id: id,
+                added: vec![("127.0.0.1:6882".parse().unwrap(), Default::default())],
+                dropped: vec![old],
+            })
+            .await;
+        assert!(swarm.known_peers.iter().copied().eq([old]));
+        swarm.connections.spawn(std::future::pending());
+        swarm
+            .event_tx
+            .send(PeerEvent::PeerHaveAll { peer_id: id })
+            .await
+            .unwrap();
+
+        other
+            .begin()
+            .await
+            .select("https://b.invalid/announce")
+            .await;
+        swarm.announce_all(AnnounceEvent::None).await;
+        assert!(swarm.connections.is_empty() && swarm.peers.is_empty());
+        assert!(swarm.peer_bitfields.is_empty() && swarm.connected_addrs.is_empty());
+        assert!(swarm.known_peers.is_empty() && swarm.event_rx.is_empty());
+        assert_eq!(swarm.pending_requests, [(1, 16384, 4096)]);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SwarmEvent::PeerDisconnected { .. })
+        ));
     }
 
     /// Register a fake peer that has all pieces and is unchoked.
@@ -981,6 +1182,8 @@ mod tests {
                 cmd_tx,
                 addr: "127.0.0.1:6881".parse().unwrap(),
                 choking_us: false,
+                allowed_fast: None,
+                suggested: None,
                 inflight: Vec::new(),
             },
         );
@@ -988,6 +1191,101 @@ mod tests {
             .peer_bitfields
             .insert(peer_id, Bitfield::complete(swarm.piece_count));
         cmd_rx
+    }
+
+    #[tokio::test]
+    async fn fast_choke_preserves_requests_and_grants_are_never_availability() {
+        let (mut swarm, _events, _commands) = test_swarm().await;
+        let peer_id = [0x61; 20];
+        let mut commands = add_unchoked_peer(&mut swarm, peer_id);
+        swarm.peers.get_mut(&peer_id).unwrap().allowed_fast =
+            Some(Bitfield::empty(swarm.piece_count));
+        swarm.dispatch_request(0, 0, 16384).await;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(PeerCommand::RequestBlock { index: 0, .. })
+        ));
+        swarm
+            .handle_peer_event(PeerEvent::PeerChoked { peer_id })
+            .await;
+        assert_eq!(swarm.peers[&peer_id].inflight.len(), 1);
+        assert!(swarm.pending_requests.is_empty());
+        swarm
+            .handle_peer_event(PeerEvent::PeerBitfield {
+                peer_id,
+                bitfield: vec![0x80, 0],
+            })
+            .await;
+        swarm.dispatch_request(4, 0, 8192).await;
+        for piece_index in [4, 4, 16, u32::MAX] {
+            swarm
+                .handle_peer_event(PeerEvent::PeerAllowedFast {
+                    peer_id,
+                    piece_index,
+                })
+                .await;
+        }
+        assert_eq!(swarm.piece_availability(4), 0);
+        assert!(commands.try_recv().is_err());
+        swarm
+            .handle_peer_event(PeerEvent::PeerHave {
+                peer_id,
+                piece_index: 4,
+            })
+            .await;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(PeerCommand::RequestBlock {
+                index: 4,
+                length: 8192,
+                ..
+            })
+        ));
+        swarm
+            .handle_peer_event(PeerEvent::RequestRejected {
+                peer_id,
+                index: 4,
+                begin: 0,
+                length: 8192,
+            })
+            .await;
+        assert!(commands.try_recv().is_err());
+        assert_eq!(swarm.pending_requests, [(4, 0, 8192)]);
+        swarm
+            .handle_peer_event(PeerEvent::PeerUnchoked { peer_id })
+            .await;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(PeerCommand::RequestBlock { index: 4, .. })
+        ));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_choke_requeues_inflight_and_suggestions_only_break_ties() {
+        let (mut swarm, _events, _commands) = test_swarm().await;
+        let peer_id = [0x11; 20];
+        let mut first = add_unchoked_peer(&mut swarm, peer_id);
+        let mut second = add_unchoked_peer(&mut swarm, [0x22; 20]);
+        swarm
+            .handle_peer_event(PeerEvent::SuggestPiece {
+                peer_id,
+                piece_index: 6,
+            })
+            .await;
+        swarm.dispatch_request(6, 0, 16384).await;
+        assert!(matches!(
+            first.try_recv(),
+            Ok(PeerCommand::RequestBlock { index: 6, .. })
+        ));
+        swarm
+            .handle_peer_event(PeerEvent::PeerChoked { peer_id })
+            .await;
+        assert!(matches!(
+            second.try_recv(),
+            Ok(PeerCommand::RequestBlock { index: 6, .. })
+        ));
+        assert!(swarm.peers[&peer_id].inflight.is_empty());
     }
 
     #[tokio::test]

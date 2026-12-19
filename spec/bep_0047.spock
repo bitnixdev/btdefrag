@@ -1,0 +1,99 @@
+// BEP 47. One data byte followed by an optional three-byte tail.
+// Path and target are absent (0), relative (1) or escaping (2).
+// Length is absent (0), explicitly zero (1) or three (2).
+// Every entry carries a SHA-1 hint. No backing file exists for the tail.
+type Field = 0..=2;
+
+struct Entry {
+    accepted: Bool,
+    padding: Bool,
+    link: Bool,
+    points_inside: Bool,
+    size: 0..=3,
+    hint: Bool,
+    read: Bool,
+    zero_fill: Bool,
+}
+
+impl Entry {
+    action init() -> Entry {
+        Self {
+            accepted: false,
+            padding: false,
+            link: false,
+            points_inside: false,
+            size: 0,
+            hint: false,
+            read: false,
+            zero_fill: false,
+        }
+    }
+
+    action parse(
+        self,
+        pad: Bool,
+        symlink: Bool,
+        path: Field,
+        target: Field,
+        length: Field
+    ) -> Entry {
+        let location = path == 1 || (pad && path == 0);
+        let valid = location
+        && if symlink { !pad && target == 1 && length != 2 } else { length != 0 };
+        Self {
+            accepted: valid,
+            padding: valid && pad,
+            link: valid && symlink,
+            points_inside: valid && symlink && target == 1,
+            size: if valid && length == 2 { 3 } else { 0 },
+            hint: valid && !pad && !symlink,
+            read: false,
+            zero_fill: false,
+        }
+    }
+
+    action request(self) -> Entry {
+        require self.size > 0 && !self.read;
+        Self {
+            ..self,
+            read: true,
+            zero_fill: self.padding,
+        }
+    }
+
+    action next(self) -> Entry {
+        any {
+            any pad: Bool,
+            symlink: Bool,
+            path: Field,
+            target: Field,
+            length: Field {
+                self.parse(pad, symlink, path, target, length)
+            },
+            self.request(),
+        }
+    }
+
+    fn links_are_metadata(self) -> Bool {
+        self.link
+        ==> self.accepted && self.points_inside && self.size == 0 && !self.padding && !self.hint
+    }
+
+    fn no_data_from_hints(self) -> Bool {
+        self.hint ==> self.accepted && !self.zero_fill && !self.padding && !self.link
+    }
+
+    fn only_padding_can_fill_a_missing_file(self) -> Bool {
+        self.read ==> self.accepted && self.size > 0 && self.zero_fill == self.padding
+    }
+}
+
+model bep_0047 {
+    init = Entry::init;
+    next = Entry::next;
+    invariants = [
+        Entry::links_are_metadata,
+        Entry::no_data_from_hints,
+        Entry::only_padding_can_fill_a_missing_file,
+    ];
+}

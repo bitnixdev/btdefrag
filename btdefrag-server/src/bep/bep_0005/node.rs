@@ -3,29 +3,30 @@
 // Manages routing table, token generation, peer store, transaction tracking,
 // and iterative lookups. Runs as a tokio task with a command channel.
 
+use crate::bep::bep_0003::messages::PeerMessage;
+use crate::bep::bep_0005::BootstrapNodes;
 use crate::bep::bep_0005::lookup::{IterativeLookup, LookupAction, LookupEvent};
 use crate::bep::bep_0005::node_id::NodeId;
 use crate::bep::bep_0005::routing::{K, RoutingAction, RoutingEvent, RoutingTable};
 use crate::bep::bep_0005::rpc::{
-    CompactNodeInfo, CompactPeerInfo, ERR_METHOD_UNKNOWN, ERR_PROTOCOL, KrpcMessage, QueryKind,
-    ResponseKind, TransactionId,
+    CompactPeerInfo, ERR_METHOD_UNKNOWN, ERR_PROTOCOL, KrpcMessage, QueryKind, ResponseKind,
+    TransactionId,
 };
 use anyhow::Result;
 use log::{debug, info, warn};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Maximum UDP datagram size for KRPC.
 const MAX_PACKET_SIZE: usize = 1500;
 
-/// Concurrency parameter for iterative lookups.
-const ALPHA: usize = 3;
+/// Keep replies small enough to fit one datagram.
+const MAX_RETURNED_PEERS: usize = 50;
 
 /// Transaction timeout.
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,7 +41,10 @@ const PEER_TTL: Duration = Duration::from_secs(30 * 60);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Commands sent to the DHT node task.
-pub enum DhtCommand {
+enum DhtCommand {
+    BootstrapContacts {
+        reply: oneshot::Sender<BootstrapNodes>,
+    },
     GetPeers {
         info_hash: [u8; 20],
         reply: oneshot::Sender<Vec<SocketAddrV4>>,
@@ -61,9 +65,25 @@ pub enum DhtCommand {
 #[derive(Clone)]
 pub struct DhtHandle {
     tx: mpsc::Sender<DhtCommand>,
+    port: u16,
 }
 
 impl DhtHandle {
+    /// The peer wire advertises our bound UDP port, including when binding port 0.
+    pub fn port_message(&self) -> PeerMessage {
+        PeerMessage::Port { port: self.port }
+    }
+
+    /// Restart contacts must be probed again before the routing table trusts them.
+    pub async fn bootstrap_contacts(&self) -> Result<BootstrapNodes> {
+        let (reply, contacts) = oneshot::channel();
+        self.tx
+            .send(DhtCommand::BootstrapContacts { reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("DHT node shut down"))?;
+        Ok(contacts.await?)
+    }
+
     pub async fn get_peers(&self, info_hash: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -79,6 +99,7 @@ impl DhtHandle {
     }
 
     pub async fn announce(&self, info_hash: [u8; 20], port: u16) -> Result<()> {
+        anyhow::ensure!(port != 0, "invalid peer listen port");
         self.tx
             .send(DhtCommand::Announce { info_hash, port })
             .await
@@ -104,6 +125,68 @@ impl DhtHandle {
 struct StoredPeer {
     addr: SocketAddrV4,
     added: Instant,
+}
+
+/// Bound a single sender, a single swarm and the actor as a whole. A valid
+/// token permits multiple ports behind a NAT, but cannot reserve every slot.
+#[derive(Default)]
+struct PeerStore {
+    swarms: HashMap<[u8; 20], Vec<StoredPeer>>,
+    oldest: std::collections::VecDeque<[u8; 20]>,
+}
+
+impl PeerStore {
+    const MAX_SWARMS: usize = 2048;
+    const PER_SWARM: usize = 128;
+    const PER_IP: usize = 8;
+
+    fn announce(&mut self, hash: [u8; 20], addr: SocketAddrV4) {
+        if !self.swarms.contains_key(&hash) {
+            if self.oldest.len() >= Self::MAX_SWARMS
+                && let Some(first) = self.oldest.pop_front()
+            {
+                self.swarms.remove(&first);
+            }
+            self.oldest.push_back(hash);
+        }
+        let peers = self.swarms.entry(hash).or_default();
+        peers.retain(|peer| peer.addr != addr);
+        let mut shared = peers
+            .iter()
+            .enumerate()
+            .filter(|(_, peer)| peer.addr.ip() == addr.ip());
+        if let Some((index, _)) = shared.next()
+            && shared.count() + 1 >= Self::PER_IP
+        {
+            peers.remove(index);
+        } else if peers.len() >= Self::PER_SWARM {
+            peers.remove(0);
+        }
+        peers.push(StoredPeer {
+            addr,
+            added: Instant::now(),
+        });
+    }
+
+    fn recent(&self, hash: &[u8; 20]) -> impl Iterator<Item = SocketAddrV4> + '_ {
+        let now = Instant::now();
+        self.swarms
+            .get(hash)
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter(move |p| now.duration_since(p.added) < PEER_TTL)
+            .map(|p| p.addr)
+    }
+
+    fn expire(&mut self) {
+        let now = Instant::now();
+        self.swarms.retain(|_, peers| {
+            peers.retain(|peer| now.duration_since(peer.added) < PEER_TTL);
+            !peers.is_empty()
+        });
+        self.oldest.retain(|hash| self.swarms.contains_key(hash));
+    }
 }
 
 /// Announce token for announce_peer validation.
@@ -149,32 +232,47 @@ impl AnnounceTokens {
         let mut hasher = Sha1::new();
         hasher.update(secret);
         hasher.update(addr.ip().octets());
-        hasher.update(addr.port().to_be_bytes());
         hasher.finalize().to_vec()
     }
 
     fn maybe_rotate(&mut self) {
-        if self.last_rotation.elapsed() > TOKEN_ROTATE_INTERVAL {
+        // A suspended actor can miss both epochs. In that case neither key survives.
+        if self.last_rotation.elapsed() >= 2 * TOKEN_ROTATE_INTERVAL {
+            *self = Self::new();
+        } else if self.last_rotation.elapsed() >= TOKEN_ROTATE_INTERVAL {
             self.previous_secret = self.current_secret;
             rand::Rng::fill(&mut rand::rng(), &mut self.current_secret);
-            self.last_rotation = Instant::now();
+            self.last_rotation += TOKEN_ROTATE_INTERVAL;
         }
     }
 }
 
-/// Pending outbound query.
+/// A response must match the queried endpoint, expected node (if known) and method.
+/// BEP 5 encodes ping and announce_peer acknowledgements identically.
 struct PendingQuery {
     node_id: Option<NodeId>,
     addr: SocketAddrV4,
     sent_at: Instant,
-    kind: PendingQueryKind,
+    query: QueryKind,
+    lookup: Option<LookupId>,
 }
 
-enum PendingQueryKind {
-    Ping,
-    FindNode { target: NodeId },
-    GetPeers { info_hash: [u8; 20] },
-    AnnouncePeer,
+impl PendingQuery {
+    fn accepts(&self, addr: SocketAddrV4, response: &ResponseKind) -> bool {
+        self.addr == addr
+            && self.node_id.is_none_or(|id| id == *response.sender_id())
+            && matches!(
+                (&self.query, response),
+                (
+                    QueryKind::Ping { .. } | QueryKind::AnnouncePeer { .. },
+                    ResponseKind::Ping { .. } | ResponseKind::AnnouncePeer { .. }
+                ) | (QueryKind::FindNode { .. }, ResponseKind::FindNode { .. })
+                    | (
+                        QueryKind::GetPeers { .. },
+                        ResponseKind::GetPeersNodes { .. } | ResponseKind::GetPeersValues { .. }
+                    )
+            )
+    }
 }
 
 /// Unique identifier for an active lookup.
@@ -189,13 +287,41 @@ struct ActiveLookup {
 enum ActiveLookupKind {
     GetPeers {
         info_hash: [u8; 20],
-        reply: Option<oneshot::Sender<Vec<SocketAddrV4>>>,
+        reply: oneshot::Sender<Vec<SocketAddrV4>>,
     },
-    FindNode,
+    FindNode {
+        target: NodeId,
+    },
     Announce {
         info_hash: [u8; 20],
         port: u16,
     },
+}
+
+impl ActiveLookupKind {
+    fn target(&self) -> NodeId {
+        match self {
+            Self::GetPeers { info_hash, .. } | Self::Announce { info_hash, .. } => {
+                NodeId::from(*info_hash)
+            }
+            Self::FindNode { target } => *target,
+        }
+    }
+
+    fn query(&self, id: NodeId) -> QueryKind {
+        match self {
+            Self::GetPeers { info_hash, .. } | Self::Announce { info_hash, .. } => {
+                QueryKind::GetPeers {
+                    id,
+                    info_hash: *info_hash,
+                }
+            }
+            Self::FindNode { target } => QueryKind::FindNode {
+                id,
+                target: *target,
+            },
+        }
+    }
 }
 
 /// The DHT node task.
@@ -203,13 +329,10 @@ pub struct DhtNode {
     own_id: NodeId,
     routing_table: RoutingTable,
     announce_tokens: AnnounceTokens,
-    peer_store: HashMap<[u8; 20], Vec<StoredPeer>>,
-    pending_queries: HashMap<Vec<u8>, PendingQuery>,
-    next_transaction_id: AtomicU16,
+    peer_store: PeerStore,
+    pending_queries: HashMap<TransactionId, PendingQuery>,
     next_lookup_id: u64,
     active_lookups: HashMap<LookupId, ActiveLookup>,
-    /// Maps transaction ID → lookup ID for in-flight lookup queries.
-    tid_to_lookup: HashMap<Vec<u8>, LookupId>,
     socket: UdpSocket,
     command_rx: mpsc::Receiver<DhtCommand>,
     cancel: CancellationToken,
@@ -219,65 +342,51 @@ impl DhtNode {
     /// Start a new DHT node. Returns a handle for sending commands.
     pub async fn start(bind_addr: SocketAddrV4, cancel: CancellationToken) -> Result<DhtHandle> {
         let socket = UdpSocket::bind(bind_addr).await?;
-        let own_id = NodeId::generate();
-        let (tx, rx) = mpsc::channel(256);
-
-        let node = Self {
-            own_id,
-            routing_table: RoutingTable::new(own_id),
-            announce_tokens: AnnounceTokens::new(),
-            peer_store: HashMap::new(),
-            pending_queries: HashMap::new(),
-            next_transaction_id: AtomicU16::new(0),
-            next_lookup_id: 0,
-            active_lookups: HashMap::new(),
-            tid_to_lookup: HashMap::new(),
-            socket,
-            command_rx: rx,
-            cancel,
-        };
-
-        tokio::spawn(node.run());
-
-        Ok(DhtHandle { tx })
+        let (handle, _) = Self::start_with_socket(socket, cancel).await?;
+        Ok(handle)
     }
 
-    /// Start with a pre-bound socket (for testing).
-    #[cfg(test)]
     async fn start_with_socket(
         socket: UdpSocket,
         cancel: CancellationToken,
     ) -> Result<(DhtHandle, NodeId)> {
+        let (node, handle) = Self::with_socket(socket, cancel)?;
+        let own_id = node.own_id;
+        tokio::spawn(node.run());
+        Ok((handle, own_id))
+    }
+
+    fn with_socket(socket: UdpSocket, cancel: CancellationToken) -> Result<(Self, DhtHandle)> {
         let own_id = NodeId::generate();
         let (tx, rx) = mpsc::channel(256);
-
+        let port = socket.local_addr()?.port();
         let node = Self {
             own_id,
             routing_table: RoutingTable::new(own_id),
             announce_tokens: AnnounceTokens::new(),
-            peer_store: HashMap::new(),
+            peer_store: PeerStore::default(),
             pending_queries: HashMap::new(),
-            next_transaction_id: AtomicU16::new(0),
             next_lookup_id: 0,
             active_lookups: HashMap::new(),
-            tid_to_lookup: HashMap::new(),
             socket,
             command_rx: rx,
             cancel,
         };
-
-        tokio::spawn(node.run());
-
-        Ok((DhtHandle { tx }, own_id))
+        Ok((node, DhtHandle { tx, port }))
     }
 
     fn next_tid(&self) -> TransactionId {
-        let id = self.next_transaction_id.fetch_add(1, Ordering::Relaxed);
-        TransactionId(id.to_be_bytes().to_vec())
+        loop {
+            let tid = TransactionId(rand::random::<[u8; 4]>().to_vec());
+            if !self.pending_queries.contains_key(&tid) {
+                return tid;
+            }
+        }
     }
 
     async fn send_krpc(&self, msg: &KrpcMessage, addr: SocketAddrV4) {
         match msg.encode() {
+            Ok(data) if data.len() > MAX_PACKET_SIZE => debug!("oversized KRPC response"),
             Ok(data) => {
                 if let Err(e) = self.socket.send_to(&data, addr).await {
                     debug!("failed to send KRPC to {}: {}", addr, e);
@@ -293,80 +402,39 @@ impl DhtNode {
         &mut self,
         query: QueryKind,
         addr: SocketAddrV4,
-        remote_id: Option<NodeId>,
+        node_id: Option<NodeId>,
+        lookup: Option<LookupId>,
     ) {
-        let tid = self.next_tid();
-        let kind = match &query {
-            QueryKind::Ping { .. } => PendingQueryKind::Ping,
-            QueryKind::FindNode { target, .. } => PendingQueryKind::FindNode { target: *target },
-            QueryKind::GetPeers { info_hash, .. } => PendingQueryKind::GetPeers {
-                info_hash: *info_hash,
-            },
-            QueryKind::AnnouncePeer { .. } => PendingQueryKind::AnnouncePeer,
-            QueryKind::Unknown { .. } => return, // never send unknown queries
-        };
-
+        let transaction_id = self.next_tid();
         self.pending_queries.insert(
-            tid.0.clone(),
+            transaction_id.clone(),
             PendingQuery {
-                node_id: remote_id,
+                node_id,
                 addr,
                 sent_at: Instant::now(),
-                kind,
+                query: query.clone(),
+                lookup,
             },
         );
-
-        let msg = KrpcMessage::Query {
-            transaction_id: tid,
-            query,
-        };
-        self.send_krpc(&msg, addr).await;
-    }
-
-    async fn send_ping(&mut self, addr: SocketAddrV4) {
-        self.send_query(QueryKind::Ping { id: self.own_id }, addr, None)
-            .await;
-    }
-
-    async fn send_find_node(&mut self, target: NodeId, addr: SocketAddrV4) {
-        self.send_query(
-            QueryKind::FindNode {
-                id: self.own_id,
-                target,
+        self.send_krpc(
+            &KrpcMessage::Query {
+                transaction_id,
+                query,
             },
             addr,
-            None,
         )
         .await;
     }
 
-    async fn send_find_node_to(&mut self, target: NodeId, addr: SocketAddrV4, remote_id: NodeId) {
-        self.send_query(
-            QueryKind::FindNode {
-                id: self.own_id,
-                target,
-            },
-            addr,
-            Some(remote_id),
-        )
-        .await;
-    }
-
-    async fn send_get_peers_to(
-        &mut self,
-        info_hash: [u8; 20],
-        addr: SocketAddrV4,
-        remote_id: NodeId,
-    ) {
-        self.send_query(
-            QueryKind::GetPeers {
-                id: self.own_id,
-                info_hash,
-            },
-            addr,
-            Some(remote_id),
-        )
-        .await;
+    async fn send_ping(&mut self, addr: SocketAddrV4, id: Option<NodeId>) {
+        if !self
+            .pending_queries
+            .values()
+            .any(|pending| pending.addr == addr && matches!(pending.query, QueryKind::Ping { .. }))
+        {
+            self.send_query(QueryKind::Ping { id: self.own_id }, addr, id, None)
+                .await;
+        }
     }
 
     async fn send_announce_peer_to(
@@ -383,18 +451,20 @@ impl DhtNode {
                 info_hash,
                 port,
                 token,
-                implied_port: true, // use UDP source port
+                implied_port: false, // The advertised TCP port can differ from the DHT port.
             },
             addr,
             Some(remote_id),
+            None,
         )
         .await;
     }
 
     async fn run(mut self) {
-        let mut buf = vec![0u8; MAX_PACKET_SIZE];
+        let mut buf = vec![0u8; MAX_PACKET_SIZE + 1];
         let mut refresh_timer = tokio::time::interval(REFRESH_INTERVAL);
         let mut cleanup_timer = tokio::time::interval(Duration::from_secs(60));
+        let mut transaction_timer = tokio::time::interval(Duration::from_secs(1));
 
         info!("DHT node started with ID {}", self.own_id);
 
@@ -407,7 +477,7 @@ impl DhtNode {
                 result = self.socket.recv_from(&mut buf) => {
                     match result {
                         Ok((len, addr)) => {
-                            if let Ok(addr) = to_v4(addr) {
+                            if len <= MAX_PACKET_SIZE && let Ok(addr) = to_v4(addr) {
                                 self.handle_incoming(&buf[..len], addr).await;
                             }
                         }
@@ -416,7 +486,8 @@ impl DhtNode {
                         }
                     }
                 }
-                Some(cmd) = self.command_rx.recv() => {
+                cmd = self.command_rx.recv() => {
+                    let Some(cmd) = cmd else { break };
                     self.handle_command(cmd).await;
                 }
                 _ = refresh_timer.tick() => {
@@ -424,9 +495,9 @@ impl DhtNode {
                 }
                 _ = cleanup_timer.tick() => {
                     self.announce_tokens.maybe_rotate();
-                    self.cleanup_peers();
-                    self.cleanup_transactions().await;
+                    self.peer_store.expire();
                 }
+                _ = transaction_timer.tick() => self.cleanup_transactions().await,
             }
         }
     }
@@ -435,6 +506,9 @@ impl DhtNode {
         let msg = match KrpcMessage::decode(data) {
             Ok(m) => m,
             Err(e) => {
+                if let Some(query) = e.downcast_ref::<super::rpc::MalformedQuery>() {
+                    self.send_krpc(&query.rejection(), addr).await;
+                }
                 debug!("invalid KRPC from {}: {}", addr, e);
                 return;
             }
@@ -445,7 +519,8 @@ impl DhtNode {
                 transaction_id,
                 query,
             } => {
-                self.handle_query(transaction_id, query, addr).await;
+                let reply = self.answer(transaction_id, query, addr);
+                self.send_krpc(&reply, addr).await;
             }
             KrpcMessage::Response {
                 transaction_id,
@@ -462,47 +537,28 @@ impl DhtNode {
                     "KRPC error from {} (tid={:?}): {} {}",
                     addr, transaction_id.0, code, message
                 );
-                // Treat as a failed response for routing purposes
-                if let Some(pending) = self.pending_queries.remove(&transaction_id.0) {
-                    // We don't have the node ID from the error, but we stored the addr
-                    debug!("error response for pending query to {}", pending.addr);
+                if self
+                    .pending_queries
+                    .get(&transaction_id)
+                    .is_some_and(|pending| pending.addr == addr)
+                {
+                    // A KRPC error completes the lookup step without supplying referrals.
+                    self.fail_query(&transaction_id, false).await;
                 }
             }
         }
     }
 
-    async fn handle_query(&mut self, tid: TransactionId, query: QueryKind, addr: SocketAddrV4) {
-        // Handle unknown methods with ERR_METHOD_UNKNOWN
-        if let QueryKind::Unknown { method } = &query {
-            let error = KrpcMessage::Error {
-                transaction_id: tid,
-                code: ERR_METHOD_UNKNOWN,
-                message: format!("Method Unknown: {}", method),
-            };
-            self.send_krpc(&error, addr).await;
-            return;
+    fn answer(&mut self, tid: TransactionId, query: QueryKind, addr: SocketAddrV4) -> KrpcMessage {
+        self.announce_tokens.maybe_rotate();
+        if let Some(&id) = query.sender_id() {
+            self.routing_table
+                .apply(RoutingEvent::NodeQueried { id, addr });
         }
-
-        // Update routing table with the querying node
-        if let Some(&sender_id) = query.sender_id() {
-            let actions = self.routing_table.apply(RoutingEvent::NodeResponded {
-                id: sender_id,
-                addr,
-            });
-            self.execute_routing_actions(actions).await;
-        }
-
         let response = match query {
             QueryKind::Ping { .. } => ResponseKind::Ping { id: self.own_id },
             QueryKind::FindNode { target, .. } => {
-                let closest = self.routing_table.closest_nodes(&target, K);
-                let nodes = closest
-                    .into_iter()
-                    .map(|n| CompactNodeInfo {
-                        id: n.id,
-                        addr: n.addr,
-                    })
-                    .collect();
+                let nodes = self.routing_table.referrals(&target);
                 ResponseKind::FindNode {
                     id: self.own_id,
                     nodes,
@@ -510,27 +566,20 @@ impl DhtNode {
             }
             QueryKind::GetPeers { info_hash, .. } => {
                 let token = self.announce_tokens.generate_token(&addr);
-                if let Some(peers) = self.peer_store.get(&info_hash) {
-                    let values = peers
-                        .iter()
-                        .map(|p| CompactPeerInfo { addr: p.addr })
-                        .collect();
+                let values: Vec<_> = self
+                    .peer_store
+                    .recent(&info_hash)
+                    .take(MAX_RETURNED_PEERS)
+                    .map(|addr| CompactPeerInfo { addr })
+                    .collect();
+                if !values.is_empty() {
                     ResponseKind::GetPeersValues {
                         id: self.own_id,
                         token,
                         values,
                     }
                 } else {
-                    let closest = self
-                        .routing_table
-                        .closest_nodes(&NodeId::from(info_hash), K);
-                    let nodes = closest
-                        .into_iter()
-                        .map(|n| CompactNodeInfo {
-                            id: n.id,
-                            addr: n.addr,
-                        })
-                        .collect();
+                    let nodes = self.routing_table.referrals(&NodeId::from(info_hash));
                     ResponseKind::GetPeersNodes {
                         id: self.own_id,
                         token,
@@ -546,13 +595,11 @@ impl DhtNode {
                 ..
             } => {
                 if !self.announce_tokens.validate_token(&token, &addr) {
-                    let error = KrpcMessage::Error {
+                    return KrpcMessage::Error {
                         transaction_id: tid,
                         code: ERR_PROTOCOL,
                         message: "Invalid token".to_string(),
                     };
-                    self.send_krpc(&error, addr).await;
-                    return;
                 }
 
                 let peer_addr = if implied_port {
@@ -561,20 +608,22 @@ impl DhtNode {
                     SocketAddrV4::new(*addr.ip(), port)
                 };
 
-                self.store_peer(info_hash, peer_addr);
+                self.peer_store.announce(info_hash, peer_addr);
                 ResponseKind::AnnouncePeer { id: self.own_id }
             }
-            QueryKind::Unknown { .. } => {
-                // Already handled above, should be unreachable
-                return;
+            QueryKind::Unknown { method } => {
+                return KrpcMessage::Error {
+                    transaction_id: tid,
+                    code: ERR_METHOD_UNKNOWN,
+                    message: format!("Method Unknown: {method}"),
+                };
             }
         };
 
-        let msg = KrpcMessage::Response {
+        KrpcMessage::Response {
             transaction_id: tid,
             response,
-        };
-        self.send_krpc(&msg, addr).await;
+        }
     }
 
     async fn handle_response(
@@ -583,407 +632,195 @@ impl DhtNode {
         response: ResponseKind,
         addr: SocketAddrV4,
     ) {
-        let pending = match self.pending_queries.remove(&tid.0) {
-            Some(p) => p,
-            None => {
-                debug!("unexpected response from {} (tid={:?})", addr, tid.0);
+        let Some(pending) = self.pending_queries.get(&tid) else {
+            return;
+        };
+        let from_id = *response.sender_id();
+        if !pending.accepts(addr, &response)
+            || from_id == self.own_id
+            || pending.sent_at.elapsed() >= TRANSACTION_TIMEOUT
+        {
+            return;
+        }
+        let lookup = pending.lookup;
+        self.pending_queries.remove(&tid);
+        let first_contact = self.routing_table.is_empty();
+        let actions = self
+            .routing_table
+            .apply(RoutingEvent::NodeResponded { id: from_id, addr });
+        self.execute_routing_actions(actions).await;
+
+        // Referrals are candidates for a lookup. Only their own replies establish reachability.
+        let (contacts, peers, token) = match response {
+            ResponseKind::FindNode { nodes, .. } => (nodes, Vec::new(), None),
+            ResponseKind::GetPeersNodes { nodes, token, .. } => (nodes, Vec::new(), Some(token)),
+            ResponseKind::GetPeersValues { values, token, .. } => (
+                Vec::new(),
+                values.into_iter().map(|p| p.addr).collect(),
+                Some(token),
+            ),
+            ResponseKind::Ping { .. } | ResponseKind::AnnouncePeer { .. } => {
+                if first_contact {
+                    self.start_lookup(ActiveLookupKind::FindNode {
+                        target: self.own_id,
+                    })
+                    .await;
+                }
                 return;
             }
         };
-
-        // Update routing table
-        let sender_id = *response.sender_id();
-        let actions = self.routing_table.apply(RoutingEvent::NodeResponded {
-            id: sender_id,
-            addr,
-        });
-        self.execute_routing_actions(actions).await;
-
-        // Check if this response belongs to an active lookup
-        let lookup_id = self.tid_to_lookup.remove(&tid.0);
-
-        // Extract data from response for routing table and lookup
-        match &response {
-            ResponseKind::FindNode { nodes, .. } => {
-                // Add discovered nodes to routing table
-                for node in nodes {
-                    let actions = self.routing_table.apply(RoutingEvent::NodeResponded {
-                        id: node.id,
-                        addr: node.addr,
-                    });
-                    self.execute_routing_actions(actions).await;
-                }
-
-                // Feed to lookup if applicable
-                if let Some(lid) = lookup_id {
-                    let node_list: Vec<(NodeId, SocketAddrV4)> =
-                        nodes.iter().map(|n| (n.id, n.addr)).collect();
-                    self.advance_lookup(
-                        lid,
-                        LookupEvent::Response {
-                            from_id: sender_id,
-                            nodes: node_list,
-                            peers: vec![],
-                            token: None,
-                        },
-                    )
-                    .await;
-                }
-            }
-            ResponseKind::GetPeersNodes { nodes, token, .. } => {
-                for node in nodes {
-                    let actions = self.routing_table.apply(RoutingEvent::NodeResponded {
-                        id: node.id,
-                        addr: node.addr,
-                    });
-                    self.execute_routing_actions(actions).await;
-                }
-
-                if let Some(lid) = lookup_id {
-                    let node_list: Vec<(NodeId, SocketAddrV4)> =
-                        nodes.iter().map(|n| (n.id, n.addr)).collect();
-                    self.advance_lookup(
-                        lid,
-                        LookupEvent::Response {
-                            from_id: sender_id,
-                            nodes: node_list,
-                            peers: vec![],
-                            token: Some(token.clone()),
-                        },
-                    )
-                    .await;
-                }
-            }
-            ResponseKind::GetPeersValues { values, token, .. } => {
-                let peers: Vec<SocketAddrV4> = values.iter().map(|p| p.addr).collect();
-
-                if let Some(lid) = lookup_id {
-                    self.advance_lookup(
-                        lid,
-                        LookupEvent::Response {
-                            from_id: sender_id,
-                            nodes: vec![],
-                            peers,
-                            token: Some(token.clone()),
-                        },
-                    )
-                    .await;
-                }
-            }
-            ResponseKind::Ping { .. } | ResponseKind::AnnouncePeer { .. } => {
-                // Nothing to feed to lookup
-                let _ = pending;
-            }
+        let nodes: Vec<_> = contacts
+            .into_iter()
+            .filter(|n| n.id != self.own_id && n.id != from_id && n.addr.port() != 0)
+            .take(K)
+            .map(|n| (n.id, n.addr))
+            .collect();
+        if let Some(lid) = lookup {
+            self.advance_lookup(
+                lid,
+                LookupEvent::Response {
+                    from_id,
+                    nodes,
+                    peers,
+                    token,
+                },
+            )
+            .await;
+        } else if !nodes.is_empty() {
+            // The initial, unaddressed find_node to a bootstrap contact uses our own ID.
+            self.begin_lookup(
+                ActiveLookupKind::FindNode {
+                    target: self.own_id,
+                },
+                nodes,
+            )
+            .await;
         }
     }
 
     async fn handle_command(&mut self, cmd: DhtCommand) {
         match cmd {
+            DhtCommand::BootstrapContacts { reply } => {
+                let _ = reply.send(self.routing_table.bootstrap_contacts());
+            }
             DhtCommand::GetPeers { info_hash, reply } => {
-                self.start_get_peers_lookup(info_hash, reply).await;
+                self.start_lookup(ActiveLookupKind::GetPeers { info_hash, reply })
+                    .await;
             }
             DhtCommand::Announce { info_hash, port } => {
-                self.start_announce_lookup(info_hash, port).await;
+                self.start_lookup(ActiveLookupKind::Announce { info_hash, port })
+                    .await;
             }
-            DhtCommand::Ping { addr } => {
-                self.send_ping(addr).await;
-            }
+            DhtCommand::Ping { addr } => self.send_ping(addr, None).await,
             DhtCommand::AddBootstrapNode { addr } => {
-                // Bootstrap: do find_node for our own ID to populate routing table
-                self.send_find_node(self.own_id, addr).await;
-            }
-        }
-    }
-
-    /// Start an iterative get_peers lookup.
-    async fn start_get_peers_lookup(
-        &mut self,
-        info_hash: [u8; 20],
-        reply: oneshot::Sender<Vec<SocketAddrV4>>,
-    ) {
-        let target = NodeId::from(info_hash);
-        let initial: Vec<(NodeId, SocketAddrV4)> = self
-            .routing_table
-            .closest_nodes(&target, K)
-            .into_iter()
-            .map(|n| (n.id, n.addr))
-            .collect();
-
-        if initial.is_empty() {
-            // No nodes known — return local peers only
-            let mut peers = Vec::new();
-            if let Some(stored) = self.peer_store.get(&info_hash) {
-                for p in stored {
-                    peers.push(p.addr);
-                }
-            }
-            let _ = reply.send(peers);
-            return;
-        }
-
-        let mut lookup = IterativeLookup::new(target, initial);
-        let actions = lookup.start();
-
-        let lid = self.next_lookup_id;
-        self.next_lookup_id += 1;
-
-        self.active_lookups.insert(
-            lid,
-            ActiveLookup {
-                lookup,
-                kind: ActiveLookupKind::GetPeers {
-                    info_hash,
-                    reply: Some(reply),
-                },
-            },
-        );
-
-        self.execute_lookup_actions(lid, &actions, Some(info_hash))
-            .await;
-    }
-
-    /// Start an iterative announce (get_peers first to collect tokens, then announce_peer).
-    async fn start_announce_lookup(&mut self, info_hash: [u8; 20], port: u16) {
-        let target = NodeId::from(info_hash);
-        let initial: Vec<(NodeId, SocketAddrV4)> = self
-            .routing_table
-            .closest_nodes(&target, K)
-            .into_iter()
-            .map(|n| (n.id, n.addr))
-            .collect();
-
-        if initial.is_empty() {
-            debug!(
-                "announce for {} skipped: no nodes in routing table",
-                hex::encode(info_hash)
-            );
-            return;
-        }
-
-        let mut lookup = IterativeLookup::new(target, initial);
-        let actions = lookup.start();
-
-        let lid = self.next_lookup_id;
-        self.next_lookup_id += 1;
-
-        self.active_lookups.insert(
-            lid,
-            ActiveLookup {
-                lookup,
-                kind: ActiveLookupKind::Announce { info_hash, port },
-            },
-        );
-
-        self.execute_lookup_actions(lid, &actions, Some(info_hash))
-            .await;
-    }
-
-    /// Advance a lookup with an event, execute resulting actions, and finalize if converged.
-    async fn advance_lookup(&mut self, lid: LookupId, event: LookupEvent) {
-        let actions = {
-            let active = match self.active_lookups.get_mut(&lid) {
-                Some(a) => a,
-                None => return,
-            };
-            active.lookup.apply(event)
-        };
-
-        let info_hash = match self.active_lookups.get(&lid) {
-            Some(a) => match &a.kind {
-                ActiveLookupKind::GetPeers { info_hash, .. } => Some(*info_hash),
-                ActiveLookupKind::Announce { info_hash, .. } => Some(*info_hash),
-                ActiveLookupKind::FindNode => None,
-            },
-            None => return,
-        };
-
-        self.execute_lookup_actions(lid, &actions, info_hash).await;
-
-        // Check for convergence
-        let converged = self
-            .active_lookups
-            .get(&lid)
-            .map(|a| a.lookup.is_converged())
-            .unwrap_or(false);
-
-        if converged {
-            self.finalize_lookup(lid).await;
-        }
-    }
-
-    /// Execute lookup actions (send queries and track their TIDs).
-    async fn execute_lookup_actions(
-        &mut self,
-        lid: LookupId,
-        actions: &[LookupAction],
-        info_hash: Option<[u8; 20]>,
-    ) {
-        for action in actions {
-            let LookupAction::SendQuery { id, addr } = action;
-            let tid = self.next_tid();
-
-            // Determine query type based on lookup kind
-            let query = if let Some(ih) = info_hash {
-                QueryKind::GetPeers {
-                    id: self.own_id,
-                    info_hash: ih,
-                }
-            } else {
-                QueryKind::FindNode {
-                    id: self.own_id,
-                    target: *self
-                        .active_lookups
-                        .get(&lid)
-                        .map(|a| a.lookup.target())
-                        .unwrap_or(&self.own_id),
-                }
-            };
-
-            self.pending_queries.insert(
-                tid.0.clone(),
-                PendingQuery {
-                    node_id: Some(*id),
-                    addr: *addr,
-                    sent_at: Instant::now(),
-                    kind: match &query {
-                        QueryKind::GetPeers { info_hash, .. } => PendingQueryKind::GetPeers {
-                            info_hash: *info_hash,
-                        },
-                        QueryKind::FindNode { target, .. } => {
-                            PendingQueryKind::FindNode { target: *target }
-                        }
-                        _ => PendingQueryKind::Ping,
+                self.send_query(
+                    QueryKind::FindNode {
+                        id: self.own_id,
+                        target: self.own_id,
                     },
-                },
-            );
-
-            self.tid_to_lookup.insert(tid.0.clone(), lid);
-
-            let msg = KrpcMessage::Query {
-                transaction_id: tid,
-                query,
-            };
-            self.send_krpc(&msg, *addr).await;
+                    addr,
+                    None,
+                    None,
+                )
+                .await;
+            }
         }
     }
 
-    /// Finalize a converged lookup.
-    async fn finalize_lookup(&mut self, lid: LookupId) {
-        let active = match self.active_lookups.remove(&lid) {
-            Some(a) => a,
-            None => return,
+    async fn start_lookup(&mut self, kind: ActiveLookupKind) {
+        let initial = self.routing_table.lookup_seeds(&kind.target());
+        self.begin_lookup(kind, initial).await;
+    }
+
+    async fn begin_lookup(&mut self, kind: ActiveLookupKind, initial: Vec<(NodeId, SocketAddrV4)>) {
+        let mut lookup = IterativeLookup::new(kind.target(), initial);
+        let actions = lookup.start();
+        let lid = self.next_lookup_id;
+        self.next_lookup_id += 1;
+        self.active_lookups
+            .insert(lid, ActiveLookup { kind, lookup });
+        self.execute_lookup_actions(lid, actions).await;
+    }
+
+    async fn advance_lookup(&mut self, lid: LookupId, event: LookupEvent) {
+        if let Some(active) = self.active_lookups.get_mut(&lid) {
+            let actions = active.lookup.apply(event);
+            self.execute_lookup_actions(lid, actions).await;
+        }
+    }
+
+    async fn execute_lookup_actions(&mut self, lid: LookupId, actions: Vec<LookupAction>) {
+        for LookupAction::SendQuery { id, addr } in actions {
+            let query = self.active_lookups[&lid].kind.query(self.own_id);
+            self.send_query(query, addr, Some(id), Some(lid)).await;
+        }
+        if !self.active_lookups[&lid].lookup.is_converged() {
+            return;
+        }
+        let Some(ActiveLookup { kind, lookup }) = self.active_lookups.remove(&lid) else {
+            return;
         };
-
-        // Clean up TID mappings
-        self.tid_to_lookup.retain(|_, l| *l != lid);
-
-        match active.kind {
-            ActiveLookupKind::GetPeers {
-                info_hash,
-                reply: Some(reply),
-                ..
-            } => {
-                let mut peers: Vec<SocketAddrV4> = active.lookup.collected_peers().to_vec();
-
-                // Also include locally stored peers
-                if let Some(stored) = self.peer_store.get(&info_hash) {
-                    for p in stored {
-                        if !peers.contains(&p.addr) {
-                            peers.push(p.addr);
-                        }
+        match kind {
+            ActiveLookupKind::GetPeers { info_hash, reply } => {
+                let mut peers = lookup.collected_peers().to_vec();
+                for addr in self.peer_store.recent(&info_hash) {
+                    if !peers.contains(&addr) {
+                        peers.push(addr);
                     }
                 }
-
                 let _ = reply.send(peers);
             }
             ActiveLookupKind::Announce { info_hash, port } => {
-                // Send announce_peer to nodes that gave us tokens
-                let tokens = active.lookup.tokens().clone();
-                for (node_id, (addr, token)) in tokens {
-                    self.send_announce_peer_to(info_hash, port, token, addr, node_id)
+                for (id, addr, token) in lookup.announcements() {
+                    self.send_announce_peer_to(info_hash, port, token, addr, id)
                         .await;
                 }
-
-                // Also announce to K closest that responded (even without tokens, try)
-                debug!(
-                    "announce for {} on port {} completed (tokens from {} nodes)",
-                    hex::encode(info_hash),
-                    port,
-                    active.lookup.tokens().len()
-                );
             }
-            ActiveLookupKind::FindNode => {
-                // Nothing to finalize
-            }
-            ActiveLookupKind::GetPeers { reply: None, .. } => {}
+            ActiveLookupKind::FindNode { .. } => {}
         }
     }
 
     async fn refresh_stale_buckets(&mut self) {
-        let stale = self.routing_table.buckets_needing_refresh(REFRESH_INTERVAL);
-
-        for bucket_idx in stale.iter().take(3) {
-            // Generate a random target in this bucket's range per BEP 5
-            let target = self.routing_table.random_id_in_bucket(*bucket_idx);
-            let closest = self.routing_table.closest_nodes(&target, ALPHA);
-            for node in closest {
-                self.send_find_node_to(target, node.addr, node.id).await;
-            }
+        for index in self.routing_table.buckets_needing_refresh(REFRESH_INTERVAL) {
+            let target = self.routing_table.random_id_in_bucket(index);
+            self.start_lookup(ActiveLookupKind::FindNode { target })
+                .await;
         }
     }
 
     async fn execute_routing_actions(&mut self, actions: Vec<RoutingAction>) {
-        for action in actions {
-            match action {
-                RoutingAction::PingNode { addr, .. } => {
-                    self.send_ping(addr).await;
-                }
-            }
+        for RoutingAction::PingNode { id, addr } in actions {
+            self.send_ping(addr, Some(id)).await;
         }
     }
 
-    fn store_peer(&mut self, info_hash: [u8; 20], addr: SocketAddrV4) {
-        let peers = self.peer_store.entry(info_hash).or_default();
-        // Remove existing entry for same addr
-        peers.retain(|p| p.addr != addr);
-        peers.push(StoredPeer {
-            addr,
-            added: Instant::now(),
-        });
-    }
-
-    fn cleanup_peers(&mut self) {
-        let now = Instant::now();
-        self.peer_store.retain(|_, peers| {
-            peers.retain(|p| now.duration_since(p.added) < PEER_TTL);
-            !peers.is_empty()
-        });
-    }
-
     async fn cleanup_transactions(&mut self) {
-        let now = Instant::now();
-        let timed_out: Vec<Vec<u8>> = self
+        let timed_out: Vec<_> = self
             .pending_queries
             .iter()
-            .filter(|(_, q)| now.duration_since(q.sent_at) > TRANSACTION_TIMEOUT)
+            .filter(|(_, pending)| pending.sent_at.elapsed() >= TRANSACTION_TIMEOUT)
             .map(|(tid, _)| tid.clone())
             .collect();
-
         for tid in timed_out {
-            if let Some(pending) = self.pending_queries.remove(&tid) {
-                // Emit NodeFailed so routing table can track unreliable nodes
-                if let Some(node_id) = pending.node_id {
-                    let actions = self
-                        .routing_table
-                        .apply(RoutingEvent::NodeFailed { id: node_id });
-                    self.execute_routing_actions(actions).await;
+            self.fail_query(&tid, true).await;
+        }
+    }
 
-                    // Feed timeout to active lookup if applicable
-                    if let Some(lid) = self.tid_to_lookup.remove(&tid) {
-                        self.advance_lookup(lid, LookupEvent::Timeout { node_id })
-                            .await;
-                    }
-                }
+    async fn fail_query(&mut self, tid: &TransactionId, timed_out: bool) {
+        let Some(pending) = self.pending_queries.remove(tid) else {
+            return;
+        };
+        if let Some(node_id) = pending.node_id {
+            if timed_out {
+                let actions = self.routing_table.apply(RoutingEvent::NodeFailed {
+                    id: node_id,
+                    addr: pending.addr,
+                });
+                self.execute_routing_actions(actions).await;
+            }
+            if let Some(lid) = pending.lookup {
+                self.advance_lookup(lid, LookupEvent::Timeout { node_id })
+                    .await;
             }
         }
     }
@@ -1001,10 +838,349 @@ fn to_v4(addr: std::net::SocketAddr) -> Result<SocketAddrV4> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bep::bep_0005::rpc::CompactNodeInfo;
     use std::net::Ipv4Addr;
 
     fn localhost(port: u16) -> SocketAddrV4 {
         SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn announcements_are_bounded_and_refresh_only_the_announced_endpoint() {
+        let mut store = PeerStore::default();
+        let target = [0x71; 20];
+        for port in 1..=1000 {
+            store.announce(target, localhost(port));
+        }
+        assert_eq!(
+            store.recent(&target).collect::<Vec<_>>(),
+            (993..=1000).rev().map(localhost).collect::<Vec<_>>()
+        );
+        for last in 1..=254 {
+            store.announce(
+                target,
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), 6881),
+            );
+        }
+        assert_eq!(store.recent(&target).count(), PeerStore::PER_SWARM);
+        for i in 0..=PeerStore::MAX_SWARMS {
+            let mut hash = [0; 20];
+            hash[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            store.announce(hash, localhost(6881));
+        }
+        assert_eq!(store.swarms.len(), PeerStore::MAX_SWARMS);
+        assert_eq!(store.recent(&target).count(), 0);
+        store.announce(target, localhost(6881));
+        store.announce(target, localhost(6882));
+        tokio::time::advance(PEER_TTL / 2).await;
+        store.announce(target, localhost(6881));
+        tokio::time::advance(PEER_TTL / 2).await;
+        assert_eq!(store.recent(&target).collect::<Vec<_>>(), [localhost(6881)]);
+        store.expire();
+        assert_eq!(store.oldest.len(), 1);
+        tokio::time::advance(PEER_TTL / 2).await;
+        store.expire();
+        assert!(store.oldest.is_empty());
+        assert!(store.swarms.is_empty());
+    }
+
+    /// Observe the wire responses of the actor, with the production token check and peer store.
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0005() {
+        use serde_json::json;
+        let socket = UdpSocket::bind(localhost(0)).await.unwrap();
+        let (mut node, _handle) = DhtNode::with_socket(socket, CancellationToken::new()).unwrap();
+        let id = NodeId::from([0x7d; 20]);
+        let info_hash = [0x5a; 20];
+        let tid = TransactionId(vec![0x00, 0xff]);
+        let observed = |node: &mut DhtNode| {
+            let reply = node.answer(
+                tid.clone(),
+                QueryKind::GetPeers { id, info_hash },
+                localhost(4000),
+            );
+            let (token, values) = match reply {
+                KrpcMessage::Response {
+                    response: ResponseKind::GetPeersNodes { token, .. },
+                    ..
+                } => (token, vec![]),
+                KrpcMessage::Response {
+                    response: ResponseKind::GetPeersValues { token, values, .. },
+                    ..
+                } => (token, values),
+                _ => panic!("missing get_peers response"),
+            };
+            let peers: Vec<_> = values
+                .into_iter()
+                .map(|peer| {
+                    if peer.addr == localhost(6881) {
+                        "explicit"
+                    } else if peer.addr == localhost(5000) {
+                        "implied"
+                    } else {
+                        "foreign"
+                    }
+                })
+                .collect();
+            (token, peers)
+        };
+        let mut run = vec![json!({"state":{"peers":observed(&mut node).1}})];
+        let mut token = vec![];
+        for step in [
+            "explicit", "issue", "foreign", "explicit", "explicit", "rotate", "implied", "rotate",
+            "explicit", "issue", "implied",
+        ] {
+            let observation = match step {
+                "issue" => {
+                    let (new_token, peers) = observed(&mut node);
+                    token = new_token;
+                    json!({"action":"issue","state":{"peers":peers}})
+                }
+                "rotate" => {
+                    tokio::time::advance(TOKEN_ROTATE_INTERVAL).await;
+                    json!({"action":"rotate","state":{"peers":observed(&mut node).1}})
+                }
+                _ => {
+                    let sender = if step == "foreign" {
+                        SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 5000)
+                    } else {
+                        localhost(5000)
+                    };
+                    let reply = node.answer(
+                        tid.clone(),
+                        QueryKind::AnnouncePeer {
+                            id,
+                            info_hash,
+                            port: 6881,
+                            token: token.clone(),
+                            implied_port: step == "implied",
+                        },
+                        sender,
+                    );
+                    let accepted = match reply {
+                        KrpcMessage::Response {
+                            response: ResponseKind::AnnouncePeer { .. },
+                            ..
+                        } => true,
+                        KrpcMessage::Error {
+                            code: ERR_PROTOCOL, ..
+                        } => false,
+                        _ => panic!("unexpected announce response {reply:?}"),
+                    };
+                    json!({"action":"announce", "args":[step], "state":{"peers":observed(&mut node).1, "accepted":accepted}})
+                }
+            };
+            run.push(observation);
+        }
+        crate::bep::conformance::trace(5, run);
+    }
+
+    async fn recv_query(socket: &UdpSocket) -> (TransactionId, QueryKind) {
+        let mut buf = [0; MAX_PACKET_SIZE];
+        let bytes = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let KrpcMessage::Query {
+            transaction_id,
+            query,
+        } = KrpcMessage::decode(&buf[..bytes]).unwrap()
+        else {
+            panic!("expected KRPC query")
+        };
+        (transaction_id, query)
+    }
+
+    #[tokio::test]
+    async fn lookup_only_completes_for_the_expected_node_and_method_or_its_error() {
+        let socket = UdpSocket::bind(localhost(0)).await.unwrap();
+        let (mut node, _handle) = DhtNode::with_socket(socket, CancellationToken::new()).unwrap();
+        let remote = UdpSocket::bind(localhost(0)).await.unwrap();
+        let addr = to_v4(remote.local_addr().unwrap()).unwrap();
+        let other = localhost(if addr.port() == 5001 { 5002 } else { 5001 });
+        let id = NodeId::from([0x77; 20]);
+        node.routing_table
+            .apply(RoutingEvent::NodeResponded { id, addr });
+        let (reply, mut result) = oneshot::channel();
+        node.handle_command(DhtCommand::GetPeers {
+            info_hash: [0xcd; 20],
+            reply,
+        })
+        .await;
+        let (tid, query) = recv_query(&remote).await;
+        assert!(matches!(query, QueryKind::GetPeers { .. }));
+        let values = |id| ResponseKind::GetPeersValues {
+            id,
+            token: vec![0x44],
+            values: vec![CompactPeerInfo {
+                addr: localhost(6881),
+            }],
+        };
+        node.handle_response(tid.clone(), values(id), other).await;
+        node.handle_response(tid.clone(), values(NodeId::from([0x55; 20])), addr)
+            .await;
+        node.handle_response(tid.clone(), ResponseKind::Ping { id }, addr)
+            .await;
+        let error = KrpcMessage::Error {
+            transaction_id: tid,
+            code: ERR_PROTOCOL,
+            message: "Invalid argument".into(),
+        }
+        .encode()
+        .unwrap();
+        node.handle_incoming(&error, other).await;
+        assert!(matches!(
+            result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        node.handle_incoming(&error, addr).await;
+        assert!(result.try_recv().unwrap().is_empty());
+        assert!(node.pending_queries.is_empty());
+        assert!(node.active_lookups.is_empty());
+    }
+
+    async fn referral_timeouts() -> Result<Vec<serde_json::Value>> {
+        use serde_json::json;
+        let socket = UdpSocket::bind(localhost(0)).await?;
+        let (mut node, _handle) = DhtNode::with_socket(socket, CancellationToken::new())?;
+        let verified = UdpSocket::bind(localhost(0)).await?;
+        let stale = UdpSocket::bind(localhost(0)).await?;
+        let id = NodeId::from([0x77; 20]);
+        let addr = to_v4(verified.local_addr()?)?;
+        let other = to_v4(stale.local_addr()?)?;
+        node.routing_table
+            .apply(RoutingEvent::NodeResponded { id, addr });
+        let observe = |node: &DhtNode| {
+            json!({
+                "pending":!node.active_lookups.is_empty(),
+                "current":node.pending_queries.values().any(|q| q.addr == addr),
+                "advertised":node.routing_table.referrals(&id).iter().any(|entry| entry.addr == addr),
+                "usable":node.routing_table.lookup_seeds(&id).contains(&(id,addr)),
+            })
+        };
+        let mut trace = vec![json!({"state":observe(&node)})];
+        for endpoint in [other, other, addr, other, addr] {
+            let (reply, mut result) = oneshot::channel();
+            node.begin_lookup(
+                ActiveLookupKind::GetPeers {
+                    info_hash: [0xab; 20],
+                    reply,
+                },
+                vec![(id, endpoint)],
+            )
+            .await;
+            trace.push(json!({"action":"issue","args":[endpoint==addr],"state":observe(&node)}));
+            tokio::time::advance(TRANSACTION_TIMEOUT).await;
+            node.cleanup_transactions().await;
+            assert!(result.try_recv()?.is_empty());
+            assert!(node.pending_queries.is_empty());
+            trace.push(json!({"action":"expire","state":observe(&node)}));
+        }
+        Ok(trace)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_referral_times_out_without_penalizing_the_verified_endpoint() -> Result<()> {
+        let trace = referral_timeouts().await?;
+        let outcomes = trace.iter().skip(2).step_by(2).map(|event| {
+            let state = &event["state"];
+            (state["advertised"] == true, state["usable"] == true)
+        });
+        assert!(outcomes.eq([
+            (true, true),
+            (true, true),
+            (false, true),
+            (false, true),
+            (false, false)
+        ]));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0005_timeout() -> Result<()> {
+        crate::bep::conformance::trace_model("bep_0005_timeout", 5, referral_timeouts().await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bootstrap_checks_referrals_and_announces_the_requested_tcp_port() {
+        let socket = UdpSocket::bind(localhost(0)).await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let (mut node, handle) = DhtNode::with_socket(socket, CancellationToken::new()).unwrap();
+        assert_eq!(handle.port_message(), PeerMessage::Port { port });
+        let router = UdpSocket::bind(localhost(0)).await.unwrap();
+        let remote = UdpSocket::bind(localhost(0)).await.unwrap();
+        let bootstrap = to_v4(router.local_addr().unwrap()).unwrap();
+        let addr = to_v4(remote.local_addr().unwrap()).unwrap();
+        let id = NodeId::from([0x6a; 20]);
+        let router_id = NodeId::from([0x55; 20]);
+        node.handle_command(DhtCommand::AddBootstrapNode { addr: bootstrap })
+            .await;
+        let (tid, query) = recv_query(&router).await;
+        assert!(
+            matches!(query, QueryKind::FindNode { id, target } if id == target && id == node.own_id)
+        );
+        node.handle_response(
+            tid,
+            ResponseKind::FindNode {
+                id: router_id,
+                nodes: vec![CompactNodeInfo { id, addr }],
+            },
+            bootstrap,
+        )
+        .await;
+        assert_eq!(
+            node.routing_table
+                .bootstrap_contacts()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(bootstrap.ip().to_string(), bootstrap.port())]
+        );
+        let (tid, _) = recv_query(&remote).await;
+        node.handle_response(tid, ResponseKind::FindNode { id, nodes: vec![] }, addr)
+            .await;
+        assert_eq!(
+            node.routing_table.bootstrap_contacts().into_iter().count(),
+            2
+        );
+        let info_hash = [0x31; 20];
+        node.handle_command(DhtCommand::Announce {
+            info_hash,
+            port: 6881,
+        })
+        .await;
+        for (socket, id, addr, opaque) in [
+            (&router, router_id, bootstrap, 0xaa),
+            (&remote, id, addr, 0xbb),
+        ] {
+            let (tid, query) = recv_query(socket).await;
+            assert!(matches!(query, QueryKind::GetPeers {info_hash:h, ..} if h == info_hash));
+            node.handle_response(
+                tid,
+                ResponseKind::GetPeersNodes {
+                    id,
+                    nodes: vec![],
+                    token: vec![opaque],
+                },
+                addr,
+            )
+            .await;
+        }
+        for (socket, opaque) in [(&router, 0xaa), (&remote, 0xbb)] {
+            let (_, query) = recv_query(socket).await;
+            assert_eq!(
+                query,
+                QueryKind::AnnouncePeer {
+                    id: node.own_id,
+                    info_hash,
+                    port: 6881,
+                    token: vec![opaque],
+                    implied_port: false
+                }
+            );
+        }
     }
 
     // -- Announce token tests --
@@ -1018,12 +1194,14 @@ mod tests {
     }
 
     #[test]
-    fn token_rejects_wrong_addr() {
+    fn token_follows_ip_across_nat_port_changes() {
         let tm = AnnounceTokens::new();
         let addr1 = localhost(6881);
         let addr2 = localhost(6882);
         let token = tm.generate_token(&addr1);
-        assert!(!tm.validate_token(&token, &addr2));
+        assert!(tm.validate_token(&token, &addr2));
+        let other = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 6881);
+        assert!(!tm.validate_token(&token, &other));
     }
 
     #[test]
@@ -1126,12 +1304,11 @@ mod tests {
         let response = KrpcMessage::decode(&buf[..len]).unwrap();
         match response {
             KrpcMessage::Response {
-                response: ResponseKind::FindNode { id, .. },
+                response: ResponseKind::FindNode { id, nodes },
                 ..
             } => {
                 assert_eq!(id, dht_id);
-                // The mock peer itself was added to the routing table when
-                // the query was processed, so nodes may not be empty.
+                assert!(nodes.is_empty(), "a query alone cannot prove reachability");
             }
             other => panic!("expected find_node response, got {:?}", other),
         }
@@ -1342,9 +1519,44 @@ mod tests {
         handle.ping(localhost(9999)).await.unwrap();
 
         // Test get_peers returns (empty since no peers known)
+        assert!(
+            handle
+                .bootstrap_contacts()
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .is_none()
+        );
         let peers = handle.get_peers([0xDD; 20]).await.unwrap();
         assert!(peers.is_empty());
 
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn invalid_arguments_retain_the_query_transaction_id() {
+        let cancel = CancellationToken::new();
+        let socket = UdpSocket::bind(localhost(0)).await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (_handle, _) = DhtNode::start_with_socket(socket, cancel.clone())
+            .await
+            .unwrap();
+        let remote = UdpSocket::bind(localhost(0)).await.unwrap();
+        remote
+            .send_to(b"d1:ad2:id1:xe1:q4:ping1:t2:xx1:y1:qe", addr)
+            .await
+            .unwrap();
+        let mut buf = [0; MAX_PACKET_SIZE];
+        let bytes = tokio::time::timeout(Duration::from_secs(2), remote.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(KrpcMessage::decode(&buf[..bytes]).unwrap(), KrpcMessage::Error {
+            transaction_id, code: ERR_PROTOCOL, ..
+        } if transaction_id.0 == b"xx")
+        );
         cancel.cancel();
     }
 
@@ -1505,5 +1717,58 @@ mod tests {
         }
 
         cancel.cancel();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0005_transaction() {
+        use serde_json::json;
+        let socket = UdpSocket::bind(localhost(0)).await.unwrap();
+        let (mut node, _handle) = DhtNode::with_socket(socket, CancellationToken::new()).unwrap();
+        let remote = UdpSocket::bind(localhost(0)).await.unwrap();
+        let addr = to_v4(remote.local_addr().unwrap()).unwrap();
+        let other = localhost(if addr.port() == 5001 { 5002 } else { 5001 });
+        let expected = NodeId::from([0x35; 20]);
+        node.send_query(
+            QueryKind::FindNode {
+                id: node.own_id,
+                target: node.own_id,
+            },
+            addr,
+            Some(expected),
+            None,
+        )
+        .await;
+        let (tid, _) = recv_query(&remote).await;
+        let observe = |node: &DhtNode| {
+            json!({
+                "pending":node.pending_queries.contains_key(&tid),
+                "verified":!node.routing_table.referrals(&expected).is_empty(),
+            })
+        };
+        let mut trace = vec![json!({"state":observe(&node)})];
+        // Deliver every mismatch before the only matching response, then replay it.
+        for bits in (0..16).chain([15]) {
+            let args = [1, 2, 4, 8].map(|mask| bits & mask != 0);
+            let transaction = if args[0] {
+                tid.clone()
+            } else {
+                TransactionId(vec![0x7f])
+            };
+            let source = if args[1] { addr } else { other };
+            let id = if args[2] {
+                expected
+            } else {
+                NodeId::from([0xd3; 20])
+            };
+            let response = if args[3] {
+                ResponseKind::FindNode { id, nodes: vec![] }
+            } else {
+                ResponseKind::Ping { id }
+            };
+            node.handle_response(transaction, response, source).await;
+            trace.push(json!({"action":"receive","args":args,"state":observe(&node)}));
+        }
+        crate::bep::conformance::trace_model("bep_0005_transaction", 5, trace);
     }
 }

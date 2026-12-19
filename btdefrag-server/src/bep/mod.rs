@@ -3,6 +3,8 @@
 
 /// Base protocol, v1 metainfo and HTTP announces.
 pub mod bep_0003;
+/// Reserved flags and message allocations.
+pub mod bep_0004;
 /// Distributed hash table.
 pub mod bep_0005;
 /// Fast extension.
@@ -27,7 +29,12 @@ pub mod bep_0021;
 pub mod bep_0023;
 /// External IP address.
 pub mod bep_0024;
+/// Private tracker isolation.
+pub mod bep_0027;
 /// File attributes.
 pub mod bep_0047;
 /// BitTorrent v2 and hybrid metainfo, Merkle trees and hash exchange.
 pub mod bep_0052;
+
+#[cfg(test)]
+pub(crate) mod conformance;

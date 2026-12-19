@@ -1,3 +1,4 @@
+pub mod bencode;
 pub mod bitfield;
 pub mod choking;
 pub mod handshake;

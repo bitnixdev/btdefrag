@@ -4,6 +4,7 @@ use sqlx::sqlite::SqlitePool;
 
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 use crate::storage::layout::{TorrentFile, TorrentLayout};
+use crate::torrent::{Metainfo, Verification};
 
 /// btdefrag's own SQLite database for tracking managed files,
 /// locations, and torrent memberships.
@@ -88,17 +89,7 @@ pub struct DownloadInput {
     pub info_hash: [u8; 20],
     pub file_index: i32,
     pub file_offset: i64,
-    pub torrent: Option<NewTorrent>,
-}
-
-pub struct NewTorrent {
-    pub name: String,
-    pub piece_length: i64,
-    pub total_size: i64,
-    pub tracker_tiers: Vec<Vec<String>>,
-    pub info_dict: Vec<u8>,
-    pub files: Vec<TorrentFile>,
-    pub hashes: Vec<[u8; 20]>,
+    pub torrent: Option<Metainfo>,
 }
 
 impl OwnDb {
@@ -1304,21 +1295,24 @@ impl OwnDb {
             let hash = &input.info_hash[..];
             if let Some(t) = &input.torrent {
                 sqlx::query(
-                    "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, info_dict, left_bytes)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                    "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, info_dict, left_bytes, info_hash_v2, meta_version)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                      ON CONFLICT(info_hash) DO UPDATE SET
-                        tracker_urls = excluded.tracker_urls, info_dict = excluded.info_dict",
+                        tracker_urls = excluded.tracker_urls, info_dict = excluded.info_dict,
+                        info_hash_v2 = excluded.info_hash_v2, meta_version = excluded.meta_version",
                 )
                 .bind(hash)
                 .bind(&t.name)
                 .bind(t.piece_length)
-                .bind(t.total_size)
-                .bind(serde_json::to_string(&t.tracker_tiers)?)
-                .bind(&t.info_dict)
-                .bind(t.total_size)
+                .bind(t.total_size())
+                .bind(serde_json::to_string(&t.tracker_url_tiers)?)
+                .bind(&t.info_dict_bytes)
+                .bind(t.total_size())
+                .bind(t.v2().map(|v| v.identity_bytes()))
+                .bind(t.version().to_db_int())
                 .execute(&mut *tx)
                 .await?;
-                for f in &t.files {
+                for f in &t.file_metas {
                     sqlx::query(
                         "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding)
                         VALUES (?,?,?,?,?) ON CONFLICT(info_hash,file_index) DO NOTHING",
@@ -1327,11 +1321,36 @@ impl OwnDb {
                     .bind(f.file_index)
                     .bind(&f.path)
                     .bind(f.size)
-                    .bind(f.is_padding)
+                    .bind(f.is_padding())
                     .execute(&mut *tx)
                     .await?;
                 }
-                Self::insert_piece_batches(&mut tx, hash, &t.hashes).await?;
+                for (index, root, layer) in t.rooted_files() {
+                    sqlx::query("UPDATE torrent_files SET pieces_root = ? WHERE info_hash = ? AND file_index = ?")
+                        .bind(root.as_slice()).bind(hash).bind(index).execute(&mut *tx).await?;
+                    if let Some(layer) = layer {
+                        sqlx::query(
+                            "INSERT INTO torrent_piece_layers(info_hash, file_index, pieces_root, layer_hashes)
+                             VALUES (?,?,?,?) ON CONFLICT(info_hash, file_index) DO UPDATE SET
+                             pieces_root=excluded.pieces_root, layer_hashes=excluded.layer_hashes"
+                        ).bind(hash).bind(index).bind(root.as_slice()).bind(layer).execute(&mut *tx).await?;
+                    }
+                }
+                match &t.verification {
+                    Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
+                        Self::insert_piece_batches(&mut tx, hash, hashes).await?
+                    }
+                    Verification::V2(_) => {
+                        // Availability rows use the same numbering as the seed path.
+                        // No SHA-1 placeholder is ever used to verify a v2 file.
+                        Self::insert_piece_batches(
+                            &mut tx,
+                            hash,
+                            &vec![[0; 20]; t.piece_count() as usize],
+                        )
+                        .await?;
+                    }
+                }
             }
             sqlx::query(
                 "INSERT INTO download_sources
@@ -1407,8 +1426,8 @@ impl OwnDb {
         .execute(&mut *tx)
         .await?;
 
-        // Keep existing seed paths. Only advertise v1 pieces that can be
-        // read entirely from this file, including a short final piece.
+        // Advertise only whole pieces backed by this file. V2 aligns every
+        // file, so its last piece ends before the next file's alignment gap.
         let mapped = sqlx::query(
             "UPDATE torrent_files SET disk_path = ?3
              WHERE info_hash = ?2 AND COALESCE(disk_path, '') IN ('', ?3)
@@ -1426,11 +1445,17 @@ impl OwnDb {
                  FROM download_sources ds
                  JOIN torrents t ON t.info_hash = ds.info_hash
                  JOIN downloads d ON d.id = ds.download_id
+                 LEFT JOIN torrent_files pad ON pad.info_hash=ds.info_hash AND pad.is_padding=1
+                     AND pad.file_index=(SELECT MIN(f.file_index) FROM torrent_files f
+                        WHERE f.info_hash=ds.info_hash AND f.file_index>ds.file_index AND f.size>0)
                  WHERE ds.download_id = ?1 AND ds.info_hash = ?2
-                   AND p.info_hash = ds.info_hash AND t.meta_version = 1
+                   AND p.piece_index * t.piece_length < ds.file_offset_in_torrent + d.target_size
+                   AND p.info_hash = ds.info_hash
                    AND p.piece_index * t.piece_length >= ds.file_offset_in_torrent
-                   AND MIN((p.piece_index + 1) * t.piece_length, t.total_size)
-                       <= ds.file_offset_in_torrent + d.target_size",
+                   AND (t.meta_version = 2
+                     OR (t.meta_version IN (1,3)
+                         AND MIN((p.piece_index + 1) * t.piece_length, t.total_size)
+                            <= ds.file_offset_in_torrent + d.target_size + COALESCE(pad.size,0)))",
             )
             .bind(id)
             .bind(info_hash)

@@ -1,227 +1,334 @@
-/// BEP 47 — Padding Files and Extended File Attributes.
-///
-/// Parses the `attr` field from torrent file entries into a structured type.
-/// Attribute characters: `p` (padding), `h` (hidden), `x` (executable), `l` (symlink).
-use lava_torrent::bencode::BencodeElem;
+//! BEP 47 file properties shared by v1 lists and v2 file trees.
+//! Symlink targets describe metadata only. Never follow links from the network.
+use crate::bep::bep_0003::metainfo::PathComponent;
+use anyhow::{Context, Result, bail, ensure};
+use serde_bencode::value::Value;
+use std::collections::HashMap;
 
-/// Parsed file attributes from BEP 47's `attr` field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileAttributes {
+type Fields = HashMap<Vec<u8>, Value>;
+
+#[derive(Clone, Debug, Default)]
+pub struct FileProperties {
     padding: bool,
-    executable: bool,
     hidden: bool,
-    symlink: bool,
+    executable: bool,
+    target: Option<String>,
+    hint: Option<[u8; 20]>,
 }
 
-impl FileAttributes {
-    /// Parse attributes from a raw `attr` bencode element.
-    pub fn from_attr_elem(elem: Option<&BencodeElem>) -> Self {
-        let mut attrs = Self {
-            padding: false,
-            executable: false,
-            hidden: false,
-            symlink: false,
+impl FileProperties {
+    /// Determine length together with the attributes. Only a symlink may
+    /// omit its length, and must still contribute zero bytes.
+    pub fn read(fields: &Fields) -> Result<(i64, Self)> {
+        let flags = match fields.get(b"attr".as_slice()) {
+            Some(Value::Bytes(flags)) => flags.as_slice(),
+            _ => &[],
         };
-
-        let bytes: &[u8] = match elem {
-            Some(BencodeElem::String(s)) => s.as_bytes(),
-            Some(BencodeElem::Bytes(b)) => b.as_slice(),
-            _ => return attrs,
+        let padding = flags.contains(&b'p');
+        let symlink = flags.contains(&b'l');
+        ensure!(
+            !(padding && symlink),
+            "conflicting padding and symlink attributes"
+        );
+        let size = match fields.get(b"length".as_slice()) {
+            Some(Value::Int(n)) if *n >= 0 => *n,
+            None if symlink => 0,
+            _ => bail!("missing or invalid file length"),
         };
+        let target = if symlink {
+            ensure!(size == 0, "nonempty symlink");
+            let path = fields
+                .get(b"symlink path".as_slice())
+                .context("missing symlink target")?;
+            Some(Self::relative(path)?)
+        } else {
+            None
+        };
+        // Malformed optional hints cannot invalidate otherwise usable files.
+        let hint = match fields.get(b"sha1".as_slice()) {
+            Some(Value::Bytes(bytes)) => bytes.as_slice().try_into().ok(),
+            _ => None,
+        };
+        Ok((
+            size,
+            Self {
+                padding,
+                hidden: flags.contains(&b'h'),
+                executable: flags.contains(&b'x'),
+                target,
+                hint,
+            },
+        ))
+    }
 
-        for &ch in bytes {
-            match ch {
-                b'p' => attrs.padding = true,
-                b'h' => attrs.hidden = true,
-                b'x' => attrs.executable = true,
-                b'l' => attrs.symlink = true,
-                _ => {}
-            }
+    fn relative(path: &Value) -> Result<String> {
+        let Value::List(parts) = path else {
+            bail!("invalid file path")
+        };
+        ensure!(!parts.is_empty(), "empty file path");
+        let mut path = std::path::PathBuf::new();
+        for part in parts {
+            let Value::Bytes(bytes) = part else {
+                bail!("invalid path component")
+            };
+            let name = std::str::from_utf8(bytes)?;
+            PathComponent::new(name)?;
+            path.push(name);
         }
-
-        attrs
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid UTF-8 path"))
     }
 
-    /// Extract attributes from a lava_torrent file's `extra_fields`.
-    pub fn from_lava_file(file: &lava_torrent::torrent::v1::File) -> Self {
-        let elem = file.extra_fields.as_ref().and_then(|ef| ef.get("attr"));
-        Self::from_attr_elem(elem)
-    }
-
-    /// Parse attributes from raw bytes (e.g., from serde_bencode values).
-    pub fn from_attr_bytes(bytes: &[u8]) -> Self {
-        let mut attrs = Self {
-            padding: false,
-            executable: false,
-            hidden: false,
-            symlink: false,
-        };
-        for &ch in bytes {
-            match ch {
-                b'p' => attrs.padding = true,
-                b'h' => attrs.hidden = true,
-                b'x' => attrs.executable = true,
-                b'l' => attrs.symlink = true,
-                _ => {}
-            }
-        }
-        attrs
-    }
-
-    /// Returns an empty set of attributes (all false).
-    pub fn empty() -> Self {
-        Self {
-            padding: false,
-            executable: false,
-            hidden: false,
-            symlink: false,
+    /// The synthetic name is only for indexing. Repeated gaps of the same
+    /// length can share a name because no padding file is written.
+    pub fn v1_path(&self, fields: &Fields, size: i64) -> Result<String> {
+        match fields.get(b"path".as_slice()) {
+            Some(value) => Self::relative(value),
+            None if self.padding => Ok(format!(".pad{}{size}", std::path::MAIN_SEPARATOR)),
+            None => bail!("missing file path"),
         }
     }
 
     pub fn is_padding(&self) -> bool {
         self.padding
     }
-
-    pub fn is_executable(&self) -> bool {
-        self.executable
-    }
-
     pub fn is_hidden(&self) -> bool {
         self.hidden
     }
-
+    pub fn is_executable(&self) -> bool {
+        self.executable
+    }
     pub fn is_symlink(&self) -> bool {
-        self.symlink
+        self.target.is_some()
+    }
+    pub fn link_target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
+    /// Hints only rank candidates. Every piece still needs its wire digest.
+    pub fn suggests_sha1(&self, digest: &[u8; 20]) -> bool {
+        !self.padding && !self.is_symlink() && self.hint.as_ref() == Some(digest)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use crate::bep::bep_0003::{metainfo::V1Metainfo, piece::PieceHash};
+    use crate::bep::bep_0052::metainfo::TorrentVersion;
+    use crate::storage::layout::{TorrentFile, TorrentLayout};
+    use crate::torrent::Metainfo;
+    use serde_bencode::value::Value::{Bytes, Dict, Int, List};
+    use sha1::{Digest, Sha1};
 
-    fn attrs_from_str(s: &str) -> FileAttributes {
-        let elem = BencodeElem::String(s.to_string());
-        FileAttributes::from_attr_elem(Some(&elem))
-    }
-
-    fn attrs_from_bytes(b: &[u8]) -> FileAttributes {
-        let elem = BencodeElem::Bytes(b.to_vec());
-        FileAttributes::from_attr_elem(Some(&elem))
-    }
-
-    // --- Command-side: from_attr_elem ---
-
-    #[test]
-    fn attr_p_only() {
-        let a = attrs_from_str("p");
-        assert!(a.is_padding());
-        assert!(!a.is_executable());
-        assert!(!a.is_hidden());
-        assert!(!a.is_symlink());
-    }
-
-    #[test]
-    fn attr_all_flags_phxl() {
-        let a = attrs_from_str("phxl");
-        assert!(a.is_padding());
-        assert!(a.is_hidden());
-        assert!(a.is_executable());
-        assert!(a.is_symlink());
+    fn single(attrs: &[u8], hint: &[u8]) -> Result<Metainfo> {
+        let info = Dict(
+            [
+                (b"name".to_vec(), Bytes("café".as_bytes().to_vec())),
+                (b"length".to_vec(), Int(3)),
+                (b"piece length".to_vec(), Int(16384)),
+                (b"pieces".to_vec(), Bytes(Sha1::digest(b"abc").to_vec())),
+                (b"attr".to_vec(), Bytes(attrs.to_vec())),
+                (b"sha1".to_vec(), Bytes(hint.to_vec())),
+            ]
+            .into(),
+        );
+        Metainfo::parse(&serde_bencode::to_bytes(&Dict(
+            [(b"info".to_vec(), info)].into(),
+        ))?)
     }
 
     #[test]
-    fn attr_mixed_order_xp() {
-        let a = attrs_from_str("xp");
-        assert!(a.is_padding());
-        assert!(a.is_executable());
-        assert!(!a.is_hidden());
-        assert!(!a.is_symlink());
+    fn flags_commute_and_hints_never_replace_canonical_piece_hashes() -> Result<()> {
+        let hint: [u8; 20] = Sha1::digest(b"bad").into();
+        for attrs in [b"hx".as_slice(), b"xzhx", b"hhxx", b"\xffxh"] {
+            let meta = single(attrs, &hint)?;
+            let file = &meta.file_metas[0];
+            assert!(file.is_hidden() && file.is_executable());
+            assert!(file.suggests_sha1(&hint));
+            assert!(!file.is_padding() && !file.is_symlink());
+            let crate::torrent::Verification::V1(hashes) = meta.verification else {
+                unreachable!()
+            };
+            let piece = PieceHash::from(hashes[0]);
+            assert!(piece.matches(b"abc"));
+            assert!(!piece.matches(b"bad"));
+        }
+        for hint_len in [0, 1, 19, 21, 40] {
+            let meta = single(b"unknown", &vec![0; hint_len])?;
+            assert!(!meta.file_metas[0].suggests_sha1(&[0; 20]));
+        }
+        Ok(())
     }
 
     #[test]
-    fn attr_empty_string() {
-        let a = attrs_from_str("");
-        assert!(!a.is_padding());
-        assert!(!a.is_executable());
-        assert!(!a.is_hidden());
-        assert!(!a.is_symlink());
-    }
-
-    #[test]
-    fn attr_unknown_chars_ignored() {
-        let a = attrs_from_str("zpq");
-        assert!(a.is_padding());
-        assert!(!a.is_executable());
-        assert!(!a.is_hidden());
-        assert!(!a.is_symlink());
-    }
-
-    #[test]
-    fn attr_only_unknown() {
-        let a = attrs_from_str("zq");
-        assert!(!a.is_padding());
-        assert!(!a.is_executable());
-        assert!(!a.is_hidden());
-        assert!(!a.is_symlink());
-    }
-
-    #[test]
-    fn attr_bytes_p() {
-        let a = attrs_from_bytes(b"p");
-        assert!(a.is_padding());
-        assert!(!a.is_executable());
-    }
-
-    #[test]
-    fn attr_bytes_phx() {
-        let a = attrs_from_bytes(b"phx");
-        assert!(a.is_padding());
-        assert!(a.is_hidden());
-        assert!(a.is_executable());
-        assert!(!a.is_symlink());
-    }
-
-    #[test]
-    fn attr_missing_none() {
-        let a = FileAttributes::from_attr_elem(None);
-        assert!(!a.is_padding());
-        assert!(!a.is_executable());
-        assert!(!a.is_hidden());
-        assert!(!a.is_symlink());
-    }
-
-    #[test]
-    fn attr_wrong_type_int() {
-        let elem = BencodeElem::Integer(42);
-        let a = FileAttributes::from_attr_elem(Some(&elem));
-        assert!(!a.is_padding());
-        assert!(!a.is_executable());
-    }
-
-    // --- Command-side: from_lava_file ---
-
-    #[test]
-    fn from_lava_file_no_extra_fields() {
-        let file = lava_torrent::torrent::v1::File {
-            length: 1024,
-            path: std::path::PathBuf::from("test.txt"),
-            extra_fields: None,
+    fn valid_utf8_piece_bytes_are_binary_and_both_sizes_cannot_coexist() -> Result<()> {
+        let pieces = b"01234567890123456789";
+        let raw = [
+            b"d6:lengthi1e4:name1:a12:piece lengthi4e6:pieces20:".as_slice(),
+            pieces,
+            b"e",
+        ]
+        .concat();
+        let torrent = [b"d4:info".as_slice(), &raw, b"e"].concat();
+        let parsed = V1Metainfo::parse(&torrent)?;
+        assert_eq!(parsed.info_hash()[..], Sha1::digest(&raw)[..]);
+        let meta = Metainfo::parse(&torrent)?;
+        let crate::torrent::Verification::V1(hashes) = meta.verification else {
+            unreachable!()
         };
-        let a = FileAttributes::from_lava_file(&file);
-        assert!(!a.is_padding());
+        assert_eq!(hashes, [*pieces]);
+        let both = [b"d4:infod5:filesle".as_slice(), &raw[1..], b"e"].concat();
+        assert!(Metainfo::parse(&both).is_err());
+        Ok(())
     }
 
     #[test]
-    fn from_lava_file_with_padding() {
-        let mut ef = HashMap::new();
-        ef.insert("attr".to_string(), BencodeElem::String("p".to_string()));
-        let file = lava_torrent::torrent::v1::File {
-            length: 512,
-            path: std::path::PathBuf::from(".pad/512"),
-            extra_fields: Some(ef),
-        };
-        let a = FileAttributes::from_lava_file(&file);
-        assert!(a.is_padding());
+    fn v2_links_need_a_safe_path_and_no_piece_root() -> Result<()> {
+        for target in [
+            b"doc".as_slice(),
+            b"",
+            b".",
+            b"..",
+            b"../secret",
+            b"/tmp",
+            b"D:disk",
+            b"a\\b",
+            b"x\0y",
+        ] {
+            let entry = |props: Fields| Dict([(Vec::new(), Dict(props))].into());
+            let link = entry(
+                [
+                    (b"attr".to_vec(), Bytes(b"lx".to_vec())),
+                    (b"symlink path".to_vec(), List(vec![Bytes(target.to_vec())])),
+                ]
+                .into(),
+            );
+            let doc = entry(
+                [
+                    (b"length".to_vec(), Int(1)),
+                    (b"pieces root".to_vec(), Bytes(vec![42; 32])),
+                ]
+                .into(),
+            );
+            let info = Dict(
+                [
+                    (
+                        b"file tree".to_vec(),
+                        Dict([(b"doc".to_vec(), doc), (b"link".to_vec(), link)].into()),
+                    ),
+                    (b"meta version".to_vec(), Int(2)),
+                    (b"name".to_vec(), Bytes(b"docs".to_vec())),
+                    (b"piece length".to_vec(), Int(16384)),
+                ]
+                .into(),
+            );
+            let parsed =
+                Metainfo::restore(&serde_bencode::to_bytes(&info)?, Vec::new(), Vec::new());
+            if target == b"doc" {
+                let parsed = parsed?;
+                let link = &parsed.file_metas[1];
+                assert_eq!(link.link_target(), Some("doc"));
+                assert!(link.is_symlink() && link.is_executable());
+                assert_eq!(parsed.total_size(), 1);
+                assert_eq!(parsed.piece_count(), 1);
+            } else {
+                assert!(parsed.is_err(), "accepted target {target:?}");
+            }
+        }
+        Ok(())
+    }
+
+    fn two_files(padding: bool, link: bool, path: u8, target: u8, length: u8) -> Vec<u8> {
+        let mut flags = vec![b'?'];
+        if padding {
+            flags.push(b'p');
+        }
+        if link {
+            flags.push(b'l');
+        }
+        let mut tail = Fields::from([
+            (b"attr".to_vec(), Bytes(flags)),
+            (b"sha1".to_vec(), Bytes(vec![47; 20])),
+        ]);
+        if length != 0 {
+            tail.insert(b"length".to_vec(), Int(if length == 1 { 0 } else { 3 }));
+        }
+        for (key, kind, valid) in [
+            (b"path".as_slice(), path, b"tail".as_slice()),
+            (b"symlink path", target, b"head"),
+        ] {
+            if kind != 0 {
+                let part = if kind == 1 { valid } else { b".." };
+                tail.insert(key.to_vec(), List(vec![Bytes(part.to_vec())]));
+            }
+        }
+        let head = Dict(
+            [
+                (b"length".to_vec(), Int(1)),
+                (b"path".to_vec(), List(vec![Bytes(b"head".to_vec())])),
+            ]
+            .into(),
+        );
+        let info = Dict(
+            [
+                (b"files".to_vec(), List(vec![head, Dict(tail)])),
+                (b"name".to_vec(), Bytes(b"bundle".to_vec())),
+                (b"piece length".to_vec(), Int(4)),
+                (b"pieces".to_vec(), Bytes(vec![0xa7; 20])),
+            ]
+            .into(),
+        );
+        serde_bencode::to_bytes(&Dict([(b"info".to_vec(), info)].into())).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0047() {
+        use serde_json::json;
+        let mut run = vec![json!({"state":{"accepted":Metainfo::parse(b"de").is_ok()}})];
+        for n in 0u8..108 {
+            let (padding, link, path, target, length) =
+                (n % 2 != 0, n / 2 % 2 != 0, n / 4 % 3, n / 12 % 3, n / 36);
+            let bytes = two_files(padding, link, path, target, length);
+            let parsed = Metainfo::parse(&bytes);
+            let mut state = json!({"accepted":parsed.is_ok()});
+            if let Ok(meta) = &parsed {
+                let file = &meta.file_metas[1];
+                state["padding"] = json!(file.is_padding());
+                state["link"] = json!(file.is_symlink());
+                state["points_inside"] = json!(file.link_target() == Some("head"));
+                state["size"] = json!(file.size);
+                state["hint"] = json!(file.suggests_sha1(&[47; 20]));
+            }
+            run.push(
+                json!({"action":"parse","args":[padding,link,path,target,length],"state":state}),
+            );
+            if let Ok(meta) = parsed
+                && meta.file_metas[1].size > 0
+            {
+                let files = meta
+                    .file_metas
+                    .iter()
+                    .map(|file| TorrentFile {
+                        file_index: file.file_index,
+                        path: file.path.clone(),
+                        size: file.size,
+                        disk_path: String::new(),
+                        is_padding: file.is_padding(),
+                    })
+                    .collect();
+                let layout = TorrentLayout::from_resolved(
+                    meta.info_hash,
+                    meta.piece_length,
+                    TorrentVersion::V1Only,
+                    files,
+                );
+                let response = layout.read_block(0, 1, 3).await;
+                run.push(json!({"action":"request","args":[],"state":{"zero_fill":response.is_ok_and(|bytes|bytes==[0,0,0])}}));
+            }
+        }
+        crate::bep::conformance::trace(47, run);
     }
 }

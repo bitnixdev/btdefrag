@@ -1,0 +1,57 @@
+// BEP 27, one private torrent with two single-tracker tiers. Each HTTP
+// tracker returns its own unique peer if available. A complete round is one
+// transition. A failed first contact is the only reason to try the other.
+// Changing trackers revokes previously admitted peers before the next reply.
+type Tracker = 0..=1;
+
+struct Session {
+    active: Tracker,
+    contacted: Seq<Tracker>,
+    peers: Set<Tracker>,
+    revoked: Bool,
+    first_failed: Bool,
+}
+
+impl Session {
+    action init() -> Session {
+        Session { active: 0, contacted: [], peers: {}, revoked: false, first_failed: false }
+    }
+
+    action announce(self, primary: Bool, backup: Bool) -> Session {
+        let available = [primary, backup];
+        let failed = !available[self.active];
+        let chosen = if failed { 1 - self.active } else { self.active };
+        let calls = if failed { [self.active, chosen] } else { [self.active] };
+        Self {
+            active: chosen,
+            contacted: calls,
+            peers: if available[chosen] { {chosen} } else { {} },
+            revoked: failed,
+            first_failed: failed,
+        }
+    }
+
+    action next(self) -> Session {
+        any a: Bool,
+        b: Bool {
+            self.announce(a, b)
+        }
+    }
+
+    fn no_bridge(self) -> Bool {
+        self.peers <= {self.active}
+    }
+
+    fn sticky_or_revoked(self, next: Session) -> Bool {
+        next.contacted[0] == self.active
+        && (next.active != self.active ==> (next.revoked && next.first_failed))
+        && (!next.first_failed ==> next.contacted.len() == 1)
+    }
+}
+
+model bep_0027 {
+    init = Session::init;
+    next = Session::next;
+    invariants = [Session::no_bridge];
+    step_properties = [Session::sticky_or_revoked];
+}

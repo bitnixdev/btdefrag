@@ -82,23 +82,28 @@ Put specification behavior and its tests in `btdefrag-server/src/bep/bep_NNNN.rs
 | Byte          | Bit mask | BEP    | Feature                                      |
 | ------------- | -------- | ------ | -------------------------------------------- |
 | `reserved[5]` | `0x10`   | BEP 10 | Extension protocol                           |
-| `reserved[7]` | `0x10`   | BEP 52 | V2 upgrade (hybrid only, `set_v2_upgrade()`) |
+| `reserved[7]` | `0x10`   | BEP 52 | V2 upgrade on validated hybrids              |
+| `reserved[7]` | `0x08`   | BEP 4  | NAT traversal                               |
 | `reserved[7]` | `0x04`   | BEP 6  | Fast extension                               |
+| `reserved[7]` | `0x02`   | BEP 4  | XBT peer exchange                           |
 | `reserved[7]` | `0x01`   | BEP 5  | DHT                                          |
 
-Unallocated: `reserved[7] & 0x02`. BEP 29 (uTP) uses `reserved[7] & 0x08`. Always check the BEP spec for the canonical bit.
+BEP 29 defines uTP over UDP. Check `bittorrent.org/bep_0004.rst` for the wire allocations.
+
+Run `nix develop -c check-beps` for model formatting, linting, exact Spock searches, Rust tests, trace replays and model-driven tests. The server library is shared by the daemon and the test driver in `btdefrag-server/tests/spock`. Model protocol interactions before editing Rust, reproduce existing failures, and cover cross-BEP boundaries. Each search has a finite scope.
 
 ## Implemented BEP Reference
 
 - **BEP 3** — `bep/bep_0003`
   - Types: `Handshake`, `PeerCodec`, `PeerConnection<S>`
   - Fully wired
+- **BEP 4** — `bep/bep_0004`
+  - `Capabilities` preserves received bits and negotiates the intersection of implemented features.
 - **BEP 5** — `bep/bep_0005`
   - Types: `NodeId`, `RoutingTable`, `IterativeLookup`, `DhtNode`/`DhtHandle`
-  - Seams: DhtHandle not passed to swarms; no DB persistence of routing table
+  - Enable with `--dht-listen`. `SwarmRoutes` gives public swarms the DHT handle. Routing contacts are saved and probed again after restart.
 - **BEP 6** — `bep/bep_0006`
-  - Types: `AllowedFastSet`
-  - Seams: `peer_supports_fast_extension` defaults `false` in prod; AllowedFast not auto-sent on connect
+  - `Capabilities::BASE` advertises FAST. `PeerConnection` sends availability, grants the IPv4 `AllowedFastSet` and tracks replies across choke and cancel.
 - **BEP 7** — `bep/bep_0007`
   - Types: `AnnounceRequest.key`, `CompactPeersV6`, dual-stack HTTP/UDP clients, `AnnounceResponse::merge()`, `TrackerAddresses`
   - Fully wired
@@ -127,14 +132,15 @@ Unallocated: `reserved[7] & 0x02`. BEP 29 (uTP) uses `reserved[7] & 0x08`. Alway
 - **BEP 24** — `bep/bep_0024`
   - Types: `parse_packed_ip()`, `ExternalIpConsensus`
   - Swarms do not yet feed BEP 10 `yourip` reports into `ExternalIpConsensus`.
+- **BEP 27** — `bep/bep_0027`
+  - `Discovery` gates public discovery. `TrackerRegistry` keeps a private swarm on one tracker. `PeerScope` ends old peer I/O at failover.
 - **BEP 47** — `bep/bep_0047`
-  - Types: `FileAttributes`
-  - Fully wired
+  - `FileProperties` parses file flags, relative symlink targets and SHA-1 hints. Padded ranges contribute known zeros to the v1 digest.
 - **BEP 52** — `bep/bep_0052`
   - Types: `MerkleVerification`, `V2TorrentInfo`, `TorrentVersion`, `VerificationPlan`, `HashRequest`/`Hashes`/`HashReject`
-  - Deferred: magnet URIs, full v2 upgrade handshake protocol, v2 DHT announces (32-byte info hash), download-side merkle verification
+  - Hybrids can upgrade the handshake and verify both digests. A disagreement aborts the download. V2 requires correlated replies even without FAST. Pure v2 downloads restore verified layers and aligned piece grids. DHT lookups use 20-byte wire hashes.
 
-**BEP 47 parsing pattern**: two-layer (`from_attr_elem` for raw bencode + `from_lava_file` convenience wrapper). Reuse for any BEP adding fields to torrent file entries via `extra_fields`.
+Use `FileProperties` with the original bencoded fields for both v1 and v2 files. Preserve raw info bytes for identity. Treat attributes as metadata and use piece verification for integrity.
 
 BEP 52 assigns each nonempty file its own pieces. For v2-only torrents, `TorrentLayout::from_resolved` aligns the next file and excludes the gap from reads, hashes and tracker byte counts. Hybrids use the explicit BEP 47 padding in their v1 file list. A file’s `pieces_root` stays the same across torrents even when their piece lengths differ.
 
@@ -247,7 +253,6 @@ The seeding and download paths share `V1Metainfo` from BEP 3. BEP 9 preserves th
 - **Background tasks**: `start_with_socket()` test constructor, `CancellationToken` cleanup
 - **Tokio time**: use `#[tokio::test(start_paused = true)]`. Use `tokio::time::Instant` (not `std::time::Instant`) for paused-clock compatibility
 - **Bencode in tests**: `Value::Dict(HashMap<Vec<u8>, Value>)`, keys are `b"key".to_vec()`
-- **lava_torrent in tests**: `File::extra_fields` uses `HashMap<String, BencodeElem>` (String keys, not Vec<u8>)
 - **Deterministic constructors**: provide `#[cfg(test)]` variants that skip randomization
 - **Feature flags in tests**: mutate fields directly on base peer rather than combinatorial constructors
 - **Shared types**: put cross-variant types in parent module (e.g., `tracker/mod.rs` not `bep/bep_0003/http.rs`)
@@ -255,6 +260,5 @@ The seeding and download paths share `V1Metainfo` from BEP 3. BEP 9 preserves th
 ## Dependency Notes
 
 - **rand 0.9**: `rand::rng()` (not `thread_rng()`). `SliceRandom::shuffle(&mut rng)`.
-- **lava_torrent 0.11**: `File::extra_fields: Option<HashMap<String, BencodeElem>>` — `String` keys, not `Vec<u8>`.
 - **sha-1 / sha2**: `sha1` for BitTorrent hashing (pieces, DHT tokens, BEP 6). `sha2` for content-addressable identity (SHA-256).
 - **serde_bencode 0.2**: `Value::Dict` takes `HashMap<Vec<u8>, Value>` (not `BTreeMap`).

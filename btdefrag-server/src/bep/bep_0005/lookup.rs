@@ -6,23 +6,32 @@
 //
 // Uses CQRS pattern:
 //   Commands: apply(LookupEvent) → Vec<LookupAction>
-//   Queries:  is_converged(), collected_peers(), closest_responded(), tokens()
+//   Queries:  is_converged(), collected_peers(), announcements()
 
 use crate::bep::bep_0005::node_id::NodeId;
 use crate::bep::bep_0005::routing::K;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddrV4;
 
 /// Concurrency parameter for iterative lookups.
 const ALPHA: usize = 3;
+/// Bound even a chain of referrals that moves only one bit closer at a time.
+const MAX_CANDIDATES: usize = 256;
+const MAX_PEERS: usize = 512;
 
 /// Entry in the lookup shortlist.
 #[derive(Debug, Clone)]
 struct ShortlistEntry {
     id: NodeId,
     addr: SocketAddrV4,
-    queried: bool,
-    responded: bool,
+    state: ContactState,
+}
+
+#[derive(Debug, Clone)]
+enum ContactState {
+    Candidate,
+    InFlight,
+    Responded(Option<Vec<u8>>),
 }
 
 /// Events fed into the lookup state machine.
@@ -53,8 +62,6 @@ pub struct IterativeLookup {
     seen: HashSet<NodeId>,
     in_flight: usize,
     found_peers: Vec<SocketAddrV4>,
-    /// Tokens received from nodes (for subsequent announce_peer).
-    tokens: HashMap<NodeId, (SocketAddrV4, Vec<u8>)>,
     converged: bool,
 }
 
@@ -65,12 +72,14 @@ impl IterativeLookup {
         let mut shortlist = Vec::new();
 
         for (id, addr) in initial_nodes {
+            if seen.len() >= MAX_CANDIDATES {
+                break;
+            }
             if seen.insert(id) {
                 shortlist.push(ShortlistEntry {
                     id,
                     addr,
-                    queried: false,
-                    responded: false,
+                    state: ContactState::Candidate,
                 });
             }
         }
@@ -84,7 +93,6 @@ impl IterativeLookup {
             seen,
             in_flight: 0,
             found_peers: Vec::new(),
-            tokens: HashMap::new(),
             converged: false,
         }
     }
@@ -96,29 +104,31 @@ impl IterativeLookup {
 
     /// Apply a lookup event and return actions to take.
     pub fn apply(&mut self, event: LookupEvent) -> Vec<LookupAction> {
+        let sender = match &event {
+            LookupEvent::Response { from_id, .. } => from_id,
+            LookupEvent::Timeout { node_id } => node_id,
+        };
+        let Some(index) = self
+            .shortlist
+            .iter()
+            .position(|entry| entry.id == *sender && matches!(entry.state, ContactState::InFlight))
+        else {
+            return Vec::new();
+        };
+        self.in_flight -= 1;
         match event {
             LookupEvent::Response {
-                from_id,
                 nodes,
                 peers,
                 token,
+                ..
             } => {
-                self.in_flight = self.in_flight.saturating_sub(1);
-
-                // Mark the responding node
-                if let Some(entry) = self.shortlist.iter_mut().find(|e| e.id == from_id) {
-                    entry.responded = true;
-                }
-
-                // Store token for announce
-                if let Some(tok) = token {
-                    if let Some(entry) = self.shortlist.iter().find(|e| e.id == from_id) {
-                        self.tokens.insert(from_id, (entry.addr, tok));
-                    }
-                }
-
+                self.shortlist[index].state = ContactState::Responded(token);
                 // Collect peers
                 for peer in peers {
+                    if self.found_peers.len() >= MAX_PEERS {
+                        break;
+                    }
                     if !self.found_peers.contains(&peer) {
                         self.found_peers.push(peer);
                     }
@@ -126,70 +136,45 @@ impl IterativeLookup {
 
                 // Add new nodes to shortlist
                 for (id, addr) in nodes {
+                    if self.seen.len() >= MAX_CANDIDATES {
+                        break;
+                    }
                     if self.seen.insert(id) {
                         self.shortlist.push(ShortlistEntry {
                             id,
                             addr,
-                            queried: false,
-                            responded: false,
+                            state: ContactState::Candidate,
                         });
                     }
                 }
 
                 // Re-sort by distance
                 self.shortlist.sort_by_key(|e| e.id.distance(&self.target));
-
-                self.next_queries()
             }
             LookupEvent::Timeout { .. } => {
-                self.in_flight = self.in_flight.saturating_sub(1);
-
-                // Node was already marked queried when the query was sent.
-                // It didn't respond, so it won't be in closest_responded().
-                self.next_queries()
+                // Failed nodes cannot displace the next closest live candidate.
+                // Keep the ID in seen so another referral cannot cause a second query.
+                self.shortlist.remove(index);
             }
         }
+        self.next_queries()
     }
 
-    /// Determine the next batch of queries (up to ALPHA) and check convergence.
     fn next_queries(&mut self) -> Vec<LookupAction> {
-        if self.converged {
-            return vec![];
-        }
-
-        // Find closest K entries — these are the "shortlist" we're converging on
-        let k_closest: Vec<usize> = self
-            .shortlist
-            .iter()
-            .enumerate()
-            .take(K)
-            .map(|(i, _)| i)
-            .collect();
-
-        // Find unqueried entries within the K closest
-        let mut to_query: Vec<LookupAction> = Vec::new();
-        for &idx in &k_closest {
-            if to_query.len() + self.in_flight >= ALPHA {
+        let mut to_query = Vec::new();
+        for entry in self.shortlist.iter_mut().take(K) {
+            if self.in_flight == ALPHA {
                 break;
             }
-            let entry = &self.shortlist[idx];
-            if !entry.queried {
+            if matches!(entry.state, ContactState::Candidate) {
+                entry.state = ContactState::InFlight;
+                self.in_flight += 1;
                 to_query.push(LookupAction::SendQuery {
                     id: entry.id,
                     addr: entry.addr,
                 });
             }
         }
-
-        // Mark them as queried
-        for action in &to_query {
-            let LookupAction::SendQuery { id, .. } = action;
-            if let Some(entry) = self.shortlist.iter_mut().find(|e| e.id == *id) {
-                entry.queried = true;
-            }
-        }
-        self.in_flight += to_query.len();
-
         // Check convergence: all K closest have been queried, and nothing in-flight
         if to_query.is_empty() && self.in_flight == 0 {
             self.converged = true;
@@ -210,24 +195,25 @@ impl IterativeLookup {
         &self.found_peers
     }
 
-    /// K closest nodes that responded (for announce_peer).
+    #[cfg(test)]
     pub fn closest_responded(&self, count: usize) -> Vec<(NodeId, SocketAddrV4)> {
         self.shortlist
             .iter()
-            .filter(|e| e.responded)
+            .filter(|e| matches!(e.state, ContactState::Responded(_)))
             .take(count)
             .map(|e| (e.id, e.addr))
             .collect()
     }
 
-    /// Tokens collected during get_peers (node_id → (addr, token)).
-    pub fn tokens(&self) -> &HashMap<NodeId, (SocketAddrV4, Vec<u8>)> {
-        &self.tokens
-    }
-
-    /// The target of this lookup.
-    pub fn target(&self) -> &NodeId {
-        &self.target
+    /// Consume the lookup in XOR order. Each token goes only to its issuer.
+    pub fn announcements(self) -> impl Iterator<Item = (NodeId, SocketAddrV4, Vec<u8>)> {
+        self.shortlist
+            .into_iter()
+            .filter_map(|entry| match entry.state {
+                ContactState::Responded(Some(token)) => Some((entry.id, entry.addr, token)),
+                _ => None,
+            })
+            .take(K)
     }
 }
 
@@ -254,6 +240,32 @@ mod tests {
             result[i] = target_bytes[i] ^ dist[i];
         }
         NodeId::from(result)
+    }
+
+    #[test]
+    fn a_stream_of_closer_referrals_has_finite_work() {
+        let mut lookup = IterativeLookup::new(
+            NodeId::from([0; 20]),
+            vec![(NodeId::from([255; 20]), addr(6881))],
+        );
+        let mut queries = lookup.start();
+        let mut count = 0;
+        while let Some(LookupAction::SendQuery { id, .. }) = queries.pop() {
+            count += 1;
+            assert!(count <= MAX_CANDIDATES);
+            let mut bits = [0xff; 20];
+            bits[..8].copy_from_slice(&(u64::MAX - count as u64).to_be_bytes());
+            let port = 1000 + count as u16 * 3;
+            queries.extend(lookup.apply(LookupEvent::Response {
+                from_id: id,
+                nodes: vec![(NodeId::from(bits), addr(port))],
+                peers: vec![addr(port), addr(port + 1), addr(port + 2)],
+                token: None,
+            }));
+        }
+        assert!(lookup.is_converged());
+        assert_eq!(count, MAX_CANDIDATES);
+        assert_eq!(lookup.collected_peers().len(), MAX_PEERS);
     }
 
     #[test]
@@ -382,9 +394,10 @@ mod tests {
             token: Some(b"mytoken".to_vec()),
         });
 
-        let tokens = lookup.tokens();
-        assert!(tokens.contains_key(&node1));
-        assert_eq!(tokens[&node1].1, b"mytoken");
+        assert_eq!(
+            lookup.announcements().collect::<Vec<_>>(),
+            [(node1, addr(1), b"mytoken".to_vec())]
+        );
     }
 
     #[test]
@@ -418,31 +431,57 @@ mod tests {
         let mut lookup = IterativeLookup::new(target, vec![(node1, addr(1)), (node2, addr(2))]);
         lookup.start();
 
-        // Both return the same closer node
-        lookup.apply(LookupEvent::Response {
-            from_id: node1,
+        let response = |from_id| LookupEvent::Response {
+            from_id,
             nodes: vec![(common, addr(10))],
             peers: vec![],
             token: None,
-        });
-        lookup.apply(LookupEvent::Response {
-            from_id: node2,
-            nodes: vec![(common, addr(10))],
-            peers: vec![],
-            token: None,
-        });
+        };
+        assert_eq!(
+            lookup.apply(response(node1)),
+            [LookupAction::SendQuery {
+                id: common,
+                addr: addr(10)
+            }]
+        );
+        assert!(lookup.apply(response(node2)).is_empty());
+        assert!(lookup.apply(response(node2)).is_empty());
+        assert!(!lookup.is_converged());
+        assert!(lookup.apply(response(common)).is_empty());
+        assert!(lookup.is_converged());
+    }
 
-        // The common node should appear only once in shortlist
-        let count = lookup
-            .closest_responded(K)
-            .iter()
-            .chain(
-                // Check all entries including unresponded
-                std::iter::once(&(common, addr(10))),
-            )
-            .filter(|(id, _)| *id == common)
-            .count();
-        assert!(count <= 2); // at most once as responded, once from our chain
+    #[test]
+    fn timeout_uses_next_closest_and_announces_only_to_the_nearest_responders() {
+        let target = NodeId::from([0; 20]);
+        let contact = |n: u8| (NodeId::from([n; 20]), addr(6881 + u16::from(n)));
+        let mut lookup = IterativeLookup::new(target, (2..=10).map(contact).collect());
+        let mut queries = lookup.start();
+        queries.swap(0, 2); // Force the timeout before the final, closer referral.
+        let mut issued = Vec::new();
+        while let Some(LookupAction::SendQuery { id, .. }) = queries.pop() {
+            let n = id[0];
+            assert!(!issued.contains(&n));
+            issued.push(n);
+            let event = match n {
+                2 => LookupEvent::Timeout { node_id: id },
+                _ => LookupEvent::Response {
+                    from_id: id,
+                    nodes: if n == 3 { vec![contact(1)] } else { vec![] },
+                    peers: vec![],
+                    token: Some(vec![n]),
+                },
+            };
+            queries.extend(lookup.apply(event));
+            assert!(queries.len() <= ALPHA);
+        }
+        assert!(lookup.is_converged());
+        assert!(issued.contains(&10));
+        let expected: Vec<_> = [1, 3, 4, 5, 6, 7, 8, 9]
+            .into_iter()
+            .map(|n| (contact(n).0, contact(n).1, vec![n]))
+            .collect();
+        assert_eq!(lookup.announcements().collect::<Vec<_>>(), expected);
     }
 
     #[test]
@@ -482,5 +521,117 @@ mod tests {
         let actions = lookup.start();
         assert!(actions.is_empty());
         assert!(lookup.is_converged());
+    }
+
+    #[test]
+    #[ignore = "requires spock"]
+    fn spock_bep_0005_lookup() {
+        use serde_json::json;
+
+        // A nonzero target keeps numeric ID order distinct from XOR distance.
+        let target = NodeId::from([0xd3; 20]);
+        let contact = |rank: u8| {
+            (
+                NodeId::from([0xd3 ^ rank; 20]),
+                addr(6881 + u16::from(rank)),
+            )
+        };
+        let rank = |id: NodeId| id[0] ^ 0xd3;
+        for steps in [
+            // The first referral repeats a timed-out ID. Late responses cannot resurrect it.
+            &[
+                ("timeout", 1),
+                ("late", 1),
+                ("refer", 2),
+                ("refer", 3),
+                ("late", 2),
+                ("reply", 0),
+                ("timeout", 4),
+                ("reply", 5),
+                ("reply", 6),
+                ("reply", 7),
+                ("reply", 8),
+                ("reply", 9),
+            ][..],
+            // Rank 8 was already queried before the closer referral displaced it.
+            &[
+                ("reply", 1),
+                ("reply", 2),
+                ("reply", 3),
+                ("reply", 4),
+                ("reply", 5),
+                ("refer", 6),
+                ("reply", 7),
+                ("reply", 8),
+                ("reply", 0),
+            ],
+            &[
+                ("timeout", 1),
+                ("timeout", 2),
+                ("timeout", 3),
+                ("timeout", 4),
+                ("timeout", 5),
+                ("timeout", 6),
+                ("timeout", 7),
+                ("timeout", 8),
+            ],
+        ] {
+            let mut lookup = IterativeLookup::new(target, (1..=8).rev().map(contact).collect());
+            let mut issued = 0;
+            let mut pending = HashSet::new();
+            let mut observe = |lookup: &IterativeLookup,
+                               actions: Vec<LookupAction>,
+                               completed: Option<u8>| {
+                if let Some(n) = completed {
+                    pending.remove(&n);
+                }
+                for LookupAction::SendQuery { id, addr } in actions {
+                    assert_eq!(addr, contact(rank(id)).1);
+                    issued += 1;
+                    pending.insert(rank(id));
+                }
+                let answered: Vec<_> = lookup
+                    .closest_responded(10)
+                    .into_iter()
+                    .map(|(id, _)| rank(id))
+                    .collect();
+                let known: Vec<_> = lookup.seen.iter().copied().map(rank).collect();
+                json!({"issued":issued,"pending":pending,"answered":answered,"known":known,"done":lookup.is_converged()})
+            };
+            let start = lookup.start();
+            let mut trace = vec![json!({"state":observe(&lookup,start,None)})];
+            for &(action, n) in steps {
+                let event = if action == "timeout" {
+                    LookupEvent::Timeout {
+                        node_id: contact(n).0,
+                    }
+                } else {
+                    LookupEvent::Response {
+                        from_id: contact(n).0,
+                        nodes: if action == "reply" {
+                            vec![]
+                        } else {
+                            [9, 1, 0, 0, 9].map(contact).to_vec()
+                        },
+                        peers: vec![],
+                        token: Some(vec![n]),
+                    }
+                };
+                let actions = lookup.apply(event);
+                trace.push(
+                    json!({"action":action,"args":[n],"state":observe(&lookup,actions,Some(n))}),
+                );
+            }
+            let announced: Vec<_> = lookup
+                .announcements()
+                .map(|(id, addr, token)| {
+                    assert_eq!(addr, contact(rank(id)).1);
+                    assert_eq!(token, [rank(id)]);
+                    rank(id)
+                })
+                .collect();
+            trace.last_mut().unwrap()["state"]["announce"] = json!(announced);
+            crate::bep::conformance::trace_model("bep_0005_lookup", 5, trace);
+        }
     }
 }

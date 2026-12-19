@@ -3,12 +3,12 @@
 // One SeedingSwarm per actively-seeded torrent. Manages peer connections,
 // tracker announces, and choking decisions.
 
+use super::{inbound::IncomingPeer, network::SwarmNetwork};
 use log::{debug, info};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, interval};
 use tokio_util::sync::CancellationToken;
@@ -17,12 +17,12 @@ use crate::bep::bep_0003::choking::{PeerStats, UploadSlots};
 use crate::bep::bep_0011::{PexAction, PexEvent, PexState};
 use crate::bep::bep_0012::AnnounceList;
 use crate::bep::{
-    bep_0003::bitfield::Bitfield, bep_0021::SeedStatus, bep_0052::layers::PieceLayers,
+    bep_0003::bitfield::Bitfield, bep_0021::SeedStatus, bep_0052::hashes::HashSource,
 };
 use crate::db::own::OwnDb;
 use crate::protocol::peer::{PeerCommand, PeerConnection, PeerEvent};
 use crate::storage::layout::TorrentLayout;
-use crate::tracker::{AnnounceEvent, TrackerClient, TrackerSession};
+use crate::tracker::{AnnounceEvent, Announcement, TrackerClient, TrackerSession};
 
 const CHOKING_INTERVAL: Duration = Duration::from_secs(10);
 const PEER_CHANNEL_SIZE: usize = 64;
@@ -34,15 +34,8 @@ struct PeerHandle {
     addr: SocketAddr,
 }
 
-/// Incoming peer connection to be handled by a swarm.
-pub struct IncomingPeer {
-    pub stream: TcpStream,
-    pub addr: SocketAddr,
-    pub peer_id: [u8; 20],
-    pub supports_extensions: bool,
-}
-
 pub struct SeedingSwarm {
+    network: SwarmNetwork,
     info_hash: [u8; 20],
     layout: Arc<TorrentLayout>,
     trackers: TrackerSession,
@@ -59,8 +52,7 @@ pub struct SeedingSwarm {
     status: SeedStatus,
     /// BEP 9: raw info dict bytes for serving metadata to peers.
     info_metadata: Option<Arc<Vec<u8>>>,
-    /// BEP 52: piece layer hashes keyed by pieces_root, for serving hash requests.
-    piece_layers: PieceLayers,
+    hashes: HashSource,
     /// BEP 11: PEX state machine for generating peer exchange messages.
     pex_state: PexState,
 }
@@ -79,7 +71,8 @@ impl SeedingSwarm {
         have_bitfield: Bitfield,
         left: u64,
         info_metadata: Option<Arc<Vec<u8>>>,
-        piece_layers: PieceLayers,
+        hashes: HashSource,
+        network: SwarmNetwork,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
         Self {
@@ -89,6 +82,7 @@ impl SeedingSwarm {
             trackers: TrackerSession::new(
                 tracker_client,
                 announce_list,
+                network.join_trackers(),
                 info_hash,
                 peer_id,
                 listen_port,
@@ -105,7 +99,8 @@ impl SeedingSwarm {
             uploaded_total: 0,
             have_bitfield,
             info_metadata,
-            piece_layers,
+            hashes,
+            network,
             pex_state: PexState::new(),
         }
     }
@@ -116,7 +111,8 @@ impl SeedingSwarm {
 
     /// Run the swarm loop. Blocks until cancelled.
     pub async fn run(mut self) {
-        // Send Started announce to all trackers
+        let mut discovered = self.network.discover(self.listen_port, self.cancel.clone());
+        // A private swarm keeps one tracker until it fails.
         self.announce_all(AnnounceEvent::Started).await;
 
         let mut choking_timer = interval(CHOKING_INTERVAL);
@@ -135,6 +131,8 @@ impl SeedingSwarm {
                     info!("swarm shutting down for {}", hex::encode(self.info_hash));
                     break;
                 }
+                // A passive seed only needs to publish its address.
+                Some(_) = discovered.recv() => {}
                 Some(incoming) = self.incoming_rx.recv() => {
                     self.handle_incoming_peer(incoming).await;
                 }
@@ -147,7 +145,10 @@ impl SeedingSwarm {
                 _ = announce_timer.tick() => {
                     self.announce_all(AnnounceEvent::None).await;
                 }
-                _ = pex_timer.tick() => {
+                _ = self.trackers.tracker_changed() => {
+                    self.announce_all(AnnounceEvent::None).await;
+                }
+                _ = pex_timer.tick(), if self.network.allows_exchange() => {
                     let actions = self.pex_state.apply(PexEvent::Tick);
                     self.execute_pex_actions(actions).await;
                 }
@@ -167,25 +168,13 @@ impl SeedingSwarm {
     }
 
     async fn handle_incoming_peer(&mut self, incoming: IncomingPeer) {
-        let IncomingPeer {
-            stream,
-            addr,
-            peer_id: remote_peer_id,
-            supports_extensions,
-        } = incoming;
-
-        if self.peers.contains_key(&remote_peer_id) {
-            debug!("duplicate peer connection from {addr}, dropping");
+        let grants = incoming.fast_grants(self.layout.total_pieces);
+        let Some((stream, addr, remote_peer_id, negotiated)) = incoming.admit(&self.peers) else {
             return;
-        }
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);
-        let stats = PeerStats {
-            peer_id: remote_peer_id,
-            interested: false,
-            uploaded_since_last_round: 0,
-            connected_at: Instant::now(),
-        };
+        let stats = PeerStats::connected(remote_peer_id, Instant::now());
 
         let peer_conn = PeerConnection::new(
             remote_peer_id,
@@ -195,11 +184,13 @@ impl SeedingSwarm {
             self.have_bitfield.clone(),
             self.event_tx.clone(),
             cmd_rx,
-            supports_extensions,
+            negotiated,
+            &self.network,
             Some(self.listen_port),
             self.info_metadata.clone(),
             self.status.upload_only(),
-        );
+        )
+        .offering(grants);
 
         self.peers.insert(
             remote_peer_id,
@@ -211,11 +202,11 @@ impl SeedingSwarm {
         );
 
         // Spawn the peer connection task
-        tokio::spawn(async move {
+        tokio::spawn(self.trackers.peer_task(async move {
             if let Err(e) = peer_conn.run().await {
                 debug!("peer connection error for {addr}: {e}");
             }
-        });
+        }));
 
         debug!(
             "accepted peer {} for torrent {}",
@@ -235,12 +226,12 @@ impl SeedingSwarm {
             }
             PeerEvent::Interested { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
-                    handle.stats.interested = true;
+                    handle.stats = handle.stats.became_interested();
                 }
             }
             PeerEvent::NotInterested { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
-                    handle.stats.interested = false;
+                    handle.stats = handle.stats.lost_interest();
                 }
             }
             PeerEvent::Disconnected { peer_id } => {
@@ -253,7 +244,7 @@ impl SeedingSwarm {
             }
             PeerEvent::BlockUploaded { peer_id, bytes } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
-                    handle.stats.uploaded_since_last_round += bytes as u64;
+                    handle.stats = handle.stats.uploaded(bytes);
                 }
                 self.uploaded_total += bytes as u64;
                 // Persist upload stats periodically (on each block for now)
@@ -275,7 +266,9 @@ impl SeedingSwarm {
                         handle.addr, client_version, extensions
                     );
                     // BEP 11: register PEX peer if they support ut_pex
-                    if extensions.contains_key(crate::bep::bep_0011::EXTENSION_NAME) {
+                    if self.network.allows_exchange()
+                        && extensions.contains_key(crate::bep::bep_0011::EXTENSION_NAME)
+                    {
                         self.pex_state.register_pex_peer(peer_id);
                     }
                     // Feed upload_only flag update to PEX state
@@ -343,13 +336,10 @@ impl SeedingSwarm {
                     hex::encode(peer_id)
                 );
             }
-            // BEP 5 DHT port — logged and ignored for now
             PeerEvent::DhtPort { peer_id, port } => {
-                debug!(
-                    "peer {} sent DHT port {} (ignored)",
-                    hex::encode(peer_id),
-                    port
-                );
+                if let Some(peer) = self.peers.get(&peer_id) {
+                    self.network.contact(peer.addr, port).await;
+                }
             }
             // BEP 9 ut_metadata events — logged and ignored for seeding swarm
             PeerEvent::MetadataRequest { peer_id, piece } => {
@@ -376,7 +366,10 @@ impl SeedingSwarm {
             // BEP 52 v2 hash events
             PeerEvent::HashRequestReceived { peer_id, request } => {
                 if let Some(peer) = self.peers.get(&peer_id) {
-                    let response = self.piece_layers.answer(request);
+                    let response = self
+                        .hashes
+                        .answer(request, &self.layout, &self.have_bitfield)
+                        .await;
                     let _ = peer
                         .cmd_tx
                         .send(PeerCommand::SendHashResponse(response))
@@ -399,13 +392,14 @@ impl SeedingSwarm {
     }
 
     fn run_choking_round(&mut self) {
-        let mut all_stats: Vec<PeerStats> = self.peers.values().map(|h| h.stats.clone()).collect();
-
-        let unchoked_ids = self.choking.select_unchoked(&mut all_stats);
-
-        for (pid, handle) in &self.peers {
-            let should_unchoke = unchoked_ids.contains(pid);
-            let cmd = if should_unchoke {
+        self.choking = self.choking.next_round(
+            self.peers.values().map(|h| h.stats),
+            Instant::now(),
+            &mut rand::rng(),
+        );
+        for (pid, handle) in &mut self.peers {
+            handle.stats = handle.stats.next_round();
+            let cmd = if self.choking.serves(pid) {
                 PeerCommand::Unchoke
             } else {
                 PeerCommand::Choke
@@ -414,13 +408,6 @@ impl SeedingSwarm {
             tokio::spawn(async move {
                 let _ = tx.send(cmd).await;
             });
-        }
-
-        // Sync back reset counters
-        for stats in &all_stats {
-            if let Some(handle) = self.peers.get_mut(&stats.peer_id) {
-                handle.stats.uploaded_since_last_round = stats.uploaded_since_last_round;
-            }
         }
 
         // Update peer_count in DB so list_torrents can read it directly
@@ -438,11 +425,24 @@ impl SeedingSwarm {
             .trackers
             .announce(self.status.announce(event), self.uploaded_total, 0);
         tokio::pin!(responses);
-        while let Some((tier_idx, tracker_url, resp)) = responses.next().await {
+        while let Some(announcement) = responses.next().await {
+            let Announcement::Response {
+                tier,
+                response: resp,
+            } = announcement
+            else {
+                self.peers.clear();
+                self.choking = UploadSlots::new(4);
+                self.pex_state = PexState::new();
+                while self.event_rx.try_recv().is_ok() {}
+                for _ in 0..self.incoming_rx.len() {
+                    let _ = self.incoming_rx.try_recv();
+                }
+                let _ = self.db.update_peer_count(&self.info_hash, 0).await;
+                continue;
+            };
             info!(
-                "tracker {} (tier {}) announced: interval={}, peers={}",
-                tracker_url,
-                tier_idx,
+                "tracker tier {tier} announced: interval={}, peers={}",
                 resp.interval,
                 resp.peers.len()
             );

@@ -1,4 +1,4 @@
-use lava_torrent::torrent::v1::Torrent;
+use super::{Metainfo, Verification};
 use std::ops::Range;
 
 #[derive(Debug)]
@@ -55,38 +55,48 @@ pub struct FilePieceInfo<'a> {
     pub size: i64,
     piece_length: i64,
     offset: u64,
-    hashes: &'a [Vec<u8>],
+    hashes: &'a [[u8; 20]],
 }
 
-pub fn compute_file_piece_info(torrent: &Torrent) -> Option<Vec<FilePieceInfo<'_>>> {
-    let files: Vec<_> = match &torrent.files {
-        Some(files) => files
-            .iter()
-            .map(|f| (f.path.to_string_lossy().into_owned(), f.length))
-            .collect(),
-        None => vec![(torrent.name.clone(), torrent.length)],
-    };
-    if torrent.pieces.iter().any(|p| p.len() != 20) {
-        return None;
+impl Metainfo {
+    /// Only v1 and hybrid torrents have hashes comparable with the SHA-1
+    /// pieces in bitmagnet. V2 candidates can still be found by file size.
+    pub fn comparable_files(&self) -> Option<Vec<FilePieceInfo<'_>>> {
+        let hashes = match &self.verification {
+            Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => hashes.as_slice(),
+            Verification::V2(_) => &[],
+        };
+        let files = &self.file_metas;
+        let ranges = if hashes.is_empty() {
+            files
+                .iter()
+                .map(|_| Interior {
+                    offset: 0,
+                    pieces: 0..0,
+                })
+                .collect()
+        } else {
+            layout(
+                self.piece_length,
+                hashes.len(),
+                files.iter().map(|file| file.size),
+            )?
+        };
+        Some(
+            files
+                .iter()
+                .zip(ranges)
+                .filter(|(file, _)| !file.is_padding() && file.size > 0)
+                .map(|(file, range)| FilePieceInfo {
+                    path: file.path.clone(),
+                    size: file.size,
+                    piece_length: self.piece_length,
+                    offset: range.offset,
+                    hashes: &hashes[range.pieces],
+                })
+                .collect(),
+        )
     }
-    let ranges = layout(
-        torrent.piece_length,
-        torrent.pieces.len(),
-        files.iter().map(|f| f.1),
-    )?;
-    Some(
-        files
-            .into_iter()
-            .zip(ranges)
-            .map(|((path, size), range)| FilePieceInfo {
-                path,
-                size,
-                piece_length: torrent.piece_length,
-                offset: range.offset,
-                hashes: &torrent.pieces[range.pieces],
-            })
-            .collect(),
-    )
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -203,7 +213,7 @@ mod tests {
             size: 12,
             piece_length: 4,
             offset: 0,
-            hashes: &[vec![1; 20], vec![2; 20], vec![3; 20]],
+            hashes: &[[1; 20], [2; 20], [3; 20]],
         };
         let files = [
             (0, "partial.flac".into(), 12),

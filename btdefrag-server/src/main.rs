@@ -1,15 +1,5 @@
-mod api;
-mod bep;
-mod db;
-mod discovery;
-mod protocol;
-mod storage;
-mod swarm;
-mod torrent;
-mod tracker;
-mod web;
+use btdefrag_server::{api, bep, db, storage, swarm, tracker, web};
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,6 +7,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use log::info;
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 
 use btdefrag_proto::btdefrag::bt_defrag_server::BtDefragServer;
@@ -51,6 +42,10 @@ struct Args {
     /// BitTorrent peer listen address
     #[arg(long, default_value = "[::]:6881", env = "BTDEFRAG_BT_LISTEN")]
     bt_listen: String,
+
+    /// Opt into public DHT discovery on this UDP socket, e.g. 0.0.0.0:6881.
+    #[arg(long, env = "BTDEFRAG_DHT_LISTEN")]
+    dht_listen: Option<std::net::SocketAddrV4>,
 
     /// Web UI listen address (empty string to disable)
     #[arg(long, default_value = "[::1]:3000", env = "BTDEFRAG_WEB_LISTEN")]
@@ -103,7 +98,24 @@ async fn main() -> Result<()> {
 
     // Swarms share a local peer identity and an inbound route table.
     let peer_id: [u8; 20] = PeerId::generate().into();
-    let routes: SwarmRoutes = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+    let cancel = CancellationToken::new();
+    let dht = match args.dht_listen {
+        Some(addr) => Some(crate::bep::bep_0005::node::DhtNode::start(addr, cancel.clone()).await?),
+        None => None,
+    };
+    if let (Some(node), Some(db)) = (dht.clone(), own_db.clone()) {
+        let stop = cancel.clone();
+        let contacts = swarm::dht::RoutingContacts::new(&db);
+        if let Err(error) = contacts.restore(&node).await {
+            log::warn!("cannot restore DHT contacts: {error}");
+        }
+        tokio::spawn(async move {
+            swarm::dht::RoutingContacts::new(&db)
+                .remember(&node, stop)
+                .await;
+        });
+    }
+    let routes = SwarmRoutes::new(dht);
 
     // Create broadcast channel for web UI event notifications
     let (event_tx, _) = tokio::sync::broadcast::channel::<web::events::StateEvent>(16);
@@ -118,7 +130,6 @@ async fn main() -> Result<()> {
             SeedingCoordinator::new(db.clone(), routes.clone(), peer_id, bt_addr.port());
 
         // Start the BT peer listener
-        let cancel = tokio_util::sync::CancellationToken::new();
         let inbound = InboundPeers::new(bt_addr, peer_id, routes.clone(), cancel.clone());
         tokio::spawn(async move {
             if let Err(e) = inbound.run().await {

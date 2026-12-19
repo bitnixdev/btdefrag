@@ -51,6 +51,15 @@ impl Bitfield {
         changed
     }
 
+    /// Return true only when a previously advertised piece is withdrawn.
+    pub fn clear(&mut self, index: u32) -> bool {
+        if !self.contains(index) {
+            return false;
+        }
+        self.bytes[index as usize / 8] &= !(0x80 >> (index % 8));
+        true
+    }
+
     pub fn contains(&self, index: u32) -> bool {
         index < self.total_pieces && self.bytes[index as usize / 8] & (0x80 >> (index % 8)) != 0
     }
@@ -90,6 +99,12 @@ mod tests {
                 assert!(!bits.contains(total));
                 assert_eq!(bits.count_ones(), total);
                 assert_eq!(bits.as_bytes(), Bitfield::complete(total).as_bytes());
+                for index in (0..total).rev() {
+                    assert!(bits.clear(index));
+                    assert!(!bits.clear(index));
+                    assert_eq!(bits.count_ones(), index);
+                }
+                assert!(!bits.clear(total));
             }
         }
     }

@@ -3,6 +3,7 @@
 // Message types: query (y=q), response (y=r), error (y=e).
 // Each message has a transaction ID (t) for request/response matching.
 
+use crate::bep::bep_0003::bencode::Bencoded;
 use crate::bep::bep_0005::node_id::NodeId;
 use anyhow::{Context, Result, bail};
 use serde_bencode::value::Value;
@@ -21,6 +22,26 @@ pub const CLIENT_VERSION: &[u8; 4] = b"BD01";
 /// Transaction ID for matching requests to responses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TransactionId(pub Vec<u8>);
+
+/// A decoded query envelope with unusable arguments still deserves a protocol error.
+#[derive(Debug)]
+pub(super) struct MalformedQuery(TransactionId);
+
+impl std::fmt::Display for MalformedQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid KRPC query arguments")
+    }
+}
+
+impl MalformedQuery {
+    pub fn rejection(&self) -> KrpcMessage {
+        KrpcMessage::Error {
+            transaction_id: self.0.clone(),
+            code: ERR_PROTOCOL,
+            message: self.to_string(),
+        }
+    }
+}
 
 /// Compact node info: 20-byte node ID + 6-byte compact addr (26 bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +64,8 @@ impl CompactNodeInfo {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        if buf.len() < 26 {
-            bail!("compact node info too short: {} bytes", buf.len());
+        if buf.len() != Self::SIZE {
+            bail!("compact node info has invalid size: {} bytes", buf.len());
         }
         let mut id_bytes = [0u8; 20];
         id_bytes.copy_from_slice(&buf[..20]);
@@ -96,8 +117,8 @@ impl CompactPeerInfo {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        if buf.len() < 6 {
-            bail!("compact peer info too short: {} bytes", buf.len());
+        if buf.len() != Self::SIZE {
+            bail!("compact peer info has invalid size: {} bytes", buf.len());
         }
         let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
         let port = u16::from_be_bytes([buf[4], buf[5]]);
@@ -248,6 +269,7 @@ impl KrpcMessage {
                 let mut d = HashMap::new();
                 d.insert(b"t".to_vec(), bytes_val(&transaction_id.0));
                 d.insert(b"y".to_vec(), bytes_val(b"e"));
+                d.insert(b"v".to_vec(), bytes_val(CLIENT_VERSION));
                 d.insert(
                     b"e".to_vec(),
                     Value::List(vec![int_val(*code), bytes_val(message.as_bytes())]),
@@ -259,6 +281,7 @@ impl KrpcMessage {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
+        Bencoded::new(buf).validate()?;
         let value: Value = serde_bencode::from_bytes(buf).context("failed to decode bencode")?;
         let dict = match value {
             Value::Dict(d) => d,
@@ -272,9 +295,9 @@ impl KrpcMessage {
 
         match y.as_slice() {
             b"q" => {
-                let q = get_bytes(&dict, b"q").context("missing query method")?;
-                let args = get_dict(&dict, b"a").context("missing query args")?;
-                let query = decode_query(&q, &args)?;
+                let query = get_bytes(&dict, b"q")
+                    .and_then(|q| decode_query(&q, &get_dict(&dict, b"a")?))
+                    .with_context(|| MalformedQuery(transaction_id.clone()))?;
                 Ok(KrpcMessage::Query {
                     transaction_id,
                     query,
@@ -371,9 +394,18 @@ fn decode_query(method: &[u8], args: &HashMap<Vec<u8>, Value>) -> Result<QueryKi
         b"announce_peer" => {
             let id = get_node_id(args, b"id")?;
             let info_hash = get_hash(args, b"info_hash")?;
-            let port = get_int(args, b"port")? as u16;
-            let token = get_bytes_from(args, b"token").context("missing token")?;
-            let implied_port = get_int_opt(args, b"implied_port").unwrap_or(0) != 0;
+            let token = get_bytes(args, b"token").context("missing token")?;
+            let implied_port = match args.get(&b"implied_port"[..]) {
+                None | Some(Value::Int(0)) => false,
+                Some(Value::Int(1)) => true,
+                _ => bail!("implied_port must be 0 or 1"),
+            };
+            let raw_port = get_int(args, b"port")?;
+            let port = match u16::try_from(raw_port) {
+                Ok(port @ 1..=u16::MAX) => port,
+                _ if implied_port => 0, // The UDP source port overrides the port field.
+                _ => bail!("invalid announce_peer port"),
+            };
             Ok(QueryKind::AnnouncePeer {
                 id,
                 info_hash,
@@ -432,7 +464,7 @@ fn decode_response(r: &HashMap<Vec<u8>, Value>) -> Result<ResponseKind> {
 
     // Check for "values" key → GetPeersValues
     if let Some(Value::List(values)) = r.get(b"values".as_slice()) {
-        let token = get_bytes_from(r, b"token").context("missing token in get_peers response")?;
+        let token = get_bytes(r, b"token").context("missing token in get_peers response")?;
         let mut peers = Vec::new();
         for v in values {
             match v {
@@ -453,13 +485,19 @@ fn decode_response(r: &HashMap<Vec<u8>, Value>) -> Result<ResponseKind> {
     if let Some(Value::Bytes(nodes_buf)) = r.get(b"nodes".as_slice()) {
         // Could be find_node or get_peers with nodes
         if r.contains_key(b"token".as_slice()) {
-            let token =
-                get_bytes_from(r, b"token").context("missing token in get_peers response")?;
+            let token = get_bytes(r, b"token").context("missing token in get_peers response")?;
             let nodes = CompactNodeInfo::decode_many(nodes_buf)?;
             return Ok(ResponseKind::GetPeersNodes { id, token, nodes });
         }
         let nodes = CompactNodeInfo::decode_many(nodes_buf)?;
         return Ok(ResponseKind::FindNode { id, nodes });
+    }
+
+    if [b"values".as_slice(), b"nodes", b"token"]
+        .iter()
+        .any(|key| r.contains_key(*key))
+    {
+        bail!("invalid get_peers or find_node response");
     }
 
     // Bare id → ping or announce_peer response (indistinguishable)
@@ -476,10 +514,6 @@ fn get_bytes(dict: &HashMap<Vec<u8>, Value>, key: &[u8]) -> Result<Vec<u8>> {
             String::from_utf8_lossy(key)
         ),
     }
-}
-
-fn get_bytes_from(dict: &HashMap<Vec<u8>, Value>, key: &[u8]) -> Result<Vec<u8>> {
-    get_bytes(dict, key)
 }
 
 fn get_dict(dict: &HashMap<Vec<u8>, Value>, key: &[u8]) -> Result<HashMap<Vec<u8>, Value>> {
@@ -512,13 +546,6 @@ fn get_int(dict: &HashMap<Vec<u8>, Value>, key: &[u8]) -> Result<i64> {
     }
 }
 
-fn get_int_opt(dict: &HashMap<Vec<u8>, Value>, key: &[u8]) -> Option<i64> {
-    match dict.get(key) {
-        Some(Value::Int(n)) => Some(*n),
-        _ => None,
-    }
-}
-
 fn get_node_id(dict: &HashMap<Vec<u8>, Value>, key: &[u8]) -> Result<NodeId> {
     let bytes = get_bytes(dict, key)?;
     if bytes.len() != 20 {
@@ -544,6 +571,37 @@ mod tests {
     use super::*;
 
     // -- CompactNodeInfo --
+
+    #[test]
+    fn compact_contacts_require_exact_wire_width() {
+        for size in 0..=38 {
+            let bytes = vec![0x77; size];
+            assert_eq!(CompactPeerInfo::decode(&bytes).is_ok(), size == 6);
+            assert_eq!(CompactNodeInfo::decode(&bytes).is_ok(), size == 26);
+        }
+    }
+
+    #[test]
+    fn invalid_announce_ports_do_not_wrap_into_valid_ports() {
+        let mut args = encode_query(&QueryKind::AnnouncePeer {
+            id: NodeId::from([0x55; 20]),
+            info_hash: [0xaa; 20],
+            port: 6881,
+            token: vec![0xff, 0x00],
+            implied_port: false,
+        })
+        .1;
+        for port in [i64::MIN, -1, 0, 65536, i64::MAX] {
+            args.insert(b"port".to_vec(), Value::Int(port));
+            assert!(
+                decode_query(b"announce_peer", &args).is_err(),
+                "port {port}"
+            );
+        }
+        args.insert(b"implied_port".to_vec(), Value::Int(1));
+        args.insert(b"port".to_vec(), Value::Int(0));
+        assert!(decode_query(b"announce_peer", &args).is_ok());
+    }
 
     #[test]
     fn compact_node_info_roundtrip() {

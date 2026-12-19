@@ -2,7 +2,8 @@
 //
 // Protocol: <pstrlen=19><"BitTorrent protocol"><reserved[8]><info_hash[20]><peer_id[20]>
 
-use anyhow::{Context, Result, bail};
+use crate::bep::bep_0004::Capabilities;
+use anyhow::{Context, Result, bail, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PSTR: &[u8] = b"BitTorrent protocol";
@@ -11,32 +12,95 @@ const HANDSHAKE_LEN: usize = 1 + 19 + 8 + 20 + 20; // 68 bytes
 
 #[derive(Debug, Clone)]
 pub struct Handshake {
-    pub reserved: [u8; 8],
-    pub info_hash: [u8; 20],
-    pub peer_id: [u8; 20],
+    reserved: Capabilities,
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
 }
 
 impl Handshake {
     pub fn new(info_hash: [u8; 20], peer_id: [u8; 20]) -> Self {
-        let mut reserved = [0u8; 8];
-        // BEP 5 DHT support bit
-        reserved[7] |= 0x01;
-        // BEP 10 extension protocol support bit
-        reserved[5] |= 0x10;
-        // Neither live peer constructor negotiates BEP 6. Advertising it
-        // makes complete seeds send HaveAll, which our connection rejects.
         Self {
-            reserved,
+            reserved: Capabilities::BASE,
             info_hash,
             peer_id,
         }
+    }
+
+    pub fn advertising(self, reserved: Capabilities) -> Self {
+        Self { reserved, ..self }
+    }
+
+    /// Use the responder's wire hash, including after a BEP 52 upgrade.
+    pub fn fast_grants(
+        &self,
+        peer: std::net::IpAddr,
+        pieces: u32,
+    ) -> crate::bep::bep_0006::AllowedFastSet {
+        match peer.to_canonical() {
+            std::net::IpAddr::V4(ip) => {
+                crate::bep::bep_0006::AllowedFastSet::generate(10, pieces, &self.info_hash, ip)
+            }
+            // BEP 6 defines no canonical set generation for IPv6.
+            std::net::IpAddr::V6(_) => Default::default(),
+        }
+    }
+
+    pub fn identifies(&self, swarm: &[u8; 20]) -> bool {
+        self.info_hash == *swarm
+    }
+
+    /// Look up only the exact swarm requested by the remote.
+    pub fn route<'a, R>(
+        &self,
+        routes: &'a std::collections::HashMap<[u8; 20], R>,
+    ) -> Option<&'a R> {
+        routes.get(&self.info_hash)
+    }
+
+    /// Validate the response against the offered identities before admitting a peer.
+    /// A v2 upgrade requires the validated hybrid's exact second identity.
+    pub fn accept(
+        &self,
+        remote: &Self,
+        upgrade: Option<[u8; 20]>,
+    ) -> Result<([u8; 20], Capabilities)> {
+        ensure!(self.peer_id != remote.peer_id, "connected to ourselves");
+        ensure!(
+            self.info_hash == remote.info_hash
+                || (self.reserved.upgrade() && upgrade == Some(remote.info_hash)),
+            "info_hash mismatch in peer handshake"
+        );
+        Ok((remote.peer_id, self.reserved.negotiate(remote.reserved)))
+    }
+
+    pub fn response(
+        &self,
+        peer_id: [u8; 20],
+        local: Capabilities,
+        upgrade: Option<[u8; 20]>,
+    ) -> Result<(Self, [u8; 20], Capabilities)> {
+        ensure!(self.peer_id != peer_id, "connected to ourselves");
+        let info_hash = if self.reserved.upgrade() {
+            upgrade.unwrap_or(self.info_hash)
+        } else {
+            self.info_hash
+        };
+        Ok((
+            Self {
+                info_hash,
+                peer_id,
+                reserved: local,
+            },
+            self.peer_id,
+            local.negotiate(self.reserved),
+        ))
     }
 
     pub async fn write<W: AsyncWriteExt + Unpin>(&self, stream: &mut W) -> Result<()> {
         let mut buf = [0u8; HANDSHAKE_LEN];
         buf[0] = PSTR_LEN;
         buf[1..20].copy_from_slice(PSTR);
-        buf[20..28].copy_from_slice(&self.reserved);
+        buf[20..28].copy_from_slice(&<[u8; 8]>::from(self.reserved));
         buf[28..48].copy_from_slice(&self.info_hash);
         buf[48..68].copy_from_slice(&self.peer_id);
         stream
@@ -68,32 +132,10 @@ impl Handshake {
         peer_id.copy_from_slice(&buf[48..68]);
 
         Ok(Self {
-            reserved,
+            reserved: reserved.into(),
             info_hash,
             peer_id,
         })
-    }
-
-    pub fn supports_extensions(&self) -> bool {
-        self.reserved[5] & 0x10 != 0
-    }
-
-    pub fn supports_fast_extension(&self) -> bool {
-        self.reserved[7] & 0x04 != 0
-    }
-
-    pub fn supports_dht(&self) -> bool {
-        self.reserved[7] & 0x01 != 0
-    }
-
-    /// BEP 52: set the v2 upgrade bit. Only set when connecting for a hybrid torrent.
-    pub fn set_v2_upgrade(&mut self) {
-        self.reserved[7] |= 0x10;
-    }
-
-    /// BEP 52: check if peer supports v2 upgrade.
-    pub fn supports_v2_upgrade(&self) -> bool {
-        self.reserved[7] & 0x10 != 0
     }
 }
 
@@ -140,50 +182,22 @@ mod tests {
         assert_eq!(buf.len(), 68);
         assert_eq!(buf[0], 19);
         assert_eq!(&buf[1..20], b"BitTorrent protocol");
-        assert_eq!(buf[27] & 0x04, 0, "must not solicit FAST messages");
+        assert_eq!(buf[27], 0x04);
         assert_eq!(&buf[28..48], &info_hash);
         assert_eq!(&buf[48..68], &peer_id);
     }
 
-    #[tokio::test]
-    async fn handshake_bep10_extension_bit() {
-        let hs = Handshake::new([0; 20], [0; 20]);
-        assert!(hs.reserved[5] & 0x10 != 0);
-        assert!(hs.supports_extensions());
-    }
-
-    #[tokio::test]
-    async fn handshake_recognizes_remote_fast_extension_bit() {
-        let mut hs = Handshake::new([0; 20], [0; 20]);
-        hs.reserved[7] |= 0x04;
-        assert!(hs.supports_fast_extension());
-    }
-
-    #[tokio::test]
-    async fn handshake_fast_extension_not_set_by_old_peer() {
-        let hs = Handshake {
-            reserved: [0u8; 8],
-            info_hash: [0; 20],
-            peer_id: [0; 20],
-        };
-        assert!(!hs.supports_fast_extension());
-    }
-
-    #[tokio::test]
-    async fn handshake_bep5_dht_bit() {
-        let hs = Handshake::new([0; 20], [0; 20]);
-        assert!(hs.reserved[7] & 0x01 != 0);
-        assert!(hs.supports_dht());
-    }
-
-    #[tokio::test]
-    async fn handshake_dht_not_set_by_old_peer() {
-        let hs = Handshake {
-            reserved: [0u8; 8],
-            info_hash: [0; 20],
-            peer_id: [0; 20],
-        };
-        assert!(!hs.supports_dht());
+    #[test]
+    fn negotiation_requires_both_sides_and_an_active_dht() {
+        let base = Handshake::new([10; 20], [1; 20]);
+        let remote = Handshake::new([10; 20], [2; 20]).advertising(Capabilities::BASE.with_dht());
+        let (_, common) = base.accept(&remote, None).unwrap();
+        assert!(common.extensions() && common.fast() && !common.dht());
+        let legacy = remote.advertising(Capabilities::default());
+        assert_eq!(
+            base.accept(&legacy, None).unwrap().1,
+            Capabilities::default()
+        );
     }
 
     #[tokio::test]
@@ -222,9 +236,8 @@ mod tests {
     async fn handshake_reserved_bytes_preserved() {
         let info_hash = [0xCC; 20];
         let peer_id = [0xDD; 20];
-        let mut hs = Handshake::new(info_hash, peer_id);
-        hs.reserved[0] = 0xFF;
-        hs.reserved[7] = 0x42;
+        let hs = Handshake::new(info_hash, peer_id)
+            .advertising(Capabilities::from([0xff, 0, 0, 0, 0, 0, 0, 0x42]));
 
         let (client, mut server) = tokio::io::duplex(256);
         let mut client = client;
@@ -238,31 +251,25 @@ mod tests {
         assert_eq!(read_hs.reserved, reserved_copy);
     }
 
-    // -- BEP 52 v2 upgrade bit --
-
-    #[tokio::test]
-    async fn handshake_v2_upgrade_bit() {
-        let mut hs = Handshake::new([0; 20], [0; 20]);
-        assert!(!hs.supports_v2_upgrade());
-
-        hs.set_v2_upgrade();
-        assert!(hs.supports_v2_upgrade());
-        assert!(hs.reserved[7] & 0x10 != 0);
-    }
-
-    #[tokio::test]
-    async fn handshake_v2_upgrade_not_set_by_default() {
-        let hs = Handshake::new([0; 20], [0; 20]);
-        assert!(!hs.supports_v2_upgrade());
-    }
-
-    #[tokio::test]
-    async fn handshake_v2_upgrade_does_not_interfere_with_other_bits() {
-        let mut hs = Handshake::new([0; 20], [0; 20]);
-        hs.set_v2_upgrade();
-        // Upgrading must preserve the other capability bits.
-        assert!(hs.supports_extensions());
-        assert!(!hs.supports_fast_extension());
-        assert!(hs.supports_dht());
+    #[test]
+    fn only_offered_hybrids_can_upgrade_to_their_own_hash() {
+        let hybrid = [0x33; 20];
+        let legacy = Handshake::new([0x22; 20], [1; 20]);
+        let offer = legacy
+            .clone()
+            .advertising(Capabilities::BASE.with_upgrade());
+        let response = offer
+            .response([2; 20], Capabilities::BASE, Some(hybrid))
+            .unwrap()
+            .0;
+        assert_eq!(response.info_hash, hybrid);
+        assert!(offer.accept(&response, Some(hybrid)).is_ok());
+        assert!(legacy.accept(&response, Some(hybrid)).is_err());
+        assert!(offer.accept(&response, Some([0x44; 20])).is_err());
+        let fallback = legacy
+            .response([2; 20], Capabilities::BASE, Some(hybrid))
+            .unwrap()
+            .0;
+        assert!(offer.accept(&fallback, Some(hybrid)).is_ok());
     }
 }

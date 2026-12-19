@@ -1,5 +1,6 @@
 {
   lib,
+  callPackage,
   rustPlatform,
   fetchurl,
   pkg-config,
@@ -18,6 +19,7 @@ rustPlatform.buildRustPackage {
       ../../btdefrag-cli
       ../../btdefrag-proto
       ../../btdefrag-server
+      ../../spec
     ];
   };
   cargoLock = {
@@ -26,6 +28,13 @@ rustPlatform.buildRustPackage {
   };
   cargoBuildFlags = ["-p" "btdefrag-server"];
   cargoTestFlags = ["-p" "btdefrag-server"];
+  nativeCheckInputs = [(callPackage ./spock.nix {})];
+  checkFlags = ["--include-ignored"];
+  preCheck = ''
+    spock fmt --check spec
+    spock lint spec
+    spock check spec --exact --no-cache
+  '';
   nativeBuildInputs = [pkg-config protobuf];
   buildInputs = [openssl sqlite];
   env.DATASTAR_JS = fetchurl {

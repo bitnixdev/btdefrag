@@ -1,6 +1,7 @@
 //! BEP 9 exchanges the original encoded info dictionary. Re-encoding can change its identity.
 
-use anyhow::{Context, Result, bail};
+use crate::bep::bep_0003::bencode::Bencoded;
+use anyhow::{Context, Result, ensure};
 use sha1::{Digest, Sha1};
 
 #[derive(Debug)]
@@ -11,8 +12,12 @@ impl InfoDictionary {
         Self(bytes)
     }
 
+    pub fn sha1(&self) -> [u8; 20] {
+        Sha1::digest(&self.0).into()
+    }
+
     pub fn matches(&self, expected: &[u8; 20]) -> bool {
-        &Sha1::digest(&self.0)[..] == expected
+        &self.sha1() == expected
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
@@ -21,103 +26,11 @@ impl InfoDictionary {
 
     /// Preserve the exact value of the outer "info" key, including its delimiters.
     pub fn from_metainfo(torrent_bytes: &[u8]) -> Result<Self> {
-        if torrent_bytes.is_empty() || torrent_bytes[0] != b'd' {
-            bail!("torrent is not a bencoded dictionary");
-        }
-
-        let mut pos = 1; // skip outer 'd'
-
-        // Walk key-value pairs in the outer dict
-        while pos < torrent_bytes.len() && torrent_bytes[pos] != b'e' {
-            // Parse key (must be a bencode string)
-            let (key, key_end) =
-                parse_bencode_string(torrent_bytes, pos).context("failed to parse dict key")?;
-            pos = key_end;
-
-            // Record value start
-            let value_start = pos;
-
-            // Skip over the value to find its end
-            pos = skip_bencode_element(torrent_bytes, pos).context("failed to skip dict value")?;
-
-            if key == b"info" {
-                return Ok(Self(torrent_bytes[value_start..pos].to_vec()));
-            }
-        }
-
-        bail!("no \"info\" key found in torrent dictionary")
-    }
-}
-
-/// Parse a bencode string at `pos`, returning (bytes, end_position).
-fn parse_bencode_string(data: &[u8], pos: usize) -> Result<(&[u8], usize)> {
-    let colon = data[pos..]
-        .iter()
-        .position(|&b| b == b':')
-        .map(|i| pos + i)
-        .context("missing ':' in bencode string")?;
-
-    let len_str = std::str::from_utf8(&data[pos..colon]).context("non-UTF8 length prefix")?;
-    let len: usize = len_str.parse().context("invalid string length")?;
-
-    let str_start = colon + 1;
-    let str_end = str_start
-        .checked_add(len)
-        .context("bencode string length overflow")?;
-    if str_end > data.len() {
-        bail!("bencode string extends past end of data");
-    }
-
-    Ok((&data[str_start..str_end], str_end))
-}
-
-/// Skip over a bencode element starting at `pos`, returning the position after it.
-fn skip_bencode_element(data: &[u8], pos: usize) -> Result<usize> {
-    if pos >= data.len() {
-        bail!("unexpected end of bencode data");
-    }
-
-    match data[pos] {
-        b'd' => {
-            // Dictionary: d<key><value>...e
-            let mut p = pos + 1;
-            while p < data.len() && data[p] != b'e' {
-                // Skip key (string)
-                p = skip_bencode_element(data, p)?;
-                // Skip value
-                p = skip_bencode_element(data, p)?;
-            }
-            if p >= data.len() {
-                bail!("unterminated bencode dict");
-            }
-            Ok(p + 1) // skip 'e'
-        }
-        b'l' => {
-            // List: l<item>...e
-            let mut p = pos + 1;
-            while p < data.len() && data[p] != b'e' {
-                p = skip_bencode_element(data, p)?;
-            }
-            if p >= data.len() {
-                bail!("unterminated bencode list");
-            }
-            Ok(p + 1) // skip 'e'
-        }
-        b'i' => {
-            // Integer: i<digits>e
-            let end = data[pos + 1..]
-                .iter()
-                .position(|&b| b == b'e')
-                .map(|i| pos + 1 + i)
-                .context("unterminated bencode integer")?;
-            Ok(end + 1) // skip 'e'
-        }
-        b'0'..=b'9' => {
-            // String: <len>:<data>
-            let (_, end) = parse_bencode_string(data, pos)?;
-            Ok(end)
-        }
-        other => bail!("unexpected bencode type byte: 0x{:02x}", other),
+        let raw = Bencoded::new(torrent_bytes)
+            .dictionary_value(b"info")?
+            .context("missing info dictionary")?;
+        ensure!(raw.starts_with(b"d"), "invalid info dictionary");
+        Ok(Self(raw.to_vec()))
     }
 }
 

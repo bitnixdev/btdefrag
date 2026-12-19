@@ -1,91 +1,35 @@
-// Outbound peer connector for leeching.
-//
-// Connects to peers discovered via tracker announces and performs the
-// BEP 3 handshake. Returns an established TCP stream ready for framing.
-
-use anyhow::{Context, Result, bail};
-use log::info;
+//! Outgoing connections authenticate the swarm identity before registration.
+use super::{inbound::IncomingPeer, network::SwarmNetwork};
+use crate::bep::bep_0003::handshake::Handshake;
+use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
-use crate::bep::bep_0003::handshake::Handshake;
-
 pub struct OutboundHandshake {
     our_peer_id: [u8; 20],
-    info_hash: [u8; 20],
-    /// BEP 52: set the v2 upgrade bit in outgoing handshakes (hybrid torrents).
-    v2_upgrade: bool,
+    network: SwarmNetwork,
 }
 
 impl OutboundHandshake {
-    pub fn new(our_peer_id: [u8; 20], info_hash: [u8; 20]) -> Self {
+    pub fn new(our_peer_id: [u8; 20], network: SwarmNetwork) -> Self {
         Self {
             our_peer_id,
-            info_hash,
-            v2_upgrade: false,
+            network,
         }
     }
 
-    pub fn with_v2_upgrade(mut self, v2_upgrade: bool) -> Self {
-        self.v2_upgrade = v2_upgrade;
-        self
-    }
-
-    /// Connect to a peer, perform handshake, verify info_hash.
-    /// Returns (stream, remote_peer_id, supports_extensions).
-    pub async fn connect(
-        &self,
-        addr: SocketAddr,
-        timeout: Duration,
-    ) -> Result<(TcpStream, [u8; 20], bool)> {
-        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
-            .await
-            .context("connect timeout")?
-            .with_context(|| format!("connect to {addr}"))?;
-
-        // Send our handshake
-        let mut our_handshake = Handshake::new(self.info_hash, self.our_peer_id);
-        if self.v2_upgrade {
-            our_handshake.set_v2_upgrade();
-        }
-        tokio::time::timeout(Duration::from_secs(10), our_handshake.write(&mut stream))
-            .await
-            .context("handshake write timeout")?
-            .context("write handshake")?;
-
-        // Read their handshake
-        let their_handshake =
-            tokio::time::timeout(Duration::from_secs(10), Handshake::read(&mut stream))
-                .await
-                .context("handshake read timeout")?
-                .context("read handshake")?;
-
-        // Verify info_hash matches
-        if their_handshake.info_hash != self.info_hash {
-            bail!(
-                "info_hash mismatch from {}: expected {}, got {}",
-                addr,
-                hex::encode(self.info_hash),
-                hex::encode(their_handshake.info_hash)
-            );
-        }
-
-        // Reject connection to ourselves
-        if their_handshake.peer_id == self.our_peer_id {
-            bail!("connected to ourselves at {addr}");
-        }
-
-        let supports_extensions = their_handshake.supports_extensions();
-
-        info!(
-            "outbound handshake with {} complete, peer_id={}, extensions={}",
-            addr,
-            hex::encode(their_handshake.peer_id),
-            supports_extensions,
-        );
-
-        Ok((stream, their_handshake.peer_id, supports_extensions))
+    pub async fn connect(&self, addr: SocketAddr, timeout: Duration) -> Result<IncomingPeer> {
+        tokio::time::timeout(timeout, async {
+            let mut stream = TcpStream::connect(addr).await.context("connect to peer")?;
+            let offer = self.network.offer(self.our_peer_id);
+            offer.write(&mut stream).await?;
+            let response = Handshake::read(&mut stream).await?;
+            let (id, negotiated) = self.network.accept(&offer, &response)?;
+            Ok(IncomingPeer::new(stream, addr, id, negotiated, response))
+        })
+        .await
+        .context("connection or handshake timed out")?
     }
 }
 
@@ -93,6 +37,11 @@ impl OutboundHandshake {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    fn public(hash: [u8; 20]) -> SwarmNetwork {
+        crate::swarm::network::SwarmIdentity::new(hash, crate::bep::bep_0027::Discovery::Public)
+            .on(None)
+    }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -124,9 +73,14 @@ mod tests {
 
         let (addr, mock_handle) = mock_peer(info_hash, remote_peer_id).await;
 
-        let connector = OutboundHandshake::new(our_peer_id, info_hash);
-        let (_stream, returned_peer_id, _supports_ext) =
-            connector.connect(addr, TIMEOUT).await.unwrap();
+        let connector = OutboundHandshake::new(our_peer_id, public(info_hash));
+        let (_, _, returned_peer_id, negotiated) = connector
+            .connect(addr, TIMEOUT)
+            .await
+            .unwrap()
+            .admit(&std::collections::HashMap::<_, ()>::new())
+            .unwrap();
+        assert!(negotiated.fast() && negotiated.extensions());
 
         assert_eq!(returned_peer_id, remote_peer_id);
         mock_handle.await.unwrap();
@@ -141,7 +95,7 @@ mod tests {
 
         let (addr, mock_handle) = mock_peer(wrong_info_hash, remote_peer_id).await;
 
-        let connector = OutboundHandshake::new(our_peer_id, our_info_hash);
+        let connector = OutboundHandshake::new(our_peer_id, public(our_info_hash));
         let result = connector.connect(addr, TIMEOUT).await;
 
         assert!(result.is_err());
@@ -162,7 +116,7 @@ mod tests {
         // Mock peer responds with OUR peer_id (simulating connecting to ourselves)
         let (addr, mock_handle) = mock_peer(info_hash, our_peer_id).await;
 
-        let connector = OutboundHandshake::new(our_peer_id, info_hash);
+        let connector = OutboundHandshake::new(our_peer_id, public(info_hash));
         let result = connector.connect(addr, TIMEOUT).await;
 
         assert!(result.is_err());

@@ -1,0 +1,114 @@
+// BEP 52, "peer messages". Eight piece hashes, one trusted root.
+// Width 4 covers the first pair of subtrees. Its proof omits the first
+// ancestor. Width 8 needs no uncles. Checks use only complete root proofs.
+type Offset = 0..=8;
+
+type Count = 0..=8;
+
+type Proof = 0..=3;
+
+struct Exchange {
+    pending: Bool,
+    rejected: Bool,
+    hashes: Count,
+    complete: Bool,
+    verified: Bool,
+}
+
+impl Exchange {
+    action init() -> Exchange {
+        Exchange { pending: false, rejected: false, hashes: 0, complete: false, verified: false }
+    }
+
+    action request(self, start: Offset, width: Count, proof: Proof, known: Bool) -> Exchange {
+        require !self.pending;
+        let aligned = (width == 2 && start in {0, 2, 4, 6})
+        || (width == 4 && start in {0, 4})
+        || (width == 8 && start == 0);
+        let serve = known && aligned && proof <= 2;
+        let uncles = if width == 2 { proof } else if width == 4 && proof == 2 { 1 } else { 0 };
+        Self {
+            pending: serve,
+            rejected: !serve,
+            hashes: if serve { width + uncles } else { 0 },
+            complete: serve && (width == 8 || proof == 2),
+            verified: false,
+        }
+    }
+
+    action check(self, intact: Bool, correlated: Bool) -> Exchange {
+        require self.pending;
+        Self {
+            ..self,
+            pending: false,
+            verified: self.complete && intact && correlated,
+        }
+    }
+
+    action next(self) -> Exchange {
+        any {
+            any start: Offset,
+            width: Count,
+            proof: Proof,
+            known: Bool {
+                self.request(start, width, proof, known)
+            },
+            any intact: Bool,
+            correlated: Bool {
+                self.check(intact, correlated)
+            },
+        }
+    }
+
+    fn no_partial_reply(self) -> Bool {
+        (!self.pending || self.hashes >= 2)
+        && (self.rejected ==> (!self.pending && self.hashes == 0 && !self.verified))
+    }
+
+    fn authenticated_only_after_proof(self, next: Exchange) -> Bool {
+        next.verified ==> (self.pending && self.hashes in {4, 5, 8} && !next.pending)
+    }
+}
+
+model bep_0052 {
+    init = Exchange::init;
+    next = Exchange::next;
+    invariants = [Exchange::no_partial_reply];
+    step_properties = [Exchange::authenticated_only_after_proof];
+    deadlock = false;
+}
+
+// BEPs 3, 47 and 52. Both digests cover the same payload, with any
+// deterministic v1 padding supplied locally. Abort on a contradictory pair.
+struct HybridPiece {
+    written: Bool,
+    retry: Bool,
+    failed: Bool,
+}
+
+impl HybridPiece {
+    action init() -> HybridPiece {
+        Self { written: false, retry: false, failed: false }
+    }
+
+    action verify(self, v1: Bool, v2: Bool) -> HybridPiece {
+        Self { written: v1 && v2, retry: !v1 && !v2, failed: v1 != v2 }
+    }
+
+    action next(self) -> HybridPiece {
+        any v1: Bool,
+        v2: Bool {
+            self.verify(v1, v2)
+        }
+    }
+
+    fn unambiguous(self) -> Bool {
+        !(self.retry && self.failed) && (self.written ==> !(self.failed || self.retry))
+    }
+}
+
+model bep_0052_hybrid {
+    init = HybridPiece::init;
+    next = HybridPiece::next;
+    invariants = [HybridPiece::unambiguous];
+}

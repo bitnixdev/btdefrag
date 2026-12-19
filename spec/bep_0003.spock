@@ -1,0 +1,71 @@
+// BEP 3, "info dictionary" and "peer messages". A piece consists of a
+// full block and a short tail. Peers may deliver either first or repeat it.
+// Intact abstracts the bytes that match the source used for the piece hash.
+type Block = 0..2;
+
+struct Piece {
+    received: Set<Block>,
+    corrupt: Set<Block>,
+    complete: Bool,
+    checked: Bool,
+    verified: Bool,
+}
+
+impl Piece {
+    action init() -> Piece {
+        Piece { received: {}, corrupt: {}, complete: false, checked: false, verified: false }
+    }
+
+    action receive(self, index: Block, intact: Bool) -> Piece {
+        require !self.checked;
+        let received = self.received | {index};
+        let keep = intact || index in self.received;
+        Self {
+            ..self,
+            received,
+            complete: received.len() == 2,
+            corrupt: if keep { self.corrupt } else { self.corrupt | {index} },
+        }
+    }
+
+    action discard(self) -> Piece {
+        require !self.checked;
+        self
+    }
+
+    action verify(self) -> Piece {
+        require !self.checked;
+        Self {
+            ..self,
+            checked: true,
+            verified: self.complete && self.corrupt.len() == 0,
+        }
+    }
+
+    action next(self) -> Piece {
+        any {
+            any index: Block,
+            intact: Bool {
+                self.receive(index, intact)
+            },
+            self.discard(),
+            self.verify(),
+        }
+    }
+
+    fn only_intact_pieces(self) -> Bool {
+        self.verified ==> (self.checked && self.received.len() == 2 && self.corrupt.len() == 0)
+    }
+
+    fn duplicates_cannot_replace_data(self, next: Piece) -> Bool {
+        self.received <= next.received && self.corrupt == (next.corrupt & self.received)
+    }
+}
+
+model bep_0003 {
+    init = Piece::init;
+    next = Piece::next;
+    invariants = [Piece::only_intact_pieces];
+    step_properties = [Piece::duplicates_cannot_replace_data];
+    deadlock = false;
+}

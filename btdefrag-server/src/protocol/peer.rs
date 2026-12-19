@@ -14,11 +14,12 @@ use tokio::time::{Duration, interval};
 use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 
-use std::collections::HashSet;
-
 use crate::bep::bep_0003::bitfield::Bitfield;
 use crate::bep::bep_0003::messages::{PeerCodec, PeerMessage};
-use crate::bep::bep_0006::AllowedFastSet;
+#[cfg(test)]
+use crate::bep::bep_0004::Capabilities;
+use crate::bep::bep_0004::PeerProtocol;
+use crate::bep::bep_0006::{AllowedFastSet, FastExtension};
 use crate::bep::bep_0009::{MetadataSource, UtMetadataMessage};
 use crate::bep::bep_0010::{
     ExtensionHandshake, ExtensionMessage, LocalExtensionMap, PeerExtensionMap,
@@ -26,6 +27,7 @@ use crate::bep::bep_0010::{
 use crate::bep::bep_0011::PexMessage;
 use crate::bep::bep_0052::hashes::{HashRequest, HashResponse};
 use crate::storage::layout::TorrentLayout;
+use crate::swarm::network::SwarmNetwork;
 
 use crate::bep::bep_0003::piece::BLOCK_SIZE as MAX_BLOCK_SIZE;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(120);
@@ -164,14 +166,6 @@ pub enum PeerCommand {
         length: u32,
     },
     // BEP 6 Fast Extension commands
-    SendRejectRequest {
-        index: u32,
-        begin: u32,
-        length: u32,
-    },
-    SendAllowedFast {
-        piece_index: u32,
-    },
     SendSuggestPiece {
         piece_index: u32,
     },
@@ -210,15 +204,12 @@ pub struct PeerConnection<S = TcpStream> {
     event_tx: mpsc::Sender<PeerEvent>,
     cmd_rx: mpsc::Receiver<PeerCommand>,
     peer_supports_extensions: bool,
+    dht_port: Option<PeerMessage>,
     local_extensions: LocalExtensionMap,
     peer_extensions: PeerExtensionMap,
     listen_port: Option<u16>,
     // BEP 6 Fast Extension
-    peer_supports_fast_extension: bool,
-    peer_allowed_fast_set: HashSet<u32>,
-    our_allowed_fast_set: Option<AllowedFastSet>,
-    pending_inbound_requests: Vec<(u32, u32, u32)>,
-    peer_has_all: bool,
+    fast: FastExtension,
     // BEP 9 ut_metadata
     /// Complete info dictionary bytes for serving metadata requests.
     /// When set, we advertise metadata_size in the extension handshake.
@@ -228,92 +219,76 @@ pub struct PeerConnection<S = TcpStream> {
     upload_only: bool,
 }
 
-impl PeerConnection<TcpStream> {
+impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
     pub fn new(
         peer_id: [u8; 20],
         addr: SocketAddr,
-        stream: TcpStream,
+        stream: S,
         layout: Arc<TorrentLayout>,
         have_bitfield: Bitfield,
         event_tx: mpsc::Sender<PeerEvent>,
         cmd_rx: mpsc::Receiver<PeerCommand>,
-        peer_supports_extensions: bool,
+        negotiated: PeerProtocol,
+        network: &SwarmNetwork,
         listen_port: Option<u16>,
         info_metadata: Option<Arc<Vec<u8>>>,
         upload_only: bool,
     ) -> Self {
+        let piece_count = layout.total_pieces;
         Self {
-            peer_id,
-            addr,
-            am_choking: true,
-            peer_choking: true,
-            am_interested: false,
-            leeching_mode: false,
-            framed: Framed::new(stream, PeerCodec),
             layout: Some(layout),
             have_bitfield,
-            event_tx,
-            cmd_rx,
-            peer_supports_extensions,
-            local_extensions: LocalExtensionMap::default(),
-            peer_extensions: PeerExtensionMap::default(),
-            listen_port,
-            peer_supports_fast_extension: false,
-            peer_allowed_fast_set: HashSet::new(),
-            our_allowed_fast_set: None,
-            pending_inbound_requests: Vec::new(),
-            peer_has_all: false,
             info_metadata: MetadataSource::new(info_metadata),
             upload_only,
+            leeching_mode: false,
+            ..Self::new_leeching(
+                peer_id,
+                addr,
+                stream,
+                event_tx,
+                cmd_rx,
+                negotiated,
+                network,
+                listen_port,
+                piece_count,
+            )
         }
     }
 
-    /// Create a peer connection in leeching mode.
-    /// A downloading peer may not have a local layout to serve yet.
     pub fn new_leeching(
-        peer_id: [u8; 20],
-        addr: SocketAddr,
-        stream: TcpStream,
-        event_tx: mpsc::Sender<PeerEvent>,
-        cmd_rx: mpsc::Receiver<PeerCommand>,
-        peer_supports_extensions: bool,
-        listen_port: Option<u16>,
-    ) -> Self {
-        Self {
-            peer_id,
-            addr,
-            am_choking: true,
-            peer_choking: true,
-            am_interested: false,
-            leeching_mode: true,
-            framed: Framed::new(stream, PeerCodec),
-            layout: None,
-            have_bitfield: Bitfield::default(),
-            event_tx,
-            cmd_rx,
-            peer_supports_extensions,
-            local_extensions: LocalExtensionMap::default(),
-            peer_extensions: PeerExtensionMap::default(),
-            listen_port,
-            peer_supports_fast_extension: false,
-            peer_allowed_fast_set: HashSet::new(),
-            our_allowed_fast_set: None,
-            pending_inbound_requests: Vec::new(),
-            peer_has_all: false,
-            info_metadata: MetadataSource::default(),
-            upload_only: false,
-        }
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
-    #[cfg(test)]
-    fn new_test_leeching(
         peer_id: [u8; 20],
         addr: SocketAddr,
         stream: S,
         event_tx: mpsc::Sender<PeerEvent>,
         cmd_rx: mpsc::Receiver<PeerCommand>,
+        negotiated: PeerProtocol,
+        network: &SwarmNetwork,
+        listen_port: Option<u16>,
+        piece_count: u32,
+    ) -> Self {
+        Self {
+            dht_port: network.port_message(negotiated),
+            local_extensions: if network.allows_exchange() {
+                LocalExtensionMap::default()
+            } else {
+                LocalExtensionMap::default().tracker_only()
+            },
+            fast: negotiated.into(),
+            peer_supports_extensions: negotiated.extensions(),
+            listen_port,
+            ..Self::connected(peer_id, addr, stream, event_tx, cmd_rx, piece_count)
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
+    fn connected(
+        peer_id: [u8; 20],
+        addr: SocketAddr,
+        stream: S,
+        event_tx: mpsc::Sender<PeerEvent>,
+        cmd_rx: mpsc::Receiver<PeerCommand>,
+        piece_count: u32,
     ) -> Self {
         Self {
             peer_id,
@@ -322,20 +297,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             peer_choking: true,
             am_interested: false,
             leeching_mode: true,
-            framed: Framed::new(stream, PeerCodec),
+            framed: Framed::new(stream, PeerCodec::for_pieces(piece_count)),
             layout: None,
             have_bitfield: Bitfield::default(),
             event_tx,
             cmd_rx,
             peer_supports_extensions: false,
+            dht_port: None,
             local_extensions: LocalExtensionMap::default(),
             peer_extensions: PeerExtensionMap::default(),
             listen_port: None,
-            peer_supports_fast_extension: false,
-            peer_allowed_fast_set: HashSet::new(),
-            our_allowed_fast_set: None,
-            pending_inbound_requests: Vec::new(),
-            peer_has_all: false,
+            fast: FastExtension::default(),
             info_metadata: MetadataSource::default(),
             upload_only: false,
         }
@@ -351,28 +323,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         cmd_rx: mpsc::Receiver<PeerCommand>,
     ) -> Self {
         Self {
-            peer_id,
-            addr,
-            am_choking: true,
-            peer_choking: true,
-            am_interested: false,
             leeching_mode: false,
-            framed: Framed::new(stream, PeerCodec),
-            layout: None,
             have_bitfield,
-            event_tx,
-            cmd_rx,
-            peer_supports_extensions: false,
-            local_extensions: LocalExtensionMap::default(),
-            peer_extensions: PeerExtensionMap::default(),
-            listen_port: None,
-            peer_supports_fast_extension: false,
-            peer_allowed_fast_set: HashSet::new(),
-            our_allowed_fast_set: None,
-            pending_inbound_requests: Vec::new(),
-            peer_has_all: false,
-            info_metadata: MetadataSource::default(),
-            upload_only: false,
+            ..Self::connected(peer_id, addr, stream, event_tx, cmd_rx, 0)
         }
     }
 
@@ -388,28 +341,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         listen_port: Option<u16>,
     ) -> Self {
         Self {
-            peer_id,
-            addr,
-            am_choking: true,
-            peer_choking: true,
-            am_interested: false,
-            leeching_mode: false,
-            framed: Framed::new(stream, PeerCodec),
-            layout: None,
-            have_bitfield,
-            event_tx,
-            cmd_rx,
             peer_supports_extensions,
-            local_extensions: LocalExtensionMap::default(),
-            peer_extensions: PeerExtensionMap::default(),
             listen_port,
-            peer_supports_fast_extension: false,
-            peer_allowed_fast_set: HashSet::new(),
-            our_allowed_fast_set: None,
-            pending_inbound_requests: Vec::new(),
-            peer_has_all: false,
-            info_metadata: MetadataSource::default(),
-            upload_only: false,
+            ..Self::new_test_seeding(peer_id, addr, stream, have_bitfield, event_tx, cmd_rx)
         }
     }
 
@@ -424,28 +358,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         listen_port: Option<u16>,
     ) -> Self {
         Self {
-            peer_id,
-            addr,
-            am_choking: true,
-            peer_choking: true,
-            am_interested: false,
-            leeching_mode: true,
-            framed: Framed::new(stream, PeerCodec),
-            layout: None,
-            have_bitfield: Bitfield::default(),
-            event_tx,
-            cmd_rx,
             peer_supports_extensions,
-            local_extensions: LocalExtensionMap::default(),
-            peer_extensions: PeerExtensionMap::default(),
             listen_port,
-            peer_supports_fast_extension: false,
-            peer_allowed_fast_set: HashSet::new(),
-            our_allowed_fast_set: None,
-            pending_inbound_requests: Vec::new(),
-            peer_has_all: false,
-            info_metadata: MetadataSource::default(),
-            upload_only: false,
+            ..Self::connected(peer_id, addr, stream, event_tx, cmd_rx, 0)
+        }
+    }
+
+    pub fn offering(self, grants: AllowedFastSet) -> Self {
+        Self {
+            fast: self.fast.offering(grants),
+            ..self
         }
     }
 
@@ -460,30 +382,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             })
             .await;
 
-        // Send bitfield / HaveAll / HaveNone
-        if self.peer_supports_fast_extension {
-            let msg = PeerMessage::initial_availability(self.have_bitfield.as_bytes());
-            if let Err(e) = self.framed.send(msg).await {
-                debug!(
-                    "failed to send bitfield/haveall/havenone to {}: {e}",
-                    self.addr
-                );
-                self.send_disconnected().await;
-                return Ok(());
-            }
-        } else if !self.have_bitfield.is_empty() {
-            // BEP 3: skip if empty (no bitfield means no pieces)
-            if let Err(e) = self
-                .framed
-                .send(PeerMessage::Bitfield {
-                    bitfield: self.have_bitfield.as_bytes().to_vec(),
-                })
-                .await
-            {
-                debug!("failed to send bitfield to {}: {e}", self.addr);
-                self.send_disconnected().await;
-                return Ok(());
-            }
+        if let Some(initial) = self.fast.initial(&self.have_bitfield)
+            && self.framed.send(initial).await.is_err()
+        {
+            self.send_disconnected().await;
+            return Ok(());
         }
 
         // BEP 10: send extension handshake immediately after BT handshake/bitfield
@@ -502,6 +405,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 .await
             {
                 debug!("failed to send extension handshake to {}: {e}", self.addr);
+                self.send_disconnected().await;
+                return Ok(());
+            }
+        }
+
+        if let Some(port) = self.dht_port.take() {
+            if self.framed.send(port).await.is_err() {
+                self.send_disconnected().await;
+                return Ok(());
+            }
+        }
+
+        for grant in self.fast.grants() {
+            if self.framed.send(grant).await.is_err() {
                 self.send_disconnected().await;
                 return Ok(());
             }
@@ -538,22 +455,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                                 debug!("failed to send choke to {}: {e}", self.addr);
                                 break;
                             }
-                            // BEP 6: reject all pending inbound requests not in allowed fast set
-                            if self.peer_supports_fast_extension {
-                                let to_reject: Vec<_> = self.pending_inbound_requests
-                                    .drain(..)
-                                    .filter(|&(idx, _, _)| {
-                                        !self.our_allowed_fast_set.as_ref()
-                                            .map_or(false, |s| s.contains(idx))
-                                    })
-                                    .collect();
-                                for (index, begin, length) in to_reject {
-                                    if let Err(e) = self.framed.send(PeerMessage::RejectRequest { index, begin, length }).await {
-                                        debug!("failed to send reject to {}: {e}", self.addr);
-                                        break;
-                                    }
-                                }
-                            }
                         }
                         Some(PeerCommand::Unchoke) => {
                             self.am_choking = false;
@@ -577,32 +478,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                             }
                         }
                         Some(PeerCommand::RequestBlock { index, begin, length }) => {
-                            if let Err(e) = self.framed.send(PeerMessage::Request { index, begin, length }).await {
+                            if let Err(e) = self.send_download(PeerMessage::Request { index, begin, length }).await {
                                 debug!("failed to send request to {}: {e}", self.addr);
                                 break;
                             }
                         }
                         Some(PeerCommand::CancelBlock { index, begin, length }) => {
-                            if let Err(e) = self.framed.send(PeerMessage::Cancel { index, begin, length }).await {
+                            if let Err(e) = self.send_download(PeerMessage::Cancel { index, begin, length }).await {
                                 debug!("failed to send cancel to {}: {e}", self.addr);
                                 break;
                             }
                         }
-                        Some(PeerCommand::SendRejectRequest { index, begin, length }) => {
-                            if let Err(e) = self.framed.send(PeerMessage::RejectRequest { index, begin, length }).await {
-                                debug!("failed to send reject request to {}: {e}", self.addr);
-                                break;
-                            }
-                        }
-                        Some(PeerCommand::SendAllowedFast { piece_index }) => {
-                            if let Err(e) = self.framed.send(PeerMessage::AllowedFast { piece_index }).await {
-                                debug!("failed to send allowed fast to {}: {e}", self.addr);
-                                break;
-                            }
-                        }
                         Some(PeerCommand::SendSuggestPiece { piece_index }) => {
-                            if let Err(e) = self.framed.send(PeerMessage::SuggestPiece { piece_index }).await {
-                                debug!("failed to send suggest piece to {}: {e}", self.addr);
+                            if let Some(hint) = self.fast.suggestion(piece_index)
+                                && self.framed.send(hint).await.is_err() {
                                 break;
                             }
                         }
@@ -627,6 +516,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                         }
                         // BEP 11 PEX
                         Some(PeerCommand::SendPex { message }) => {
+                            if self.local_extensions.name_for(crate::bep::bep_0010::UT_PEX_ID).is_none() {
+                                continue;
+                            }
                             if let Err(e) = self.send_extension(message).await {
                                 debug!("failed to send PEX to {}: {e}", self.addr);
                                 break;
@@ -664,7 +556,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         Ok(())
     }
 
+    async fn send_download(&mut self, message: PeerMessage) -> Result<()> {
+        self.fast = std::mem::take(&mut self.fast).sent(&message)?;
+        self.framed.send(message).await?;
+        Ok(())
+    }
+
+    /// Uploads finish inline before the event loop reads a CANCEL or applies
+    /// a CHOKE. Either the block or a rejection has already been written then.
+    async fn serve_block(&mut self, index: u32, begin: u32, length: u32) -> Result<()> {
+        let valid = (1..=MAX_BLOCK_SIZE).contains(&length);
+        if valid
+            && (!self.am_choking || self.fast.permits(index))
+            && self.have_bitfield.contains(index)
+            && let Some(layout) = &self.layout
+        {
+            match layout.read_block(index, begin, length).await {
+                Ok(data) => {
+                    self.framed
+                        .send(PeerMessage::Piece { index, begin, data })
+                        .await?;
+                    let _ = self
+                        .event_tx
+                        .send(PeerEvent::BlockUploaded {
+                            peer_id: self.peer_id,
+                            bytes: length,
+                        })
+                        .await;
+                    return Ok(());
+                }
+                Err(e) => warn!("failed to read piece {index} for {}: {e}", self.addr),
+            }
+        }
+        if let Some(rejection) = self.fast.reject(index, begin, length) {
+            self.framed.send(rejection).await?;
+        }
+        anyhow::ensure!(valid, "invalid block length {length}");
+        Ok(())
+    }
+
     async fn handle_message(&mut self, msg: PeerMessage) -> Result<()> {
+        self.fast = std::mem::take(&mut self.fast).received(&msg)?;
         match msg {
             PeerMessage::Interested => {
                 let _ = self
@@ -686,67 +618,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 index,
                 begin,
                 length,
-            } => {
-                if self.am_choking {
-                    // BEP 6: send RejectRequest if fast extension enabled,
-                    // unless piece is in our allowed fast set
-                    if self.peer_supports_fast_extension {
-                        let in_allowed_fast = self
-                            .our_allowed_fast_set
-                            .as_ref()
-                            .map_or(false, |s| s.contains(index));
-                        if !in_allowed_fast {
-                            self.framed
-                                .send(PeerMessage::RejectRequest {
-                                    index,
-                                    begin,
-                                    length,
-                                })
-                                .await?;
-                            return Ok(());
-                        }
-                        // Fall through to serve the allowed-fast piece
-                    } else {
-                        return Ok(());
-                    }
-                }
-                if length > MAX_BLOCK_SIZE {
-                    warn!(
-                        "peer {} requested block larger than 16 KiB: {length}",
-                        self.addr
-                    );
-                    return Ok(());
-                }
-                // Guard: only serve pieces we actually have
-                if !self.have_bitfield.contains(index) {
-                    debug!("peer {} requested piece {index} we don't have", self.addr);
-                    return Ok(());
-                }
-
-                if let Some(layout) = &self.layout {
-                    match layout.read_block(index, begin, length).await {
-                        Ok(data) => {
-                            let data_len = data.len() as u32;
-                            self.framed
-                                .send(PeerMessage::Piece { index, begin, data })
-                                .await?;
-                            let _ = self
-                                .event_tx
-                                .send(PeerEvent::BlockUploaded {
-                                    peer_id: self.peer_id,
-                                    bytes: data_len,
-                                })
-                                .await;
-                        }
-                        Err(e) => {
-                            warn!("failed to read piece {index} for {}: {e}", self.addr);
-                        }
-                    }
-                }
-            }
-            PeerMessage::Cancel { .. } => {
-                // No-op in simple implementation
-            }
+            } => self.serve_block(index, begin, length).await?,
+            PeerMessage::Cancel { .. } => {}
             PeerMessage::Choke => {
                 self.peer_choking = true;
                 if self.leeching_mode {
@@ -810,10 +683,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             PeerMessage::KeepAlive => {}
             // BEP 6 Fast Extension messages
             PeerMessage::HaveAll => {
-                if !self.peer_supports_fast_extension {
-                    anyhow::bail!("received HaveAll but fast extension not negotiated");
-                }
-                self.peer_has_all = true;
                 let _ = self
                     .event_tx
                     .send(PeerEvent::PeerHaveAll {
@@ -822,9 +691,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                     .await;
             }
             PeerMessage::HaveNone => {
-                if !self.peer_supports_fast_extension {
-                    anyhow::bail!("received HaveNone but fast extension not negotiated");
-                }
                 let _ = self
                     .event_tx
                     .send(PeerEvent::PeerHaveNone {
@@ -833,9 +699,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                     .await;
             }
             PeerMessage::SuggestPiece { piece_index } => {
-                if !self.peer_supports_fast_extension {
-                    anyhow::bail!("received SuggestPiece but fast extension not negotiated");
-                }
                 let _ = self
                     .event_tx
                     .send(PeerEvent::SuggestPiece {
@@ -849,8 +712,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 begin,
                 length,
             } => {
-                if !self.peer_supports_fast_extension {
-                    anyhow::bail!("received RejectRequest but fast extension not negotiated");
+                if self.fast.awaits(index, begin, length) {
+                    return Ok(());
                 }
                 let _ = self
                     .event_tx
@@ -863,10 +726,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                     .await;
             }
             PeerMessage::AllowedFast { piece_index } => {
-                if !self.peer_supports_fast_extension {
-                    anyhow::bail!("received AllowedFast but fast extension not negotiated");
-                }
-                self.peer_allowed_fast_set.insert(piece_index);
                 let _ = self
                     .event_tx
                     .send(PeerEvent::PeerAllowedFast {
@@ -1110,7 +969,7 @@ mod tests {
         let (event_tx, event_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let peer =
-            PeerConnection::new_test_leeching(test_peer_id(), test_addr(), local, event_tx, cmd_rx);
+            PeerConnection::connected(test_peer_id(), test_addr(), local, event_tx, cmd_rx, 0);
         (peer, remote, event_rx, cmd_tx)
     }
 
@@ -1119,7 +978,7 @@ mod tests {
         let bf = Bitfield::from_indices(8, &[0]);
         let (peer, remote, mut event_rx, _cmd_tx) = make_seeding_peer(bf);
 
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
 
         // Spawn the peer connection
         let handle = tokio::spawn(peer.run());
@@ -1156,7 +1015,7 @@ mod tests {
         // Manually unchoke so request gets past choke check
         peer.am_choking = false;
 
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1171,8 +1030,12 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(event_rx.try_recv().is_err());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap(),
+            Some(PeerEvent::Disconnected { .. })
+        ));
 
         drop(remote_framed);
         let _ = handle.await;
@@ -1181,7 +1044,7 @@ mod tests {
     #[tokio::test]
     async fn interested_event_emitted() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_seeding_peer(Bitfield::default());
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1200,7 +1063,7 @@ mod tests {
     #[tokio::test]
     async fn unchoke_command_sends_message() {
         let (peer, remote, mut event_rx, cmd_tx) = make_seeding_peer(Bitfield::default());
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1221,7 +1084,7 @@ mod tests {
         let bf = Bitfield::from_indices(8, &[0, 3, 7]);
         let expected_bf = bf.clone();
         let (peer, remote, mut event_rx, _cmd_tx) = make_seeding_peer(bf);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1240,7 +1103,7 @@ mod tests {
     #[tokio::test]
     async fn leeching_peer_have_event() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1297,7 +1160,7 @@ mod tests {
     async fn extension_handshake_sent_when_supported() {
         let (peer, remote, mut event_rx, _cmd_tx) =
             make_seeding_peer_with_extensions(Bitfield::default(), true, Some(6881));
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1322,7 +1185,7 @@ mod tests {
     async fn extension_handshake_not_sent_when_unsupported() {
         let (peer, remote, mut event_rx, cmd_tx) =
             make_seeding_peer_with_extensions(Bitfield::default(), false, None);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1347,7 +1210,7 @@ mod tests {
     async fn extension_handshake_event_emitted() {
         let (peer, remote, mut event_rx, _cmd_tx) =
             make_seeding_peer_with_extensions(Bitfield::default(), true, None);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1402,7 +1265,7 @@ mod tests {
     async fn unknown_ext_id_does_not_disconnect() {
         let (peer, remote, mut event_rx, _cmd_tx) =
             make_seeding_peer_with_extensions(Bitfield::default(), true, None);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1435,7 +1298,7 @@ mod tests {
     async fn subsequent_handshake_updates_map() {
         let (peer, remote, mut event_rx, _cmd_tx) =
             make_seeding_peer_with_extensions(Bitfield::default(), true, None);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1527,8 +1390,8 @@ mod tests {
             event_tx,
             cmd_rx,
         );
-        peer.peer_supports_fast_extension = true;
-        peer.our_allowed_fast_set = our_allowed_fast_set;
+        peer.fast = FastExtension::from(Capabilities::BASE)
+            .offering(our_allowed_fast_set.unwrap_or_default());
         (peer, remote, event_rx, cmd_tx)
     }
 
@@ -1542,8 +1405,8 @@ mod tests {
         let (event_tx, event_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let mut peer =
-            PeerConnection::new_test_leeching(test_peer_id(), test_addr(), local, event_tx, cmd_rx);
-        peer.peer_supports_fast_extension = true;
+            PeerConnection::connected(test_peer_id(), test_addr(), local, event_tx, cmd_rx, 0);
+        peer.fast = FastExtension::from(Capabilities::BASE);
         (peer, remote, event_rx, cmd_tx)
     }
 
@@ -1561,7 +1424,7 @@ mod tests {
     async fn haveall_sent_when_seeding_with_fast_extension() {
         let bf = Bitfield::complete(8);
         let (peer, remote, mut event_rx, _cmd_tx) = make_seeding_peer_with_fast_extension(bf, None);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1576,7 +1439,7 @@ mod tests {
     #[tokio::test]
     async fn havenone_sent_when_leeching_with_fast_extension() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_with_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1593,7 +1456,7 @@ mod tests {
         let bf = Bitfield::from_indices(8, &[0, 3]);
         let expected_bf = bf.clone();
         let (peer, remote, mut event_rx, _cmd_tx) = make_seeding_peer_with_fast_extension(bf, None);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1611,7 +1474,7 @@ mod tests {
     #[tokio::test]
     async fn haveall_received_emits_event() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_with_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1631,7 +1494,7 @@ mod tests {
     #[tokio::test]
     async fn havenone_received_emits_event() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_with_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1651,7 +1514,7 @@ mod tests {
     #[tokio::test]
     async fn haveall_without_fast_extension_closes_connection() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_no_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1670,7 +1533,7 @@ mod tests {
     #[tokio::test]
     async fn havenone_without_fast_extension_closes_connection() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_no_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1688,7 +1551,7 @@ mod tests {
     #[tokio::test]
     async fn suggest_piece_without_fast_extension_closes_connection() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_no_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1709,7 +1572,7 @@ mod tests {
     #[tokio::test]
     async fn reject_request_without_fast_extension_closes_connection() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_no_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1734,7 +1597,7 @@ mod tests {
     #[tokio::test]
     async fn allowed_fast_without_fast_extension_closes_connection() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_no_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -1756,12 +1619,13 @@ mod tests {
     async fn request_while_choking_sends_reject_with_fast_extension() {
         let bf = Bitfield::from_indices(8, &[0]);
         let (peer, remote, mut event_rx, _cmd_tx) = make_seeding_peer_with_fast_extension(bf, None);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
         let _ = remote_framed.next().await; // Bitfield
 
+        remote_framed.send(PeerMessage::HaveNone).await.unwrap();
         // Send request while peer is choking (default)
         remote_framed
             .send(PeerMessage::Request {
@@ -1788,107 +1652,316 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_for_allowed_fast_piece_served_while_choking() {
-        // Piece 0 is in allowed fast set, but we have no layout/reader in test,
-        // so we can't actually serve data. Instead verify the request doesn't get rejected.
-        let bf = Bitfield::from_indices(8, &[0]);
-        let allowed = AllowedFastSet::from_pieces(vec![0]);
-        let (peer, remote, mut event_rx, _cmd_tx) =
-            make_seeding_peer_with_fast_extension(bf, Some(allowed));
-        let mut remote_framed = Framed::new(remote, PeerCodec);
-        let handle = tokio::spawn(peer.run());
+    #[ignore = "requires spock"]
+    async fn spock_bep_0006_legacy() {
+        use serde_json::json;
+        use tokio::time::timeout;
 
-        let _ = event_rx.recv().await; // Connected
-        let _ = remote_framed.next().await; // Bitfield
-
-        // Request for allowed-fast piece while choking
-        remote_framed
-            .send(PeerMessage::Request {
-                index: 0,
-                begin: 0,
-                length: 1024,
+        for (opcode, message) in [
+            (13, PeerMessage::SuggestPiece { piece_index: 0 }),
+            (14, PeerMessage::HaveAll),
+            (15, PeerMessage::HaveNone),
+            (
+                16,
+                PeerMessage::RejectRequest {
+                    index: 0,
+                    begin: 0,
+                    length: 8,
+                },
+            ),
+            (17, PeerMessage::AllowedFast { piece_index: 0 }),
+        ] {
+            let (peer, remote, mut events, _commands) = make_leeching_peer_no_fast_extension();
+            let mut wire = Framed::new(remote, PeerCodec::default());
+            let run = tokio::spawn(peer.run());
+            let trace = timeout(Duration::from_secs(2), async {
+                let closed = |event| match event {
+                    PeerEvent::Connected { .. } | PeerEvent::PeerChoked { .. } => false,
+                    PeerEvent::Disconnected { .. } => true,
+                    other => panic!("unexpected peer event {other:?}"),
+                };
+                let initial = closed(events.recv().await.unwrap());
+                let mut trace = vec![json!({"state":{"closed":initial}})];
+                for (code, frame) in [(0, PeerMessage::Choke), (opcode, message)] {
+                    wire.send(frame).await.unwrap();
+                    let closed = closed(events.recv().await.unwrap());
+                    trace.push(json!({"action":"receive","args":[code],"state":{"closed":closed}}));
+                }
+                assert!(wire.next().await.is_none(), "legacy socket remained open");
+                run.await.unwrap().unwrap();
+                trace
             })
             .await
             .unwrap();
-
-        // Give time to process — should NOT receive a RejectRequest
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Send an Interested to confirm connection is still alive
-        remote_framed.send(PeerMessage::Interested).await.unwrap();
-        match event_rx.recv().await.unwrap() {
-            PeerEvent::Interested { .. } => {}
-            other => panic!("expected Interested (conn alive), got {:?}", other),
+            crate::bep::conformance::trace_model("bep_0006_legacy", 6, trace);
         }
+    }
 
-        drop(remote_framed);
-        let _ = handle.await;
+    fn fast_upload_fixture(data: &[u8]) -> (tempfile::NamedTempFile, TorrentLayout) {
+        use crate::bep::bep_0052::metainfo::TorrentVersion;
+        use crate::storage::layout::TorrentFile;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), data).unwrap();
+        let layout = TorrentLayout::from_resolved(
+            [0xaa; 20],
+            8,
+            TorrentVersion::V1Only,
+            vec![TorrentFile {
+                file_index: 0,
+                path: "asset".into(),
+                size: data.len() as i64,
+                disk_path: file.path().to_string_lossy().into_owned(),
+                is_padding: false,
+            }],
+        );
+        (file, layout)
     }
 
     #[tokio::test]
-    async fn choke_command_rejects_pending_non_allowed_fast_requests() {
-        let bf = Bitfield::from_indices(16, &[0, 1, 2, 3]);
-        let allowed = AllowedFastSet::from_pieces(vec![0]); // Only piece 0 allowed fast
-        let (mut peer, remote, mut event_rx, cmd_tx) =
-            make_seeding_peer_with_fast_extension(bf, Some(allowed));
+    #[ignore = "requires spock"]
+    async fn spock_bep_0006_upload() {
+        use serde_json::json;
 
-        // Pre-unchoke so requests are accepted, then add pending requests
-        peer.am_choking = false;
-        // Simulate pending inbound requests
-        peer.pending_inbound_requests.push((1, 0, 1024)); // not in allowed fast
-        peer.pending_inbound_requests.push((0, 0, 1024)); // in allowed fast
-        peer.pending_inbound_requests.push((2, 0, 1024)); // not in allowed fast
+        let data = b"piece-01piece-02piece-03piece-04";
+        let (_file, layout) = fast_upload_fixture(data);
+        let (mut peer, remote, _events, commands) = make_seeding_peer_with_fast_extension(
+            Bitfield::from_indices(4, &[0, 1]),
+            Some(AllowedFastSet::from_pieces(vec![0, 2])),
+        );
+        peer.layout = Some(Arc::new(layout));
+        let initially_choked = peer.am_choking;
+        let mut wire = Framed::new(remote, PeerCodec::default());
+        let run = tokio::spawn(peer.run());
+        let trace = tokio::time::timeout(Duration::from_secs(5), async {
+            let PeerMessage::Bitfield { bitfield } = wire.next().await.unwrap().unwrap() else {
+                panic!("missing bitfield")
+            };
+            let bits = Bitfield::from_wire(4, bitfield);
+            let available: Vec<_> = (0..4).filter(|&i| bits.contains(i)).collect();
+            let mut granted = Vec::new();
+            for _ in 0..2 {
+                let PeerMessage::AllowedFast { piece_index } = wire.next().await.unwrap().unwrap() else {
+                    panic!("missing allowed fast")
+                };
+                granted.push(piece_index);
+            }
+            let mut trace = vec![json!({"state":{"choked":initially_choked,"available":available,"granted":granted}})];
+            wire.send(PeerMessage::HaveNone).await.unwrap();
+            for change in [None, Some(false), Some(true)] {
+                if let Some(choke) = change {
+                    commands.send(if choke { PeerCommand::Choke } else { PeerCommand::Unchoke }).await.unwrap();
+                    let choked = match wire.next().await.unwrap().unwrap() {
+                        PeerMessage::Choke => true,
+                        PeerMessage::Unchoke => false,
+                        other => panic!("unexpected reply {other:?}"),
+                    };
+                    trace.push(json!({"action":"choke","args":[choke],"state":{"choked":choked}}));
+                }
+                for index in 0..4 {
+                    for begin in 0..2 {
+                        wire.send(PeerMessage::Request { index, begin, length: 8 }).await.unwrap();
+                        let reply = wire.next().await.unwrap().unwrap();
+                        let (piece, offset) = match &reply {
+                            PeerMessage::Piece { index, begin, data: block } => {
+                                let start = (*index * 8 + *begin) as usize;
+                                assert_eq!(block, &data[start..start + 8]);
+                                (*index, *begin)
+                            }
+                            PeerMessage::RejectRequest { index, begin, length } => {
+                                assert_eq!(*length, 8);
+                                (*index, *begin)
+                            }
+                            other => panic!("unexpected reply {other:?}"),
+                        };
+                        trace.push(json!({
+                            "action":"request","args":[index,begin],
+                            "state":{
+                                "index":piece,"offset":offset,
+                                "served":matches!(reply, PeerMessage::Piece { .. }),
+                                "rejected":matches!(reply, PeerMessage::RejectRequest { .. })
+                            }
+                        }));
+                    }
+                }
+            }
+            commands.send(PeerCommand::Shutdown).await.unwrap();
+            assert!(wire.next().await.is_none(), "extra upload response");
+            run.await.unwrap().unwrap();
+            trace
+        }).await.unwrap();
+        crate::bep::conformance::trace_model("bep_0006_upload", 6, trace);
+    }
 
-        let mut remote_framed = Framed::new(remote, PeerCodec);
-        let handle = tokio::spawn(peer.run());
+    #[tokio::test]
+    async fn fast_choked_uploads_answer_every_request_in_wire_order() {
+        let data = b"piece-01piece-02";
+        let (_file, layout) = fast_upload_fixture(data);
+        let (mut peer, remote, mut events, commands) = make_seeding_peer_with_fast_extension(
+            Bitfield::from_indices(2, &[0]),
+            Some(AllowedFastSet::from_pieces(vec![0, 1])),
+        );
+        peer.layout = Some(Arc::new(layout));
+        let mut wire = Framed::new(remote, PeerCodec::default());
+        let run = tokio::spawn(peer.run());
+        let _ = events.recv().await;
+        assert_eq!(
+            wire.next().await.unwrap().unwrap(),
+            PeerMessage::Bitfield {
+                bitfield: vec![0x80]
+            }
+        );
+        for piece_index in 0..2 {
+            assert_eq!(
+                wire.next().await.unwrap().unwrap(),
+                PeerMessage::AllowedFast { piece_index }
+            );
+        }
+        wire.send(PeerMessage::HaveNone).await.unwrap();
+        for (index, begin, length) in [(0, 0, 8), (1, 0, 8), (0, 7, 2)] {
+            wire.send(PeerMessage::Request {
+                index,
+                begin,
+                length,
+            })
+            .await
+            .unwrap();
+            wire.send(PeerMessage::Cancel {
+                index,
+                begin,
+                length,
+            })
+            .await
+            .unwrap();
+        }
+        // The first upload completes despite the cancel. The second is missing,
+        // the third crosses a piece boundary. Neither may silently disappear.
+        assert_eq!(
+            wire.next().await.unwrap().unwrap(),
+            PeerMessage::Piece {
+                index: 0,
+                begin: 0,
+                data: data[..8].to_vec()
+            }
+        );
+        for (index, begin, length) in [(1, 0, 8), (0, 7, 2)] {
+            assert_eq!(
+                wire.next().await.unwrap().unwrap(),
+                PeerMessage::RejectRequest {
+                    index,
+                    begin,
+                    length
+                }
+            );
+        }
+        commands.send(PeerCommand::Choke).await.unwrap();
+        assert_eq!(wire.next().await.unwrap().unwrap(), PeerMessage::Choke);
+        drop(wire);
+        run.await.unwrap().unwrap();
+    }
 
-        let _ = event_rx.recv().await; // Connected
-        let _ = remote_framed.next().await; // Bitfield
+    #[tokio::test]
+    async fn control_messages_before_availability_do_not_discharge_a_fast_report() {
+        let (mut peer, remote, mut events, _commands) = make_leeching_peer_with_fast_extension();
+        peer.peer_supports_extensions = true;
+        let mut wire = Framed::new(remote, PeerCodec::default());
+        let run = tokio::spawn(peer.run());
+        for message in [
+            PeerMessage::Extended {
+                ext_id: 0,
+                payload: b"d1:mdee".to_vec(),
+            },
+            PeerMessage::KeepAlive,
+            PeerMessage::Port { port: 6881 },
+            PeerMessage::HaveAll,
+            PeerMessage::HaveNone,
+        ] {
+            wire.send(message).await.unwrap();
+        }
+        let mut received = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    PeerEvent::PeerHaveAll { .. } => received = true,
+                    PeerEvent::PeerHaveNone { .. } => panic!("duplicate availability"),
+                    PeerEvent::Disconnected { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(received);
+        run.await.unwrap().unwrap();
+    }
 
-        // Send Choke command
-        cmd_tx.send(PeerCommand::Choke).await.unwrap();
-
-        // Should receive: Choke message, then RejectRequests for pieces 1 and 2 (not 0)
-        let msg1 = remote_framed.next().await.unwrap().unwrap();
-        assert_eq!(msg1, PeerMessage::Choke);
-
-        let mut rejects = Vec::new();
-        // Read the two reject messages
-        let msg2 = remote_framed.next().await.unwrap().unwrap();
-        rejects.push(msg2);
-        let msg3 = remote_framed.next().await.unwrap().unwrap();
-        rejects.push(msg3);
-
-        assert!(rejects.contains(&PeerMessage::RejectRequest {
-            index: 1,
-            begin: 0,
-            length: 1024
-        }));
-        assert!(rejects.contains(&PeerMessage::RejectRequest {
-            index: 2,
-            begin: 0,
-            length: 1024
-        }));
-        // Piece 0 (allowed fast) should NOT be rejected
-        assert!(!rejects.contains(&PeerMessage::RejectRequest {
-            index: 0,
-            begin: 0,
-            length: 1024
-        }));
-
-        drop(cmd_tx);
-        drop(remote_framed);
-        let _ = handle.await;
+    #[tokio::test]
+    async fn fast_duplicate_or_missing_initial_availability_and_unsolicited_replies_disconnect() {
+        for messages in [
+            vec![PeerMessage::Interested],
+            vec![PeerMessage::HaveAll, PeerMessage::HaveNone],
+            vec![
+                PeerMessage::HaveNone,
+                PeerMessage::Bitfield {
+                    bitfield: vec![0x80],
+                },
+            ],
+            vec![
+                PeerMessage::HaveAll,
+                PeerMessage::Piece {
+                    index: 0,
+                    begin: 0,
+                    data: vec![7; 8192],
+                },
+            ],
+            vec![
+                PeerMessage::HaveAll,
+                PeerMessage::RejectRequest {
+                    index: 1,
+                    begin: 0,
+                    length: 16384,
+                },
+            ],
+        ] {
+            let (peer, remote, mut events, _commands) = make_leeching_peer_with_fast_extension();
+            let mut wire = Framed::new(remote, PeerCodec::default());
+            let run = tokio::spawn(peer.run());
+            assert!(matches!(
+                events.recv().await,
+                Some(PeerEvent::Connected { .. })
+            ));
+            for message in messages {
+                wire.send(message).await.unwrap();
+            }
+            let disconnected = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PeerEvent::PeerHaveNone { .. } | PeerEvent::PeerHaveAll { .. } => continue,
+                        PeerEvent::Disconnected { .. } => return true,
+                        other => panic!("unexpected event: {other:?}"),
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap();
+            assert!(disconnected);
+            run.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
     async fn suggest_piece_event_emitted() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_with_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
         let _ = remote_framed.next().await; // HaveNone
+        remote_framed.send(PeerMessage::HaveAll).await.unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(PeerEvent::PeerHaveAll { .. })
+        ));
 
         remote_framed
             .send(PeerMessage::SuggestPiece { piece_index: 42 })
@@ -1911,13 +1984,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reject_request_event_emitted() {
-        let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_with_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+    async fn reject_after_cancel_and_choke_is_a_single_terminal_response() {
+        let (peer, remote, mut event_rx, cmd_tx) = make_leeching_peer_with_fast_extension();
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
         let _ = remote_framed.next().await; // HaveNone
+        remote_framed.send(PeerMessage::HaveAll).await.unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(PeerEvent::PeerHaveAll { .. })
+        ));
+        remote_framed.send(PeerMessage::Unchoke).await.unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(PeerEvent::PeerUnchoked { .. })
+        ));
+        cmd_tx
+            .send(PeerCommand::RequestBlock {
+                index: 5,
+                begin: 0,
+                length: 16384,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_framed.next().await.unwrap().unwrap(),
+            PeerMessage::Request {
+                index: 5,
+                begin: 0,
+                length: 16384
+            }
+        );
+        cmd_tx
+            .send(PeerCommand::CancelBlock {
+                index: 5,
+                begin: 0,
+                length: 16384,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_framed.next().await.unwrap().unwrap(),
+            PeerMessage::Cancel {
+                index: 5,
+                begin: 0,
+                length: 16384
+            }
+        );
+        remote_framed.send(PeerMessage::Choke).await.unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(PeerEvent::PeerChoked { .. })
+        ));
 
         remote_framed
             .send(PeerMessage::RejectRequest {
@@ -1942,19 +2062,82 @@ mod tests {
             }
             other => panic!("expected RequestRejected, got {:?}", other),
         }
+        remote_framed
+            .send(PeerMessage::Piece {
+                index: 5,
+                begin: 0,
+                data: vec![1; 16384],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(PeerEvent::Disconnected { .. })
+        ));
 
         drop(remote_framed);
         let _ = handle.await;
     }
 
     #[tokio::test]
+    async fn fast_cancel_rejection_cannot_release_a_retried_block() {
+        let (mut peer, _remote, mut events, _commands) = make_leeching_peer_with_fast_extension();
+        peer.handle_message(PeerMessage::HaveAll).await.unwrap();
+        peer.handle_message(PeerMessage::Unchoke).await.unwrap();
+        let _ = events.try_recv().unwrap();
+        let _ = events.try_recv().unwrap();
+        let query = PeerMessage::Request {
+            index: 12,
+            begin: 16384,
+            length: 512,
+        };
+        peer.send_download(query.clone()).await.unwrap();
+        peer.send_download(PeerMessage::Cancel {
+            index: 12,
+            begin: 16384,
+            length: 512,
+        })
+        .await
+        .unwrap();
+        peer.send_download(query).await.unwrap();
+        peer.handle_message(PeerMessage::RejectRequest {
+            index: 12,
+            begin: 16384,
+            length: 512,
+        })
+        .await
+        .unwrap();
+        peer.handle_message(PeerMessage::Piece {
+            index: 12,
+            begin: 16384,
+            data: vec![0x45; 512],
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(PeerEvent::BlockDownloaded {
+                piece_index: 12,
+                offset: 16384,
+                ..
+            })
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn allowed_fast_pieces_tracked_from_peer() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_leeching_peer_with_fast_extension();
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
         let _ = remote_framed.next().await; // HaveNone
+        remote_framed.send(PeerMessage::HaveNone).await.unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(PeerEvent::PeerHaveNone { .. })
+        ));
 
         remote_framed
             .send(PeerMessage::AllowedFast { piece_index: 10 })
@@ -2047,7 +2230,7 @@ mod tests {
         let metadata = vec![0xAB; 500];
         let (peer, remote, mut event_rx, _cmd_tx) =
             make_seeding_peer_with_metadata(Some(Arc::new(metadata.clone())));
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -2120,7 +2303,7 @@ mod tests {
     #[tokio::test]
     async fn ut_metadata_rejects_when_no_metadata() {
         let (peer, remote, mut event_rx, _cmd_tx) = make_seeding_peer_with_metadata(None);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -2176,7 +2359,7 @@ mod tests {
         let metadata: Vec<u8> = (0..total_size).map(|i| (i % 256) as u8).collect();
         let (peer, remote, mut event_rx, _cmd_tx) =
             make_seeding_peer_with_metadata(Some(Arc::new(metadata.clone())));
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected
@@ -2240,7 +2423,7 @@ mod tests {
     async fn ut_metadata_data_and_reject_events_emitted() {
         // Test that receiving metadata Data and Reject from remote emits the right events
         let (peer, remote, mut event_rx, _cmd_tx) = make_seeding_peer_with_metadata(None);
-        let mut remote_framed = Framed::new(remote, PeerCodec);
+        let mut remote_framed = Framed::new(remote, PeerCodec::default());
         let handle = tokio::spawn(peer.run());
 
         let _ = event_rx.recv().await; // Connected

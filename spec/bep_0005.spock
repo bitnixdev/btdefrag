@@ -1,0 +1,417 @@
+// BEP 5 get_peers and announce_peer for one info hash. The token belongs to
+// the issuing IP across source port changes. The two local endpoints denote
+// a supplied TCP port and an implied UDP source port. The third uses another IP.
+// A five-minute rotation retains the preceding secret for one more interval.
+type Endpoint =
+    | explicit
+    | implied
+    | foreign
+
+struct State {
+    age: 0..=2,
+    peers: Set<Endpoint>,
+    accepted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { age: 2, peers: {}, accepted: false }
+    }
+
+    action issue(self) -> State {
+        Self {
+            ..self,
+            age: 0,
+        }
+    }
+
+    action rotate(self) -> State {
+        Self {
+            ..self,
+            age: if self.age < 2 { self.age + 1 } else { 2 },
+        }
+    }
+
+    action announce(self, endpoint: Endpoint) -> State {
+        let valid = endpoint != foreign && self.age < 2;
+        Self {
+            ..self,
+            peers: if valid { self.peers | {endpoint} } else { self.peers },
+            accepted: valid,
+        }
+    }
+
+    action next(self) -> State {
+        any endpoint: Endpoint { self.issue(), self.rotate(), self.announce(endpoint) }
+    }
+
+    fn bound_to_issuer(self) -> Bool {
+        !(foreign in self.peers)
+    }
+
+    fn authorized_writes(self, next: State) -> Bool {
+        self.peers <= next.peers
+        && (
+            self.peers != next.peers
+            ==> (next.accepted && self.age < 2 && next.peers.len() == self.peers.len() + 1)
+        )
+    }
+}
+
+model bep_0005 {
+    init = State::init;
+    next = State::next;
+    invariants = [State::bound_to_issuer];
+    step_properties = [State::authorized_writes];
+}
+
+// BEP 5 Overview. Ranks stand for ascending 160-bit XOR distance. Eight
+// initial contacts can refer us to a closer node (0), a farther node (9),
+// or repeat a known ID (1), including after its timeout. Each reply supplies
+// a token. K = 8, and this implementation permits three queries in flight.
+type Rank = 0..=9;
+
+fn nearest(nodes: Set<Rank>, limit: Int) -> Set<Rank> {
+    {n for n in nodes if {m for m in nodes if m < n}.len() < limit}
+}
+
+struct Lookup {
+    known: Set<Rank>,
+    pending: Set<Rank>,
+    answered: Set<Rank>,
+    failed: Set<Rank>,
+    issued: 0..=10,
+    done: Bool,
+    announce: Set<Rank>,
+}
+
+impl Lookup {
+    action init() -> Lookup {
+        Self {
+            known: 1..=8,
+            pending: 1..=3,
+            answered: {},
+            failed: {},
+            issued: 3,
+            done: false,
+            announce: {},
+        }
+    }
+
+    fn complete(self, n: Rank, answered: Set<Rank>, failed: Set<Rank>, known: Set<Rank>) -> Lookup {
+        let waiting = self.pending - {n};
+        let candidates = nearest(known - failed, 8) - answered - waiting;
+        let fresh = nearest(candidates, 3 - waiting.len());
+        let pending = waiting | fresh;
+        Self {
+            known,
+            pending,
+            answered,
+            failed,
+            issued: self.issued + fresh.len(),
+            done: pending.len() == 0,
+            announce: if pending.len() == 0 { nearest(answered, 8) } else { {} },
+        }
+    }
+
+    action reply(self, n: Rank) -> Lookup {
+        self.complete(n, self.answered | {n}, self.failed, self.known)
+    }
+
+    action refer(self, n: Rank) -> Lookup {
+        self.complete(n, self.answered | {n}, self.failed, self.known | {0, 1, 9})
+    }
+
+    action timeout(self, n: Rank) -> Lookup {
+        self.complete(n, self.answered, self.failed | {n}, self.known)
+    }
+
+    action late(self, n: Rank) -> Lookup {
+        require n in self.failed || n in self.answered;
+        self
+    }
+
+    action next(self) -> Lookup {
+        require !self.done;
+        any {
+            any n in self.pending { self.reply(n), self.refer(n), self.timeout(n) },
+            any n: Rank {
+                self.late(n)
+            },
+        }
+    }
+
+    fn no_retries(self) -> Bool {
+        self.pending.len() <= 3
+        && self.issued == (self.answered | self.failed | self.pending).len()
+        && (self.failed & self.answered).len() == 0
+    }
+
+    fn exhausted(self) -> Bool {
+        self.done == (self.pending.len() == 0)
+        && (self.done ==> self.announce == nearest(self.known - self.failed, 8))
+        && self.announce <= self.answered
+        && self.announce.len() <= 8
+    }
+
+    fn finished(self) -> Bool {
+        self.done
+    }
+
+    fn converges() -> Temporal {
+        within(10) {
+            inevitably(Lookup::finished)
+        }
+    }
+}
+
+model bep_0005_lookup {
+    init = Lookup::init;
+    next = Lookup::next;
+    invariants = [
+        Lookup::no_retries,
+        Lookup::exhausted,
+    ];
+    terminal = Lookup::finished;
+}
+
+// Branching-time progress quantifies over all continuations of the replay model.
+model bep_0005_lookup_progress {
+    ..bep_0005_lookup;
+    properties = [Lookup::converges];
+}
+
+// Routing Table. Start with eight verified far contacts. A ninth (9)
+// competes for their bucket while a near contact (0) fits the local half.
+// Only contact 1 is probed. Two consecutive misses promote the spare.
+struct Bucket {
+    good: Set<Rank>,
+    split: Bool,
+    spare: Bool,
+    suspect: Bool,
+}
+
+impl Bucket {
+    action init() -> Bucket {
+        Self { good: 1..=8, split: false, spare: false, suspect: false }
+    }
+
+    action query(self) -> Bucket {
+        self
+    }
+
+    action near(self) -> Bucket {
+        Self {
+            ..self,
+            split: true,
+            good: self.good | {0},
+        }
+    }
+
+    action challenge(self) -> Bucket {
+        require !(9 in self.good);
+        Self {
+            ..self,
+            split: true,
+            spare: true,
+        }
+    }
+
+    action miss(self) -> Bucket {
+        require self.spare;
+        if self.suspect {
+            Self {
+                ..self,
+                good: self.good | {9},
+                spare: false,
+                suspect: false,
+            }
+        } else {
+            Self {
+                ..self,
+                good: self.good - {1},
+                suspect: true,
+            }
+        }
+    }
+
+    action recover(self) -> Bucket {
+        require self.suspect;
+        Self {
+            ..self,
+            good: self.good | {1},
+            suspect: false,
+        }
+    }
+
+    action next(self) -> Bucket {
+        any { self.query(), self.near(), self.challenge(), self.miss(), self.recover() }
+    }
+
+    fn capacity(self) -> Bool {
+        (self.good - {0}).len() <= 8 && (self.good.len() > 8 ==> self.split)
+    }
+
+    fn protect_live(self, next: Bucket) -> Bool {
+        (!(9 in self.good) && 9 in next.good) ==> self.spare && self.suspect && !(1 in next.good)
+    }
+}
+
+model bep_0005_bucket {
+    init = Bucket::init;
+    next = Bucket::next;
+    invariants = [Bucket::capacity];
+    step_properties = [Bucket::protect_live];
+}
+
+// KRPC. One outstanding find_node to a known contact. Model identity,
+// transaction ID, socket endpoint and response shape as independent matches.
+struct Transaction {
+    pending: Bool,
+    verified: Bool,
+}
+
+impl Transaction {
+    action init() -> Transaction {
+        Self { pending: true, verified: false }
+    }
+
+    action receive(self, tid: Bool, source: Bool, id: Bool, method: Bool) -> Transaction {
+        if self.pending && tid && source && id && method {
+            Self { pending: false, verified: true }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> Transaction {
+        any t: Bool,
+        s: Bool,
+        i: Bool,
+        m: Bool {
+            self.receive(t, s, i, m)
+        }
+    }
+
+    fn correlated(self) -> Bool {
+        self.pending != self.verified
+    }
+
+    fn once(self, next: Transaction) -> Bool {
+        self.verified ==> next.verified && !next.pending
+    }
+}
+
+model bep_0005_transaction {
+    init = Transaction::init;
+    next = Transaction::next;
+    invariants = [Transaction::correlated];
+    step_properties = [Transaction::once];
+}
+
+// One verified ID, two candidate endpoints and one outstanding lookup.
+// A timeout settles the lookup even for a stale referral. Only timeouts at
+// the verified address can make that contact questionable and then bad.
+struct Contact {
+    pending: Bool,
+    current: Bool,
+    advertised: Bool,
+    usable: Bool,
+}
+
+impl Contact {
+    action init() -> Contact {
+        Self { pending: false, current: false, advertised: true, usable: true }
+    }
+
+    action issue(self, current: Bool) -> Contact {
+        require !self.pending;
+        Self {
+            ..self,
+            pending: true,
+            current: current,
+        }
+    }
+
+    action expire(self) -> Contact {
+        require self.pending;
+        Self {
+            pending: false,
+            current: false,
+            advertised: self.advertised && !self.current,
+            usable: if self.current { self.advertised } else { self.usable },
+        }
+    }
+
+    action next(self) -> Contact {
+        any current: Bool { self.issue(current), self.expire() }
+    }
+
+    fn reachable(self) -> Bool {
+        self.advertised ==> self.usable
+    }
+
+    fn isolated(self, next: Contact) -> Bool {
+        self.pending
+        ==> (
+            !next.pending
+            && (self.current || (self.usable == next.usable && self.advertised == next.advertised))
+        )
+    }
+}
+
+model bep_0005_timeout {
+    init = Contact::init;
+    next = Contact::next;
+    invariants = [Contact::reachable];
+    step_properties = [Contact::isolated];
+}
+
+// BEPs 5, 11 and 52. The first 4095 endpoints occupy fixed slots.
+// Learn the last endpoint via the secondary swarm or PEX. A competing
+// referral cannot overflow a full cache. No orphaned v2 dial targets.
+struct Cache {
+    extra: Int,
+    alternate: Bool,
+}
+
+impl Cache {
+    action init() -> Cache {
+        Self { extra: 0, alternate: false }
+    }
+
+    action advertise(self) -> Cache {
+        Self {
+            ..self,
+            extra: 1,
+        }
+    }
+
+    action withdraw(self) -> Cache {
+        Self { extra: 0, alternate: false }
+    }
+
+    action discover(self, secondary: Bool) -> Cache {
+        Self { extra: 1, alternate: secondary || self.alternate }
+    }
+
+    action next(self) -> Cache {
+        any {
+            self.advertise(),
+            self.withdraw(),
+            any secondary: Bool {
+                self.discover(secondary)
+            },
+        }
+    }
+
+    fn safe(self) -> Bool {
+        self.extra in 0..=1 && (self.alternate ==> self.extra == 1)
+    }
+}
+
+model bep_0005_cache {
+    init = Cache::init;
+    next = Cache::next;
+    invariants = [Cache::safe];
+}

@@ -1,0 +1,118 @@
+// BEP 4, "Reserved Bit Allocations" and "Reserved Message IDs".
+// Local LTEP and FAST are offered. DHT and upgrade are optional.
+// Enumerate all five assigned low bits in the peer's last byte, including
+// the XBT and NAT flags. Payloads and per-peer LTEP IDs are outside this model.
+type Message =
+    | Choke
+    | Unchoke
+    | Interested
+    | NotInterested
+    | Have
+    | Bitfield
+    | Request
+    | Piece
+    | Cancel
+    | Port
+    | Suggest
+    | HaveAll
+    | HaveNone
+    | Reject
+    | AllowedFast
+    | Extended
+    | HashRequest
+    | Hashes
+    | HashReject
+
+fn opcode(message: Message) -> Int {
+    match message {
+        Choke => 0,
+        Unchoke => 1,
+        Interested => 2,
+        NotInterested => 3,
+        Have => 4,
+        Bitfield => 5,
+        Request => 6,
+        Piece => 7,
+        Cancel => 8,
+        Port => 9,
+        Suggest => 13,
+        HaveAll => 14,
+        HaveNone => 15,
+        Reject => 16,
+        AllowedFast => 17,
+        Extended => 20,
+        HashRequest => 21,
+        Hashes => 22,
+        HashReject => 23,
+    }
+}
+
+struct Wire {
+    byte5: Int,
+    byte7: Int,
+    id: Option<Int>,
+}
+
+impl Wire {
+    action init() -> Wire {
+        Wire { byte5: 0, byte7: 0, id: None }
+    }
+
+    action negotiate(self, dht: Bool, hybrid: Bool, ltep: Bool, flags: 0..32) -> Wire {
+        let port = if dht && flags % 2 == 1 { 1 } else { 0 };
+        let fast = if flags / 4 % 2 == 1 { 4 } else { 0 };
+        let upgrade = if hybrid && flags >= 16 { 16 } else { 0 };
+        Self { byte5: if ltep { 16 } else { 0 }, byte7: port + fast + upgrade, id: None }
+    }
+
+    action encode(self, message: Message) -> Wire {
+        require message != Port || self.byte7 % 2 == 1;
+        require message != Extended || self.byte5 == 16;
+        require !(message in {Suggest, HaveAll, HaveNone, Reject, AllowedFast})
+        || self.byte7 / 4 % 2 == 1;
+        Self {
+            ..self,
+            id: Some(opcode(message)),
+        }
+    }
+
+    action next(self) -> Wire {
+        any {
+            any dht: Bool,
+            hybrid: Bool,
+            ltep: Bool,
+            flags: 0..32 {
+                self.negotiate(dht, hybrid, ltep, flags)
+            },
+            any message: Message {
+                self.encode(message)
+            },
+        }
+    }
+
+    fn isolated_assignments(self) -> Bool {
+        let ids = {opcode(m) for m: Message};
+        ids.len() == 19
+        && ids == ((0..=9) | (13..=17) | (20..=23))
+        && self.byte5 in {0, 16}
+        && self.byte7 in {0, 1, 4, 5, 16, 17, 20, 21}
+    }
+
+    fn negotiated_messages(self) -> Bool {
+        match self.id {
+            None => true,
+            Some(id) => (id == 9 ==> self.byte7 % 2 == 1)
+            && (id == 20 ==> self.byte5 == 16)
+            && (id in 13..=17 ==> self.byte7 / 4 % 2 == 1),
+        }
+    }
+}
+
+model bep_0004 {
+    init = Wire::init;
+    next = Wire::next;
+    invariants = [
+        Wire::isolated_assignments,
+        Wire::negotiated_messages,
+    ];
+}

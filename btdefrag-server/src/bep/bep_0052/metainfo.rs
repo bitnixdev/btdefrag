@@ -1,16 +1,20 @@
 // BEP 52 v2 torrent metainfo parsing.
 //
-// Parses v2 and hybrid torrent files. lava_torrent 0.11 does not support v2,
-// so we parse directly from bencode.
+// V2 and hybrid torrent files share BEP 47 attributes with v1.
 
-use anyhow::{Context, Result, bail};
+use crate::bep::bep_0003::{
+    bencode::Bencoded,
+    metainfo::{FileEntry, PathComponent},
+};
+use crate::torrent::{Metainfo, Verification};
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 use super::layers::PieceLayers;
-use super::merkle::{BLOCK_SIZE, Hash256, PieceTree};
+use super::merkle::{BLOCK_SIZE, Hash256, MerkleVerification};
 use crate::bep::bep_0012::TrackerTiers;
-use crate::bep::bep_0047::FileAttributes;
+use crate::bep::bep_0047::FileProperties;
 
 /// Which version(s) a torrent uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,27 +27,25 @@ pub enum TorrentVersion {
 impl TorrentVersion {
     /// Detect which version a torrent file uses by examining its info dict keys.
     pub fn detect(torrent_bytes: &[u8]) -> Result<Self> {
-        let value: serde_bencode::value::Value =
-            serde_bencode::from_bytes(torrent_bytes).context("invalid bencode")?;
-
-        let dict = match value {
-            serde_bencode::value::Value::Dict(d) => d,
-            _ => bail!("torrent is not a dict"),
-        };
-
-        let info = match dict.get(&b"info"[..].to_vec()) {
-            Some(serde_bencode::value::Value::Dict(d)) => d,
-            _ => bail!("missing or invalid info dict"),
-        };
-
-        let has_file_tree = info.contains_key(&b"file tree"[..].to_vec());
-        let has_meta_version = info.contains_key(&b"meta version"[..].to_vec());
-        let has_v1_pieces = info.contains_key(&b"pieces"[..].to_vec());
-
-        match (has_file_tree || has_meta_version, has_v1_pieces) {
-            (true, true) => Ok(TorrentVersion::Hybrid),
-            (true, false) => Ok(TorrentVersion::V2Only),
-            (false, _) => Ok(TorrentVersion::V1Only),
+        let raw = Bencoded::new(torrent_bytes)
+            .dictionary_value(b"info")?
+            .context("missing info dict")?;
+        let info = Bencoded::new(raw);
+        match info.dictionary_value(b"meta version")? {
+            Some(b"i2e") if info.dictionary_value(b"pieces")?.is_some() => Ok(Self::Hybrid),
+            Some(b"i2e") => Ok(Self::V2Only),
+            Some(other) => {
+                let version: i64 =
+                    serde_bencode::from_bytes(other).context("invalid meta version")?;
+                bail!("unsupported meta version {version}");
+            }
+            None => {
+                ensure!(
+                    info.dictionary_value(b"file tree")?.is_none(),
+                    "missing meta version"
+                );
+                Ok(Self::V1Only)
+            }
         }
     }
 
@@ -74,42 +76,45 @@ impl TorrentVersion {
 
 /// A file entry parsed from a v2 `file tree` dict.
 #[derive(Debug, Clone)]
-pub struct V2FileEntry {
+struct V2FileEntry {
     /// Path components (e.g., ["dir", "subdir", "file.txt"]).
-    pub path: Vec<String>,
+    path: Vec<String>,
     /// File size in bytes.
-    pub length: u64,
+    length: u64,
     /// Merkle root of the file's 16 KiB block hashes. None for empty files (length == 0).
-    pub pieces_root: Option<Hash256>,
+    pieces_root: Option<Hash256>,
     /// File attributes from the `attr` field.
-    pub attributes: FileAttributes,
+    attributes: FileProperties,
 }
 
 /// Parsed v2 torrent metadata.
 #[derive(Debug, Clone)]
 pub struct V2TorrentInfo {
-    pub version: TorrentVersion,
-    pub name: String,
-    pub piece_length: u64,
-    pub files: Vec<V2FileEntry>,
+    version: TorrentVersion,
+    name: String,
+    piece_length: u64,
+    files: Vec<V2FileEntry>,
     /// Map from pieces_root -> piece layer hashes for that file.
-    pub piece_layers: PieceLayers,
-    pub tracker_tiers: TrackerTiers,
+    piece_layers: PieceLayers,
+    tracker_tiers: TrackerTiers,
     /// Raw bencoded info dictionary bytes.
-    pub info_dict_bytes: Vec<u8>,
+    info_dict_bytes: Vec<u8>,
     /// SHA-256 of the info dict (the v2 info hash).
-    pub info_hash_v2: Hash256,
+    info_hash_v2: Hash256,
     /// First 20 bytes of info_hash_v2, used on the wire for v2-only torrents.
-    pub info_hash_v2_truncated: [u8; 20],
+    info_hash_v2_truncated: [u8; 20],
     /// V1 info hash (SHA-1), present only for hybrid torrents.
-    pub info_hash_v1: Option<[u8; 20]>,
+    info_hash_v1: Option<[u8; 20]>,
     /// V1 piece hashes, present only for hybrid torrents.
-    pub v1_pieces: Option<Vec<[u8; 20]>>,
+    v1_pieces: Option<Vec<[u8; 20]>>,
 }
 
 impl V2TorrentInfo {
     /// Parse a v2 or hybrid torrent file.
     pub fn parse(torrent_bytes: &[u8]) -> Result<Self> {
+        let version = TorrentVersion::detect(torrent_bytes)?;
+        ensure!(version.has_v2(), "not a v2 torrent");
+        Bencoded::new(torrent_bytes).validate_metainfo()?;
         let value: serde_bencode::value::Value =
             serde_bencode::from_bytes(torrent_bytes).context("invalid bencode")?;
 
@@ -127,8 +132,10 @@ impl V2TorrentInfo {
         };
 
         // Extract raw info dict bytes for hashing
-        let info_dict_bytes =
-            serde_bencode::to_bytes(info_value).context("failed to re-encode info dict")?;
+        let info_dict_bytes = Bencoded::new(torrent_bytes)
+            .dictionary_value(b"info")?
+            .context("missing info dict")?
+            .to_vec();
 
         // Compute v2 info hash (SHA-256)
         let info_hash_v2: Hash256 = {
@@ -140,25 +147,18 @@ impl V2TorrentInfo {
         let mut info_hash_v2_truncated = [0u8; 20];
         info_hash_v2_truncated.copy_from_slice(&info_hash_v2[..20]);
 
-        // Detect version
-        let has_file_tree = info.contains_key(&b"file tree"[..].to_vec());
-        let has_v1_pieces = info.contains_key(&b"pieces"[..].to_vec());
-        let version = match (has_file_tree, has_v1_pieces) {
-            (true, true) => TorrentVersion::Hybrid,
-            (true, false) => TorrentVersion::V2Only,
-            (false, _) => bail!("not a v2 torrent (no file tree)"),
-        };
-
         // Name
         let name = match info.get(&b"name"[..].to_vec()) {
             Some(serde_bencode::value::Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
             _ => bail!("missing or invalid name"),
         };
 
+        PathComponent::new(&name)?;
         // Piece length
         let piece_length = match info.get(&b"piece length"[..].to_vec()) {
             Some(serde_bencode::value::Value::Int(n))
-                if *n >= BLOCK_SIZE as i64 && (*n as u64).is_power_of_two() =>
+                if (BLOCK_SIZE as i64..=u32::MAX as i64).contains(n)
+                    && (*n as u64).is_power_of_two() =>
             {
                 *n as u64
             }
@@ -171,10 +171,19 @@ impl V2TorrentInfo {
             _ => bail!("missing or invalid file tree"),
         };
 
-        let files = walk_file_tree(file_tree, &[])?;
+        let files = FileTree(file_tree).files(&[])?;
+        ensure!(
+            !files.is_empty() && files.len() <= i32::MAX as usize,
+            "invalid file count"
+        );
+        let mut piece_count = 0u64;
+        for file in &files {
+            piece_count += file.length.div_ceil(piece_length);
+            ensure!(piece_count <= i32::MAX as u64, "too many pieces");
+        }
 
         // V1 pieces (for hybrid)
-        let (info_hash_v1, v1_pieces) = if has_v1_pieces {
+        let (info_hash_v1, v1_pieces) = if version.has_v1() {
             let v1_hash: [u8; 20] = {
                 use sha1::Sha1;
                 let mut hasher = Sha1::new();
@@ -186,28 +195,26 @@ impl V2TorrentInfo {
                 Some(serde_bencode::value::Value::Bytes(b)) => b,
                 _ => bail!("invalid pieces field"),
             };
-            let mut v1_pieces = Vec::new();
-            for chunk in pieces_bytes.chunks(20) {
-                if chunk.len() == 20 {
-                    let mut h = [0u8; 20];
-                    h.copy_from_slice(chunk);
-                    v1_pieces.push(h);
-                }
-            }
-
-            (Some(v1_hash), Some(v1_pieces))
+            ensure!(
+                pieces_bytes.len() as u64 == 20 * piece_count,
+                "hybrid piece count mismatch"
+            );
+            (
+                Some(v1_hash),
+                Some(pieces_bytes.as_chunks::<20>().0.to_vec()),
+            )
         } else {
             (None, None)
         };
 
         // Piece layers (outer dict, not inside info)
         let piece_layers = match dict.get(&b"piece layers"[..].to_vec()) {
-            Some(serde_bencode::value::Value::Dict(d)) => PieceLayers::from_dict(d)?,
-            None => PieceLayers::default(),
+            Some(serde_bencode::value::Value::Dict(d)) => PieceLayers::from_dict(piece_length, d)?,
+            None => bail!("missing piece layers"),
             _ => bail!("invalid piece layers"),
         };
 
-        Ok(Self {
+        let parsed = Self {
             tracker_tiers: TrackerTiers::from_dict(&dict),
             version,
             name,
@@ -219,30 +226,166 @@ impl V2TorrentInfo {
             info_hash_v2_truncated,
             info_hash_v1,
             v1_pieces,
-        })
+        };
+        parsed.validate_piece_layers()?;
+        Ok(parsed)
     }
 
-    /// Validate that piece layers match the pieces_root values in the file entries.
-    pub fn validate_piece_layers(&self) -> Result<()> {
-        for file in &self.files {
-            if let Some(pieces_root) = file.pieces_root {
-                if let Some(layer_hashes) = self.piece_layers.hashes(&pieces_root) {
-                    let tree = PieceTree::new(self.piece_length, file.length);
-                    let computed_root = tree.file_root(layer_hashes).with_context(|| {
-                        format!("wrong number of piece hashes for file {:?}", file.path)
-                    })?;
-                    if computed_root != pieces_root {
-                        bail!(
-                            "piece layer root mismatch for file {:?}: expected {}, got {}",
-                            file.path,
-                            hex::encode(pieces_root),
-                            hex::encode(computed_root)
-                        );
-                    }
-                }
+    /// Only explicit BEP 47 padding may fill the gap before the next file.
+    pub fn validate_hybrid(
+        &self,
+        v1: &[FileEntry],
+        hash: [u8; 20],
+        pieces: &[[u8; 20]],
+    ) -> Result<()> {
+        ensure!(
+            self.info_hash_v1 == Some(hash) && self.v1_pieces.as_deref() == Some(pieces),
+            "inconsistent hybrid v1 identity"
+        );
+        let mut v2 = self.files.iter();
+        let mut gap = 0;
+        for entry in v1 {
+            let size = u64::try_from(entry.size)?;
+            if entry.is_padding() {
+                ensure!(gap > 0 && size == gap, "invalid hybrid padding");
+                gap = 0;
+                continue;
+            }
+            let file = v2.next().context("extra hybrid file")?;
+            ensure!(
+                file.path.join(std::path::MAIN_SEPARATOR_STR) == entry.path
+                    && file.length == size
+                    && file.attributes.link_target() == entry.link_target(),
+                "hybrid file mismatch"
+            );
+            if size != 0 {
+                ensure!(gap == 0, "missing hybrid padding");
+                gap = size.next_multiple_of(self.piece_length) - size;
             }
         }
+        ensure!(v2.next().is_none(), "missing hybrid file");
+        Ok(())
+    }
 
+    pub fn rooted_files<'a>(
+        &'a self,
+        entries: &'a [FileEntry],
+    ) -> impl Iterator<Item = (i32, Hash256, Option<&'a [u8]>)> {
+        entries
+            .iter()
+            .filter(move |file| self.version != TorrentVersion::Hybrid || !file.is_padding())
+            .zip(&self.files)
+            .filter_map(move |(file, entry)| {
+                let root = entry.pieces_root?;
+                Some((
+                    file.file_index,
+                    root,
+                    self.piece_layers.hashes(&root).map(|l| l.as_flattened()),
+                ))
+            })
+    }
+
+    pub fn identity_bytes(&self) -> &[u8] {
+        &self.info_hash_v2
+    }
+
+    pub fn piece_count(&self) -> u32 {
+        self.files
+            .iter()
+            .map(|file| file.length.div_ceil(self.piece_length) as u32)
+            .sum()
+    }
+
+    pub(super) fn verification_plan(&self) -> super::layout::VerificationPlan<'_> {
+        super::layout::VerificationPlan::new(
+            self.piece_length,
+            self.files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (i as i32, f.length, f.pieces_root))
+                .collect(),
+            &self.piece_layers,
+        )
+    }
+
+    /// Hybrid file indices include padding entries that own no v2 hashes.
+    pub fn verification_for(
+        &self,
+        file_index: i32,
+        entries: &[FileEntry],
+    ) -> Result<MerkleVerification> {
+        let (entry, file) = entries
+            .iter()
+            .filter(|entry| self.version != TorrentVersion::Hybrid || !entry.is_padding())
+            .zip(&self.files)
+            .find(|(entry, _)| entry.file_index == file_index)
+            .context("missing v2 file")?;
+        ensure!(
+            u64::try_from(entry.size)? == file.length,
+            "inconsistent file length"
+        );
+        let root = file.pieces_root.context("empty file has no v2 hashes")?;
+        Ok(self
+            .piece_layers
+            .verification(root, self.piece_length, file.length))
+    }
+}
+
+impl From<&V2TorrentInfo> for PieceLayers {
+    fn from(torrent: &V2TorrentInfo) -> Self {
+        torrent.piece_layers.clone()
+    }
+}
+
+impl From<Box<V2TorrentInfo>> for Metainfo {
+    fn from(torrent: Box<V2TorrentInfo>) -> Self {
+        Self {
+            info_hash: torrent.info_hash_v2_truncated,
+            name: torrent.name.clone(),
+            piece_length: torrent.piece_length as i64,
+            file_metas: torrent
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    FileEntry::new(
+                        i as i32,
+                        f.path.join(std::path::MAIN_SEPARATOR_STR),
+                        f.length as i64,
+                        f.attributes.clone(),
+                    )
+                })
+                .collect(),
+            tracker_url_tiers: torrent.tracker_tiers.clone().into_tiers(),
+            info_dict_bytes: torrent.info_dict_bytes.clone(),
+            verification: Verification::V2(torrent),
+        }
+    }
+}
+
+impl V2TorrentInfo {
+    /// Validate that piece layers match the pieces_root values in the file entries.
+    pub fn validate_piece_layers(&self) -> Result<()> {
+        let mut required = std::collections::HashSet::new();
+        for file in &self.files {
+            if file.length > self.piece_length {
+                let root = file.pieces_root.context("missing pieces root")?;
+                let layer = self
+                    .piece_layers
+                    .hashes(&root)
+                    .context("missing piece layer")?;
+                ensure!(
+                    file.length.div_ceil(self.piece_length) == layer.len() as u64,
+                    "wrong number of piece hashes for file {:?}",
+                    file.path
+                );
+                required.insert(root);
+            }
+        }
+        ensure!(
+            self.piece_layers.covers_exactly(required.len()),
+            "unreferenced piece layer"
+        );
         Ok(())
     }
 }
@@ -252,82 +395,199 @@ impl V2TorrentInfo {
 /// The file tree is a nested dict structure where:
 /// - Directory entries are dicts containing more entries
 /// - File entries are dicts containing a "" key with the file's properties
-fn walk_file_tree(
-    dict: &HashMap<Vec<u8>, serde_bencode::value::Value>,
-    path_prefix: &[String],
-) -> Result<Vec<V2FileEntry>> {
-    let mut files = Vec::new();
+struct FileTree<'a>(&'a HashMap<Vec<u8>, serde_bencode::value::Value>);
 
-    for (key, value) in dict {
-        let name = String::from_utf8_lossy(key).into_owned();
+impl FileTree<'_> {
+    fn files(&self, path_prefix: &[String]) -> Result<Vec<V2FileEntry>> {
+        let mut files = Vec::new();
 
-        match value {
-            serde_bencode::value::Value::Dict(inner) => {
-                // Check if this is a file entry (has "" key) or a directory
-                if let Some(props) = inner.get(&b""[..].to_vec()) {
-                    // This is a file entry
-                    let props_dict = match props {
-                        serde_bencode::value::Value::Dict(d) => d,
-                        _ => bail!("file properties is not a dict"),
-                    };
+        // File indices use the raw bencoded key order, before UTF-8 sanitization.
+        let mut entries: Vec<_> = self.0.iter().collect();
+        entries.sort_unstable_by_key(|(key, _)| *key);
+        let mut names = std::collections::HashSet::new();
+        for (key, value) in entries {
+            let name = String::from_utf8_lossy(key).into_owned();
+            PathComponent::new(&name)?;
+            ensure!(names.insert(name.clone()), "ambiguous sanitized path");
 
-                    let length = match props_dict.get(&b"length"[..].to_vec()) {
-                        Some(serde_bencode::value::Value::Int(n)) => *n as u64,
-                        _ => bail!("missing or invalid file length"),
-                    };
+            match value {
+                serde_bencode::value::Value::Dict(inner) => {
+                    // Check if this is a file entry (has "" key) or a directory
+                    if let Some(props) = inner.get(&b""[..].to_vec()) {
+                        ensure!(inner.len() == 1, "a file cannot have child entries");
+                        // This is a file entry
+                        let props_dict = match props {
+                            serde_bencode::value::Value::Dict(d) => d,
+                            _ => bail!("file properties is not a dict"),
+                        };
 
-                    let pieces_root = if length > 0 {
-                        match props_dict.get(&b"pieces root"[..].to_vec()) {
-                            Some(serde_bencode::value::Value::Bytes(b)) if b.len() == 32 => {
-                                let mut hash = [0u8; 32];
-                                hash.copy_from_slice(b);
-                                Some(hash)
+                        let (length, attributes) = FileProperties::read(props_dict)?;
+                        let length = u64::try_from(length)?;
+
+                        let pieces_root = if length > 0 {
+                            match props_dict.get(&b"pieces root"[..].to_vec()) {
+                                Some(serde_bencode::value::Value::Bytes(b)) if b.len() == 32 => {
+                                    let mut hash = [0u8; 32];
+                                    hash.copy_from_slice(b);
+                                    Some(hash)
+                                }
+                                _ => bail!("missing or invalid pieces root for non-empty file"),
                             }
-                            _ => bail!("missing or invalid pieces root for non-empty file"),
-                        }
+                        } else {
+                            ensure!(
+                                !props_dict.contains_key(&b"pieces root"[..]),
+                                "empty file has a pieces root"
+                            );
+                            None
+                        };
+
+                        let mut path = path_prefix.to_vec();
+                        path.push(name);
+
+                        files.push(V2FileEntry {
+                            path,
+                            length,
+                            pieces_root,
+                            attributes,
+                        });
                     } else {
-                        None
-                    };
-
-                    let attributes = match props_dict.get(&b"attr"[..].to_vec()) {
-                        Some(serde_bencode::value::Value::Bytes(b)) => {
-                            FileAttributes::from_attr_bytes(b)
-                        }
-                        _ => FileAttributes::empty(),
-                    };
-
-                    let mut path = path_prefix.to_vec();
-                    path.push(name);
-
-                    files.push(V2FileEntry {
-                        path,
-                        length,
-                        pieces_root,
-                        attributes,
-                    });
-                } else {
-                    // This is a directory — recurse
-                    let mut subpath = path_prefix.to_vec();
-                    subpath.push(name);
-                    let sub_files = walk_file_tree(inner, &subpath)?;
-                    files.extend(sub_files);
+                        // This is a directory — recurse
+                        let mut subpath = path_prefix.to_vec();
+                        subpath.push(name);
+                        let sub_files = FileTree(inner).files(&subpath)?;
+                        files.extend(sub_files);
+                    }
                 }
+                _ => bail!("unexpected value type in file tree"),
             }
-            _ => bail!("unexpected value type in file tree"),
         }
+
+        Ok(files)
     }
-
-    // Sort by path for deterministic output
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-
-    Ok(files)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bep::bep_0052::merkle;
+    use crate::bep::bep_0052::merkle::{MerkleNode, MerkleTree};
     use serde_bencode::value::Value;
+
+    #[test]
+    fn newer_meta_versions_take_precedence_over_layout_errors() {
+        let err = V2TorrentInfo::parse(b"d4:infod12:meta versioni3eee").unwrap_err();
+        assert!(err.to_string().contains("unsupported meta version 3"));
+        assert!(TorrentVersion::detect(b"d4:infod9:file treedeee").is_err());
+    }
+
+    #[test]
+    fn invalid_paths_and_unaddressable_sizes_never_reach_registration() {
+        for path in ["", ".", "..", "../escape", "C:drive", "a\\b", "a/b", "a\0b"] {
+            let bytes = build_v2_torrent("safe", 16384, vec![(path, 0, None)]);
+            assert!(V2TorrentInfo::parse(&bytes).is_err(), "accepted {path:?}");
+        }
+        for size in [-1, i64::MAX] {
+            let mut entry = HashMap::from([(b"length".to_vec(), Value::Int(size))]);
+            entry.insert(b"pieces root".to_vec(), Value::Bytes(vec![3; 32]));
+            let leaf = Value::Dict([(vec![], Value::Dict(entry))].into());
+            let info = Value::Dict(
+                [
+                    (
+                        b"file tree".to_vec(),
+                        Value::Dict([(b"file".to_vec(), leaf)].into()),
+                    ),
+                    (b"meta version".to_vec(), Value::Int(2)),
+                    (b"name".to_vec(), Value::Bytes(b"safe".to_vec())),
+                    (b"piece length".to_vec(), Value::Int(16384)),
+                ]
+                .into(),
+            );
+            assert!(
+                Metainfo::restore(&serde_bencode::to_bytes(&info).unwrap(), vec![], vec![])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn layer_dictionary_must_exist_and_cover_exactly_the_multi_piece_files() {
+        let root = [0xAA; 32].parent(&[0xAA; 32]);
+        let bytes = build_v2_torrent("two", 16384, vec![("block.bin", 16385, Some(root))]);
+        let info = Bencoded::new(&bytes)
+            .dictionary_value(b"info")
+            .unwrap()
+            .unwrap();
+        assert!(Metainfo::restore(info, vec![], vec![]).is_err());
+        let one = build_v2_torrent("one", 16384, vec![("small.bin", 1, Some([0xBB; 32]))]);
+        let info = Bencoded::new(&one)
+            .dictionary_value(b"info")
+            .unwrap()
+            .unwrap();
+        let no_layers = [b"d4:info".as_slice(), info, b"e"].concat();
+        assert!(V2TorrentInfo::parse(&no_layers).is_err());
+        assert!(Metainfo::restore(info, vec![(root.to_vec(), vec![0xAA; 64])], vec![]).is_err());
+    }
+
+    #[test]
+    fn hybrid_import_requires_both_layouts_to_describe_the_same_files() {
+        use Value::{Bytes, Dict, Int, List};
+        let mut padded = vec![0; BLOCK_SIZE];
+        padded[0] = 17;
+        let body = vec![29; BLOCK_SIZE];
+        let bytes = build_v2_torrent(
+            "bundle",
+            16384,
+            vec![
+                ("first", 1, Some(Sha256::digest(&padded[..1]).into())),
+                ("second", 16384, Some(Sha256::digest(&body).into())),
+            ],
+        );
+        let Dict(mut outer) = serde_bencode::from_bytes(&bytes).unwrap() else {
+            unreachable!()
+        };
+        let Dict(mut info) = outer.remove(&b"info"[..]).unwrap() else {
+            unreachable!()
+        };
+        let file = |name: &str, size, pad| {
+            let mut fields = HashMap::from([
+                (
+                    b"path".to_vec(),
+                    List(vec![Bytes(name.as_bytes().to_vec())]),
+                ),
+                (b"length".to_vec(), Int(size)),
+            ]);
+            if pad {
+                fields.insert(b"attr".to_vec(), Bytes(vec![b'p']));
+            }
+            Dict(fields)
+        };
+        let first = file("first", 1, false);
+        let second = file("second", 16384, false);
+        let pad = file("pad", 16383, true);
+        let pieces: [[u8; 20]; 2] = [
+            sha1::Sha1::digest(&padded).into(),
+            sha1::Sha1::digest(&body).into(),
+        ];
+        info.insert(b"pieces".to_vec(), Bytes(pieces.concat()));
+        let cases = [
+            (vec![first.clone(), pad.clone(), second.clone()], true),
+            (vec![first.clone(), second.clone()], false),
+            (
+                vec![first.clone(), file("pad", 16382, true), second.clone()],
+                false,
+            ),
+            (
+                vec![file("different", 1, false), pad, second.clone()],
+                false,
+            ),
+            (vec![second, first], false),
+        ];
+        for (files, valid) in cases {
+            info.insert(b"files".to_vec(), List(files));
+            let raw = serde_bencode::to_bytes(&Dict(info.clone())).unwrap();
+            let result = Metainfo::restore(&raw, vec![], vec![]);
+            assert_eq!(result.is_ok(), valid, "{:?}", result.err());
+        }
+    }
 
     /// Helper: build a minimal v2 torrent as bencode Value.
     fn build_v2_torrent(
@@ -351,7 +611,7 @@ mod tests {
                 props.insert(b"pieces root".to_vec(), Value::Bytes(root.to_vec()));
 
                 // Add fake piece layer data if file has content
-                if *length > 0 {
+                if *length > piece_length {
                     let num_pieces = (*length + piece_length - 1) / piece_length;
                     let fake_hashes: Vec<u8> =
                         (0..num_pieces).flat_map(|_| [0xAA; 32].to_vec()).collect();
@@ -368,9 +628,7 @@ mod tests {
 
         let mut torrent = HashMap::new();
         torrent.insert(b"info".to_vec(), Value::Dict(info));
-        if !piece_layers_dict.is_empty() {
-            torrent.insert(b"piece layers".to_vec(), Value::Dict(piece_layers_dict));
-        }
+        torrent.insert(b"piece layers".to_vec(), Value::Dict(piece_layers_dict));
 
         serde_bencode::to_bytes(&Value::Dict(torrent)).unwrap()
     }
@@ -495,6 +753,7 @@ mod tests {
 
         let mut torrent = HashMap::new();
         torrent.insert(b"info".to_vec(), Value::Dict(info));
+        torrent.insert(b"piece layers".to_vec(), Value::Dict(HashMap::new()));
         let bytes = serde_bencode::to_bytes(&Value::Dict(torrent)).unwrap();
 
         let parsed = V2TorrentInfo::parse(&bytes).unwrap();
@@ -533,6 +792,7 @@ mod tests {
 
         let mut torrent = HashMap::new();
         torrent.insert(b"info".to_vec(), Value::Dict(info));
+        torrent.insert(b"piece layers".to_vec(), Value::Dict(HashMap::new()));
         let bytes = serde_bencode::to_bytes(&Value::Dict(torrent)).unwrap();
 
         let parsed = V2TorrentInfo::parse(&bytes).unwrap();
@@ -542,7 +802,7 @@ mod tests {
 
     #[test]
     fn piece_layers_parsed() {
-        let root = [0xAA; 32];
+        let root = [0xAA; 32].parent(&[0xAA; 32]);
         let bytes = build_v2_torrent("test", 262144, vec![("file.txt", 500000, Some(root))]);
         let info = V2TorrentInfo::parse(&bytes).unwrap();
 
@@ -564,9 +824,10 @@ mod tests {
         // Build actual file data and compute real merkle tree
         let piece_length = (BLOCK_SIZE * 2) as u64; // 32 KiB pieces
         let file_data = vec![0xBB; BLOCK_SIZE * 4 + 5]; // 3 pieces, with a short final block
-        let tree = merkle::build_merkle_tree(&file_data);
-        let root = tree.last().unwrap()[0];
-        let piece_hashes = merkle::extract_piece_layer(&tree, piece_length, file_data.len() as u64);
+        let tree =
+            MerkleTree::from_data(&file_data, file_data.len() as u64, file_data.len() as u64);
+        let root = tree.root();
+        let piece_hashes: Vec<_> = (0..3).map(|i| tree.node(1, i).unwrap()).collect();
 
         // Build torrent with real hashes
         let mut info_map = HashMap::new();
@@ -594,7 +855,7 @@ mod tests {
         let bytes = serde_bencode::to_bytes(&Value::Dict(torrent)).unwrap();
 
         let parsed = V2TorrentInfo::parse(&bytes).unwrap();
-        assert!(parsed.validate_piece_layers().is_ok());
+        assert_eq!(parsed.piece_count(), 3);
     }
 
     #[test]
@@ -625,8 +886,7 @@ mod tests {
         torrent.insert(b"piece layers".to_vec(), Value::Dict(piece_layers_dict));
         let bytes = serde_bencode::to_bytes(&Value::Dict(torrent)).unwrap();
 
-        let parsed = V2TorrentInfo::parse(&bytes).unwrap();
-        assert!(parsed.validate_piece_layers().is_err());
+        assert!(V2TorrentInfo::parse(&bytes).is_err());
     }
 
     #[test]

@@ -29,12 +29,23 @@ pub(crate) struct HttpTrackerClient {
 
 impl HttpTrackerClient {
     pub fn new() -> Self {
+        Self::with_policy(reqwest::redirect::Policy::default)
+    }
+
+    /// BEP 27 limits the tracker to a URL supplied by the metainfo.
+    pub(crate) fn private() -> Self {
+        Self::with_policy(reqwest::redirect::Policy::none)
+    }
+
+    fn with_policy(policy: impl Fn() -> reqwest::redirect::Policy) -> Self {
         let client_v4 = reqwest::Client::builder()
+            .redirect(policy())
             .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("failed to build reqwest IPv4 client");
         let client_v6 = reqwest::Client::builder()
+            .redirect(policy())
             .local_address(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
             .timeout(std::time::Duration::from_secs(30))
             .build()
@@ -67,12 +78,11 @@ impl HttpTrackerClient {
     ) -> Result<AnnounceResponse> {
         let url_str = req.http_url();
 
-        debug!("tracker announce: {}", url_str);
-
         let response = client
             .get(&url_str)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("tracker HTTP request failed")?;
 
         if !response.status().is_success() {
@@ -82,6 +92,7 @@ impl HttpTrackerClient {
         let body = response
             .bytes()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("failed to read tracker response")?;
 
         AnnounceResponse::from_http(&body)
@@ -185,8 +196,8 @@ impl AnnounceResponse {
             peers.extend(CompactPeersV6(compact6).decode());
         }
 
-        if let Some(ref warning) = resp.warning_message {
-            warn!("tracker warning: {warning}");
+        if resp.warning_message.is_some() {
+            warn!("tracker returned an announce warning");
         }
 
         let external_ip = match resp.external_ip {
