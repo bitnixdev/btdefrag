@@ -11,6 +11,8 @@ use crate::{
 };
 use std::sync::Arc;
 
+mod dual;
+
 impl Packet {
     fn events(&self) -> Vec<u32> {
         if self.action() == 1 {

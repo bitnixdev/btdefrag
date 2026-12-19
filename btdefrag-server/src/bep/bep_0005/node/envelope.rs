@@ -3,7 +3,8 @@
 //! and the BEP 50 contact handshake use real UDP packets.
 use super::*;
 use crate::bep::{
-    bep_0044::{ImmutableItem, MutableItem},
+    bep_0003::bencode::Bencoded,
+    bep_0044::{ImmutableItem, MutableItem, MutableTarget},
     bep_0050::Subscription,
     conformance::trace_model,
 };
@@ -78,6 +79,9 @@ impl Socket {
                 size,
                 source: Some(source),
                 tid: tid.clone(),
+                original: Bencoded::new(&buf[..size])
+                    .dictionary_value(b"r")?
+                    .map(ToOwned::to_owned),
                 header,
                 body,
             };
@@ -134,8 +138,32 @@ impl Socket {
     }
 }
 
+/// A GET reply has no salt. Carry the expected signed revision so the
+/// observer can verify its exact bytes against the reader's own identity.
+enum Expected<'a> {
+    Omitted,
+    Plain(&'a ImmutableItem),
+    Signed(&'a MutableItem),
+}
+
+impl Expected<'_> {
+    fn matches(self, body: Option<&[u8]>, value: Option<&[u8]>) -> Result<bool> {
+        Ok(match self {
+            Self::Omitted => value.is_none(),
+            Self::Plain(item) => value == Some(item.as_ref()),
+            Self::Signed(item) => {
+                let owner = MutableTarget::new(item.public_key(), item.salt())?;
+                body.is_some_and(
+                    |wire| matches!(owner.from_reply(wire), Ok(Some(found)) if &found == item),
+                )
+            }
+        })
+    }
+}
+
 #[derive(Default)]
 struct Packet {
+    original: Option<Vec<u8>>,
     size: usize,
     source: Option<SocketAddr>,
     tid: Vec<u8>,
@@ -147,7 +175,7 @@ impl Packet {
     fn observe(
         &self,
         via: &Socket,
-        expected: Option<&[u8]>,
+        expected: Expected<'_>,
         topic: Option<[u8; 20]>,
     ) -> Result<serde_json::Value> {
         if self.size == 0 {
@@ -197,21 +225,19 @@ impl Packet {
             );
             ensure!(keys.iter().collect::<HashSet<_>>().len() == keys.len());
         }
-        let raw = self
-            .body
-            .get(b"v".as_slice())
-            .map(serde_bencode::to_bytes)
-            .transpose()?;
-        let mut intact = raw.as_deref() == expected;
-        if int(b"seq") != 0 {
-            if raw.is_some() {
-                let wire = serde_bencode::to_bytes(&Dict(self.body.clone()))?;
-                intact &= MutableItem::from_put(&wire).is_ok();
-            } else {
-                intact &= !self.body.contains_key(b"sig".as_slice())
-                    && !self.body.contains_key(b"k".as_slice());
-            }
-        }
+        let wire = self.original.as_deref();
+        let raw = wire
+            .map(|body| Bencoded::new(body).dictionary_value(b"v"))
+            .transpose()?
+            .flatten();
+        let mut intact = expected.matches(wire, raw)?;
+        // Zero is a real first revision. A missing field has its own
+        // observation, and malformed fields must match neither state.
+        let sequence = match self.body.get(b"seq".as_slice()) {
+            None => -1,
+            Some(Int(n)) if *n >= 0 => *n,
+            _ => -2,
+        };
         let length = match self.header.get(b"t".as_slice()) {
             Some(Bytes(tid)) => tid.len(),
             _ => 0,
@@ -233,7 +259,8 @@ impl Packet {
             && other.is_empty()
             && local.strip_prefix(&[0xe1; 20]) == Some(caller.as_slice());
         let kind = if error == 0 { b"r" } else { b"e" };
-        intact &= bytes(b"salt").is_empty()
+        intact &= !self.body.contains_key(b"salt".as_slice())
+            && !self.body.contains_key(b"cas".as_slice())
             && self.header.get(b"y".as_slice()) == Some(&Bytes(kind.to_vec()));
         Ok(json!({
             "source":if self.source==Some(via.remote){via.name}else{"wrong"},
@@ -249,7 +276,9 @@ impl Packet {
             "population":int(b"num"),
             "token":!bytes(b"token").is_empty(),
             "value":raw.map_or(0,|v|v.len()),
-            "sequence":int(b"seq"),
+            "sequence":sequence,
+            "key":self.body.contains_key(b"k".as_slice()),
+            "signature":self.body.contains_key(b"sig".as_slice()),
             "intact":intact && tagged==topic.map(|c|Bytes(c.to_vec())).as_ref(),
             "tagged":tagged.is_some()
         }))
@@ -338,6 +367,7 @@ impl Listeners {
 #[tokio::test]
 #[ignore = "requires spock"]
 async fn spock_bep_0032_envelope() -> Result<()> {
+    use Expected::{Omitted, Plain, Signed};
     let data = |width: usize| serde_bencode::to_bytes(&Bytes(vec![4; width - 4]));
     let small = ImmutableItem::try_from(data(500)?.as_slice())?;
     let large = ImmutableItem::try_from(data(850)?.as_slice())?;
@@ -347,7 +377,7 @@ async fn spock_bep_0032_envelope() -> Result<()> {
     let sockets = &cluster.sockets;
     let first = &sockets[0];
     let start = first.roundtrip(b"ping", Fields::new(), 4, None).await?;
-    let mut trace = vec![json!({"state":start.observe(first,None,None)?})];
+    let mut trace = vec![json!({"state":start.observe(first,Omitted,None)?})];
     for via in sockets {
         for item in [&small, &large] {
             via.store(
@@ -359,17 +389,26 @@ async fn spock_bep_0032_envelope() -> Result<()> {
         via.store(record.target(), record.put_fields(&[], None)?)
             .await?;
         for wide in [false, true] {
+            let salt = [0, 0xff, u8::from(wide)];
+            let initial = MutableItem::sign(&[5; 32], &salt, 0, &data(128)?)?;
+            let advanced = MutableItem::sign(&[5; 32], &salt, 1, &data(132)?)?;
+            via.store(initial.target(), initial.put_fields(&[], None)?)
+                .await?;
             for (op, key, expected) in [
-                ("peers", [0; 20], None),
-                ("scrape", [0; 20], None),
-                ("sample", [0; 20], None),
-                ("small", small.target(), Some(small.as_ref())),
-                ("large", large.target(), Some(large.as_ref())),
-                ("signed", record.target(), Some(record.as_ref())),
-                ("latest", record.target(), None),
-                ("topic", update.target(), Some(update.as_ref())),
-                ("current", update.target(), None),
-                ("excess", large.target(), None),
+                ("peers", [0; 20], Omitted),
+                ("scrape", [0; 20], Omitted),
+                ("sample", [0; 20], Omitted),
+                ("small", small.target(), Plain(&small)),
+                ("large", large.target(), Plain(&large)),
+                ("signed", record.target(), Signed(&record)),
+                ("latest", record.target(), Omitted),
+                ("initial", initial.target(), Signed(&initial)),
+                ("equal", initial.target(), Omitted),
+                ("ahead", initial.target(), Omitted),
+                ("advanced", initial.target(), Signed(&advanced)),
+                ("topic", update.target(), Signed(&update)),
+                ("current", update.target(), Omitted),
+                ("excess", large.target(), Omitted),
             ] {
                 let mut args = Fields::from([(
                     b"want".to_vec(),
@@ -383,8 +422,19 @@ async fn spock_bep_0032_envelope() -> Result<()> {
                 if op == "scrape" {
                     args.insert(b"scrape".to_vec(), Int(1));
                 }
-                if matches!(op, "latest" | "current") {
-                    args.insert(b"seq".to_vec(), Int(if op == "latest" { 8 } else { 9 }));
+                if op == "advanced" {
+                    via.store(initial.target(), advanced.put_fields(&[], Some(0))?)
+                        .await?;
+                }
+                let since = match op {
+                    "equal" | "advanced" => Some(0),
+                    "ahead" => Some(1),
+                    "latest" => Some(8),
+                    "current" => Some(9),
+                    _ => None,
+                };
+                if let Some(seq) = since {
+                    args.insert(b"seq".to_vec(), Int(seq));
                 }
                 let field = if method == b"get_peers" {
                     b"info_hash".as_slice()

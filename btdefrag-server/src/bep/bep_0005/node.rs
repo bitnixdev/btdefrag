@@ -1370,15 +1370,7 @@ impl DhtNode {
     }
 
     async fn start_lookup(&mut self, kind: ActiveLookupKind) {
-        let initial = if matches!(
-            kind,
-            ActiveLookupKind::Announce { .. } | ActiveLookupKind::Topic { .. }
-        ) || matches!(kind, ActiveLookupKind::Item(_))
-        {
-            self.routing_table.storage_candidates(&kind.target())
-        } else {
-            self.routing_table.lookup_seeds(&kind.target())
-        };
+        let initial = self.routing_table.lookup_seeds(&kind.target());
         self.begin_lookup(kind, initial).await;
     }
 
@@ -1527,6 +1519,8 @@ impl DhtNode {
 
 #[cfg(test)]
 mod addresses;
+#[cfg(test)]
+mod fallback;
 #[cfg(test)]
 mod topic_port;
 mod topics;

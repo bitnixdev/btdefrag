@@ -199,16 +199,18 @@ impl UdpTrackerClient {
         tracker
             .addresses()
             .await?
-            .announce(&self.sources, |source, tracker| async move {
-                let route = Route { source, tracker };
-                match self
-                    .connections
-                    .exchange(route, Operation::Announce(req), answered, registration)
-                    .await?
-                {
-                    Reply::Announced(result) => Ok(result),
-                    Reply::Scraped(_) => bail!("unexpected UDP scrape response"),
-                }
+            .announce(&self.sources, |source, tracker| {
+                registration.route(async move {
+                    let route = Route { source, tracker };
+                    match self
+                        .connections
+                        .exchange(route, Operation::Announce(req), answered, registration)
+                        .await?
+                    {
+                        Reply::Announced(result) => Ok(result),
+                        Reply::Scraped(_) => bail!("unexpected UDP scrape response"),
+                    }
+                })
             })
             .await
     }

@@ -1,0 +1,88 @@
+// BEPs 3, 7, 12 and 15. One UDP tracker on both families. The second
+// family either holds CONNECT or has received started (2). During shutdown
+// one accepted started suffices. Two rejections must not create a registration.
+// The accepted family receives completed (1) and stopped (3) with the same key.
+struct Receipt {
+    phase: 0..=3,
+    starting: Seq<Int>,
+    shared_key: Bool,
+    registered: Bool,
+    prompt: Bool,
+    events: Seq<Int>,
+}
+
+impl Receipt {
+    action init() -> Receipt {
+        Self {
+            phase: 0,
+            starting: [],
+            shared_key: true,
+            registered: false,
+            prompt: true,
+            events: [],
+        }
+    }
+
+    action start(self, connecting: Bool) -> Receipt {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            starting: if connecting { [2] } else { [2, 2] },
+        }
+    }
+
+    action settle(self, accepted: Bool) -> Receipt {
+        require self.phase == 1;
+        require accepted || self.starting == [2, 2];
+        Self {
+            ..self,
+            phase: 2,
+            registered: accepted,
+            prompt: true,
+        }
+    }
+
+    action finish(self) -> Receipt {
+        require self.phase == 2;
+        Self {
+            ..self,
+            phase: 3,
+            events: if self.registered { [1, 3] } else { [] },
+        }
+    }
+
+    action next(self) -> Receipt {
+        any {
+            any connecting: Bool {
+                self.start(connecting)
+            },
+            any accepted: Bool {
+                self.settle(accepted)
+            },
+            self.finish(),
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 3
+    }
+
+    fn bounded(self) -> Bool {
+        self.prompt && self.shared_key
+    }
+
+    fn registered_only(self) -> Bool {
+        self.done() ==> (self.events == if self.registered { [1, 3] } else { [] })
+    }
+}
+
+model bep_0007_receipt {
+    init = Receipt::init;
+    next = Receipt::next;
+    terminal = Receipt::done;
+    invariants = [
+        Receipt::bounded,
+        Receipt::registered_only,
+    ];
+}

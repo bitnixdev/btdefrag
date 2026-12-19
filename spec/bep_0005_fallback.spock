@@ -1,0 +1,49 @@
+// BEP 5. Nine verified contacts in XOR order. A referral advertises K=8.
+// Only the ninth knows peers, in a BEP 32 hybrid values list. Lose at
+// most one nearer contact, at any rank. Zero denotes no loss.
+type Rank = 1..=9;
+
+struct Round {
+    advertised: Set<Rank>,
+    contacted: Set<Rank>,
+    ipv4: Bool,
+    ipv6: Bool,
+    lost: 0..=8,
+}
+
+impl Round {
+    action init() -> Round {
+        Self { advertised: 1..=8, contacted: {}, ipv4: false, ipv6: false, lost: 0, }
+    }
+
+    action lookup(self, missing: Int) -> Round {
+        let fallback = missing != 0;
+        Self {
+            ..self,
+            contacted: if fallback { 1..=9 } else { 1..=8 },
+            ipv4: fallback,
+            ipv6: fallback,
+            lost: missing,
+        }
+    }
+
+    action next(self) -> Round {
+        any missing: 0..=8 {
+            self.lookup(missing)
+        }
+    }
+
+    fn eligible(self) -> Bool {
+        self.advertised.len() == 8
+        && (self.contacted.len() > 0 ==> self.advertised <= self.contacted)
+        && (self.ipv4 == (9 in self.contacted))
+        && self.ipv4 == self.ipv6
+        && (self.lost > 0 ==> self.ipv6)
+    }
+}
+
+model bep_0005_fallback {
+    init = Round::init;
+    next = Round::next;
+    invariants = [Round::eligible];
+}

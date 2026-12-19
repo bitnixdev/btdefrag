@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use crate::bep::bep_0007::{AnnounceSources, TrackerAddresses};
 use crate::bep::bep_0031::{TrackerFailure, TrackerQuery};
 use crate::bep::{bep_0003::bencode::Bencoded, bep_0023::TrackerPeers};
-use crate::tracker::{AnnounceEvent, AnnounceRequest, AnnounceResponse};
+use crate::tracker::{AnnounceEvent, AnnounceRequest, AnnounceResponse, Registration};
 
 impl AnnounceEvent {
     fn as_str(&self) -> Option<&'static str> {
@@ -105,8 +105,12 @@ impl HttpTrackerClient {
     #[cfg(test)]
     pub(crate) async fn announce(&self, req: &AnnounceRequest) -> Result<AnnounceResponse> {
         let policy = crate::bep::bep_0031::RetryPolicy::default();
-        self.announce_with_policy(req, &policy.announce(&req.tracker_url, req.info_hash))
-            .await
+        self.announce_with_policy(
+            req,
+            &policy.announce(&req.tracker_url, req.info_hash),
+            &Registration::default(),
+        )
+        .await
     }
 
     /// Keep the hostname for TLS and virtual hosting. Only reuse connections
@@ -115,6 +119,7 @@ impl HttpTrackerClient {
         &self,
         req: &AnnounceRequest,
         query: &TrackerQuery<'_>,
+        registration: &Registration,
     ) -> Result<AnnounceResponse> {
         if let Some(client) = &self.tunnel {
             return query.observe(self.announce_with(req, client)).await;
@@ -122,7 +127,7 @@ impl HttpTrackerClient {
         TrackerAddresses::http(&req.tracker_url)
             .await?
             .announce(&self.sources, |source, _| {
-                query.observe(self.announce_with(req, &self.clients[&source]))
+                registration.route(query.observe(self.announce_with(req, &self.clients[&source])))
             })
             .await
     }

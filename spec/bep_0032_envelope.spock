@@ -7,6 +7,9 @@
 // wide mode (64 for the 850-byte item). A 128- or 160-byte ID with
 // that item needs a size error, never silence or a partial value.
 // For the widest replies some optional contact fields must be omitted.
+// Read salted revision 0 with no floor, then with floors 0 and 1.
+// A CAS 0 update advances that target to 1. Missing sequence is -1.
+// If the item is no newer than the floor, omit key, signature and value.
 type Listener =
     first
     | other
@@ -20,6 +23,10 @@ type Call =
     | large
     | signed
     | latest
+    | initial
+    | equal
+    | ahead
+    | advanced
     | topic
     | current
     | excess
@@ -39,7 +46,9 @@ struct Exchange {
     population: Nat,
     token: Bool,
     value: Nat,
-    sequence: Nat,
+    sequence: Int,
+    key: Bool,
+    signature: Bool,
     intact: Bool,
     tagged: Bool,
 }
@@ -61,7 +70,9 @@ impl Exchange {
             population: 0,
             token: false,
             value: 0,
-            sequence: 0,
+            sequence: -1,
+            key: false,
+            signature: false,
             intact: true,
             tagged: false,
         }
@@ -72,6 +83,8 @@ impl Exchange {
             small => 500,
             large => 850,
             signed => 765,
+            initial => 128,
+            advanced => 132,
             topic => 695,
             _ => 0,
         };
@@ -79,8 +92,12 @@ impl Exchange {
             9
         } else if op in {signed, latest} {
             8
-        } else {
+        } else if op in {initial, equal, ahead} {
             0
+        } else if op == advanced {
+            1
+        } else {
+            -1
         };
         // At least one whole contact fits for ordinary peers, samples,
         // scrape, the 500-byte item and the conditional get. Very large
@@ -104,13 +121,15 @@ impl Exchange {
                 },
             error: if op == excess { 205 } else { 0 },
             member: op in {topic, current},
-            contacts: op in {peers, scrape, sample, small, latest},
+            contacts: op in {peers, scrape, sample, small, latest, initial, equal, ahead, advanced},
             peers: op in {peers, scrape},
             filters: op == scrape,
             population: if op == sample { 64 } else { 0 },
             token: op != sample && op != excess,
             value: bytes,
             sequence: revision,
+            key: op in {signed, topic, initial, advanced},
+            signature: op in {signed, topic, initial, advanced},
             intact: true,
             tagged: op in {topic, current},
         }
@@ -130,6 +149,8 @@ impl Exchange {
         && (self.identity == (self.error == 0))
         && self.matched
         && self.intact
+        && (self.key == self.signature)
+        && (self.key == (self.sequence >= 0 && self.value > 0))
         && (
             self.tagged
             ==> (self.sequence == 9 && !self.peers && !self.filters && self.population == 0)

@@ -172,7 +172,7 @@ The command uses the first 20 bytes of full v2 digests. Each distinct wire hash 
 
 With `--dht-listen` enabled, `btdefrag dht-sample <public-IP:port> [40-hex-target]` requests one sample over UDP. Bracket IPv6 addresses. The optional target selects nearby contacts. A sample is a subset of the node’s live announcements. The node sets the interval before a repeat request.
 
-For a registered public torrent, use `btdefrag dht-scrape <full-v1-or-v2-hash>` with `--dht-listen` enabled on the server. The server verifies the stored info dictionary before sending the hash. It tries up to eight registered tracker URLs in tier order for up to ten seconds total. If none supplies statistics, the server queries DHT nodes. DHT counts estimate unique seed and non-seed IP addresses. They can undercount clients behind NAT. The server runs one DHT scrape at a time and reuses estimates for about five minutes.
+For a registered public torrent, use `btdefrag dht-scrape <full-v1-or-v2-hash>` with `--dht-listen` enabled on the server. The last three columns show past completions, active downloaders and partial seeds, with a dash for each count the tracker or DHT cannot supply. The server verifies the stored info dictionary before sending the hash. It tries up to eight registered tracker URLs in tier order for up to ten seconds total. If none supplies statistics, the server queries DHT nodes. DHT counts estimate unique seed and non-seed IP addresses. They can undercount clients behind NAT. The server runs one DHT scrape at a time and reuses estimates for about five minutes.
 
 ### Reuse files from related torrents
 
@@ -353,9 +353,9 @@ Metainfo can have unsorted outer dictionary keys. The hashed info dictionary mus
 | --- | --- | --- | --- |
 | [3](bittorrent.org/bep_0003.rst) | [Core Protocol](btdefrag-server/src/bep/bep_0003/mod.rs) | Peer wire, HTTP tracker, SHA-1 verification | [main](spec/bep_0003.spock), [announce](spec/bep_0003_announce.spock), [progress](spec/bep_0003_progress.spock), [upload](spec/bep_0003_upload.spock), [web progress](spec/bep_0003_web_progress.spock) |
 | [4](bittorrent.org/bep_0004.rst) | [Wire allocations](btdefrag-server/src/bep/bep_0004.rs) | Capability negotiation and reserved bits | [main](spec/bep_0004.spock) |
-| [5](bittorrent.org/bep_0005.rst) | [DHT Protocol](btdefrag-server/src/bep/bep_0005/mod.rs) | Opt-in `--dht-listen`, PORT, bootstrap contacts and bounded peer store | [main](spec/bep_0005.spock) |
+| [5](bittorrent.org/bep_0005.rst) | [DHT Protocol](btdefrag-server/src/bep/bep_0005/mod.rs) | Opt-in `--dht-listen`, PORT, bootstrap contacts and bounded peer store | [main](spec/bep_0005.spock), [fallback](spec/bep_0005_fallback.spock) |
 | [6](bittorrent.org/bep_0006.rst) | [Fast Extension](btdefrag-server/src/bep/bep_0006.rs) | HaveAll/None, Reject, AllowedFast, Suggest | [main](spec/bep_0006.spock) |
-| [7](bittorrent.org/bep_0007.rst) | [IPv6 Tracker](btdefrag-server/src/bep/bep_0007.rs) | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP | [main](spec/bep_0007.spock) |
+| [7](bittorrent.org/bep_0007.rst) | [IPv6 Tracker](btdefrag-server/src/bep/bep_0007.rs) | `key` param, `peers6`, dual-stack announce orchestration, per-AF HTTP/UDP | [main](spec/bep_0007.spock), [receipt](spec/bep_0007_receipt.spock) |
 | [9](bittorrent.org/bep_0009.rst) | [Metadata Transfer](btdefrag-server/src/bep/bep_0009.rs) | Authenticated magnets, metadata exchange and v2 layer retrieval | [main](spec/bep_0009.spock), [budget](spec/bep_0009_budget.spock), [discovery](spec/bep_0009_discovery.spock), [route](spec/bep_0009_route.spock) |
 | [10](bittorrent.org/bep_0010.rst) | [Extension Protocol](btdefrag-server/src/bep/bep_0010.rs) | Directional IDs, additive updates, request limits | [main](spec/bep_0010.spock), [allocations](spec/bep_0010_allocations.spock) |
 | [11](bittorrent.org/bep_0011.rst) | [Peer Exchange (PEX)](btdefrag-server/src/bep/bep_0011.rs) | Batched differences, per-source limits and peer withdrawal | [main](spec/bep_0011.spock), [route](spec/bep_0011_route.spock) |

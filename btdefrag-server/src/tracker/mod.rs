@@ -11,7 +11,7 @@ use crate::bep::bep_0048::{Scrape, ScrapeReport};
 use anyhow::Result;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AnnounceEvent {
@@ -414,23 +414,67 @@ const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// One started request, shared by its network routes. A UDP connection ID
 /// alone carries no torrent or peer identity and requires no terminal event.
 #[derive(Clone, Default)]
-pub(crate) struct Registration(Option<Arc<AtomicBool>>);
+pub(crate) struct Registration(Option<watch::Sender<Receipt>>);
+
+#[derive(Default)]
+struct Receipt {
+    submitted: bool,
+    accepted: bool,
+    closing: bool,
+}
+
+impl Receipt {
+    fn close(&mut self) -> bool {
+        self.closing = self.submitted;
+        self.closing
+    }
+
+    fn settled(&self) -> bool {
+        self.closing && self.accepted
+    }
+}
 
 impl From<AnnounceEvent> for Registration {
     fn from(event: AnnounceEvent) -> Self {
-        Self((event == AnnounceEvent::Started).then(Arc::default))
+        Self((event == AnnounceEvent::Started).then(|| watch::channel(Receipt::default()).0))
     }
 }
 
 impl Registration {
     pub(crate) fn submitted(&self) {
-        if let Some(sent) = &self.0 {
-            sent.store(true, Ordering::Relaxed);
+        if let Some(start) = &self.0 {
+            start.send_modify(|receipt| receipt.submitted = true);
         }
     }
 
-    fn awaiting_reply(self) -> bool {
-        self.0.is_some_and(|sent| sent.load(Ordering::Relaxed))
+    /// Preserve all route responses during a normal BEP 7 round. When a
+    /// swarm closes, one successful started reply settles the registration,
+    /// even if it arrived before shutdown and a sibling is still connecting.
+    pub(crate) async fn route(
+        &self,
+        request: impl Future<Output = Result<AnnounceResponse>>,
+    ) -> Result<AnnounceResponse> {
+        let Some(start) = &self.0 else {
+            return request.await;
+        };
+        let mut replies = start.subscribe();
+        tokio::select! {
+            biased;
+            reply = request => {
+                if reply.is_ok() {
+                    start.send_modify(|receipt| receipt.accepted = true);
+                }
+                reply
+            }
+            _ = replies.wait_for(Receipt::settled) => {
+                anyhow::bail!("another route acknowledged the tracker registration")
+            }
+        }
+    }
+
+    fn begin_settlement(self) -> bool {
+        self.0
+            .is_some_and(|start| start.send_if_modified(Receipt::close))
     }
 }
 
@@ -533,7 +577,7 @@ struct Schedule {
 impl Schedule {
     async fn receipt(&mut self) -> Option<Contact> {
         use futures::StreamExt;
-        if !std::mem::take(&mut self.registering).awaiting_reply() {
+        if !std::mem::take(&mut self.registering).begin_settlement() {
             return None;
         }
         let mut pending = self.pending.take()?;
@@ -815,7 +859,7 @@ impl TrackerClient {
             &self.http
         };
         registration.submitted();
-        http.announce_with_policy(req, query).await
+        http.announce_with_policy(req, query, registration).await
     }
 }
 

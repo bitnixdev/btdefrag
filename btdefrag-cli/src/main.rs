@@ -6,6 +6,7 @@ use btdefrag_proto::btdefrag::bt_defrag_client::BtDefragClient;
 use btdefrag_proto::btdefrag::*;
 
 mod feed;
+mod scrape;
 
 #[derive(Parser, Debug)]
 #[command(name = "btdefrag")]
@@ -311,20 +312,11 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Feed(feed) => feed.read(&mut client).await?,
         Commands::DhtScrape { info_hash } => {
-            use dht_scrape_response::Source;
             let reply = client
                 .dht_scrape(DhtScrapeRequest { info_hash })
                 .await?
                 .into_inner();
-            println!("SOURCE\tSEEDS\tNON_SEEDS");
-            match reply.source.context("missing scrape result")? {
-                Source::Tracker(counts) => {
-                    println!("tracker\t{}\t{}", counts.complete, counts.incomplete)
-                }
-                Source::Dht(estimate) => {
-                    println!("DHT estimate\t{:.2}\t{:.2}", estimate.seeds, estimate.peers)
-                }
-            }
+            println!("{}", scrape::SwarmTable::try_from(reply)?);
         }
         Commands::Scrape {
             tracker_url,
@@ -337,23 +329,7 @@ async fn main() -> Result<()> {
                 })
                 .await?
                 .into_inner();
-            let count =
-                |value: Option<u64>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
-            println!("INFO_HASH\tCOMPLETE\tDOWNLOADED\tINCOMPLETE\tDOWNLOADERS\tPARTIAL_SEEDS");
-            for row in reply.rows {
-                match row.counts {
-                    Some(c) => println!(
-                        "{}\t{}\t{}\t{}\t{}\t{}",
-                        row.info_hash,
-                        c.complete,
-                        c.downloaded,
-                        c.incomplete,
-                        count(c.downloaders),
-                        count(c.partial_seeds)
-                    ),
-                    None => println!("{}\t-\t-\t-\t-\t-", row.info_hash),
-                }
-            }
+            println!("{}", scrape::TrackerTable::from(reply));
         }
         Commands::DhtSample { node, target } => {
             let page = client

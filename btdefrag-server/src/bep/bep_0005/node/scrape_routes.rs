@@ -160,7 +160,7 @@ fn spock_bep_0033_expansion() {
     let mut rows = vec![json!({"state":{"sent":[],"learned":false}})];
     for referral in [false, true] {
         for writes in [true, false] {
-            let initial = table.storage_candidates(&target);
+            let initial = table.lookup_seeds(&target);
             let mut lookup = IterativeLookup::new(target, initial).for_storage();
             let mut actions = lookup.start();
             let mut learned = false;
