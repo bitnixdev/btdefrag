@@ -1,0 +1,227 @@
+// BEPs 5, 32, 42, 51. A real IPv4 listener stores zero, one or two
+// distinct hashes. A duplicate announcement refreshes the endpoint. Either
+// lookup target must return the same complete set while it fits. The want
+// argument controls only the presence of the IPv6 referral key.
+type Key = 0..2;
+
+struct Index {
+    stored: Set<Key>,
+    supported: Bool,
+    samples: Set<Key>,
+    count: Nat,
+    interval: Int,
+    both: Bool,
+}
+
+impl Index {
+    action init() -> Index {
+        Self { stored: {}, supported: false, samples: {}, count: 0, interval: -1, both: false }
+    }
+
+    action announce(self, key: Key) -> Index {
+        Self {
+            ..self,
+            stored: self.stored | {key},
+        }
+    }
+
+    action sample(self, target: Key, both: Bool) -> Index {
+        Self {
+            ..self,
+            supported: true,
+            samples: self.stored,
+            count: self.stored.len(),
+            interval: 0,
+            both,
+        }
+    }
+
+    action next(self) -> Index {
+        any key: Key, both: Bool { self.announce(key), self.sample(key, both) }
+    }
+
+    fn current_keys(self) -> Bool {
+        self.samples <= self.stored && self.count == self.samples.len()
+    }
+
+    fn bounded(self) -> Bool {
+        self.supported ==> (self.interval >= 0 && self.interval <= 21600)
+    }
+}
+
+model bep_0051 {
+    init = Index::init;
+    next = Index::next;
+    invariants = [
+        Index::current_keys,
+        Index::bounded,
+    ];
+}
+
+test dht_sample {
+    model = bep_0051;
+    mode = drive;
+    runtime = exec;
+    entry = "btdefrag-spock";
+    args = ["--drive", "dht_sample"];
+    strategy = coverage;
+    seeds = 6;
+    steps = 24;
+    coverage = strict;
+    shrink = true;
+    expect = ok;
+}
+
+// A wire observation distinguishes an empty supported response from a
+// legacy find_node reply. Include both interval boundaries and malformed
+// lengths, a non-string samples value, and a count smaller than the sample.
+type Form =
+    | absent
+    | empty
+    | single
+    | partial
+    | pair
+    | integer
+
+type Seconds =
+    | below
+    | now
+    | limit
+    | above
+
+struct Packet {
+    usable: Bool,
+    length: Nat,
+}
+
+impl Packet {
+    action init() -> Packet {
+        Self { usable: false, length: 0 }
+    }
+
+    action read(self, form: Form, wait: Seconds, num: Int) -> Packet {
+        let good = form in {empty, single, pair};
+        let size = if form == pair { 2 } else if form == single { 1 } else { 0 };
+        let usable = good && wait in {now, limit} && num >= size;
+        Self { usable, length: if usable { size } else { 0 } }
+    }
+
+    action next(self) -> Packet {
+        any form: Form,
+        wait: Seconds,
+        num: -1..=2 {
+            self.read(form, wait, num)
+        }
+    }
+
+    fn valid(self) -> Bool {
+        self.length <= 2 && (!self.usable ==> self.length == 0)
+    }
+}
+
+model bep_0051_packet {
+    init = Packet::init;
+    next = Packet::next;
+    invariants = [Packet::valid];
+}
+
+// Two independent endpoints. Each tick represents 10800 seconds. An accepted
+// reply may ask for immediate, three-hour or six-hour resampling.
+type Wait = 0..=2;
+
+struct Pace {
+    a: Wait,
+    b: Wait,
+    sent: Bool,
+}
+
+impl Pace {
+    action init() -> Pace {
+        Self { a: 0, b: 0, sent: false }
+    }
+
+    action request(self, second: Bool, hold: Wait) -> Pace {
+        let open = if second { self.b == 0 } else { self.a == 0 };
+        Self {
+            a: if !second && open { hold } else { self.a },
+            b: if second && open { hold } else { self.b },
+            sent: open,
+        }
+    }
+
+    action tick(self) -> Pace {
+        Self {
+            ..self,
+            a: if self.a > 0 { self.a - 1 } else { 0 },
+            b: if self.b > 0 { self.b - 1 } else { 0 },
+        }
+    }
+
+    action next(self) -> Pace {
+        any second: Bool, hold: Wait { self.request(second, hold), self.tick() }
+    }
+
+    fn blocked(self, next: Pace) -> Bool {
+        (self.a > 0 ==> next.a <= self.a) && (self.b > 0 ==> next.b <= self.b)
+    }
+}
+
+model bep_0051_pace {
+    init = Pace::init;
+    next = Pace::next;
+    step_properties = [Pace::blocked];
+}
+
+// BEP 32 packet sizes are checked after encoding v4/v6 referrals and the
+// observed requester. Exercise capacities from zero through fifty and a
+// store that exceeds any one-datagram reply.
+type Capacity = 0..=50;
+
+type Store =
+    | none
+    | some
+    | large
+
+struct Budget {
+    returned: Nat,
+    count: Nat,
+    bounded: Bool,
+    distinct: Bool,
+}
+
+impl Budget {
+    action init() -> Budget {
+        Self { returned: 0, count: 0, bounded: true, distinct: true }
+    }
+
+    action draw(self, space: Capacity, store: Store) -> Budget {
+        let n = match store {
+            none => 0,
+            some => 3,
+            large => 120,
+        };
+        Self {
+            returned: if n < space { n } else { space },
+            count: n,
+            bounded: true,
+            distinct: true,
+        }
+    }
+
+    action next(self) -> Budget {
+        any space: Capacity,
+        store: Store {
+            self.draw(space, store)
+        }
+    }
+
+    fn fits(self) -> Bool {
+        self.returned <= self.count && self.bounded && self.distinct
+    }
+}
+
+model bep_0051_budget {
+    init = Budget::init;
+    next = Budget::next;
+    invariants = [Budget::fits];
+}

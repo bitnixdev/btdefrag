@@ -18,8 +18,22 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Request a single BEP 51 sample from a public DHT node
+    DhtSample {
+        /// Numeric address including UDP port
+        node: std::net::SocketAddr,
+        /// Routing target as 40 hexadecimal digits, random by default
+        target: Option<String>,
+    },
+
     /// Check server health
     Health,
+
+    /// Query a registered public torrent's trackers, then estimate via DHT on a miss
+    DhtScrape {
+        /// Full v1 or v2 hash (40 or 64 hex digits)
+        info_hash: String,
+    },
 
     /// Query tracker statistics without joining the listed swarms
     Scrape {
@@ -241,6 +255,22 @@ async fn main() -> Result<()> {
         .context(format!("failed to connect to server at {}", cli.server))?;
 
     match cli.command {
+        Commands::DhtScrape { info_hash } => {
+            use dht_scrape_response::Source;
+            let reply = client
+                .dht_scrape(DhtScrapeRequest { info_hash })
+                .await?
+                .into_inner();
+            println!("SOURCE\tSEEDS\tNON_SEEDS");
+            match reply.source.context("missing scrape result")? {
+                Source::Tracker(counts) => {
+                    println!("tracker\t{}\t{}", counts.complete, counts.incomplete)
+                }
+                Source::Dht(estimate) => {
+                    println!("DHT estimate\t{:.2}\t{:.2}", estimate.seeds, estimate.peers)
+                }
+            }
+        }
         Commands::Scrape {
             tracker_url,
             info_hashes,
@@ -268,6 +298,25 @@ async fn main() -> Result<()> {
                     ),
                     None => println!("{}\t-\t-\t-\t-\t-", row.info_hash),
                 }
+            }
+        }
+        Commands::DhtSample { node, target } => {
+            let page = client
+                .dht_sample(DhtSampleRequest {
+                    node_addr: node.to_string(),
+                    target,
+                })
+                .await?
+                .into_inner();
+            println!(
+                "NODE\t{}\tKEYS\t{}\tINTERVAL_SECONDS\t{}",
+                page.node_id, page.num, page.interval
+            );
+            for hash in page.samples {
+                println!("INFO_HASH\t{hash}");
+            }
+            for contact in page.contacts {
+                println!("CONTACT\t{}\t{}", contact.node_id, contact.node_addr);
             }
         }
         Commands::Health => {
@@ -904,6 +953,31 @@ fn format_size(bytes: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dht_scrape_requires_one_registered_topic() {
+        let hash = "01".repeat(20);
+        assert!(Cli::try_parse_from(["btdefrag", "dht-scrape"]).is_err());
+        assert!(Cli::try_parse_from(["btdefrag", "dht-scrape", &hash, &hash]).is_err());
+        let cli = Cli::try_parse_from(["btdefrag", "dht-scrape", &hash]).unwrap();
+        assert!(matches!(cli.command,Commands::DhtScrape{info_hash} if info_hash==hash));
+    }
+    #[test]
+    fn dht_sample_accepts_one_numeric_endpoint_and_an_optional_target() {
+        assert!(Cli::try_parse_from(["btdefrag", "dht-sample", "node.invalid:6881"]).is_err());
+        let cli = Cli::try_parse_from([
+            "btdefrag",
+            "dht-sample",
+            "[2001:db8::1]:6881",
+            &"ab".repeat(20),
+        ])
+        .unwrap();
+        let Commands::DhtSample { node, target } = cli.command else {
+            panic!("expected dht-sample")
+        };
+        assert_eq!(node.port(), 6881);
+        assert_eq!(target, Some("ab".repeat(20)));
+    }
 
     #[test]
     fn scrape_requires_explicit_topics_and_preserves_the_announce_url() {

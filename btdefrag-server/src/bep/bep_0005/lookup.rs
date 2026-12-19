@@ -63,6 +63,7 @@ pub struct IterativeLookup {
     in_flight: usize,
     found_peers: Vec<SocketAddr>,
     converged: bool,
+    require_token: bool,
 }
 
 impl IterativeLookup {
@@ -94,6 +95,16 @@ impl IterativeLookup {
             in_flight: 0,
             found_peers: Vec::new(),
             converged: false,
+            require_token: false,
+        }
+    }
+
+    /// A responder without a write token contributes referrals but cannot
+    /// displace a willing storage node from the K announcement destinations.
+    pub(super) fn for_storage(self) -> Self {
+        Self {
+            require_token: true,
+            ..self
         }
     }
 
@@ -127,7 +138,9 @@ impl IterativeLookup {
                 // Only a compliant respondent can fill a nearest slot or
                 // issue a write token. Keep the ID in seen to avoid retries.
                 let contact = &mut self.shortlist[index];
-                if contact.id.valid_for(contact.addr.ip()) {
+                if contact.id.valid_for(contact.addr.ip())
+                    && (!self.require_token || token.as_ref().is_some_and(|t| !t.is_empty()))
+                {
                     contact.state = ContactState::Responded(token);
                 } else {
                     self.shortlist.remove(index);
@@ -218,7 +231,9 @@ impl IterativeLookup {
         self.shortlist
             .into_iter()
             .filter_map(|entry| match entry.state {
-                ContactState::Responded(Some(token)) => Some((entry.id, entry.addr, token)),
+                ContactState::Responded(Some(token)) if !token.is_empty() => {
+                    Some((entry.id, entry.addr, token))
+                }
                 _ => None,
             })
             .take(K)

@@ -164,6 +164,10 @@ btdefrag scrape 'https://tracker.example/announce' 0123456789abcdef0123456789abc
 
 The command uses the first 20 bytes of full v2 digests. Each distinct wire hash produces one row in request order. Complete and incomplete count active peers. Downloaded counts past completions. Partial seeds equal incomplete minus downloaders when both counts are available. Dashes mark unavailable data.
 
+With `--dht-listen` enabled, `btdefrag dht-sample <public-IP:port> [40-hex-target]` requests one sample over UDP. Bracket IPv6 addresses. The optional target selects nearby contacts. A sample is a subset of the node’s live announcements. The node sets the interval before a repeat request.
+
+For a registered public torrent, use `btdefrag dht-scrape <full-v1-or-v2-hash>` with `--dht-listen` enabled on the server. The server verifies the stored info dictionary before sending the hash. It tries up to eight registered tracker URLs in tier order for up to ten seconds total. If none supplies statistics, the server queries DHT nodes. DHT counts estimate unique seed and non-seed IP addresses. They can undercount clients behind NAT. The server runs one DHT scrape at a time and reuses estimates for about five minutes.
+
 ### Initial distribution
 
 When seeding a new torrent to several peers, start the server with `--super-seed` or `BTDEFRAG_SUPER_SEED=true`. A complete seed reveals pieces individually. It waits for evidence that other peers received each piece before offering more to the recipient. A lone downloader can stall, so this mode defaults off. Partial seeds continue to advertise only the pieces they hold.
@@ -241,6 +245,7 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [29](btdefrag-server/src/bep/bep_0029/mod.rs) | uTP | Optional UDP transport, delay-based congestion control and TCP fallback |
 | [31](btdefrag-server/src/bep/bep_0031.rs) | Failure retry | Timed backoff and persisted tracker refusals |
 | [32](btdefrag-server/src/bep/bep_0032.rs) | IPv6 DHT | Separate tables, dual-family bootstrap, compact contacts and address-specific PORT |
+| [33](btdefrag-server/src/bep/bep_0033.rs) | DHT scrape | Estimate public swarm sizes when tracker data is unavailable |
 | [34](btdefrag-server/src/bep/bep_0034.rs) | DNS tracker preferences | TXT endpoint selection for eligible public trackers |
 | [37](btdefrag-server/src/bep/bep_0037/mod.rs) | Anonymous BitTorrent | Outbound SOCKS5, proxy-side DNS and restricted discovery |
 | [40](btdefrag-server/src/bep/bep_0040.rs) | Canonical peer priority | Address consensus, dial order and peer replacement |
@@ -250,6 +255,7 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [45](btdefrag-server/src/bep/bep_0045.rs) | Multiple DHT addresses | Independent IDs, source-specific replies and tokens, staggered lookups |
 | [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
 | [48](btdefrag-server/src/bep/bep_0048.rs) | Tracker scrape | HTTP and UDP statistics for selected hashes |
+| [51](btdefrag-server/src/bep/bep_0051.rs) | DHT sampling | Live peer-store sampling and explicit requests |
 | [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade |
 | [53](btdefrag-server/src/bep/bep_0053.rs) | Magnet file selection | Combined ranges, zero-length files and repeated links |
 | [54](btdefrag-server/src/bep/bep_0054.rs) | Piece withdrawal | Negotiated lt_donthave, FAST rejection and live detach |
@@ -260,8 +266,6 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | BEP | Description                 | Why it matters for btdefrag                                |
 | --- | --------------------------- | ---------------------------------------------------------- |
 | 38  | Local Data Hints            | **Natural fit for CAS model** — find local data by content |
-| 51  | DHT Indexing                | Crawl the DHT for content                                  |
-| 33  | DHT Scrapes                 | Swarm health without joining                               |
 | 17  | HTTP Seeding (Hoffman)      | Web seed support                                           |
 | 19  | HTTP/FTP Seeding (GetRight) | Web seed support                                           |
 

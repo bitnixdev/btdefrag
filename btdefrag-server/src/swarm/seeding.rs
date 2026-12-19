@@ -177,7 +177,12 @@ impl SeedingSwarm {
 
     /// Run the swarm loop. Blocks until cancelled.
     pub async fn run(mut self) {
-        let mut discovered = self.network.discover(self.listen_port, self.cancel.clone());
+        let updates = self.updates.clone();
+        let mut discovered =
+            self.network
+                .discover_as(self.listen_port, self.cancel.clone(), move || {
+                    updates.has_changed().is_ok() && updates.borrow().status == SeedStatus::Complete
+                });
         let mut schedule = TrackerSchedule::default();
 
         let mut choking_timer = interval(CHOKING_INTERVAL);

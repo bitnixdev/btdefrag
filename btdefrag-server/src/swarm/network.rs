@@ -302,6 +302,14 @@ impl SwarmNetwork {
         port: u16,
         cancel: CancellationToken,
     ) -> mpsc::Receiver<(SocketAddr, [u8; 20])> {
+        self.discover_as(port, cancel, || false)
+    }
+    pub(super) fn discover_as(
+        &self,
+        port: u16,
+        cancel: CancellationToken,
+        complete: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> mpsc::Receiver<(SocketAddr, [u8; 20])> {
         let (tx, rx) = mpsc::channel(128);
         // Persisted direct hints from an earlier session cannot authorize a dial.
         if self.transport.anonymous_mode() {
@@ -337,7 +345,7 @@ impl SwarmNetwork {
                         continue;
                     }
                     for hash in network.wire_hashes() {
-                        if let Ok(peers) = node.get_peers(hash).await {
+                        if let Ok(peers) = node.get_peers_as(hash, complete()).await {
                             for peer in peers {
                                 if tx.send((peer, hash)).await.is_err() {
                                     return;
@@ -345,7 +353,7 @@ impl SwarmNetwork {
                             }
                         }
                         if port != 0 {
-                            let _ = node.announce(hash, port).await;
+                            let _ = node.announce_as(hash, port, complete()).await;
                         }
                     }
                     tokio::time::sleep(Duration::from_secs(15 * 60)).await;

@@ -182,6 +182,7 @@ async fn unbound_remote_can_still_announce_but_cannot_become_a_routing_contact()
     } = node.answer(
         tid.clone(),
         QueryKind::GetPeers {
+            options: Default::default(),
             id,
             info_hash,
             want: Want::default(),
@@ -194,6 +195,7 @@ async fn unbound_remote_can_still_announce_but_cannot_become_a_routing_contact()
     let reply = node.answer(
         tid,
         QueryKind::AnnouncePeer {
+            seed: false,
             id,
             info_hash,
             port: 0,

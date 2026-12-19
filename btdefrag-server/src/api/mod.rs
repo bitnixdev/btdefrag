@@ -14,6 +14,7 @@ use crate::swarm::download_coordinator::DownloadCoordinator;
 
 /// Shared server state accessible to all API handlers.
 pub struct ServerState {
+    pub dht: Option<crate::bep::bep_0005::node::DhtHandle>,
     pub tracker_client: Arc<crate::tracker::TrackerClient>,
     pub bitmagnet: Option<BitmagnetDb>,
     pub own_db: Option<OwnDb>,
@@ -45,7 +46,24 @@ async fn get_db(state: &tokio::sync::RwLock<ServerState>) -> Result<OwnDb, Statu
 }
 
 #[tonic::async_trait]
+
 impl BtDefrag for BtDefragService {
+    async fn dht_scrape(
+        &self,
+        request: Request<DhtScrapeRequest>,
+    ) -> Result<Response<DhtScrapeResponse>, Status> {
+        let scrape = crate::bep::bep_0033::SwarmScrape::try_from(request.into_inner())?;
+        let db = get_db(&self.state).await?;
+        let (dht, tracker) = {
+            let state = self.state.read().await;
+            let dht = state
+                .dht
+                .clone()
+                .ok_or_else(|| Status::failed_precondition("DHT is disabled"))?;
+            (dht, state.tracker_client.clone())
+        };
+        Ok(Response::new(scrape.run(&db, &dht, &tracker).await?))
+    }
     async fn scrape(
         &self,
         request: Request<ScrapeRequest>,
@@ -59,6 +77,26 @@ impl BtDefrag for BtDefragService {
             .await
             .map_err(|_| Status::unavailable("tracker scrape failed or deferred"))?;
         Ok(Response::new(report.into()))
+    }
+
+    async fn dht_sample(
+        &self,
+        request: Request<DhtSampleRequest>,
+    ) -> Result<Response<DhtSampleResponse>, Status> {
+        let query = crate::bep::bep_0051::SampleRequest::try_from(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let dht = self
+            .state
+            .read()
+            .await
+            .dht
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("DHT is disabled"))?;
+        query
+            .execute(&dht)
+            .await
+            .map(Response::new)
+            .map_err(|e| Status::unavailable(e.to_string()))
     }
 
     async fn health(

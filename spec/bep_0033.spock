@@ -1,0 +1,388 @@
+// BEP 33. Two IPs (0 and 1) can each announce two distinct TCP ports.
+// Observe both a full scrape and a noseed query after every event. The
+// membership of each IP in the two filters is read back from the wire.
+type Host = 0..=1;
+
+type Port = 0..=3;
+
+type Role = 0..=2;
+
+struct Store {
+    ports: Set<Port>,
+    seeds: Set<Host>,
+    peers: Set<Host>,
+    filtered: Set<Port>,
+    has_filters: Bool,
+    ordinary_filters: Bool,
+}
+
+impl Store {
+    action init() -> Store {
+        Self {
+            ports: {},
+            seeds: {},
+            peers: {},
+            filtered: {},
+            has_filters: false,
+            ordinary_filters: false,
+        }
+    }
+
+    action announce(self, port: Port, seed: Role, valid: Bool) -> Store {
+        if !valid {
+            self
+        } else {
+            let ip = if port < 2 { 0 } else { 1 };
+            let prior = if port < 2 { {0, 1} } else { {2, 3} };
+            let seed_ips = self.seeds - {ip};
+            let peer_ips = self.peers - {ip};
+            let remaining = self.filtered - prior;
+            Self {
+                ports: (self.ports - prior) | {port},
+                seeds: if seed == 1 { seed_ips | {ip} } else { seed_ips },
+                peers: if seed == 1 { peer_ips } else { peer_ips | {ip} },
+                filtered: if seed == 1 { remaining } else { remaining | {port} },
+                has_filters: true,
+                ordinary_filters: false,
+            }
+        }
+    }
+
+    action expire(self) -> Store {
+        Self {
+            ports: {},
+            seeds: {},
+            peers: {},
+            filtered: {},
+            has_filters: false,
+            ordinary_filters: false,
+        }
+    }
+
+    action next(self) -> Store {
+        any {
+            any port: Port,
+            seed: Role,
+            valid: Bool {
+                self.announce(port, seed, valid)
+            },
+            self.expire(),
+        }
+    }
+
+    fn unique_ip(self) -> Bool {
+        (self.ports & {0, 1}).len() <= 1
+        && (self.ports & {2, 3}).len() <= 1
+        && (self.seeds & self.peers).len() == 0
+        && self.ports.len() == self.seeds.len() + self.peers.len()
+    }
+
+    fn scoped(self) -> Bool {
+        self.filtered <= self.ports
+        && self.filtered.len() == self.peers.len()
+        && (self.has_filters == (self.ports.len() > 0))
+        && !self.ordinary_filters
+    }
+}
+
+model bep_0033 {
+    init = Store::init;
+    next = Store::next;
+    invariants = [
+        Store::unique_ip,
+        Store::scoped,
+    ];
+}
+
+// Client side. Two distinct addresses with no bit collisions. Each reply
+// is an individual seed or peer filter, a values-only answer, or an
+// incorrectly sized filter pair. The optional token is independent of data.
+type Sample =
+    | Seeder
+    | Leecher
+    | Legacy
+    | Broken
+
+struct Aggregate {
+    seeds: Set<Host>,
+    typed: Set<Host>,
+    unknown: Set<Host>,
+    accepted: Bool,
+    writable: Bool,
+    seed_count: Nat,
+    peer_count: Nat,
+}
+
+impl Aggregate {
+    action init() -> Aggregate {
+        Self {
+            seeds: {},
+            typed: {},
+            unknown: {},
+            accepted: false,
+            writable: false,
+            seed_count: 0,
+            peer_count: 0,
+        }
+    }
+
+    action receive(self, host: Host, sample: Sample, token: Bool) -> Aggregate {
+        let seeds = if sample == Seeder { self.seeds | {host} } else { self.seeds };
+        let typed = if sample == Leecher { self.typed | {host} } else { self.typed };
+        let unknown = if sample == Legacy { self.unknown | {host} } else { self.unknown };
+        Self {
+            seeds,
+            typed,
+            unknown,
+            accepted: sample != Broken,
+            writable: sample != Broken && token,
+            seed_count: seeds.len(),
+            peer_count: (typed | (unknown - seeds)).len(),
+        }
+    }
+
+    action next(self) -> Aggregate {
+        any host: Host,
+        sample: Sample,
+        token: Bool {
+            self.receive(host, sample, token)
+        }
+    }
+
+    fn avoid_legacy_duplicates(self) -> Bool {
+        self.seed_count == self.seeds.len()
+        && self.peer_count <= 2
+        && (self.writable ==> self.accepted)
+        && (self.typed.len() == 0 ==> self.seed_count + self.peer_count <= 2)
+    }
+
+    fn invalid_isolated(self, next: Aggregate) -> Bool {
+        !next.accepted
+        ==> (self.seed_count == next.seed_count && self.peer_count == next.peer_count)
+    }
+}
+
+model bep_0033_union {
+    init = Aggregate::init;
+    next = Aggregate::next;
+    invariants = [Aggregate::avoid_legacy_duplicates];
+    step_properties = [Aggregate::invalid_isolated];
+}
+
+// One explicit, inactive scrape. Only a registered, authenticated public
+// swarm on a DHT-enabled client is eligible. A tracker with a row wins.
+// Refusal, transport failure and missing rows all count as a failed scrape.
+type Scope =
+    | Public
+    | Private
+    | Unknown
+    | Unverified
+
+type Tracker =
+    | Absent
+    | Failure
+    | Listed
+
+struct Schedule {
+    allowed: Bool,
+    tracker: Bool,
+    dht: Bool,
+    responded: Bool,
+}
+
+impl Schedule {
+    action init() -> Schedule {
+        Self { allowed: false, tracker: false, dht: false, responded: false }
+    }
+
+    action fetch(self, scope: Scope, enabled: Bool, provider: Tracker) -> Schedule {
+        let allowed = scope == Public && enabled;
+        Self {
+            allowed,
+            tracker: allowed && provider != Absent,
+            dht: allowed && provider != Listed,
+            responded: allowed,
+        }
+    }
+
+    action next(self) -> Schedule {
+        any scope: Scope,
+        enabled: Bool,
+        provider: Tracker {
+            self.fetch(scope, enabled, provider)
+        }
+    }
+
+    fn scoped(self) -> Bool {
+        (self.allowed == self.responded) && ((self.tracker || self.dht) == self.allowed)
+    }
+}
+
+model bep_0033_schedule {
+    init = Schedule::init;
+    next = Schedule::next;
+    invariants = [Schedule::scoped];
+}
+
+// BEP 33 write destinations. Ten known contacts in XOR order supply
+// no new referrals. The nearest two can independently withhold tokens.
+// K = 8. Outgoing seed flags follow the current role on every refresh.
+type Rank = 1..=10;
+
+struct Destinations {
+    willing: Set<Rank>,
+    sent: Set<Rank>,
+    seed: Bool,
+    noseed: Bool,
+}
+
+impl Destinations {
+    action init() -> Destinations {
+        Self { willing: {}, sent: {}, seed: false, noseed: false }
+    }
+
+    action refresh(self, first: Bool, second: Bool, complete: Bool) -> Destinations {
+        let eligible = if first && second {
+            {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+        } else if first {
+            {1, 3, 4, 5, 6, 7, 8, 9, 10}
+        } else if second {
+            {2, 3, 4, 5, 6, 7, 8, 9, 10}
+        } else {
+            {3, 4, 5, 6, 7, 8, 9, 10}
+        };
+        let spare = if first && second { {9, 10} } else if first || second { {10} } else { {} };
+        Self { willing: eligible, sent: eligible - spare, seed: complete, noseed: complete }
+    }
+
+    action next(self) -> Destinations {
+        any first: Bool,
+        second: Bool,
+        complete: Bool {
+            self.refresh(first, second, complete)
+        }
+    }
+
+    fn closest(self) -> Bool {
+        self.seed == self.noseed
+        && self.sent <= self.willing
+        && (self.willing.len() > 0 ==> self.sent.len() == 8)
+        && ((self.willing - self.sent) <= {9, 10})
+    }
+}
+
+model bep_0033_destinations {
+    init = Destinations::init;
+    next = Destinations::next;
+    invariants = [Destinations::closest];
+}
+
+// BEP 33 and 45. Two independent listeners of the same address family.
+// 0 is no local entry, 1 and 2 are distinct seed IPs, 3 a non-seed.
+// RemotePeer is an untyped peer at seed address 1. A successful empty
+// reply is conclusive. Only a missing route or error needs a second probe.
+type Saved = 0..=3;
+
+type Reach =
+    | NoRoute
+    | KrpcError
+    | ZeroRow
+    | RemotePeer
+
+struct Listeners {
+    first: Bool,
+    second: Bool,
+    available: Bool,
+    seeds: Nat,
+    peers: Nat,
+}
+
+impl Listeners {
+    action init() -> Listeners {
+        Self { first: false, second: false, available: false, seeds: 0, peers: 0 }
+    }
+
+    action scrape(self, a: Saved, b: Saved, x: Reach, y: Reach) -> Listeners {
+        let seed_a = a == 1 || b == 1;
+        let seed_b = a == 2 || b == 2;
+        let peer = a == 3 || b == 3;
+        let fail = x == NoRoute || x == KrpcError;
+        let contacted = !fail || y == ZeroRow || y == RemotePeer;
+        let legacy = x == RemotePeer || (fail && y == RemotePeer);
+        Self {
+            first: x != NoRoute,
+            second: fail && y != NoRoute,
+            available: contacted || a != 0 || b != 0,
+            seeds: (if seed_a { 1 } else { 0 }) + (if seed_b { 1 } else { 0 }),
+            peers: (if peer { 1 } else { 0 }) + (if legacy && !seed_a { 1 } else { 0 }),
+        }
+    }
+
+    action next(self) -> Listeners {
+        any a: Saved,
+        b: Saved,
+        x: Reach,
+        y: Reach {
+            self.scrape(a, b, x, y)
+        }
+    }
+
+    fn address_union(self) -> Bool {
+        self.seeds + self.peers <= 3
+        && (!self.available ==> self.seeds + self.peers == 0)
+        && (self.seeds + self.peers > 0 ==> self.available)
+    }
+}
+
+model bep_0033_listeners {
+    init = Listeners::init;
+    next = Listeners::next;
+    invariants = [Listeners::address_union];
+}
+
+// A full 256-contact routing table. Ranks 1 through 256 are already
+// known. During iteration the nearest node may refer a new rank 0
+// and independently decline to issue its own write token.
+type Near = 0..=9;
+
+struct Expansion {
+    sent: Set<Near>,
+    learned: Bool,
+}
+
+impl Expansion {
+    action init() -> Expansion {
+        Self { sent: {}, learned: false }
+    }
+
+    action look(self, referral: Bool, writes: Bool) -> Expansion {
+        let middle = {2, 3, 4, 5, 6, 7};
+        let nearest = if referral { {0} } else { {} };
+        let first = if writes { {1} } else { {} };
+        let fallback = if referral && writes {
+            {}
+        } else if referral || writes {
+            {8}
+        } else {
+            {8, 9}
+        };
+        Self { sent: middle | nearest | first | fallback, learned: referral }
+    }
+
+    action next(self) -> Expansion {
+        any referral: Bool,
+        writes: Bool {
+            self.look(referral, writes)
+        }
+    }
+
+    fn admits_closer(self) -> Bool {
+        self.learned == (0 in self.sent) && (self.sent.len() == 0 || self.sent.len() == 8)
+    }
+}
+
+model bep_0033_expansion {
+    init = Expansion::init;
+    next = Expansion::next;
+    invariants = [Expansion::admits_closer];
+}

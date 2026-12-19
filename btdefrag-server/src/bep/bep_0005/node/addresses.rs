@@ -31,6 +31,7 @@ impl Interfaces {
                 nodes: Arc::new([first, second]),
                 mode: Default::default(),
                 peer_sources: None,
+                scrapes: Default::default(),
             },
             nodes: [a, b],
         })

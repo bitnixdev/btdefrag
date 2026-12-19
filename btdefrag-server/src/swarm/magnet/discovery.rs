@@ -357,6 +357,7 @@ async fn routes(seen: Arc<Observed>, cancel: CancellationToken, port: u16) -> Re
                 QueryKind::GetPeers { .. } => {
                     seen.dht.store(true, SeqCst);
                     ResponseKind::GetPeers {
+                        filters: None,
                         nodes: Default::default(),
                         id,
                         token: vec![0],

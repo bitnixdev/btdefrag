@@ -1,6 +1,7 @@
 // BEP 5 get_peers and announce_peer for one info hash. The token belongs to
 // the issuing IP across source port changes. The two local endpoints denote
 // a supplied TCP port and an implied UDP source port. The third uses another IP.
+// BEP 33 retains only the latest port per IP.
 // A five-minute rotation retains the preceding secret for one more interval.
 type Endpoint =
     | explicit
@@ -36,7 +37,7 @@ impl State {
         let valid = endpoint != foreign && self.age < 2;
         Self {
             ..self,
-            peers: if valid { self.peers | {endpoint} } else { self.peers },
+            peers: if valid { {endpoint} } else { self.peers },
             accepted: valid,
         }
     }
@@ -50,11 +51,8 @@ impl State {
     }
 
     fn authorized_writes(self, next: State) -> Bool {
-        self.peers <= next.peers
-        && (
-            self.peers != next.peers
-            ==> (next.accepted && self.age < 2 && next.peers.len() == self.peers.len() + 1)
-        )
+        self.peers.len() <= 1
+        && (self.peers != next.peers ==> (next.accepted && self.age < 2 && next.peers.len() == 1))
     }
 }
 

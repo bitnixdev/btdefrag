@@ -138,6 +138,8 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - `RetryPolicy` applies per target and hash set. Persist permanent refusal keys without recording tracker URLs.
 - **BEP 32** — `bep/bep_0032`
   - `DhtBindings` opens one actor per configured address. `Want` selects verified referrals. Reply values, tokens, PORT and announcements stay on their own address. BEP 45 requires distinct local IDs even when a remote shares one across families.
+- **BEP 33** — `bep/bep_0033`
+  - Verify public metainfo before sending a DHT scrape. Merge filters for estimates and distinguish seed announcements from leechers.
 - **BEP 34** — `bep/bep_0034`
   - `TrackerPreferences` may repair an eligible public endpoint. Never migrate private, tokenized or authenticated requests.
 - **BEP 37** — `bep/bep_0037`
@@ -156,6 +158,8 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - `FileProperties` parses file flags, relative symlink targets and SHA-1 hints. Padded ranges contribute known zeros to the v1 digest.
 - **BEP 48** — `bep/bep_0048`
   - `Scrape` queries explicit hash sets without announcing. Validate optional BEP 21 counts before reporting partial seeds.
+- **BEP 51** — `bep/bep_0051`
+  - `NodeSample` draws live announcement keys. Preserve complete hashes under the packet limit. `Sampling` enforces endpoint retry deadlines even if callers disconnect.
 - **BEP 52** — `bep/bep_0052`
   - Types: `MerkleVerification`, `V2TorrentInfo`, `TorrentVersion`, `VerificationPlan`, `HashRequest`/`Hashes`/`HashReject`
   - Hybrids can upgrade the handshake and verify both digests. A disagreement aborts the download. V2 requires correlated replies even without FAST. Pure v2 downloads restore verified layers and aligned piece grids. DHT lookups use 20-byte wire hashes.

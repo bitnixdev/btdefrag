@@ -43,6 +43,8 @@ pub mod bep_0029;
 pub mod bep_0031;
 /// IPv6 DHT extensions.
 pub mod bep_0032;
+/// Distributed swarm scrapes.
+pub mod bep_0033;
 /// DNS tracker preferences.
 pub mod bep_0034;
 /// Anonymous BitTorrent over SOCKS5.
@@ -61,6 +63,8 @@ pub mod bep_0045;
 pub mod bep_0047;
 /// HTTP and UDP tracker statistics.
 pub mod bep_0048;
+/// A bounded sample of public DHT peer-store keys.
+pub mod bep_0051;
 /// BitTorrent v2 and hybrid metainfo, Merkle trees and hash exchange.
 pub mod bep_0052;
 

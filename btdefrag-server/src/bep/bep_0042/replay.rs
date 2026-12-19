@@ -103,6 +103,7 @@ async fn spock_bep_0042_wire() -> anyhow::Result<()> {
             (
                 "Peers",
                 Some(QueryKind::GetPeers {
+                    options: Default::default(),
                     want: Default::default(),
                     id,
                     info_hash,
@@ -122,6 +123,7 @@ async fn spock_bep_0042_wire() -> anyhow::Result<()> {
                 b"d1:ade1:q4:ping1:t2:421:y1:qe".to_vec()
             } else {
                 let query = query.unwrap_or_else(|| QueryKind::AnnouncePeer {
+                    seed: false,
                     id,
                     info_hash,
                     port: 6881,

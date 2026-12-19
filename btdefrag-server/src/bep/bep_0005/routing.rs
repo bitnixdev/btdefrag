@@ -180,6 +180,20 @@ impl SharedTable {
         self.0.read().expect("DHT table lock").referrals(target)
     }
 
+    /// Keep fallback candidates behind the K nearest contacts. BEP 33
+    /// permits the closest nodes to decline storage by withholding tokens.
+    pub(super) fn storage_candidates(&self, target: &NodeId) -> Vec<(NodeId, SocketAddr)> {
+        self.0
+            .read()
+            .expect("DHT table lock")
+            .nearest(target, true)
+            .into_iter()
+            // Reserve space for referrals in the bounded iterative shortlist.
+            .take(2 * K)
+            .map(|node| (node.id, node.addr))
+            .collect()
+    }
+
     pub(super) fn lookup_seeds(&self, target: &NodeId) -> Vec<(NodeId, SocketAddr)> {
         self.0.read().expect("DHT table lock").lookup_seeds(target)
     }

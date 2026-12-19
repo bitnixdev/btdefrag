@@ -134,6 +134,7 @@ struct TrackerFixture {
 impl TrackerFixture {
     async fn bind() -> Result<Self> {
         let state = ServerState {
+            dht: None,
             tracker_client: Arc::new(TrackerClient::new()),
             bitmagnet: None,
             own_db: None,

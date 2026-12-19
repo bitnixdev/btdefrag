@@ -230,6 +230,7 @@ impl Fixture {
         let packet = KrpcMessage::Query {
             transaction_id: TransactionId(b"tx".to_vec()),
             query: QueryKind::AnnouncePeer {
+                seed: false,
                 id: NodeId::from([66; 20]),
                 info_hash: HASH,
                 port: 6881,
@@ -437,6 +438,7 @@ fn bounded_replies_retain_whole_nearest_contacts_and_match_the_transaction() -> 
             let response = KrpcMessage::Response {
                 transaction_id: original.clone(),
                 response: ResponseKind::GetPeers {
+                    filters: None,
                     id: NodeId::from(ROUTER),
                     token: vec![33; 20],
                     nodes: nodes.clone(),

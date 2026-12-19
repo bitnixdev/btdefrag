@@ -7,8 +7,12 @@ service BtDefrag {
   // Health check
   rpc Health(HealthRequest) returns (HealthResponse);
 
+  // Read one BEP 51 page without joining a swarm.
+  rpc DhtSample(DhtSampleRequest) returns (DhtSampleResponse);
+
   // Query tracker swarm statistics without joining
   rpc Scrape(ScrapeRequest) returns (ScrapeResponse);
+  rpc DhtScrape(DhtScrapeRequest) returns (DhtScrapeResponse);
 
   // Scan directories for files and register them (streams progress)
   rpc Scan(ScanRequest) returns (stream ScanProgress);
@@ -65,6 +69,24 @@ service BtDefrag {
 
 // Health
 
+message DhtSampleRequest {
+  string node_addr = 1;               // One public numeric UDP endpoint
+  optional string target = 2;         // 40 hex digits for routing referrals
+}
+
+message DhtSampleResponse {
+  string node_id = 1;
+  uint32 interval = 2;                // Minimum wait in seconds
+  uint64 num = 3;                     // Live peer-store keys on that node
+  repeated string samples = 4;        // Hex 20-byte topics
+  repeated SampleContact contacts = 5;
+}
+
+message SampleContact {
+  string node_id = 1;
+  string node_addr = 2;
+}
+
 message HealthRequest {}
 
 message HealthResponse {
@@ -86,6 +108,23 @@ message ScrapeResponse {
 message ScrapeRow {
   string info_hash = 1;               // Hex 20-byte wire topic
   SwarmCounts counts = 2;             // Absent when the tracker omitted this topic
+}
+
+// BEP 33, an explicit read of a registered public torrent.
+message DhtScrapeRequest {
+  string info_hash = 1;
+}
+
+message DhtScrapeResponse {
+  oneof source {
+    SwarmCounts tracker = 1;
+    SwarmEstimate dht = 2;
+  }
+}
+
+message SwarmEstimate {
+  double seeds = 1;
+  double peers = 2;  // Non-seeds
 }
 
 message SwarmCounts {

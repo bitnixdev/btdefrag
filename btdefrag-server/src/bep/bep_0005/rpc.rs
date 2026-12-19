@@ -6,10 +6,12 @@
 use crate::bep::bep_0003::bencode::Bencoded;
 use crate::bep::bep_0005::node_id::NodeId;
 use crate::bep::bep_0043::DhtMode;
+use crate::bep::bep_0051::{NodeSample, PackedSamples};
 use crate::bep::{
     bep_0007::CompactPeersV6,
     bep_0023::CompactPeersV4,
     bep_0032::{MAX_PAYLOAD, Referrals, Want},
+    bep_0033::{Filters, PeerQuery},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_bencode::value::Value;
@@ -124,6 +126,11 @@ pub enum KrpcMessage {
 /// Query message types per BEP 5.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryKind {
+    SampleInfoHashes {
+        id: NodeId,
+        target: NodeId,
+        want: Want,
+    },
     Ping {
         id: NodeId,
     },
@@ -133,11 +140,13 @@ pub enum QueryKind {
         target: NodeId,
     },
     GetPeers {
+        options: PeerQuery,
         want: Want,
         id: NodeId,
         info_hash: [u8; 20],
     },
     AnnouncePeer {
+        seed: bool,
         id: NodeId,
         info_hash: [u8; 20],
         port: u16,
@@ -153,6 +162,7 @@ pub enum QueryKind {
 /// Response message types per BEP 5.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseKind {
+    SampleInfoHashes(NodeSample),
     Ping {
         id: NodeId,
     },
@@ -161,6 +171,7 @@ pub enum ResponseKind {
         nodes: Referrals,
     },
     GetPeers {
+        filters: Option<Box<Filters>>,
         id: NodeId,
         token: Vec<u8>,
         nodes: Referrals,
@@ -175,6 +186,7 @@ impl QueryKind {
     /// Return the querying node's ID, if available.
     pub fn sender_id(&self) -> Option<&NodeId> {
         match self {
+            QueryKind::SampleInfoHashes { id, .. } => Some(id),
             QueryKind::Ping { id } => Some(id),
             QueryKind::FindNode { id, .. } => Some(id),
             QueryKind::GetPeers { id, .. } => Some(id),
@@ -188,6 +200,7 @@ impl ResponseKind {
     /// Return the responding node's ID.
     pub fn sender_id(&self) -> &NodeId {
         match self {
+            ResponseKind::SampleInfoHashes(page) => page.as_ref(),
             ResponseKind::Ping { id } => id,
             ResponseKind::FindNode { id, .. } => id,
             ResponseKind::GetPeers { id, .. } => id,
@@ -275,8 +288,8 @@ impl KrpcMessage {
         Self::pack(dict)
     }
 
-    /// Keep requested referrals intact. Trim only whole peer strings from the
-    /// end, accounting for the actual transaction ID and all extension keys.
+    /// Trim whole peers or infohashes first. A dual-stack BEP 33 response may also
+    /// need fewer referrals in order to keep both complete filters.
     fn pack(dict: HashMap<Vec<u8>, Value>) -> Result<Vec<u8>> {
         let mut packet = Value::Dict(dict);
         let bytes = serde_bencode::to_bytes(&packet)?;
@@ -286,13 +299,35 @@ impl KrpcMessage {
         let Value::Dict(envelope) = &mut packet else {
             unreachable!()
         };
+        let mut size = bytes.len();
+        if let Some(Value::Dict(body)) = envelope.get_mut(b"r".as_slice())
+            && let Some(Value::Bytes(samples)) = body.get_mut(b"samples".as_slice())
+        {
+            PackedSamples::from(samples).fit(bytes.len())?;
+            return Ok(serde_bencode::to_bytes(&packet)?);
+        }
         if let Some(Value::Dict(body)) = envelope.get_mut(b"r".as_slice())
             && let Some(Value::List(values)) = body.get_mut(b"values".as_slice())
         {
-            let mut size = bytes.len();
             while size > MAX_PAYLOAD && values.len() > 1 {
                 let removed = values.pop().expect("nonempty compact values");
                 size -= serde_bencode::to_bytes(&removed)?.len();
+            }
+            if size <= MAX_PAYLOAD {
+                return Ok(serde_bencode::to_bytes(&packet)?);
+            }
+        }
+        if let Some(Value::Dict(body)) = envelope.get_mut(b"r".as_slice())
+            && body.contains_key(b"BFsd".as_slice())
+        {
+            // Keep at least one referral per nonempty requested family.
+            for (key, width) in [(b"nodes6".as_slice(), 38), (b"nodes".as_slice(), 26)] {
+                if let Some(Value::Bytes(nodes)) = body.get_mut(key) {
+                    while size > MAX_PAYLOAD && nodes.len() > width {
+                        nodes.truncate(nodes.len() - width);
+                        size -= width;
+                    }
+                }
             }
             if size <= MAX_PAYLOAD {
                 return Ok(serde_bencode::to_bytes(&packet)?);
@@ -381,6 +416,12 @@ impl KrpcMessage {
 fn encode_query(query: &QueryKind) -> (&[u8], HashMap<Vec<u8>, Value>) {
     let mut args = HashMap::new();
     let name = match query {
+        QueryKind::SampleInfoHashes { id, target, want } => {
+            want.insert(&mut args);
+            args.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
+            args.insert(b"target".to_vec(), bytes_val(target.as_bytes()));
+            b"sample_infohashes".as_slice()
+        }
         QueryKind::Ping { id } => {
             args.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
             b"ping".as_slice()
@@ -394,8 +435,10 @@ fn encode_query(query: &QueryKind) -> (&[u8], HashMap<Vec<u8>, Value>) {
         QueryKind::GetPeers {
             id,
             info_hash,
+            options,
             want,
         } => {
+            options.insert(&mut args);
             want.insert(&mut args);
             args.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
             args.insert(b"info_hash".to_vec(), bytes_val(info_hash));
@@ -407,7 +450,11 @@ fn encode_query(query: &QueryKind) -> (&[u8], HashMap<Vec<u8>, Value>) {
             port,
             token,
             implied_port,
+            seed,
         } => {
+            if *seed {
+                args.insert(b"seed".to_vec(), int_val(1));
+            }
             args.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
             args.insert(b"info_hash".to_vec(), bytes_val(info_hash));
             args.insert(b"port".to_vec(), int_val(*port as i64));
@@ -424,6 +471,11 @@ fn encode_query(query: &QueryKind) -> (&[u8], HashMap<Vec<u8>, Value>) {
 
 fn decode_query(method: &[u8], args: &HashMap<Vec<u8>, Value>) -> Result<QueryKind> {
     match method {
+        b"sample_infohashes" => Ok(QueryKind::SampleInfoHashes {
+            id: get_node_id(args, b"id")?,
+            target: get_node_id(args, b"target")?,
+            want: Want::try_from(args.get(b"want".as_slice()))?,
+        }),
         b"ping" => {
             let id = get_node_id(args, b"id")?;
             Ok(QueryKind::Ping { id })
@@ -441,6 +493,7 @@ fn decode_query(method: &[u8], args: &HashMap<Vec<u8>, Value>) -> Result<QueryKi
             let id = get_node_id(args, b"id")?;
             let info_hash = get_hash(args, b"info_hash")?;
             Ok(QueryKind::GetPeers {
+                options: PeerQuery::from(args),
                 id,
                 info_hash,
                 want: Want::try_from(args.get(b"want".as_slice()))?,
@@ -462,6 +515,7 @@ fn decode_query(method: &[u8], args: &HashMap<Vec<u8>, Value>) -> Result<QueryKi
                 _ => bail!("invalid announce_peer port"),
             };
             Ok(QueryKind::AnnouncePeer {
+                seed: matches!(args.get(b"seed".as_slice()), Some(Value::Int(1))),
                 id,
                 info_hash,
                 port,
@@ -481,15 +535,22 @@ fn encode_response(response: &ResponseKind) -> HashMap<Vec<u8>, Value> {
     let mut body = HashMap::new();
     body.insert(b"id".to_vec(), bytes_val(response.sender_id().as_bytes()));
     match response {
+        ResponseKind::SampleInfoHashes(page) => page.insert(&mut body),
         ResponseKind::Ping { .. } | ResponseKind::AnnouncePeer { .. } => {}
         ResponseKind::FindNode { nodes, .. } => nodes.insert(&mut body),
         ResponseKind::GetPeers {
             token,
             nodes,
             values,
+            filters,
             ..
         } => {
-            body.insert(b"token".to_vec(), bytes_val(token));
+            if let Some(pair) = filters {
+                pair.insert(&mut body);
+            }
+            if !token.is_empty() {
+                body.insert(b"token".to_vec(), bytes_val(token));
+            }
             nodes.insert(&mut body);
             if !values.is_empty() {
                 body.insert(
@@ -510,8 +571,21 @@ fn encode_response(response: &ResponseKind) -> HashMap<Vec<u8>, Value> {
 fn decode_response(r: &HashMap<Vec<u8>, Value>) -> Result<ResponseKind> {
     let id = get_node_id(r, b"id")?;
     let nodes = Referrals::try_from(r)?;
-    if r.contains_key(b"token".as_slice()) || r.contains_key(b"values".as_slice()) {
-        let token = get_bytes(r, b"token").context("missing get_peers token")?;
+    if r.contains_key(b"samples".as_slice()) {
+        return Ok(ResponseKind::SampleInfoHashes(NodeSample::decode(
+            id, nodes, r,
+        )?));
+    }
+    let filters = Filters::parse(r)?;
+    if filters.is_some()
+        || r.contains_key(b"token".as_slice())
+        || r.contains_key(b"values".as_slice())
+    {
+        let token = if r.contains_key(b"token".as_slice()) {
+            get_bytes(r, b"token")?
+        } else {
+            Vec::new()
+        };
         let values = match r.get(b"values".as_slice()) {
             None => Vec::new(),
             Some(Value::List(peers)) => peers
@@ -524,10 +598,11 @@ fn decode_response(r: &HashMap<Vec<u8>, Value>) -> Result<ResponseKind> {
             _ => bail!("values must be a list"),
         };
         ensure!(
-            nodes.present() || r.contains_key(b"values".as_slice()),
+            filters.is_some() || nodes.present() || r.contains_key(b"values".as_slice()),
             "get_peers without contacts"
         );
         return Ok(ResponseKind::GetPeers {
+            filters,
             id,
             token,
             nodes,
@@ -628,6 +703,7 @@ mod tests {
     #[test]
     fn invalid_announce_ports_do_not_wrap_into_valid_ports() {
         let mut args = encode_query(&QueryKind::AnnouncePeer {
+            seed: false,
             id: NodeId::from([0x55; 20]),
             info_hash: [0xaa; 20],
             port: 6881,
@@ -788,6 +864,7 @@ mod tests {
         let msg = KrpcMessage::Query {
             transaction_id: TransactionId(b"dd".to_vec()),
             query: QueryKind::GetPeers {
+                options: Default::default(),
                 want: Want::default(),
                 id: NodeId::from([0x01; 20]),
                 info_hash: [0xFF; 20],
@@ -803,6 +880,7 @@ mod tests {
         let msg = KrpcMessage::Response {
             transaction_id: TransactionId(b"ee".to_vec()),
             response: ResponseKind::GetPeers {
+                filters: None,
                 nodes: Referrals::default(),
                 id: NodeId::from([0x01; 20]),
                 token: b"tok".to_vec(),
@@ -826,6 +904,7 @@ mod tests {
         let msg = KrpcMessage::Response {
             transaction_id: TransactionId(b"ff".to_vec()),
             response: ResponseKind::GetPeers {
+                filters: None,
                 values: vec![],
                 id: NodeId::from([0x01; 20]),
                 token: b"tok2".to_vec(),
@@ -847,6 +926,7 @@ mod tests {
         let msg = KrpcMessage::Query {
             transaction_id: TransactionId(b"gg".to_vec()),
             query: QueryKind::AnnouncePeer {
+                seed: false,
                 id: NodeId::from([0x01; 20]),
                 info_hash: [0xAA; 20],
                 port: 6881,
@@ -864,6 +944,7 @@ mod tests {
         let msg = KrpcMessage::Query {
             transaction_id: TransactionId(b"hh".to_vec()),
             query: QueryKind::AnnouncePeer {
+                seed: false,
                 id: NodeId::from([0x01; 20]),
                 info_hash: [0xBB; 20],
                 port: 0,
@@ -1032,6 +1113,7 @@ mod tests {
         );
         assert_eq!(
             QueryKind::GetPeers {
+                options: Default::default(),
                 want: Want::default(),
                 id,
                 info_hash: [0; 20]

@@ -1,5 +1,6 @@
 //! Cargo builds this driver in the same profile as the tests. Spock chooses
 //! the actions and checks each observed result against the corresponding model.
+mod dht_sample;
 mod distribution;
 mod peer_wire;
 mod priority;
@@ -42,6 +43,7 @@ fn main() -> Result<()> {
 async fn drive(name: &str) -> Result<()> {
     let mut catalog: Option<selection::Catalog> = None;
     let mut distribution = None;
+    let mut sampler = None;
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let msg: Value = serde_json::from_str(&line?)?;
@@ -73,6 +75,16 @@ async fn drive(name: &str) -> Result<()> {
             }
             "reassign" => reassign::observe(&msg).await?,
             "priority" => priority::observe(&msg).await?,
+            "dht_sample" => {
+                if msg["op"] == "reset" {
+                    sampler = Some(dht_sample::Probe::open().await?);
+                }
+                sampler
+                    .as_mut()
+                    .context("expected DHT reset")?
+                    .observe(&msg)
+                    .await?
+            }
             "peer_wire" => peer_wire::observe(&msg).await?,
             _ => anyhow::bail!("unknown test {name}"),
         };

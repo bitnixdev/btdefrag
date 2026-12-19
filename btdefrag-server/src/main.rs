@@ -193,11 +193,12 @@ async fn main() -> Result<()> {
     let (event_tx, _) = tokio::sync::broadcast::channel::<web::events::StateEvent>(16);
     let peer_id: [u8; 20] = rand::random::<PeerId>().into();
     // Choose routing before binding any BitTorrent TCP, UDP or multicast socket.
-    let (routes, trackers, listen_port) = if let Some(proxy) = args.anonymous_proxy {
+    let (routes, trackers, listen_port, dht) = if let Some(proxy) = args.anonymous_proxy {
         (
             SwarmRoutes::anonymous(proxy),
             tracker::TrackerClient::anonymous(proxy)?,
             0,
+            None,
         )
     } else {
         let cancel = CancellationToken::new();
@@ -231,7 +232,7 @@ async fn main() -> Result<()> {
                     .await;
             });
         }
-        let routes = SwarmRoutes::new(dht).with_utp(utp.as_ref());
+        let routes = SwarmRoutes::new(dht.clone()).with_utp(utp.as_ref());
 
         let routes = routes.with_local_discovery(
             args.local_discovery
@@ -250,7 +251,7 @@ async fn main() -> Result<()> {
             }
         });
 
-        (routes, trackers, bt_addr.port())
+        (routes, trackers, bt_addr.port(), dht)
     };
     let tracker_client = Arc::new(trackers.with_retry_storage(own_db.clone()));
 
@@ -342,6 +343,7 @@ async fn main() -> Result<()> {
     }
 
     let state = Arc::new(RwLock::new(ServerState {
+        dht,
         tracker_client,
         bitmagnet,
         own_db,
