@@ -100,7 +100,7 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Spawn a mock peer that accepts a connection and responds with a handshake.
-    async fn mock_peer(
+    async fn scripted_peer(
         info_hash: [u8; 20],
         peer_id: [u8; 20],
     ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -125,7 +125,7 @@ mod tests {
         let our_peer_id = [0x22; 20];
         let remote_peer_id = [0x33; 20];
 
-        let (addr, mock_handle) = mock_peer(info_hash, remote_peer_id).await;
+        let (addr, peer_task) = scripted_peer(info_hash, remote_peer_id).await;
 
         let connector = OutboundHandshake::new(our_peer_id, public(info_hash));
         let (_, _, returned_peer_id, negotiated) = connector
@@ -137,7 +137,7 @@ mod tests {
         assert!(negotiated.fast() && negotiated.extensions());
 
         assert_eq!(returned_peer_id, remote_peer_id);
-        mock_handle.await.unwrap();
+        peer_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -147,7 +147,7 @@ mod tests {
         let our_peer_id = [0x22; 20];
         let remote_peer_id = [0x33; 20];
 
-        let (addr, mock_handle) = mock_peer(wrong_info_hash, remote_peer_id).await;
+        let (addr, peer_task) = scripted_peer(wrong_info_hash, remote_peer_id).await;
 
         let connector = OutboundHandshake::new(our_peer_id, public(our_info_hash));
         let result = connector.connect(addr, TIMEOUT).await;
@@ -159,7 +159,7 @@ mod tests {
                 .to_string()
                 .contains("info_hash mismatch")
         );
-        mock_handle.await.unwrap();
+        peer_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -168,13 +168,13 @@ mod tests {
         let our_peer_id = [0x22; 20];
 
         // Mock peer responds with OUR peer_id (simulating connecting to ourselves)
-        let (addr, mock_handle) = mock_peer(info_hash, our_peer_id).await;
+        let (addr, peer_task) = scripted_peer(info_hash, our_peer_id).await;
 
         let connector = OutboundHandshake::new(our_peer_id, public(info_hash));
         let result = connector.connect(addr, TIMEOUT).await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("ourselves"));
-        mock_handle.await.unwrap();
+        peer_task.await.unwrap();
     }
 }

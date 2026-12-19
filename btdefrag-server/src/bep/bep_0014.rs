@@ -185,7 +185,7 @@ impl LocalDiscovery {
             !links.is_empty(),
             "no multicast interfaces covered by the peer listener"
         );
-        let service = Arc::new(Service {
+        let service = Arc::new(Beacon {
             port: listener.local_addr()?.port(),
             addresses,
             cookie: hex::encode(rand::random::<[u8; 16]>()),
@@ -237,14 +237,14 @@ impl LocalDiscovery {
     }
 }
 
-struct Service {
+struct Beacon {
     port: u16,
     cookie: String,
     addresses: HashSet<IpAddr>,
     subscriptions: LocalDiscovery,
 }
 
-impl Service {
+impl Beacon {
     fn message(&self, group: SocketAddr, topics: &[Hash]) -> String {
         let mut message = format!(
             "BT-SEARCH * HTTP/1.1\r\nHost: {group}\r\nPort: {}\r\n",

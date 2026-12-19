@@ -10,7 +10,7 @@ use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
 use crate::swarm::commands::Command;
-use crate::swarm::download_coordinator::DownloadCoordinator;
+use crate::swarm::downloads::Downloads;
 
 /// Shared server state accessible to all API handlers.
 pub struct ServerState {
@@ -20,10 +20,10 @@ pub struct ServerState {
     pub own_db: Option<OwnDb>,
     pub file_store: Option<FileStore>,
     pub command_tx: Option<mpsc::Sender<Command>>,
-    pub download_coordinator: Option<Arc<tokio::sync::Mutex<DownloadCoordinator>>>,
+    pub downloads: Option<Arc<tokio::sync::Mutex<Downloads>>>,
 }
 
-pub struct BtDefragService {
+pub struct BtDefragRpc {
     pub state: Arc<tokio::sync::RwLock<ServerState>>,
 }
 
@@ -45,7 +45,7 @@ async fn get_db(state: &tokio::sync::RwLock<ServerState>) -> Result<OwnDb, Statu
         .ok_or_else(|| Status::unavailable("btdefrag database not configured"))
 }
 
-impl BtDefragService {
+impl BtDefragRpc {
     async fn torrent_updates(
         &self,
     ) -> Result<crate::bep::bep_0046::Updates<crate::bep::bep_0005::node::DhtHandle>, Status> {
@@ -60,7 +60,7 @@ impl BtDefragService {
                 .clone()
                 .ok_or_else(|| Status::unavailable("btdefrag database not configured"))?,
             state
-                .download_coordinator
+                .downloads
                 .clone()
                 .ok_or_else(|| Status::unavailable("downloading not configured"))?,
         ))
@@ -68,7 +68,7 @@ impl BtDefragService {
 }
 
 #[tonic::async_trait]
-impl BtDefrag for BtDefragService {
+impl BtDefrag for BtDefragRpc {
     type FollowUpdateStream = crate::bep::bep_0046::Subscription;
     type PublishUpdateStream = crate::bep::bep_0046::Subscription;
 
@@ -758,7 +758,7 @@ impl BtDefrag for BtDefragService {
         let feed = crate::bep::bep_0036::Subscription::new(
             request.into_inner(),
             &state.tracker_client,
-            state.download_coordinator.clone(),
+            state.downloads.clone(),
         )
         .map_err(|_| Status::invalid_argument("invalid RSS request or downloads unavailable"))?;
         Ok(Response::new(Box::pin(feed.updates())))
@@ -772,13 +772,13 @@ impl BtDefrag for BtDefragService {
             let state = self.state.read().await;
             (
                 state
-                    .download_coordinator
+                    .downloads
                     .clone()
                     .ok_or_else(|| Status::unavailable("downloading not configured"))?,
                 state.dht.clone(),
             )
         };
-        let resolver = downloads.lock().await.resolver();
+        let resolver = downloads.lock().await.sources();
         let selection = resolver
             .prepare_feed(request.into_inner(), dht.as_ref())
             .await
@@ -799,7 +799,7 @@ impl BtDefrag for BtDefragService {
             .state
             .read()
             .await
-            .download_coordinator
+            .downloads
             .clone()
             .ok_or_else(|| Status::unavailable("downloading not configured"))?;
         let req = request.into_inner();
@@ -816,7 +816,7 @@ impl BtDefrag for BtDefragService {
                 })?;
             return Ok(Response::new(DownloadMagnetResponse { download_ids }));
         }
-        let resolver = dl_coord.lock().await.resolver();
+        let resolver = dl_coord.lock().await.sources();
         let magnet = resolver
             .select(&req.uri)
             .await
@@ -838,7 +838,7 @@ impl BtDefrag for BtDefragService {
     ) -> Result<Response<DownloadFileResponse>, Status> {
         let state = self.state.read().await;
         let dl_coord = state
-            .download_coordinator
+            .downloads
             .as_ref()
             .ok_or_else(|| Status::unavailable("downloading not configured"))?
             .clone();
@@ -859,10 +859,10 @@ impl BtDefrag for BtDefragService {
         let memberships = req
             .sources
             .into_iter()
-            .map(crate::swarm::download_coordinator::SourceMembership::try_from)
+            .map(crate::swarm::downloads::SourceMembership::try_from)
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let resolver = dl_coord.lock().await.resolver();
+        let resolver = dl_coord.lock().await.sources();
         let result = async {
             let prepared = resolver.prepare(req.file_size, memberships).await?;
             let mut coordinator = dl_coord.lock().await;
@@ -891,7 +891,7 @@ impl BtDefrag for BtDefragService {
     ) -> Result<Response<ListDownloadsResponse>, Status> {
         let state = self.state.read().await;
         let dl_coord = state
-            .download_coordinator
+            .downloads
             .as_ref()
             .ok_or_else(|| Status::unavailable("downloading not configured"))?;
 
@@ -929,7 +929,7 @@ impl BtDefrag for BtDefragService {
     ) -> Result<Response<CancelDownloadResponse>, Status> {
         let state = self.state.read().await;
         let dl_coord = state
-            .download_coordinator
+            .downloads
             .as_ref()
             .ok_or_else(|| Status::unavailable("downloading not configured"))?
             .clone();

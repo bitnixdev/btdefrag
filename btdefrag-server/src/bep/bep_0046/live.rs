@@ -2,7 +2,7 @@
 //! stops new lookups and renewals. Already selected files keep downloading.
 use super::{MutableItem, OwnDb, Revision, UpdateSource};
 use crate::bep::{bep_0009::MetadataIdentity, bep_0027::Discovery};
-use crate::swarm::download_coordinator::DownloadCoordinator;
+use crate::swarm::downloads::Downloads;
 use anyhow::{Context, Result, ensure};
 use btdefrag_proto::btdefrag::{PublishUpdateRequest, TorrentUpdate};
 use futures::{StreamExt, stream::BoxStream};
@@ -70,11 +70,11 @@ impl Clock {
 pub(crate) struct Updates<N> {
     node: N,
     db: OwnDb,
-    downloads: Arc<Mutex<DownloadCoordinator>>,
+    downloads: Arc<Mutex<Downloads>>,
 }
 
 impl<N: UpdateNetwork> Updates<N> {
-    pub(crate) fn new(node: N, db: OwnDb, downloads: Arc<Mutex<DownloadCoordinator>>) -> Self {
+    pub(crate) fn new(node: N, db: OwnDb, downloads: Arc<Mutex<Downloads>>) -> Self {
         Self {
             node,
             db,
@@ -88,7 +88,7 @@ impl<N: UpdateNetwork> Updates<N> {
         next: &Revision,
         directory: &Path,
     ) -> Result<Vec<i64>> {
-        let resolver = self.downloads.lock().await.resolver();
+        let resolver = self.downloads.lock().await.sources();
         let download = resolver.select_magnet(next.magnet()).await?.public()?;
         let mut coordinator = self.downloads.lock().await;
         // Metadata transfer may have overlapped a newer authenticated reply.

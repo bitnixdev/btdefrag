@@ -158,7 +158,7 @@ impl Publisher {
         let proxy = self.route()?;
         let tracker = Arc::new(TrackerClient::anonymous(proxy)?);
         let downloads = Arc::new(Mutex::new(
-            DownloadCoordinator::new(
+            Downloads::new(
                 OwnDb::connect_in_memory().await?,
                 tracker.clone(),
                 SwarmRoutes::anonymous(proxy),

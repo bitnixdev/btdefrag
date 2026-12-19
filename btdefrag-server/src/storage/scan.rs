@@ -18,7 +18,7 @@ pub struct ScanResult {
     pub file_paths: Vec<String>,
 }
 
-/// Directory scanner that walks paths and registers files via FileStore.
+/// A directory scan that walks paths and registers files via FileStore.
 pub struct DirectoryScan {
     file_store: FileStore,
 }

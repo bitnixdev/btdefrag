@@ -15,7 +15,7 @@ use crate::{
     },
     db::own::OwnDb,
     swarm::{
-        download_coordinator::DownloadCoordinator, inbound::SwarmRoutes, network::SwarmIdentity,
+        downloads::Downloads, inbound::SwarmRoutes, network::SwarmIdentity,
         outbound::OutboundHandshake,
     },
     tracker::TrackerClient,
@@ -322,13 +322,13 @@ impl Swarm {
         }
         let dir = tempfile::tempdir()?;
         let db = OwnDb::connect(&dir.path().join("catalog.sqlite")).await?;
-        let mut coordinator = DownloadCoordinator::new(db, client.clone(), routes, LOCAL, 6881);
+        let mut coordinator = Downloads::new(db, client.clone(), routes, LOCAL, 6881);
         let hint = format!(
             "magnet:?xt=urn:btih:{}&x.pe=localhost:{}",
             hex::encode(self.hash),
             self.peer.local_addr()?.port()
         );
-        let resolver = coordinator.resolver();
+        let resolver = coordinator.sources();
         ensure!(resolver.select(&hint).await.is_err());
         run.push(self.blocked(5, 2));
         for url in [

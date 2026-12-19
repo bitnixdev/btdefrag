@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     bep::bep_0052::merkle::{BLOCK_SIZE, merkle_root},
     db::own::OwnDb,
-    swarm::coordinator::SeedingCoordinator,
+    swarm::catalog::SeedCatalog,
     torrent::Metainfo,
     tracker::TrackerClient,
 };
@@ -93,12 +93,7 @@ impl Bundle {
         })
     }
 
-    async fn register(
-        &self,
-        coord: &mut SeedingCoordinator,
-        path: &str,
-        data: &str,
-    ) -> Result<u32> {
+    async fn register(&self, coord: &mut SeedCatalog, path: &str, data: &str) -> Result<u32> {
         fs::write(path, &self.envelope)?;
         let (tx, _rx) = mpsc::channel(32);
         Ok(coord.add_torrent(path, data, tx).await?.pieces_have)
@@ -117,7 +112,7 @@ impl Drop for Endpoint {
 }
 impl Endpoint {
     async fn start(routes: SwarmRoutes) -> Result<Self> {
-        let server = HttpService::new(routes, NonZeroU32::MAX);
+        let server = HttpSeedOrigin::new(routes, NonZeroU32::MAX);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/seed", listener.local_addr()?);
         let stop = CancellationToken::new();
@@ -198,7 +193,7 @@ async fn spock_bep_0017_publication() -> Result<()> {
             let routes = SwarmRoutes::default();
             let service = Endpoint::start(routes.clone()).await?;
             let begin = || {
-                SeedingCoordinator::new(
+                SeedCatalog::new(
                     db.clone(),
                     routes.clone(),
                     [19; 20],

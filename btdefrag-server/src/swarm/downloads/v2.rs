@@ -185,7 +185,7 @@ impl Fixture {
         let path = dir.path().join("archive.torrent");
         let target = dir.path().join("downloaded");
         let db = OwnDb::connect_in_memory().await?;
-        let mut coordinator = DownloadCoordinator::new(
+        let mut coordinator = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),
@@ -199,7 +199,7 @@ impl Fixture {
             torrent_path: path.to_str().unwrap().to_owned(),
         };
         let size = (self.first.len() + self.tail.len()) as i64;
-        let (input, source) = coordinator.resolver().parse_source(selected, size).await?;
+        let (input, source) = coordinator.sources().parse_source(selected, size).await?;
         assert!(source.matches_layout(size, 16384));
         let id = db
             .create_download(target.to_str().unwrap(), size, &[input])
@@ -345,14 +345,14 @@ async fn magnet_exchanges() -> Result<Vec<serde_json::Value>> {
     wrong[31] ^= 1;
     assert!(!ExpectedHash::try_from(hex::encode(wrong).as_str())?.authenticates(&meta));
     let db = OwnDb::connect_in_memory().await?;
-    let coordinator = DownloadCoordinator::new(
+    let coordinator = Downloads::new(
         db,
         Arc::new(TrackerClient::new()),
         Default::default(),
         [46; 20],
         6881,
     );
-    let resolver = coordinator.resolver();
+    let resolver = coordinator.sources();
     let db_before = coordinator.db.get_all_torrents().await?.is_empty();
     let mut observations = vec![json!({"state":{"resolved":!db_before}})];
     for flags in 0..8 {
@@ -518,14 +518,14 @@ async fn spock_bep_0009_cached() -> Result<()> {
     use crate::bep::bep_0009::Magnet;
     use serde_json::json;
     let db = OwnDb::connect_in_memory().await?;
-    let mut coordinator = DownloadCoordinator::new(
+    let mut coordinator = Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
         Default::default(),
         [9; 20],
         6881,
     );
-    let resolver = coordinator.resolver();
+    let resolver = coordinator.sources();
     let mut trace = vec![json!({"state":{"reused":!db.get_all_torrents().await?.is_empty()}})];
     for private in [true, false] {
         let leaf = Sha256::digest(b"a");

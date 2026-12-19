@@ -1,7 +1,7 @@
 use crate::{
     bep::{bep_0052::metainfo::TorrentVersion, conformance},
     db::own::{DownloadInput, OwnDb},
-    swarm::coordinator::SeedingCoordinator,
+    swarm::catalog::SeedCatalog,
     torrent::Metainfo,
     tracker::TrackerClient,
 };
@@ -60,7 +60,7 @@ fn torrent(format: u8, web: bool) -> Result<Vec<u8>> {
 async fn seed(db: &OwnDb, bytes: &[u8]) -> Result<()> {
     let file = tempfile::NamedTempFile::new()?;
     std::fs::write(file.path(), bytes)?;
-    let mut coordinator = SeedingCoordinator::new(
+    let mut coordinator = SeedCatalog::new(
         db.clone(),
         Default::default(),
         [7; 20],

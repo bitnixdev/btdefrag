@@ -1,6 +1,6 @@
 //! Select the peer transport before revealing the swarm identity.
 //! The winner alone performs the BitTorrent handshake.
-use crate::bep::bep_0029::{UtpDialer, UtpPort, UtpStream};
+use crate::bep::bep_0029::{UtpOutbound, UtpPort, UtpStream};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::either::Either;
@@ -11,13 +11,13 @@ pub(super) type PeerStream = Either<TcpStream, UtpStream>;
 pub(super) enum Transport {
     #[default]
     Tcp,
-    PreferUtp(UtpDialer),
+    PreferUtp(UtpOutbound),
     Anonymous(crate::bep::bep_0037::AnonymousProxy),
 }
 
 impl Transport {
     pub fn new(utp: Option<&UtpPort>) -> Self {
-        utp.map_or(Self::Tcp, |port| Self::PreferUtp(port.dialer()))
+        utp.map_or(Self::Tcp, |port| Self::PreferUtp(port.outbound()))
     }
     pub fn anonymous_mode(&self) -> bool {
         matches!(self, Self::Anonymous(_))
@@ -62,13 +62,25 @@ impl Transport {
     }
 }
 
-pub(super) struct Listener {
-    pub tcp: TcpListener,
-    pub utp: Option<UtpPort>,
+pub(super) struct ListeningSockets {
+    tcp: TcpListener,
+    utp: Option<UtpPort>,
 }
 
-impl Listener {
-    pub async fn accept(&mut self) -> io::Result<(PeerStream, SocketAddr)> {
+impl ListeningSockets {
+    pub(super) fn new(tcp: TcpListener) -> Self {
+        Self { tcp, utp: None }
+    }
+
+    pub(super) fn with_utp(self, utp: Option<UtpPort>) -> Self {
+        Self { utp, ..self }
+    }
+
+    pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.tcp.local_addr()
+    }
+
+    pub(super) async fn accept(&mut self) -> io::Result<(PeerStream, SocketAddr)> {
         let tcp = async {
             self.tcp
                 .accept()

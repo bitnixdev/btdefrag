@@ -43,8 +43,8 @@ impl Admission<'_> {
 // Shared database handles serialize publications without holding a SQLite
 // transaction, blocking another source, or exposing an unconfirmed item.
 type Authority = ([u8; 32], Vec<u8>);
-type Writer = tokio::sync::Mutex<()>;
-pub(super) type Publishers = Arc<Mutex<HashMap<Authority, Weak<Writer>>>>;
+type PublicationLock = tokio::sync::Mutex<()>;
+pub(super) type PublicationLocks = Arc<Mutex<HashMap<Authority, Weak<PublicationLock>>>>;
 
 impl OwnDb {
     pub(crate) async fn begin_publication(
@@ -53,7 +53,7 @@ impl OwnDb {
     ) -> tokio::sync::OwnedMutexGuard<()> {
         let writer = {
             let mut live = self
-                .publishers
+                .publications
                 .lock()
                 .expect("publication registry poisoned");
             live.retain(|_, entry| entry.strong_count() != 0);
@@ -61,7 +61,7 @@ impl OwnDb {
                 .entry((item.public_key(), item.salt().to_vec()))
                 .or_default();
             owner.upgrade().unwrap_or_else(|| {
-                let writer = Arc::new(Writer::new(()));
+                let writer = Arc::new(PublicationLock::new(()));
                 *owner = Arc::downgrade(&writer);
                 writer
             })

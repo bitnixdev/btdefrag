@@ -1,5 +1,5 @@
 //! Dispatch each peer only after negotiating with the selected swarm's policy.
-use super::transport::{Listener, PeerStream, Transport};
+use super::transport::{ListeningSockets, PeerStream, Transport};
 use crate::bep::bep_0029::UtpPort;
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
@@ -326,7 +326,7 @@ impl SwarmRoutes {
 }
 
 pub struct InboundPeers {
-    listener: Listener,
+    listener: ListeningSockets,
     our_peer_id: [u8; 20],
     routes: SwarmRoutes,
     cancel: CancellationToken,
@@ -340,10 +340,7 @@ impl InboundPeers {
         cancel: CancellationToken,
     ) -> Self {
         Self {
-            listener: Listener {
-                tcp: listener,
-                utp: None,
-            },
+            listener: ListeningSockets::new(listener),
             our_peer_id,
             routes,
             cancel,
@@ -352,17 +349,14 @@ impl InboundPeers {
 
     pub fn with_utp(self, utp: Option<UtpPort>) -> Self {
         Self {
-            listener: Listener {
-                utp,
-                ..self.listener
-            },
+            listener: self.listener.with_utp(utp),
             ..self
         }
     }
 
     pub async fn run(self) -> Result<()> {
         let mut listener = self.listener;
-        info!("BitTorrent peer listener on {}", listener.tcp.local_addr()?);
+        info!("BitTorrent peer listener on {}", listener.local_addr()?);
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => return Ok(()),

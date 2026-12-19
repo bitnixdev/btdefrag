@@ -135,7 +135,7 @@ fn spock_bep_0052_expansion() -> Result<()> {
 #[tokio::test]
 async fn one_selected_file_cannot_register_an_oversized_torrent() -> Result<()> {
     use crate::db::own::OwnDb;
-    use crate::swarm::download_coordinator::{DownloadCoordinator, SourceMembership};
+    use crate::swarm::downloads::{Downloads, SourceMembership};
     use crate::tracker::TrackerClient;
     use btdefrag_proto::btdefrag::DownloadSourceMsg;
     use std::sync::Arc;
@@ -153,7 +153,7 @@ async fn one_selected_file_cannot_register_an_oversized_torrent() -> Result<()> 
     assert!(LayerPlan::for_metadata(&fixture.info).is_err());
 
     let db = OwnDb::connect_in_memory().await?;
-    let coordinator = DownloadCoordinator::new(
+    let coordinator = Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
         Default::default(),
@@ -168,7 +168,7 @@ async fn one_selected_file_cannot_register_an_oversized_torrent() -> Result<()> 
         file_index: 0,
         torrent_path: path.to_str().unwrap().to_owned(),
     })?;
-    let resolver = coordinator.resolver();
+    let resolver = coordinator.sources();
     let failure = resolver
         .prepare(RepeatedLayer::LENGTH, vec![source])
         .await

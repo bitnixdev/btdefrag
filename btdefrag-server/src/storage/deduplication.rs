@@ -16,7 +16,7 @@ pub struct LinkResult {
     pub errors: Vec<String>,
 }
 
-/// Hardlink-based deduplicator.
+/// Hardlink-based deduplication of identical managed files.
 pub struct Deduplication {
     file_store: FileStore,
 }

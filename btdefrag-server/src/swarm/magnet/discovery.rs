@@ -465,7 +465,7 @@ impl Scenario {
         } else {
             SwarmRoutes::default()
         };
-        let resolver = MagnetResolver::new(routes, Arc::new(TrackerClient::new()), [7; 20], 6881);
+        let resolver = MagnetLookup::new(routes, Arc::new(TrackerClient::new()), [7; 20], 6881);
         let magnet = Magnet::try_from(uri.as_str())?;
         let mut trace = vec![json!({"state":{"requested":seen.requested.load(SeqCst)}})];
         let services = async {

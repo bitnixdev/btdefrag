@@ -1,7 +1,7 @@
 //! One pair of sockets per eligible interface and address family.
 //! A separate outbound socket pins the source IP even when several
 //! interfaces subscribe to the same group on port 6771.
-use super::{Hash, PORT, RECEIVE_LIMIT, Service, V4, V6};
+use super::{Beacon, Hash, PORT, RECEIVE_LIMIT, V4, V6};
 use crate::bep::bep_0007::AnnounceSources;
 use anyhow::{Context, Result};
 use socket2::{Domain, Socket, Type};
@@ -128,7 +128,7 @@ impl Link {
         })
     }
 
-    pub(super) async fn send(&self, service: &Service, topics: &[Hash]) -> Result<()> {
+    pub(super) async fn send(&self, service: &Beacon, topics: &[Hash]) -> Result<()> {
         let message = service.message(Self::group(self.destination.ip()), topics);
         self.outbound
             .send_to(message.as_bytes(), self.destination)
@@ -136,7 +136,7 @@ impl Link {
         Ok(())
     }
 
-    pub(super) async fn listen(&self, service: &Service) -> Result<()> {
+    pub(super) async fn listen(&self, service: &Beacon) -> Result<()> {
         let mut bytes = [0; RECEIVE_LIMIT + 1];
         loop {
             self.receive(service, &mut bytes).await?;
@@ -145,7 +145,7 @@ impl Link {
 
     pub(super) async fn receive(
         &self,
-        service: &Service,
+        service: &Beacon,
         bytes: &mut [u8; RECEIVE_LIMIT + 1],
     ) -> Result<()> {
         let (size, remote) = self.inbound.recv_from(bytes).await?;

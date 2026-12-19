@@ -107,7 +107,7 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 - **BEP 7** — `bep/bep_0007`
   - `AnnounceSources` limits HTTP and UDP to addresses covered by the peer listener. Keep the same tracker key across address families.
 - **BEP 9** — `bep/bep_0009`
-  - `MagnetResolver` drives `MetadataDownload` over the negotiated connection. Check every exact topic against the original dictionary. Preserve the successful wire topic across tracker requests, dials and restarts. Treat peer hints as untrusted and stop direct discovery on learning a private flag.
+  - `MagnetLookup` drives `MetadataDownload` over the negotiated connection. Check every exact topic against the original dictionary. Preserve the successful wire topic across tracker requests, dials and restarts. Treat peer hints as untrusted and stop direct discovery on learning a private flag.
 - **BEP 10** — `bep/bep_0010`
   - `PeerExtensionMap` merges incremental remote handshakes. Use the local receive ID to decode and the negotiated remote ID to send. Disabling an extension must invalidate its use.
 - **BEP 11** — `bep/bep_0011`
@@ -121,7 +121,7 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
 - **BEP 16** — `bep/bep_0016`
   - `SuperSeed` tracks redistribution. `Offers` limits each recipient's visible inventory, requests and FAST grants. Skip this policy for incomplete or empty seeds.
 - **BEP 17** — `bep/bep_0017`
-  - `HttpSeeds` reads outer script URLs. Each `HttpSeed` shares its retry deadline across files. `HttpService` serves public pieces on a separate opt-in listener and rechecks the live seed view after disk reads.
+  - `HttpSeeds` reads outer script URLs. Each `HttpSeed` shares its retry deadline across files. `HttpSeedOrigin` serves public pieces on a separate opt-in listener and rechecks the live seed view after disk reads.
 - **BEP 19** — `bep/bep_0019`
   - `WebSeeds` retains outer URL hints independently from the hash-bearing info dictionary. Enabled downloads rotate mirrors and BEP 17 scripts, request contiguous gaps and authenticate complete pieces. Discard a corrupt mirror. Suppress both kinds for private and BEP 30 torrents. Keep HTTP routing under the same anonymous proxy as the trackers.
 - **BEP 20** — `bep/bep_0020`
@@ -228,11 +228,11 @@ Check the negotiated capabilities before handling gated messages, including PORT
 
 ### Adding Fields to SeedingSwarm / LeechingSwarm
 
-`SeedingCoordinator::start_swarm()` accepts a `SeedSource` from an import or a stored torrent. `VerifiedSeed::start()` publishes a checked view for peer and HTTP reads. `ActiveSwarm` propagates file withdrawals and cancels its route.
+`SeedCatalog::start_swarm()` accepts a `SeedSource` from an import or a stored torrent. `VerifiedSeed::start()` publishes a checked view for peer and HTTP reads. `ActiveSwarm` propagates file withdrawals and cancels its route.
 
 **`LeechingSwarm::new()`** runs in `SwarmPool::join()` when no live session matches the source and its discovery policy.
 
-Data flows: `TorrentRow` (DB) → coordinator → swarm constructor. Raw types in `TorrentRow`/`DownloadSource`, domain types at the swarm boundary.
+Data flows: `TorrentRow` (DB) → catalog → swarm constructor. Raw types in `TorrentRow`/`DownloadSource`, domain types at the swarm boundary.
 
 ### Adding a Column to the `torrents` Table
 

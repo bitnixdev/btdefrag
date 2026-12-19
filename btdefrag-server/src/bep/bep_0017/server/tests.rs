@@ -17,7 +17,7 @@ struct Source {
     _receiver: mpsc::Receiver<IncomingPeer>,
     current: Option<watch::Sender<Arc<SeedView>>>,
     cancel: CancellationToken,
-    service: HttpService,
+    service: HttpSeedOrigin,
     query: String,
 }
 
@@ -85,7 +85,7 @@ impl Source {
         if kind == 3 {
             cancel.cancel();
         }
-        let service = HttpService::new(routes, NonZeroU32::new(1).unwrap());
+        let service = HttpSeedOrigin::new(routes, NonZeroU32::new(1).unwrap());
         Ok(Self {
             _files: dir,
             _receiver: receiver,
@@ -252,7 +252,7 @@ fn binary_topics_and_inclusive_bounds_survive_the_wire() -> Result<()> {
 #[ignore = "requires spock"]
 async fn spock_bep_0017_registry() -> Result<()> {
     use crate::{
-        bep::bep_0052::merkle::merkle_root, db::own::OwnDb, swarm::coordinator::SeedingCoordinator,
+        bep::bep_0052::merkle::merkle_root, db::own::OwnDb, swarm::catalog::SeedCatalog,
         torrent::Metainfo, tracker::TrackerClient,
     };
     use serde_bencode::value::Value::{Bytes, Dict, Int};
@@ -292,7 +292,7 @@ async fn spock_bep_0017_registry() -> Result<()> {
     std::fs::write(path("v2.torrent"), torrent)?;
     for enabled in [false, true] {
         let routes = SwarmRoutes::default();
-        let mut coordinator = SeedingCoordinator::new(
+        let mut coordinator = SeedCatalog::new(
             OwnDb::connect_in_memory().await?,
             routes.clone(),
             [8; 20],
@@ -300,7 +300,7 @@ async fn spock_bep_0017_registry() -> Result<()> {
             Arc::new(TrackerClient::new()),
         )
         .http_seeding(enabled);
-        let service = HttpService::new(routes, NonZeroU32::MAX);
+        let service = HttpSeedOrigin::new(routes, NonZeroU32::MAX);
         let observe = || async {
             let mut visible = [false; 2];
             for (i, (_, data)) in files.iter().enumerate() {

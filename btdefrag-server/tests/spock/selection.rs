@@ -7,7 +7,7 @@ use btdefrag_server::{
         messages::{PeerCodec, PeerMessage},
     },
     db::own::OwnDb,
-    swarm::download_coordinator::DownloadCoordinator,
+    swarm::downloads::Downloads,
     torrent::Metainfo,
     tracker::TrackerClient,
 };
@@ -26,7 +26,7 @@ pub struct Catalog {
     directory: TempDir,
     output: std::path::PathBuf,
     db: OwnDb,
-    downloads: DownloadCoordinator,
+    downloads: Downloads,
     hash: [u8; 20],
     peer: TcpListener,
 }
@@ -59,8 +59,8 @@ impl Catalog {
         })
     }
 
-    async fn client(db: &OwnDb) -> Result<DownloadCoordinator> {
-        Ok(DownloadCoordinator::new(
+    async fn client(db: &OwnDb) -> Result<Downloads> {
+        Ok(Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::for_listener(
                 &tokio::net::TcpListener::bind("127.0.0.1:0").await?,
@@ -183,7 +183,7 @@ impl Catalog {
                 );
                 let started = async {
                     self.downloads
-                        .resolver()
+                        .sources()
                         .select(&uri)
                         .await?
                         .start(&mut self.downloads, &output)

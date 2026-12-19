@@ -237,8 +237,10 @@ async fn simultaneous_opens_and_backpressure_keep_two_streams_distinct() -> Resu
         for interface in ["127.0.0.1:0", "[::1]:0"] {
             let mut a = Loopback::on(interface, false).await?;
             let mut b = Loopback::on(interface, false).await?;
-            let (mut out_a, mut out_b) =
-                tokio::try_join!(a.port.dialer.connect(b.addr), b.port.dialer.connect(a.addr))?;
+            let (mut out_a, mut out_b) = tokio::try_join!(
+                a.port.outbound.connect(b.addr),
+                b.port.outbound.connect(a.addr)
+            )?;
             let (mut in_a, from_b) = a.port.accept().await?;
             let (mut in_b, from_a) = b.port.accept().await?;
             assert_eq!((from_a, from_b), (a.tcp.local_addr()?, b.tcp.local_addr()?));
@@ -341,7 +343,7 @@ impl UtpPort {
         let (calls, _) = mpsc::channel(1);
         let (_, incoming) = mpsc::channel(1);
         let port = Self {
-            dialer: UtpDialer { calls, local },
+            outbound: UtpOutbound { calls, local },
             incoming,
         };
         (port, UtpStream::channel().0)

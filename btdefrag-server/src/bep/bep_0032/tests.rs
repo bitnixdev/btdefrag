@@ -487,7 +487,7 @@ async fn both_families_receive_full_mtu_on_shared_and_dedicated_ports() -> Resul
             .open(&tcp, true, stop.clone())
             .await?;
         let node = node.unwrap();
-        assert_eq!(utp.unwrap().dialer().local_addr(), shared);
+        assert_eq!(utp.unwrap().outbound().local_addr(), shared);
         let mut ids = Vec::new();
         for ip in IP {
             let Some(PeerMessage::Port { port }) = node.port_message(ip) else {

@@ -162,13 +162,13 @@ impl IntoResponse for Rejection {
 }
 
 #[derive(Clone)]
-pub struct HttpService {
+pub struct HttpSeedOrigin {
     routes: SwarmRoutes,
     bytes_per_second: NonZeroU32,
     next: Arc<Mutex<Instant>>,
 }
 
-impl HttpService {
+impl HttpSeedOrigin {
     pub fn new(routes: SwarmRoutes, bytes_per_second: NonZeroU32) -> Self {
         Self {
             routes,

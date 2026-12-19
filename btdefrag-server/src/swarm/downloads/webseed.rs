@@ -238,7 +238,7 @@ impl Mirrors {
         let file_index = meta.file_metas.last().unwrap().file_index;
         std::fs::write(&path, raw)?;
         let db = OwnDb::connect_in_memory().await?;
-        let mut coordinator = DownloadCoordinator::new(
+        let mut coordinator = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),
@@ -256,7 +256,7 @@ impl Mirrors {
             file_index,
             torrent_path: path.to_string_lossy().into_owned(),
         };
-        let (input, _) = coordinator.resolver().parse_source(source, 5).await?;
+        let (input, _) = coordinator.sources().parse_source(source, 5).await?;
         let id = db
             .create_download(output.to_str().unwrap(), 5, &[input])
             .await?;

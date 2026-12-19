@@ -141,7 +141,7 @@ async fn spock_bep_0033() -> Result<()> {
 }
 
 use crate::{
-    api::{BtDefragService, ServerState},
+    api::{BtDefragRpc, ServerState},
     bep::bep_0052::metainfo::TorrentVersion,
     db::own::OwnDb,
     tracker::TrackerClient,
@@ -272,7 +272,7 @@ struct Fixture {
     network: Loopback,
     db: OwnDb,
     tracker: TcpListener,
-    server: BtDefragService,
+    server: BtDefragRpc,
 }
 
 impl Fixture {
@@ -280,7 +280,7 @@ impl Fixture {
         let network = Loopback::bind().await?;
         let db = OwnDb::connect_in_memory().await?;
         let tracker = TcpListener::bind("127.0.0.1:0").await?;
-        let server = BtDefragService {
+        let server = BtDefragRpc {
             state: Arc::new(RwLock::new(ServerState {
                 dht: Some(network.handle.clone()),
                 tracker_client: Arc::new(TrackerClient::new()),
@@ -288,7 +288,7 @@ impl Fixture {
                 bitmagnet: None,
                 file_store: None,
                 command_tx: None,
-                download_coordinator: None,
+                downloads: None,
             })),
         };
         Ok(Self {

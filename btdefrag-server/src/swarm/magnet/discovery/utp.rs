@@ -103,7 +103,7 @@ async fn resolve(route: u8, private: bool) -> Result<Vec<Value>> {
     let _guard = stop.clone().drop_guard();
     let seed = Seed::library(private)?;
     let mut server = port(&stop).await?;
-    let remote = server.dialer().local_addr();
+    let remote = server.outbound().local_addr();
     let client = port(&stop).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/announce", listener.local_addr()?);
@@ -140,7 +140,7 @@ async fn resolve(route: u8, private: bool) -> Result<Vec<Value>> {
             )
         }
     };
-    let resolver = MagnetResolver::new(routes, Arc::new(trackers), [7; 20], 6881);
+    let resolver = MagnetLookup::new(routes, Arc::new(trackers), [7; 20], 6881);
     let source = if route == 2 {
         format!("tr={url}")
     } else {
@@ -212,11 +212,11 @@ async fn revoke(proof: bool) -> Result<Vec<Value>> {
         6881,
         1,
     );
-    let resolver = MagnetResolver::new(routes, trackers, [7; 20], 6881);
+    let resolver = MagnetLookup::new(routes, trackers, [7; 20], 6881);
     let peer = resolver.peer(expected, hash);
     let mut traffic = Traffic::default();
     let mut trace = vec![json!({"state":{"alternate":traffic.alternate}})];
-    let endpoint = server.dialer().local_addr().into();
+    let endpoint = server.outbound().local_addr().into();
     let (held, remote) = tokio::join!(
         tracker.peer_task(peer.connect(endpoint, alternate, Origin::Tracker(&tracker))),
         traffic.accept(&mut server, alternate.unwrap_or(hash))

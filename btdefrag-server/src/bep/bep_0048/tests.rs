@@ -1,7 +1,7 @@
 //! Independent HTTP and UDP loopback trackers. Record the request actually
 //! sent, then the rows delivered through the service's public RPC method.
 use super::*;
-use crate::api::{BtDefragService, ServerState};
+use crate::api::{BtDefragRpc, ServerState};
 use btdefrag_proto::btdefrag::{ScrapeRequest, ScrapeResponse, bt_defrag_server::BtDefrag};
 use bytes::BufMut;
 use serde_json::{Value as Json, json};
@@ -128,7 +128,7 @@ impl Exchange {
 
 struct TrackerFixture {
     http: TcpListener,
-    server: BtDefragService,
+    server: BtDefragRpc,
 }
 
 impl TrackerFixture {
@@ -140,11 +140,11 @@ impl TrackerFixture {
             own_db: None,
             file_store: None,
             command_tx: None,
-            download_coordinator: None,
+            downloads: None,
         };
         Ok(Self {
             http: TcpListener::bind("127.0.0.1:0").await?,
-            server: BtDefragService {
+            server: BtDefragRpc {
                 state: Arc::new(RwLock::new(state)),
             },
         })

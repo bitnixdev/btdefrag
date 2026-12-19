@@ -5,7 +5,7 @@ mod rss;
 pub(crate) use http::{FeedClient, FeedContacts};
 
 use crate::{
-    swarm::download_coordinator::{DownloadCoordinator, MagnetDownload},
+    swarm::downloads::{Downloads, MagnetDownload},
     torrent::Metainfo,
     tracker::TrackerClient,
 };
@@ -27,7 +27,7 @@ use url::Url;
 
 struct Destination {
     folder: PathBuf,
-    downloads: Arc<Mutex<DownloadCoordinator>>,
+    downloads: Arc<Mutex<Downloads>>,
 }
 
 impl Link {
@@ -39,7 +39,7 @@ impl Link {
         if self.0.scheme() == "magnet" {
             let magnet = crate::bep::bep_0009::Magnet::try_from(self.0.as_str())?
                 .in_feed(|address| client.permits_tracker(address));
-            let resolver = destination.downloads.lock().await.resolver();
+            let resolver = destination.downloads.lock().await.sources();
             return resolver.select_magnet(&magnet).await?.public();
         }
         let bytes = client.get(&self.0).await?;
@@ -99,7 +99,7 @@ impl Subscription {
     pub(crate) fn new(
         request: ReadRssRequest,
         tracker: &TrackerClient,
-        downloads: Option<Arc<Mutex<DownloadCoordinator>>>,
+        downloads: Option<Arc<Mutex<Downloads>>>,
     ) -> Result<Self> {
         let url = Url::parse(&request.url)?;
         ensure!(

@@ -102,7 +102,7 @@ async fn spock_bep_0055() -> Result<()> {
                 }
                 let addr = match kind {
                     1 => SocketAddr::new(other.ip(), 0),
-                    4 => node.port.dialer().local_addr(),
+                    4 => node.port.outbound().local_addr(),
                     _ => other,
                 };
                 relay.receive(&peers, A, Holepunch::Rendezvous(addr), tx, |_| {
@@ -210,7 +210,7 @@ async fn spock_bep_0055_connect() -> Result<()> {
             // endpoint first, then supply the test peer's local socket.
             let accept = |endpoint| {
                 assert_eq!(endpoint, addr);
-                willing.then(|| target.port.dialer().local_addr().into())
+                willing.then(|| target.port.outbound().local_addr().into())
             };
             let message = Holepunch::Connect(dest);
             let dialing = host.receive(&peers, B, message, tx, accept);
@@ -292,8 +292,8 @@ async fn spock_bep_0055_cross() -> Result<()> {
         for first_high in [false, true] {
             let mut low = Node::open().await?;
             let mut high = Node::open().await?;
-            let a = low.port.dialer();
-            let b = high.port.dialer();
+            let a = low.port.outbound();
+            let b = high.port.outbound();
             if run.is_empty() {
                 run.push(json!({"state":{"chosen":low.relay(A).released(C).is_some()}}));
             }

@@ -59,12 +59,12 @@ impl TryFrom<IpAddr> for PublicAddress {
 /// Store a network prefix only. Peers can choose their IDs and ports.
 /// All local reporters, including a possible proxy, share a single vote.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Reporter {
+enum Witness {
     Local,
     V4([u8; 3]),
     V6([u8; 6]),
 }
-impl From<IpAddr> for Reporter {
+impl From<IpAddr> for Witness {
     fn from(ip: IpAddr) -> Self {
         match PublicAddress::try_from(ip) {
             Ok(PublicAddress(IpAddr::V4(addr))) => Self::V4(*addr.octets().first_chunk().unwrap()),
@@ -80,10 +80,10 @@ const VOTERS: usize = 128;
 const RETENTION: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
-struct Ballot(VecDeque<(Reporter, PublicAddress, Instant)>);
+struct Ballot(VecDeque<(Witness, PublicAddress, Instant)>);
 
 impl Ballot {
-    fn record(&mut self, source: Reporter, address: PublicAddress, now: Instant) {
+    fn record(&mut self, source: Witness, address: PublicAddress, now: Instant) {
         self.0.retain(|(reporter, _, _)| *reporter != source);
         if self.0.len() == VOTERS {
             self.0.pop_front();
@@ -121,7 +121,7 @@ impl ExternalIpConsensus {
             return;
         }
         self.0.lock().expect("external address votes")[usize::from(reporter.is_ipv6())].record(
-            Reporter::from(reporter),
+            Witness::from(reporter),
             ip,
             Instant::now(),
         );

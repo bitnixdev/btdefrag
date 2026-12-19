@@ -4,7 +4,7 @@ use super::{Publication, Subscription};
 use crate::{
     bep::{bep_0007::AnnounceSources, bep_0036::FeedClient, bep_0037::AnonymousProxy},
     db::own::OwnDb,
-    swarm::download_coordinator::{DownloadCoordinator, MagnetDownload},
+    swarm::downloads::{Downloads, MagnetDownload},
     torrent::TorrentOutput,
     tracker::TrackerClient,
 };
@@ -73,7 +73,7 @@ impl Updates {
         paths: Vec<PathBuf>,
         directory: PathBuf,
         db: OwnDb,
-        downloads: Arc<Mutex<DownloadCoordinator>>,
+        downloads: Arc<Mutex<Downloads>>,
     ) -> Result<()> {
         ensure!(paths.len() <= 64, "at most 64 update subscriptions");
         let runtime = Runtime {
@@ -111,7 +111,7 @@ impl Subscription {
 struct Runtime {
     updates: Updates,
     db: OwnDb,
-    downloads: Arc<Mutex<DownloadCoordinator>>,
+    downloads: Arc<Mutex<Downloads>>,
     directory: PathBuf,
 }
 

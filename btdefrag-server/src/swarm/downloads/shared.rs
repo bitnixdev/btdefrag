@@ -101,7 +101,7 @@ impl BoundaryPeer {
 
     async fn select(
         &self,
-        coordinator: &mut DownloadCoordinator,
+        coordinator: &mut Downloads,
         dir: &std::path::Path,
         so: &str,
     ) -> Result<Vec<i64>> {
@@ -111,7 +111,7 @@ impl BoundaryPeer {
             self.listener.local_addr()?
         );
         coordinator
-            .resolver()
+            .sources()
             .select(&magnet)
             .await?
             .start(coordinator, dir)
@@ -163,7 +163,7 @@ impl BoundaryPeer {
 
     async fn run(
         &self,
-        coordinator: &mut DownloadCoordinator,
+        coordinator: &mut Downloads,
         cancel: bool,
         corrupt: bool,
     ) -> Result<Vec<Value>> {
@@ -249,7 +249,7 @@ impl BoundaryPeer {
 async fn transfer(cancel: bool, corrupt: bool) -> Result<Vec<Value>> {
     let db = OwnDb::connect_in_memory().await?;
     let peer = BoundaryPeer::start(&db, DATA).await?;
-    let mut coordinator = DownloadCoordinator::new(
+    let mut coordinator = Downloads::new(
         db,
         Arc::new(TrackerClient::new()),
         Default::default(),
@@ -297,7 +297,7 @@ async fn queued_transfer() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let data: Vec<u8> = (0..72).collect();
     let peer = BoundaryPeer::start(&db, &data).await?;
-    let mut coordinator = DownloadCoordinator::new(
+    let mut coordinator = Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
         Default::default(),
@@ -407,7 +407,7 @@ async fn three_versions() -> Result<()> {
         inputs.push(source.registration(0, Some(meta)));
         sources.push(source);
     }
-    let mut coordinator = DownloadCoordinator::new(
+    let mut coordinator = Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
         Default::default(),
@@ -504,7 +504,7 @@ async fn spock_bep_0053_windows() -> Result<()> {
     let data: Vec<_> = (0u8..32).collect();
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("complementary");
-    let mut coordinator = DownloadCoordinator::new(
+    let mut coordinator = Downloads::new(
         OwnDb::connect_in_memory().await?,
         Arc::new(TrackerClient::new()),
         Default::default(),

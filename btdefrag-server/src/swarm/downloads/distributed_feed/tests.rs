@@ -39,8 +39,8 @@ use tokio::{
 };
 use tokio_util::codec::Framed;
 
-fn downloads(db: &OwnDb) -> DownloadCoordinator {
-    DownloadCoordinator::new(
+fn downloads(db: &OwnDb) -> Downloads {
+    Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
         Default::default(),
@@ -167,7 +167,7 @@ async fn spock_bep_0049_history() -> Result<()> {
                 ..Default::default()
             };
             let prepared = coordinator
-                .resolver()
+                .sources()
                 .prepare_feed(request, Some(&lookup))
                 .await;
             if stale {
@@ -218,7 +218,7 @@ async fn bep_0049_local_inspection_does_not_admit_files() -> Result<()> {
         ..Default::default()
     };
     let observed = coordinator
-        .resolver()
+        .sources()
         .prepare_feed(request.clone(), None::<&Published>)
         .await?
         .apply(&mut coordinator)
@@ -239,7 +239,7 @@ async fn bep_0049_local_inspection_does_not_admit_files() -> Result<()> {
         };
         assert!(
             coordinator
-                .resolver()
+                .sources()
                 .prepare_feed(invalid, None::<&Published>)
                 .await
                 .is_err()
@@ -306,7 +306,7 @@ async fn transfer(requests: &[(&[i32], &[i32], bool)]) -> Result<()> {
             ..Default::default()
         };
         let result = match coordinator
-            .resolver()
+            .sources()
             .prepare_feed(request, None::<&Published>)
             .await
         {

@@ -141,7 +141,7 @@ async fn spock_bep_0046_polling_without_push() -> Result<()> {
             outcomes,
             calls: Default::default(),
         };
-        let coordinator = DownloadCoordinator::new(
+        let coordinator = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),

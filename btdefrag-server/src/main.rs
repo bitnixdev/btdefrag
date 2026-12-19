@@ -12,15 +12,15 @@ use tonic::transport::Server;
 
 use btdefrag_proto::btdefrag::bt_defrag_server::BtDefragServer;
 
-use crate::api::{BtDefragService, ServerState};
+use crate::api::{BtDefragRpc, ServerState};
 use crate::bep::bep_0020::PeerId;
 use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
+use crate::swarm::catalog::SeedCatalog;
 use crate::swarm::command_loop::SeedingLoop;
 use crate::swarm::commands::Command;
-use crate::swarm::coordinator::SeedingCoordinator;
-use crate::swarm::download_coordinator::DownloadCoordinator;
+use crate::swarm::downloads::Downloads;
 use crate::swarm::inbound::{InboundPeers, SwarmRoutes};
 
 /// Local operations that require no database, daemon or network access.
@@ -381,7 +381,7 @@ async fn main() -> Result<()> {
     let tracker_client = Arc::new(trackers.with_retry_storage(own_db.clone()));
 
     let command_tx = if let Some(ref db) = own_db {
-        let coordinator = SeedingCoordinator::new(
+        let coordinator = SeedCatalog::new(
             db.clone(),
             routes.clone(),
             peer_id,
@@ -421,8 +421,8 @@ async fn main() -> Result<()> {
     }
 
     // Set up download coordinator if database is available
-    let download_coordinator = if let Some(ref db) = own_db {
-        let dl_coord = DownloadCoordinator::new(
+    let downloads = if let Some(ref db) = own_db {
+        let dl_coord = Downloads::new(
             db.clone(),
             tracker_client.clone(),
             routes.clone(),
@@ -452,7 +452,7 @@ async fn main() -> Result<()> {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .context("bind HTTP seed")?;
-        let app = bep::bep_0017::HttpService::new(routes.clone(), args.http_seed_rate).router();
+        let app = bep::bep_0017::HttpSeedOrigin::new(routes.clone(), args.http_seed_rate).router();
         info!("HTTP seed listening on {}", listener.local_addr()?);
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
@@ -467,9 +467,7 @@ async fn main() -> Result<()> {
                 args.follow_updates,
                 PathBuf::from(&download_dir),
                 own_db.clone().context("update feeds need a database")?,
-                download_coordinator
-                    .clone()
-                    .context("update feeds need downloads")?,
+                downloads.clone().context("update feeds need downloads")?,
             )
             .await?;
     }
@@ -481,7 +479,7 @@ async fn main() -> Result<()> {
                 db: db.clone(),
                 events: event_tx.clone(),
                 command_tx: command_tx.clone(),
-                download_coordinator: download_coordinator.clone(),
+                downloads: downloads.clone(),
             };
             let web_app = web::routes(web_state);
             let web_addr: std::net::SocketAddr = args
@@ -503,10 +501,10 @@ async fn main() -> Result<()> {
         own_db,
         file_store,
         command_tx,
-        download_coordinator,
+        downloads,
     }));
 
-    let service = BtDefragService {
+    let service = BtDefragRpc {
         state: state.clone(),
     };
 

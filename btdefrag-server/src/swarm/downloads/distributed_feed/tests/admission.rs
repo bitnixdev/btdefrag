@@ -41,7 +41,7 @@ async fn observe(route: u8) -> Result<()> {
                 ..Default::default()
             };
             let prepared = coordinator
-                .resolver()
+                .sources()
                 .prepare_feed(request, Some(&signed))
                 .await?;
             prepared
@@ -63,7 +63,7 @@ async fn observe(route: u8) -> Result<()> {
         .await?
         .context("missing revision")?;
     let files = coordinator
-        .resolver()
+        .sources()
         .select(&format!("magnet:?xt=urn:btih:{}&so=0", hex::encode(hash)))
         .await?;
     let arrived = Published::head([42; 20], 4)?;

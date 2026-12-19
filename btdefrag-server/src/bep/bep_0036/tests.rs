@@ -235,7 +235,7 @@ impl Publisher {
     fn reader(
         &self,
         output: Option<&std::path::Path>,
-        downloads: Option<Arc<Mutex<DownloadCoordinator>>>,
+        downloads: Option<Arc<Mutex<Downloads>>>,
         only: Option<String>,
     ) -> Result<Subscription> {
         let request = ReadRssRequest {
@@ -254,8 +254,8 @@ impl Drop for Publisher {
     }
 }
 
-fn coordinator(db: OwnDb) -> DownloadCoordinator {
-    DownloadCoordinator::new(
+fn coordinator(db: OwnDb) -> Downloads {
+    Downloads::new(
         db,
         Arc::new(TrackerClient::new()),
         Default::default(),
@@ -466,7 +466,7 @@ async fn anonymous_feed_and_enclosure_require_socks_name_resolution() -> Result<
         listener.local_addr()?.to_string().parse().unwrap(),
     )?);
     let db = OwnDb::connect_in_memory().await?;
-    let downloads = Arc::new(Mutex::new(DownloadCoordinator::new(
+    let downloads = Arc::new(Mutex::new(Downloads::new(
         db.clone(),
         tracker.clone(),
         Default::default(),

@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::db::own::OwnDb;
 use crate::swarm::commands::Command;
-use crate::swarm::download_coordinator::DownloadCoordinator;
+use crate::swarm::downloads::Downloads;
 
 use self::events::EventTx;
 
@@ -21,7 +21,7 @@ pub struct AppState {
     pub db: OwnDb,
     pub events: EventTx,
     pub command_tx: Option<mpsc::Sender<Command>>,
-    pub download_coordinator: Option<Arc<tokio::sync::Mutex<DownloadCoordinator>>>,
+    pub downloads: Option<Arc<tokio::sync::Mutex<Downloads>>>,
 }
 
 pub fn routes(state: AppState) -> Router {

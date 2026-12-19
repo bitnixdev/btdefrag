@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 
 struct Catalog {
     db: OwnDb,
-    queue: Arc<Mutex<DownloadCoordinator>>,
+    queue: Arc<Mutex<Downloads>>,
     output: tempfile::TempDir,
     hash: [u8; 20],
 }
@@ -128,7 +128,7 @@ impl Catalog {
                     output_directory: Some(self.directory()),
                     ..Default::default()
                 };
-                let resolver = self.queue.lock().await.resolver();
+                let resolver = self.queue.lock().await.sources();
                 let selection = resolver.prepare_feed(request, Some(&head)).await?;
                 let mut queue = self.queue.lock().await;
                 added += selection.apply(&mut queue).await?.download_ids.len();

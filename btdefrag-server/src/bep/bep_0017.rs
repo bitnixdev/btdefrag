@@ -339,7 +339,7 @@ impl Retry {
 }
 
 mod server;
-pub use server::HttpService;
+pub use server::HttpSeedOrigin;
 pub(crate) use server::Publication;
 
 #[cfg(test)]

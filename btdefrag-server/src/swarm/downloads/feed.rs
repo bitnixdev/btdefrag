@@ -1,6 +1,6 @@
 //! A feed selects a sequence of torrents, each with a separate output
 //! directory. The normal file selection still skips padding and symlinks.
-use super::{DownloadCoordinator, FileSelection, MagnetDownload, Metainfo};
+use super::{Downloads, FileSelection, MagnetDownload, Metainfo};
 use anyhow::{Result, ensure};
 use std::{io::ErrorKind, path::Path};
 use tokio::fs;
@@ -27,7 +27,7 @@ impl MagnetDownload {
     /// Use the full digest for v2, including hybrids.
     pub(crate) async fn start_in(
         self,
-        coordinator: &mut DownloadCoordinator,
+        coordinator: &mut Downloads,
         directory: &Path,
     ) -> Result<Vec<i64>> {
         self.admit_in(coordinator, directory, super::Admission::Direct)
@@ -36,7 +36,7 @@ impl MagnetDownload {
 
     pub(crate) async fn admit_in(
         self,
-        coordinator: &mut DownloadCoordinator,
+        coordinator: &mut Downloads,
         directory: &Path,
         admission: super::Admission<'_>,
     ) -> Result<Vec<i64>> {

@@ -4,7 +4,7 @@ mod topic;
 use super::*;
 use crate::{
     bep::{bep_0052::metainfo::TorrentVersion, conformance},
-    swarm::download_coordinator::DownloadCoordinator,
+    swarm::downloads::Downloads,
     tracker::TrackerClient,
 };
 use btdefrag_proto::btdefrag::PublishUpdateRequest;
@@ -230,14 +230,14 @@ enum Operation {
 }
 
 #[derive(Clone)]
-struct Store {
+struct FakeNetwork {
     pending: Option<tokio::sync::mpsc::UnboundedSender<publication::Put>>,
     answer: Arc<Mutex<Option<MutableItem>>>,
     calls: Arc<Mutex<Vec<Operation>>>,
     push: watch::Sender<Option<MutableItem>>,
 }
 
-impl Store {
+impl FakeNetwork {
     fn empty() -> Self {
         Self {
             pending: None,
@@ -266,7 +266,7 @@ impl Store {
     }
 
     fn session(&self, db: &OwnDb) -> Updates<Self> {
-        let coordinator = DownloadCoordinator::new(
+        let coordinator = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),
@@ -282,7 +282,7 @@ impl Store {
 }
 
 #[tonic::async_trait]
-impl UpdateNetwork for Store {
+impl UpdateNetwork for FakeNetwork {
     async fn newer(
         &self,
         key: [u8; 32],
@@ -378,7 +378,7 @@ async fn spock_bep_0046_selection() -> Result<()> {
         let public = registered(&db, false).await?;
         let secret = registered(&db, true).await?;
         let dir = tempfile::tempdir()?;
-        let store = Store::empty();
+        let store = FakeNetwork::empty();
         let updates = store.session(&db);
         let mut run = vec![json!({"state":{"selected":db.selected_files(&public).await?}})];
         for (seq, (private, requested)) in [
@@ -431,7 +431,7 @@ async fn spock_bep_0046_clock() -> Result<()> {
         let db = OwnDb::connect_in_memory().await?;
         let hash = registered(&db, false).await?;
         let item = sample(0, hash)?;
-        let store = Store::empty();
+        let store = FakeNetwork::empty();
         let dir = tempfile::tempdir()?;
         let mut run = vec![json!({"state":store.observations()})];
         let updates = store.session(&db);
@@ -485,7 +485,7 @@ async fn publish_requires_exact_signed_public_metadata_and_stops_when_superseded
     let public = registered(&db, false).await?;
     let private = registered(&db, true).await?;
     let first = sample(2, public)?;
-    let store = Store::empty();
+    let store = FakeNetwork::empty();
     let invalid = sample(3, private)?;
     let mut tampered = request(&first)?;
     tampered.value[8] ^= 1;
@@ -525,7 +525,7 @@ async fn publish_requires_exact_signed_public_metadata_and_stops_when_superseded
 async fn get_uses_saved_sequence_and_rejects_racing_rollbacks() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let first = sample(0, registered(&db, false).await?)?;
-    let store = Store::empty();
+    let store = FakeNetwork::empty();
     *store.answer.lock().unwrap() = Some(first);
     let source = source("")?;
     let original = source.latest(&store, &db).await?.unwrap();
@@ -541,10 +541,10 @@ async fn get_uses_saved_sequence_and_rejects_racing_rollbacks() -> Result<()> {
 fn service(
     dht: Option<crate::bep::bep_0005::node::DhtHandle>,
     db: &OwnDb,
-) -> crate::api::BtDefragService {
-    use crate::api::{BtDefragService, ServerState};
+) -> crate::api::BtDefragRpc {
+    use crate::api::{BtDefragRpc, ServerState};
     let tracker = Arc::new(TrackerClient::new());
-    let coordinator = DownloadCoordinator::new(
+    let coordinator = Downloads::new(
         db.clone(),
         tracker.clone(),
         Default::default(),
@@ -558,9 +558,9 @@ fn service(
         own_db: Some(db.clone()),
         file_store: None,
         command_tx: None,
-        download_coordinator: Some(Arc::new(tokio::sync::Mutex::new(coordinator))),
+        downloads: Some(Arc::new(tokio::sync::Mutex::new(coordinator))),
     };
-    BtDefragService {
+    BtDefragRpc {
         state: Arc::new(tokio::sync::RwLock::new(state)),
     }
 }

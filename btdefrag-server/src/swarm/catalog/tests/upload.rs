@@ -92,7 +92,7 @@ async fn probe(protocol: u8, events: &mut Vec<serde_json::Value>) -> Result<()> 
     std::fs::write(path("fixture.torrent"), raw)?;
     std::fs::write(path("a"), DATA)?;
     std::fs::write(path("b"), b"end")?;
-    let mut coord = test_coordinator().await;
+    let mut coord = test_catalog().await;
     let (tx, _rx) = mpsc::channel(32);
     let added = coord
         .add_torrent(

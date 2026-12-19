@@ -1,7 +1,7 @@
 //! Fail a real cursor write after serving a correctly signed successor.
 //! The episode may also have been selected outside this subscription.
 use super::*;
-use crate::swarm::download_coordinator::MagnetDownload;
+use crate::swarm::downloads::MagnetDownload;
 
 #[tokio::test]
 #[ignore = "requires spock"]

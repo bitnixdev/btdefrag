@@ -209,8 +209,8 @@ async fn spock_bep_0030_fetch() -> Result<()> {
 
 async fn fetch(corrupt: bool) -> Result<Vec<serde_json::Value>> {
     use crate::{
-        bep::bep_0003::handshake::Handshake, db::own::OwnDb,
-        swarm::download_coordinator::DownloadCoordinator, tracker::TrackerClient,
+        bep::bep_0003::handshake::Handshake, db::own::OwnDb, swarm::downloads::Downloads,
+        tracker::TrackerClient,
     };
     use tokio::net::TcpListener;
     let root = reference(vec![h(b"a"), h(b"b"), h(b"c")]);
@@ -236,7 +236,7 @@ async fn fetch(corrupt: bool) -> Result<Vec<serde_json::Value>> {
         TorrentVersion::Merkle,
     )
     .await?;
-    let mut coordinator = DownloadCoordinator::new(
+    let mut coordinator = Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
         Default::default(),
@@ -255,7 +255,7 @@ async fn fetch(corrupt: bool) -> Result<Vec<serde_json::Value>> {
         json!({"state":{"published":path.exists(),"serving":db.get_have_piece_indices(&topic).await?}}),
     ];
     let ids = coordinator
-        .resolver()
+        .sources()
         .select(&magnet)
         .await?
         .start(&mut coordinator, dir.path())

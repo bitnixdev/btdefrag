@@ -5,7 +5,7 @@ use super::{Publication, Runtime, Subscription, Updates};
 use crate::{
     bep::{bep_0035::SigningIdentity, conformance},
     db::own::OwnDb,
-    swarm::download_coordinator::DownloadCoordinator,
+    swarm::downloads::Downloads,
     tracker::TrackerClient,
 };
 use anyhow::{Context, Result, ensure};
@@ -151,7 +151,7 @@ impl Publisher {
 impl Runtime {
     async fn local(output: &std::path::Path) -> Result<Self> {
         let db = OwnDb::connect_in_memory().await?;
-        let coord = DownloadCoordinator::new(
+        let coord = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),

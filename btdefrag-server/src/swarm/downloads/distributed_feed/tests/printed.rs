@@ -133,11 +133,11 @@ async fn bep_0049_copying_a_reported_link_preserves_the_original_selection() -> 
 }
 
 async fn inspect(
-    coordinator: &mut DownloadCoordinator,
+    coordinator: &mut Downloads,
     request: DistributedFeedRequest,
 ) -> Result<DistributedFeedResponse> {
     coordinator
-        .resolver()
+        .sources()
         .prepare_feed(request, None::<&Published>)
         .await?
         .apply(coordinator)

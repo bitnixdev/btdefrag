@@ -35,7 +35,7 @@ async fn spock_bep_0012_selection() -> Result<()> {
         let hash = meta.info_hash;
         db.register_torrent(&meta, &[1; 20], 6881).await?;
         let dir = tempfile::tempdir()?;
-        let mut coordinator = DownloadCoordinator::new(
+        let mut coordinator = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),
@@ -88,7 +88,7 @@ async fn spock_bep_0012_selection() -> Result<()> {
             } else {
                 let text = format!("{magnet}&so={so}{urls}");
                 coordinator
-                    .resolver()
+                    .sources()
                     .select(&text)
                     .await?
                     .start(&mut coordinator, dir.path())

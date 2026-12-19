@@ -223,7 +223,7 @@ impl HybridSeed {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("catalog.sqlite");
         let db = OwnDb::connect(&path).await?;
-        let first = DownloadCoordinator::new(
+        let first = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),
@@ -234,7 +234,7 @@ impl HybridSeed {
             json!({"state":{"registered":!db.get_all_torrents().await?.is_empty()}}),
             json!({"action":"open","args":[dual],"state":{"dual":self.source(dual)?.torrent_path.contains("urn:btih")}}),
         ];
-        let resolver = first.resolver();
+        let resolver = first.sources();
         let (input, seen) = self
             .exchange(false, resolver.parse_source(self.source(dual)?, 1))
             .await?;
@@ -261,7 +261,7 @@ impl HybridSeed {
         drop(first);
         drop(db);
         let db = OwnDb::connect(&path).await?;
-        let mut client = DownloadCoordinator::new(
+        let mut client = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),
@@ -274,7 +274,7 @@ impl HybridSeed {
                 db.unregister_file_by_path(out.to_str().unwrap()).await?;
                 std::fs::remove_file(&out)?;
                 let link = client
-                    .resolver()
+                    .sources()
                     .select(&self.source(dual)?.torrent_path)
                     .await?;
                 let ids = link.start(&mut client, dir.path()).await?;

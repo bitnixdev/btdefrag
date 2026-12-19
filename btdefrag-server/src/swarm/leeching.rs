@@ -472,7 +472,7 @@ impl LeechingSwarm {
             }
             Err(error) => warn!("failed to restore published byte counts: {error}"),
         }
-        let mut progress = self.account.monitor();
+        let mut progress = self.account.progress();
 
         // Direct peers can be reached while the tracker is still pending.
         self.connect_to_new_peers().await;
@@ -2581,7 +2581,7 @@ mod tests {
     async fn spock_bep_0023_identity() -> anyhow::Result<()> {
         use crate::{
             bep::{bep_0003::handshake::Handshake, bep_0009::Magnet},
-            swarm::magnet::MagnetResolver,
+            swarm::magnet::MagnetLookup,
             tracker::AnnounceEvent,
         };
         use anyhow::Context;
@@ -2649,12 +2649,8 @@ mod tests {
                         if metadata {
                             let uri = format!("magnet:?xt=urn:btih:{}&tr={url}", hex::encode(hash));
                             let magnet = Magnet::try_from(uri.as_str())?;
-                            let resolver = MagnetResolver::new(
-                                Default::default(),
-                                client,
-                                swarm.peer_id,
-                                6881,
-                            );
+                            let resolver =
+                                MagnetLookup::new(Default::default(), client, swarm.peer_id, 6881);
                             // The fixture closes as soon as a frame arrives.
                             let _ = resolver.routed(&magnet).await;
                             return Ok::<_, anyhow::Error>(false);

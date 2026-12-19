@@ -1,7 +1,7 @@
 //! BEP 49 traversal is opt-in and bounded. Authenticate a BEP 46 HEAD
 //! before resolving peer metadata and keep its key across older revisions.
 //! An item is opaque data. It is never automatically opened as a torrent.
-use super::{DownloadCoordinator, MagnetDownload, Metainfo, SourceResolver};
+use super::{Downloads, MagnetDownload, Metainfo, SourceCatalog};
 use crate::bep::{
     bep_0027::Discovery,
     bep_0036::FeedContacts,
@@ -20,7 +20,7 @@ pub(crate) struct FeedSelection {
     origin: Option<(UpdateSource, Revision)>,
 }
 
-impl SourceResolver {
+impl SourceCatalog {
     pub(crate) async fn prepare_feed(
         &self,
         request: DistributedFeedRequest,
@@ -100,10 +100,7 @@ impl SourceResolver {
 impl FeedSelection {
     /// The caller holds the coordinator lock only around final validation
     /// and admission, never across DHT lookups or metadata requests.
-    pub(crate) async fn apply(
-        self,
-        downloads: &mut DownloadCoordinator,
-    ) -> Result<DistributedFeedResponse> {
+    pub(crate) async fn apply(self, downloads: &mut Downloads) -> Result<DistributedFeedResponse> {
         let admission = if let Some((source, revision)) = &self.origin {
             source.require_current(&downloads.db, revision).await?;
             revision.into()

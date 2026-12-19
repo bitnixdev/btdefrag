@@ -96,7 +96,7 @@ async fn exercise(catalog: Catalog, proof: Proof, intact: bool) -> Result<()> {
     let root = dir.path().canonicalize()?;
     let db = OwnDb::connect_in_memory().await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut tracker = Recorder::listen(listener.local_addr()?.port()).await?;
+    let mut tracker = LoopbackTracker::listen(listener.local_addr()?.port()).await?;
     let mut trace = vec![tracker.idle()];
     let prior = donor(&db, &root, catalog, intact).await?;
     let field = |name: &[u8], size: i64, flag: &[u8]| {
@@ -180,7 +180,7 @@ async fn exercise(catalog: Catalog, proof: Proof, intact: bool) -> Result<()> {
     }
     let path = root.join("new.torrent");
     fs::write(&path, raw)?;
-    let mut coordinator = DownloadCoordinator::new(
+    let mut coordinator = Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
         Default::default(),
@@ -202,7 +202,7 @@ async fn exercise(catalog: Catalog, proof: Proof, intact: bool) -> Result<()> {
             file_index,
             torrent_path: path.display().to_string(),
         };
-        let job = coordinator.resolver().prepare(size, vec![input]).await?;
+        let job = coordinator.sources().prepare(size, vec![input]).await?;
         if tasks.is_empty() {
             ready = job.sources[0].verifies(0, b"QWET");
         }

@@ -49,9 +49,9 @@ pub(super) struct Announce {
     pub(super) completed: bool,
 }
 
-pub(super) struct Monitor(watch::Receiver<Ledger>);
+pub(super) struct Progress(watch::Receiver<Ledger>);
 
-impl Monitor {
+impl Progress {
     pub(super) fn observe(&mut self) -> Announce {
         self.0.borrow_and_update().snapshot()
     }
@@ -72,8 +72,8 @@ impl Account {
         )
     }
 
-    pub(super) fn monitor(&self) -> Monitor {
-        Monitor(self.0.subscribe())
+    pub(super) fn progress(&self) -> Progress {
+        Progress(self.0.subscribe())
     }
 
     pub(super) fn received(&self, count: u64) {
@@ -120,13 +120,13 @@ mod tests {
     fn empty_and_preexisting_files_never_signal_completion() {
         let empty = Account::new(0);
         empty.published(0, 0);
-        assert!(!empty.monitor().observe().completed);
+        assert!(!empty.progress().observe().completed);
 
         let resumed = Account::new(4);
         resumed.restored(0, 0);
         resumed.restored(0, 4);
         resumed.published(0, 4);
-        let state = resumed.monitor().observe();
+        let state = resumed.progress().observe();
         assert_eq!((state.left, state.downloaded), (0, 0));
         assert!(!state.completed);
     }
@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn partial_versions_are_released_on_abort_and_replaced_on_publication() {
         let account = Account::new(7);
-        let mut reports = account.monitor();
+        let mut reports = account.progress();
         account.published(0, 0);
         account.verified(0, 1, 3);
         account.verified(0, 2, 2);
@@ -159,7 +159,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_does_not_leave_a_ready_notification() {
-        let mut reports = Account::new(5).monitor();
+        let mut reports = Account::new(5).progress();
         assert!(reports.changed().await.is_err());
     }
 }

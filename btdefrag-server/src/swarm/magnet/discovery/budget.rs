@@ -111,7 +111,7 @@ impl Visits {
                 .concat()
             }),
         );
-        let resolver = MagnetResolver::new(
+        let resolver = MagnetLookup::new(
             Default::default(),
             Arc::new(TrackerClient::new()),
             [7; 20],

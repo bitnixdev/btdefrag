@@ -356,14 +356,14 @@ impl MetadataChannel {
 }
 
 #[derive(Clone)]
-pub struct MagnetResolver {
+pub struct MagnetLookup {
     routes: SwarmRoutes,
     trackers: Arc<TrackerClient>,
     peer_id: [u8; 20],
     port: u16,
 }
 
-impl MagnetResolver {
+impl MagnetLookup {
     pub fn new(
         routes: SwarmRoutes,
         trackers: Arc<TrackerClient>,

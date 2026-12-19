@@ -1,9 +1,9 @@
 mod accounting;
+pub mod catalog;
 pub mod command_loop;
 pub mod commands;
-pub mod coordinator;
 pub mod dht;
-pub mod download_coordinator;
+pub mod downloads;
 pub mod inbound;
 pub mod leeching;
 mod magnet;

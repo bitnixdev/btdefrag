@@ -21,7 +21,7 @@ mod web_seeds;
 #[derive(Clone)]
 pub struct OwnDb {
     pool: SqlitePool,
-    publishers: updates::Publishers,
+    publications: updates::PublicationLocks,
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +134,7 @@ impl OwnDb {
 
         Ok(Self {
             pool,
-            publishers: Default::default(),
+            publications: Default::default(),
         })
     }
 
@@ -143,7 +143,7 @@ impl OwnDb {
     pub fn new(pool: SqlitePool) -> Self {
         Self {
             pool,
-            publishers: Default::default(),
+            publications: Default::default(),
         }
     }
 
@@ -170,7 +170,7 @@ impl OwnDb {
 
         Ok(Self {
             pool,
-            publishers: Default::default(),
+            publications: Default::default(),
         })
     }
 

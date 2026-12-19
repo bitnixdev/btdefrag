@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use btdefrag_proto::btdefrag::{AddTorrentProgress, ScanProgress};
 
-use crate::swarm::coordinator::{AddTorrentResult, AttachResult, DetachResult, FillFileResult};
+use crate::swarm::catalog::{AddTorrentResult, AttachResult, DetachResult, FillFileResult};
 
 /// Commands that mutate seeding state. Each variant carries a oneshot sender
 /// for the reply so the API handler can await the result.

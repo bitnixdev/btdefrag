@@ -34,7 +34,7 @@ struct ActiveDownload {
     task: tokio::task::JoinHandle<bool>,
 }
 
-pub struct DownloadCoordinator {
+pub struct Downloads {
     db: OwnDb,
     tracker_client: Arc<TrackerClient>,
     peer_id: [u8; 20],
@@ -126,13 +126,13 @@ impl TryFrom<btdefrag_proto::btdefrag::DownloadSourceMsg> for SourceMembership {
 
 /// Resolve metadata outside the coordinator mutex. No DB writes or download
 /// tasks start until every requested source has been authenticated.
-pub struct SourceResolver {
+pub struct SourceCatalog {
     db: OwnDb,
     routes: SwarmRoutes,
-    magnets: super::magnet::MagnetResolver,
+    magnets: super::magnet::MagnetLookup,
 }
 
-impl SourceResolver {
+impl SourceCatalog {
     pub(super) async fn magnet(
         &self,
         magnet: &crate::bep::bep_0009::Magnet,
@@ -260,7 +260,7 @@ pub struct MagnetDownload {
     peers: Option<Arc<PeerHints>>,
 }
 
-impl SourceResolver {
+impl SourceCatalog {
     pub async fn select(&self, text: &str) -> Result<MagnetDownload> {
         let magnet = Magnet::try_from(text)?;
         self.select_magnet(&magnet).await
@@ -287,7 +287,7 @@ impl MagnetDownload {
     /// directory components or symlinks.
     pub async fn start(
         self,
-        coordinator: &mut DownloadCoordinator,
+        coordinator: &mut Downloads,
         directory: &std::path::Path,
     ) -> Result<Vec<i64>> {
         self.start_checked(coordinator, directory, Admission::Direct)
@@ -296,7 +296,7 @@ impl MagnetDownload {
 
     async fn start_checked(
         self,
-        coordinator: &mut DownloadCoordinator,
+        coordinator: &mut Downloads,
         directory: &std::path::Path,
         admission: Admission<'_>,
     ) -> Result<Vec<i64>> {
@@ -373,7 +373,7 @@ pub struct PreparedDownload {
 }
 
 impl PreparedDownload {
-    pub async fn start(self, coordinator: &mut DownloadCoordinator, path: &str) -> Result<i64> {
+    pub async fn start(self, coordinator: &mut Downloads, path: &str) -> Result<i64> {
         let id = coordinator
             .db
             .create_download(path, self.target_size, &self.inputs)
@@ -384,7 +384,7 @@ impl PreparedDownload {
     }
 }
 
-impl DownloadCoordinator {
+impl Downloads {
     pub fn new(
         db: OwnDb,
         tracker_client: Arc<TrackerClient>,
@@ -420,11 +420,11 @@ impl DownloadCoordinator {
         }
     }
 
-    pub fn resolver(&self) -> SourceResolver {
-        SourceResolver {
+    pub fn sources(&self) -> SourceCatalog {
+        SourceCatalog {
             db: self.db.clone(),
             routes: self.routes.clone(),
-            magnets: super::magnet::MagnetResolver::new(
+            magnets: super::magnet::MagnetLookup::new(
                 self.routes.clone(),
                 self.tracker_client.clone(),
                 self.peer_id,
@@ -653,7 +653,7 @@ mod tests {
             torrent_path: path.to_string_lossy().into_owned(),
         };
         let db = OwnDb::connect_in_memory().await?;
-        let mut coordinator = DownloadCoordinator::new(
+        let mut coordinator = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),
@@ -663,14 +663,14 @@ mod tests {
         for (h, i, size) in [(hash, 2, 5), (hash, 1, 6), ([0; 20], 1, 5)] {
             assert!(
                 coordinator
-                    .resolver()
+                    .sources()
                     .prepare(size, vec![membership(h, i)])
                     .await
                     .is_err()
             );
         }
         let (input, _) = coordinator
-            .resolver()
+            .sources()
             .parse_source(membership(hash, 1), 5)
             .await?;
         let invalid = DownloadInput {
@@ -689,7 +689,7 @@ mod tests {
         assert!(db.get_torrent_info(&hash).await?.is_none());
 
         let (input, _) = coordinator
-            .resolver()
+            .sources()
             .parse_source(membership(hash, 1), 5)
             .await?;
         let paused = db

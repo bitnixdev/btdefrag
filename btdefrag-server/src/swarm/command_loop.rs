@@ -1,7 +1,7 @@
 // Seeding loop: single-threaded actor that owns all mutable seeding state.
 //
 // All mutation operations are received as Command messages via an mpsc channel.
-// The actor owns the SeedingCoordinator (which in turn owns active_swarms,
+// The actor owns the SeedCatalog (which in turn owns active_swarms,
 // OwnDb, FileStore, TrackerClient, SwarmRoutes).
 // Only reachable via the command channel.
 
@@ -12,24 +12,20 @@ use tokio::sync::mpsc;
 use btdefrag_proto::btdefrag::ScanProgress;
 
 use crate::storage::scan::DirectoryScan;
+use crate::swarm::catalog::SeedCatalog;
 use crate::swarm::commands::{Command, ScanCommandResult};
-use crate::swarm::coordinator::SeedingCoordinator;
 use crate::web::events::{EventTx, StateEvent};
 
 pub struct SeedingLoop {
-    coordinator: SeedingCoordinator,
+    catalog: SeedCatalog,
     rx: mpsc::Receiver<Command>,
     event_tx: EventTx,
 }
 
 impl SeedingLoop {
-    pub fn new(
-        coordinator: SeedingCoordinator,
-        rx: mpsc::Receiver<Command>,
-        event_tx: EventTx,
-    ) -> Self {
+    pub fn new(catalog: SeedCatalog, rx: mpsc::Receiver<Command>, event_tx: EventTx) -> Self {
         Self {
-            coordinator,
+            catalog,
             rx,
             event_tx,
         }
@@ -38,7 +34,7 @@ impl SeedingLoop {
     /// Run the actor loop. Resumes seeding on startup, then processes commands.
     pub async fn run(mut self) {
         // Resume seeding before entering the command loop
-        if let Err(e) = self.coordinator.resume_seeding().await {
+        if let Err(e) = self.catalog.resume_seeding().await {
             warn!("failed to resume seeding: {e}");
         }
 
@@ -62,7 +58,7 @@ impl SeedingLoop {
                 reply,
             } => {
                 let result = self
-                    .coordinator
+                    .catalog
                     .add_torrent(&torrent_path, &data_directory, progress_tx)
                     .await;
                 if result.is_ok() {
@@ -76,7 +72,7 @@ impl SeedingLoop {
                 paths,
                 reply,
             } => {
-                let result = self.coordinator.attach_paths(&info_hash, &paths).await;
+                let result = self.catalog.attach_paths(&info_hash, &paths).await;
                 if result.is_ok() {
                     self.emit_event();
                 }
@@ -89,8 +85,8 @@ impl SeedingLoop {
                 reply,
             } => {
                 let result = match info_hash {
-                    Some(ih) => self.coordinator.detach_paths(&ih, &paths).await,
-                    None => self.coordinator.detach_all(&paths).await,
+                    Some(ih) => self.catalog.detach_paths(&ih, &paths).await,
+                    None => self.catalog.detach_all(&paths).await,
                 };
                 if result.is_ok() {
                     self.emit_event();
@@ -99,7 +95,7 @@ impl SeedingLoop {
             }
 
             Command::StopTorrent { info_hash, reply } => {
-                let result = self.coordinator.stop_torrent(&info_hash).await;
+                let result = self.catalog.stop_torrent(&info_hash).await;
                 if result.is_ok() {
                     self.emit_event();
                 }
@@ -107,7 +103,7 @@ impl SeedingLoop {
             }
 
             Command::StopFile { disk_path, reply } => {
-                let result = self.coordinator.stop_file(&disk_path).await;
+                let result = self.catalog.stop_file(&disk_path).await;
                 if result.is_ok() {
                     self.emit_event();
                 }
@@ -115,7 +111,7 @@ impl SeedingLoop {
             }
 
             Command::RemoveFile { disk_path, reply } => {
-                let result = self.coordinator.remove_file(&disk_path).await;
+                let result = self.catalog.remove_file(&disk_path).await;
                 if result.is_ok() {
                     self.emit_event();
                 }
@@ -156,7 +152,7 @@ impl SeedingLoop {
                 reply,
             } => {
                 let result = self
-                    .coordinator
+                    .catalog
                     .fill_file(&target_path, &source_info_hash, source_file_index)
                     .await;
                 if result.is_ok() {
@@ -172,7 +168,7 @@ impl SeedingLoop {
         file_id: i64,
         file_path: &str,
     ) -> Result<(bool, String)> {
-        let db = self.coordinator.db();
+        let db = self.catalog.db();
         if file_id != 0 {
             let ok = db.unregister_file_by_id(file_id).await?;
             Ok((ok, format!("file_id={}", file_id)))
@@ -190,7 +186,7 @@ impl SeedingLoop {
         include_dotfiles: bool,
         progress_tx: &mpsc::Sender<ScanProgress>,
     ) -> Result<ScanCommandResult> {
-        let result = DirectoryScan::new(self.coordinator.file_store().clone())
+        let result = DirectoryScan::new(self.catalog.file_store().clone())
             .scan_directories(paths, include_dotfiles, progress_tx)
             .await?;
 
@@ -214,11 +210,11 @@ impl SeedingLoop {
             })
             .await;
 
-        if let Err(e) = self.coordinator.reconcile_memberships().await {
+        if let Err(e) = self.catalog.reconcile_memberships().await {
             warn!("post-scan membership reconciliation failed: {e}");
         }
         if result.files_registered > 0 {
-            if let Err(e) = self.coordinator.check_inactive_torrents().await {
+            if let Err(e) = self.catalog.check_inactive_torrents().await {
                 warn!("post-scan torrent check failed: {e}");
             }
         }

@@ -25,12 +25,12 @@ type Reply = oneshot::Sender<io::Result<UtpStream>>;
 type Key = (SocketAddr, u16);
 
 #[derive(Clone)]
-pub struct UtpDialer {
+pub struct UtpOutbound {
     calls: mpsc::Sender<(SocketAddr, Reply)>,
     local: SocketAddr,
 }
 
-impl UtpDialer {
+impl UtpOutbound {
     pub fn local_addr(&self) -> SocketAddr {
         self.local
     }
@@ -46,7 +46,7 @@ impl UtpDialer {
 }
 
 pub struct UtpPort {
-    dialer: UtpDialer,
+    outbound: UtpOutbound,
     incoming: mpsc::Receiver<(UtpStream, SocketAddr)>,
 }
 
@@ -95,7 +95,7 @@ impl UtpPort {
             let (dialer, calls) = mpsc::channel(64);
             let (accepted, incoming) = mpsc::channel(64);
             let local = socket.local_addr();
-            let dispatcher = Dispatcher {
+            let dispatcher = UtpSessions {
                 socket,
                 krpc,
                 accepted,
@@ -105,7 +105,7 @@ impl UtpPort {
             };
             tokio::spawn(dispatcher.run(calls, cancel));
             Self {
-                dialer: UtpDialer {
+                outbound: UtpOutbound {
                     calls: dialer,
                     local,
                 },
@@ -115,8 +115,8 @@ impl UtpPort {
         Ok((listener, sockets))
     }
 
-    pub fn dialer(&self) -> UtpDialer {
-        self.dialer.clone()
+    pub fn outbound(&self) -> UtpOutbound {
+        self.outbound.clone()
     }
 
     pub(crate) async fn accept(&mut self) -> io::Result<(UtpStream, SocketAddr)> {
@@ -147,7 +147,7 @@ struct Datagram {
     _permit: OwnedSemaphorePermit,
 }
 
-struct Dispatcher {
+struct UtpSessions {
     socket: Endpoint,
     krpc: [Option<mpsc::Sender<(Bytes, SocketAddr)>>; 2],
     accepted: mpsc::Sender<(UtpStream, SocketAddr)>,
@@ -156,7 +156,7 @@ struct Dispatcher {
     memory: Arc<Semaphore>,
 }
 
-impl Dispatcher {
+impl UtpSessions {
     async fn run(
         mut self,
         mut calls: mpsc::Receiver<(SocketAddr, Reply)>,

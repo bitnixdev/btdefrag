@@ -1,11 +1,11 @@
 //! An initial seeder must authenticate the entire tree before offering
 //! any piece. A partial seed can reuse only previously authenticated paths.
-use super::SeedingCoordinator;
+use super::SeedCatalog;
 use crate::storage::layout::TorrentLayout;
 use anyhow::Result;
 use sha1::{Digest, Sha1};
 
-impl SeedingCoordinator {
+impl SeedCatalog {
     pub(super) async fn verify_merkle(
         &self,
         layout: &TorrentLayout,
@@ -60,7 +60,7 @@ impl FillEvidence {
     }
 }
 
-impl SeedingCoordinator {
+impl SeedCatalog {
     pub(super) async fn fill_evidence(
         &self,
         layout: &TorrentLayout,

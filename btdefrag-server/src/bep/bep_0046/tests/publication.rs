@@ -8,7 +8,7 @@ pub(super) struct Put {
     pub(super) result: oneshot::Sender<Result<usize>>,
 }
 
-impl Store {
+impl FakeNetwork {
     fn held() -> (Self, mpsc::UnboundedReceiver<Put>) {
         let (pending, received) = mpsc::unbounded_channel();
         (
@@ -67,7 +67,7 @@ async fn spock_bep_0046_publication() -> Result<()> {
         ] {
             let db = OwnDb::connect_in_memory().await?;
             let hash = registered(&db, false).await?;
-            let (store, mut received) = Store::held();
+            let (store, mut received) = FakeNetwork::held();
             let mut run = vec![json!({"state":store.snapshot(&db,false).await?})];
             if existing {
                 source("")?.accept(&db, sample(0, hash)?).await?;
@@ -118,10 +118,10 @@ async fn no_storage_reply_keeps_the_previous_subscription_and_restart_head() -> 
     let db = OwnDb::connect(&path).await?;
     let hash = registered(&db, false).await?;
     let previous = sample(0, hash)?;
-    let published = Store::empty();
+    let published = FakeNetwork::empty();
     let mut stream = published.session(&db).publish(request(&previous)?).await?;
     assert_eq!(stream.next().await.unwrap()?.storage_replies, Some(3));
-    let (store, mut received) = Store::held();
+    let (store, mut received) = FakeNetwork::held();
     let mut candidate = store
         .session(&db)
         .publish(request(&sample(1, hash)?)?)
@@ -155,7 +155,7 @@ async fn competing_puts_share_an_authority_and_release_on_drop() -> Result<()> {
         let first = sample(1, hash)?;
         let value = [b"d2:ih20:".as_slice(), &hash, b"1:xi0ee"].concat();
         let conflicting = MutableItem::sign(&SEED, b"salt", 1, &value)?;
-        let (store, mut received) = Store::held();
+        let (store, mut received) = FakeNetwork::held();
         let mut winner = store.session(&db).publish(request(&first)?).await?;
         let mut other = store.session(&db).publish(request(&conflicting)?).await?;
         let pending = begin(&mut winner, &mut received).await?;
@@ -206,7 +206,7 @@ async fn stale_unpolled_publication_never_sends_a_put() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let hash = registered(&db, false).await?;
     let proposed = sample(1, hash)?;
-    let store = Store::empty();
+    let store = FakeNetwork::empty();
     let mut stream = store.session(&db).publish(request(&proposed)?).await?;
     let newest = sample(2, hash)?;
     source("")?.accept(&db, newest.clone()).await?;

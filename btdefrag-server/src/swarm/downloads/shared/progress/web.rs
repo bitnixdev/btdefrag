@@ -185,7 +185,7 @@ impl Race {
         std::fs::write(&metainfo, raw)?;
         let db = OwnDb::connect_in_memory().await?;
         let client = Arc::new(TrackerClient::new());
-        let mut coordinator = DownloadCoordinator::new(
+        let mut coordinator = Downloads::new(
             db.clone(),
             client.clone(),
             Default::default(),
@@ -200,7 +200,7 @@ impl Race {
             file_index: 0,
             torrent_path: metainfo.to_string_lossy().into_owned(),
         };
-        let (input, source) = coordinator.resolver().parse_source(source, 8).await?;
+        let (input, source) = coordinator.sources().parse_source(source, 8).await?;
         let id = db
             .create_download(target.to_str().unwrap(), 8, &[input])
             .await?;

@@ -3,8 +3,8 @@ use crate::{bep::conformance::trace_model, swarm::multi_source::SourceLayout};
 use serde_json::json;
 use sha1::{Digest, Sha1};
 
-fn host(db: OwnDb) -> SeedingCoordinator {
-    SeedingCoordinator::new(
+fn host(db: OwnDb) -> SeedCatalog {
+    SeedCatalog::new(
         db,
         SwarmRoutes::default(),
         [0; 20],

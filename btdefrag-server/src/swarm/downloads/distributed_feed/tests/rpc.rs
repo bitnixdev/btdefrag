@@ -2,7 +2,7 @@
 //! The mutable item identifies the feed. Only its exact metainfo is cached.
 use super::*;
 use crate::{
-    api::{BtDefragService, ServerState},
+    api::{BtDefragRpc, ServerState},
     bep::bep_0005::node::DhtNode,
 };
 use btdefrag_proto::btdefrag::{
@@ -52,7 +52,7 @@ async fn inspect() -> Result<()> {
     .await?;
     let publication = Published::head(hash, 1)?;
     assert!(writer.put_mutable(&publication.0, None).await? > 0);
-    let server = BtDefragService {
+    let server = BtDefragRpc {
         state: Arc::new(RwLock::new(ServerState {
             dht: Some(reader),
             tracker_client: Arc::new(TrackerClient::new()),
@@ -60,7 +60,7 @@ async fn inspect() -> Result<()> {
             own_db: Some(db.clone()),
             file_store: None,
             command_tx: None,
-            download_coordinator: Some(Arc::new(Mutex::new(downloads(&db)))),
+            downloads: Some(Arc::new(Mutex::new(downloads(&db)))),
         })),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await?;

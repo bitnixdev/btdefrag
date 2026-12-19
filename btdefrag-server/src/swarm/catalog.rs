@@ -24,7 +24,7 @@ use crate::tracker::TrackerClient;
 
 mod merkle;
 
-pub struct SeedingCoordinator {
+pub struct SeedCatalog {
     http_seed: bool,
     super_seed: bool,
     db: OwnDb,
@@ -36,7 +36,7 @@ pub struct SeedingCoordinator {
     active_swarms: HashMap<[u8; 20], ActiveSwarm>,
 }
 
-impl SeedingCoordinator {
+impl SeedCatalog {
     pub fn new(
         db: OwnDb,
         routes: SwarmRoutes,
@@ -1585,11 +1585,11 @@ mod tests {
     use std::io::Write;
     use tempfile::TempDir;
 
-    /// Build a SeedingCoordinator backed by an in-memory DB (no real networking).
-    async fn test_coordinator() -> SeedingCoordinator {
+    /// Build a SeedCatalog backed by an in-memory DB (no real networking).
+    async fn test_catalog() -> SeedCatalog {
         let db = OwnDb::connect_in_memory().await.unwrap();
         let routes = SwarmRoutes::default();
-        SeedingCoordinator::new(db, routes, [0u8; 20], 0, Arc::new(TrackerClient::new()))
+        SeedCatalog::new(db, routes, [0u8; 20], 0, Arc::new(TrackerClient::new()))
     }
 
     /// Helper: compute SHA-1 of a chunk.
@@ -1644,7 +1644,7 @@ mod tests {
             std::fs::write(path("bundle.torrent"), bytes)?;
             std::fs::write(path("a"), a)?;
             std::fs::write(path("b"), b)?;
-            let mut coord = test_coordinator().await;
+            let mut coord = test_catalog().await;
             let (tx, _progress) = mpsc::channel(32);
             let alias = directory.join("nested");
             std::fs::create_dir(&alias)?;
@@ -1781,7 +1781,7 @@ mod tests {
             let other = b"keep seeding";
             std::fs::write(path("a"), original)?;
             std::fs::write(path("b"), other)?;
-            let mut coord = test_coordinator().await;
+            let mut coord = test_catalog().await;
             let db = coord.db().clone();
             let mut topics = Vec::new();
             let mut views = Vec::new();
@@ -1942,7 +1942,7 @@ mod tests {
         std::fs::write(tmp.path().join("a"), a)?;
         std::fs::write(tmp.path().join("b"), &b)?;
 
-        let mut coord = test_coordinator().await;
+        let mut coord = test_catalog().await;
         let (tx, _rx) = mpsc::channel(32);
         let added = coord
             .add_torrent(path.to_str().unwrap(), tmp.path().to_str().unwrap(), tx)
@@ -1981,7 +1981,7 @@ mod tests {
         let path = tmp.path().join("sample");
         std::fs::write(&path, data)?;
         for expected in [data.as_slice(), b"different v2"] {
-            let mut coord = test_coordinator().await;
+            let mut coord = test_catalog().await;
             let size = data.len() as i64;
             let info = serde_bencode::to_bytes(&Dict(
                 [
@@ -2065,7 +2065,7 @@ mod tests {
             .into(),
         ))?;
         let hash = sha1_hash(&info);
-        let mut coord = test_coordinator().await;
+        let mut coord = test_catalog().await;
         let db = &coord.db;
         db.upsert_torrent(
             &hash,
@@ -2173,7 +2173,7 @@ mod tests {
         std::fs::write(&path, bytes)?;
         std::fs::write(tmp.path().join("a"), a)?;
         std::fs::write(tmp.path().join("b"), &b)?;
-        let mut coord = test_coordinator().await;
+        let mut coord = test_catalog().await;
         let (tx, _rx) = mpsc::channel(32);
         let added = coord
             .add_torrent(path.to_str().unwrap(), tmp.path().to_str().unwrap(), tx)
@@ -2216,7 +2216,7 @@ mod tests {
 
     #[tokio::test]
     async fn fill_file_copies_missing_pieces() {
-        let coord = test_coordinator().await;
+        let coord = test_catalog().await;
         let db = coord.db();
         let tmp = TempDir::new().unwrap();
 
@@ -2336,7 +2336,7 @@ mod tests {
 
     #[tokio::test]
     async fn fill_file_rejects_unrelated_file() {
-        let coord = test_coordinator().await;
+        let coord = test_catalog().await;
         let db = coord.db();
         let tmp = TempDir::new().unwrap();
 

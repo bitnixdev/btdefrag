@@ -1,5 +1,5 @@
 use super::*;
-use crate::{bep::conformance, swarm::coordinator::SeedingCoordinator, tracker::TrackerClient};
+use crate::{bep::conformance, swarm::catalog::SeedCatalog, tracker::TrackerClient};
 use serde_bencode::value::Value::{self, Bytes, Dict, Int, List};
 use serde_json::json;
 use sha1::{Digest, Sha1};
@@ -43,7 +43,7 @@ fn topic(info: &Value) -> Result<Vec<u8>> {
 async fn seed(db: &OwnDb, root: &Path, metainfo: Value) -> Result<()> {
     let path = root.join("prior.torrent");
     fs::write(&path, serde_bencode::to_bytes(&metainfo)?)?;
-    let mut host = SeedingCoordinator::new(
+    let mut host = SeedCatalog::new(
         db.clone(),
         Default::default(),
         [17; 20],
@@ -355,7 +355,7 @@ async fn receive(related: bool) -> Result<serde_json::Value> {
         handshake::Handshake,
         messages::{PeerCodec, PeerMessage},
     };
-    use crate::swarm::download_coordinator::{DownloadCoordinator, SourceMembership};
+    use crate::swarm::downloads::{Downloads, SourceMembership};
     use futures::{SinkExt, StreamExt};
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -387,7 +387,7 @@ async fn receive(related: bool) -> Result<serde_json::Value> {
     }
     seed(&db, &root, encode(old)).await?;
     fs::write(&path, serde_bencode::to_bytes(&envelope)?)?;
-    let mut coordinator = DownloadCoordinator::new(
+    let mut coordinator = Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
         Default::default(),
@@ -400,7 +400,7 @@ async fn receive(related: bool) -> Result<serde_json::Value> {
         torrent_path: path.to_str().unwrap().to_owned(),
     })?;
     let prepared = coordinator
-        .resolver()
+        .sources()
         .prepare(WANTED.len() as i64, vec![membership])
         .await?;
     let id = prepared

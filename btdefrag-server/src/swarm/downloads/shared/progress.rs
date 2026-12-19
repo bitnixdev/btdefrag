@@ -9,19 +9,19 @@ mod web;
 
 mod local;
 
-struct Recorder {
+struct LoopbackTracker {
     endpoint: String,
     requests: mpsc::UnboundedReceiver<Uri>,
     end: CancellationToken,
 }
 
-impl Drop for Recorder {
+impl Drop for LoopbackTracker {
     fn drop(&mut self) {
         self.end.cancel()
     }
 }
 
-impl Recorder {
+impl LoopbackTracker {
     async fn listen(peer: u16) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
@@ -134,7 +134,7 @@ async fn exercise(pad: bool, private: bool, corrupt: bool, resume: bool) -> Resu
     let dir = tempfile::tempdir()?;
     let db = OwnDb::connect_in_memory().await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut tracker = Recorder::listen(listener.local_addr()?.port()).await?;
+    let mut tracker = LoopbackTracker::listen(listener.local_addr()?.port()).await?;
     let first = if pad { b"xyz".as_slice() } else { b"xyz!" };
     let mut data = first.to_vec();
     data.resize(4, 0);
@@ -175,7 +175,7 @@ async fn exercise(pad: bool, private: bool, corrupt: bool, resume: bool) -> Resu
         hash,
         data,
     };
-    let mut coordinator = DownloadCoordinator::new(
+    let mut coordinator = Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
         Default::default(),

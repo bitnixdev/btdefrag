@@ -144,7 +144,7 @@ impl Origin {
         .await?;
         db.remember_web_seeds(&meta).await?;
         let client = Arc::new(TrackerClient::new());
-        let mut coordinator = DownloadCoordinator::new(
+        let mut coordinator = Downloads::new(
             db.clone(),
             client.clone(),
             Default::default(),
@@ -157,7 +157,7 @@ impl Origin {
         let magnet = |file| format!("magnet:?xt=urn:btih:{}&so={file}", hex::encode(hash));
         let mut trace = vec![json!({"state":self.observed(dir.path())})];
         let first = coordinator
-            .resolver()
+            .sources()
             .select(&magnet(0))
             .await?
             .start(&mut coordinator, dir.path())
@@ -174,7 +174,7 @@ impl Origin {
         db.remember_web_seeds(&self.torrent(script ^ (change == 2), hints)?)
             .await?;
         let second = coordinator
-            .resolver()
+            .sources()
             .select(&magnet(1))
             .await?
             .start(&mut coordinator, dir.path())
@@ -191,7 +191,7 @@ impl Origin {
         assert!(coordinator.cancel_download(first).await?);
         db.remember_web_seeds(&meta).await?;
         let third = coordinator
-            .resolver()
+            .sources()
             .select(&magnet(2))
             .await?
             .start(&mut coordinator, dir.path())

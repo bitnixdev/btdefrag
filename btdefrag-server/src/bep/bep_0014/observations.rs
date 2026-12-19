@@ -73,7 +73,7 @@ impl Loopback {
         Ok(hashes)
     }
 
-    async fn receive(&self, site: &Service, hash: Hash, notice: u8) -> Result<()> {
+    async fn receive(&self, site: &Beacon, hash: Hash, notice: u8) -> Result<()> {
         let host = if notice == 3 {
             "239.192.152.140:6771"
         } else {
@@ -100,7 +100,7 @@ impl Loopback {
     }
 }
 
-impl Service {
+impl Beacon {
     fn fixture() -> Self {
         Self {
             port: 6881,
@@ -143,7 +143,7 @@ async fn spock_bep_0014() -> Result<()> {
         expected.set_port(9001);
         for enabled in [false, true] {
             for trust in 0..5 {
-                let site = Service::fixture();
+                let site = Beacon::fixture();
                 let cancel = CancellationToken::new();
                 if trace.is_empty() {
                     trace.push(json!({"state":{"stopped":cancel.is_cancelled()}}));
@@ -191,7 +191,7 @@ async fn spock_bep_0014() -> Result<()> {
 async fn spock_bep_0014_cadence() -> Result<()> {
     let v4 = Loopback::open(false).await?;
     let v6 = Loopback::open(true).await?;
-    let site = Service::fixture();
+    let site = Beacon::fixture();
     let _incoming = site.subscribe(3, true, &CancellationToken::new())?;
     let mut trace = vec![
         json!({"state":{"v4":!v4.emitted().await?.is_empty(),"v6":!v6.emitted().await?.is_empty()}}),
@@ -211,7 +211,7 @@ async fn spock_bep_0014_cadence() -> Result<()> {
 async fn one_packet_a_minute_even_with_late_joins_and_shared_leases() -> Result<()> {
     let wire = Loopback::open(false).await?;
     let links = std::slice::from_ref(&wire.link);
-    let site = Service::fixture();
+    let site = Beacon::fixture();
     let remove = CancellationToken::new();
     let _first = site.subscribe(3, true, &remove)?;
     let _second = site.subscribe(3, true, &CancellationToken::new())?;
@@ -270,7 +270,7 @@ fn malformed_discovery_never_produces_a_partial_contact() {
 
 #[tokio::test(start_paused = true)]
 async fn scopes_duplicates_and_closed_subscribers_are_independent() -> Result<()> {
-    let site = Service::fixture();
+    let site = Beacon::fixture();
     let cancel = CancellationToken::new();
     let mut stream = site.subscribe(3, true, &cancel)?;
     let group = SocketAddr::from((V6, PORT));
@@ -308,9 +308,9 @@ impl LocalDiscovery {
 
     pub(crate) async fn replay(&self, topics: &[Hash]) -> Result<Vec<Hash>> {
         let wire = Loopback::open(false).await?;
-        let service = Service {
+        let service = Beacon {
             subscriptions: self.clone(),
-            ..Service::fixture()
+            ..Beacon::fixture()
         };
         service.announce(std::slice::from_ref(&wire.link)).await;
         for &hash in topics {

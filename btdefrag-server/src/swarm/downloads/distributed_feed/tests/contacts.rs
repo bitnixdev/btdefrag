@@ -58,7 +58,7 @@ async fn observe(source: u8, hint: u8, cached: bool) -> Result<serde_json::Value
         archives: u32::from(source == 2),
         ..Default::default()
     };
-    let resolver = coordinator.resolver();
+    let resolver = coordinator.sources();
     let prepare = resolver.prepare_feed(request, None::<&Published>);
     tokio::pin!(prepare);
     let mut dialed = false;

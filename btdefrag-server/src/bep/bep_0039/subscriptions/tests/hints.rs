@@ -5,7 +5,7 @@ use crate::{
     bep::{bep_0005::node::DhtHandle, bep_0035::SigningIdentity, bep_0036, bep_0049, conformance},
     db::own::OwnDb,
     storage::file_store::FileStore,
-    swarm::coordinator::SeedingCoordinator,
+    swarm::catalog::SeedCatalog,
     torrent::Metainfo,
     tracker::TrackerClient,
 };
@@ -53,7 +53,7 @@ async fn register(db: &OwnDb, root: &Path, data: &[u8], changed: bool) -> Result
     let topic = Metainfo::parse(&encoded)?.info_hash;
     let path = root.join("old.torrent");
     fs::write(&path, encoded)?;
-    let mut host = SeedingCoordinator::new(
+    let mut host = SeedCatalog::new(
         db.clone(),
         Default::default(),
         [9; 20],
@@ -139,7 +139,7 @@ impl Runtime {
         };
         let mut coordinator = self.downloads.lock().await;
         let feed = coordinator
-            .resolver()
+            .sources()
             .prepare_feed(request, None::<&DhtHandle>)
             .await?;
         assert_eq!(feed.apply(&mut coordinator).await?.download_ids.len(), 1);

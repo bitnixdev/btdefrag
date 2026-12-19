@@ -613,7 +613,7 @@ pub async fn download_torrent_file(
         _ => return toast_response("invalid info_hash", false),
     };
 
-    let dl_coord = match &state.download_coordinator {
+    let dl_coord = match &state.downloads {
         Some(dc) => dc.clone(),
         None => return toast_response("download coordinator not available", false),
     };
