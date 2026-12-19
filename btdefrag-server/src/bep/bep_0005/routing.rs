@@ -17,7 +17,7 @@
 
 use crate::bep::bep_0005::{BootstrapNodes, node_id::NodeId};
 use rand::Rng;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 /// Maximum number of nodes per bucket (k in Kademlia).
@@ -30,7 +30,7 @@ const ID_BITS: usize = 160;
 #[derive(Debug, Clone)]
 struct NodeEntry {
     id: NodeId,
-    addr: SocketAddrV4,
+    addr: SocketAddr,
     last_seen: Instant,
     fail_count: u32,
 }
@@ -61,18 +61,18 @@ pub enum NodeStatus {
 #[derive(Debug, Clone)]
 pub enum RoutingEvent {
     /// A query can refresh an existing, previously verified contact.
-    NodeQueried { id: NodeId, addr: SocketAddrV4 },
+    NodeQueried { id: NodeId, addr: SocketAddr },
     /// This endpoint responded to one of our queries.
-    NodeResponded { id: NodeId, addr: SocketAddrV4 },
+    NodeResponded { id: NodeId, addr: SocketAddr },
     /// The query timed out at this address, which may be an unverified referral.
-    NodeFailed { id: NodeId, addr: SocketAddrV4 },
+    NodeFailed { id: NodeId, addr: SocketAddr },
 }
 
 /// Actions the caller should take in response to a routing event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutingAction {
     /// Ping this node to determine if it's still alive (for bucket eviction).
-    PingNode { id: NodeId, addr: SocketAddrV4 },
+    PingNode { id: NodeId, addr: SocketAddr },
 }
 
 /// A single k-bucket with replacement cache.
@@ -100,7 +100,7 @@ impl KBucket {
         self.nodes.iter().position(|n| n.id == *id)
     }
 
-    fn verified_contact(&self, id: NodeId, addr: SocketAddrV4) -> Option<usize> {
+    fn verified_contact(&self, id: NodeId, addr: SocketAddr) -> Option<usize> {
         self.nodes.iter().position(|n| n.id == id && n.addr == addr)
     }
 
@@ -128,6 +128,73 @@ impl KBucket {
             }];
         }
         Vec::new()
+    }
+}
+
+/// The owning actor updates this table. Its other-family partner may
+/// only request the nearest verified contacts. Never hold a lock over I/O.
+#[derive(Clone)]
+pub(super) struct SharedTable(std::sync::Arc<std::sync::RwLock<RoutingTable>>);
+
+impl SharedTable {
+    #[cfg(test)]
+    pub(super) fn idle_contact(&self, id: NodeId, addr: SocketAddr) {
+        self.0.write().expect("DHT table lock").apply_at(
+            RoutingEvent::NodeResponded { id, addr },
+            Instant::now() - Duration::from_secs(901),
+        );
+    }
+
+    pub(super) fn new(id: NodeId) -> Self {
+        Self(std::sync::Arc::new(std::sync::RwLock::new(
+            RoutingTable::new(id),
+        )))
+    }
+
+    /// Rebucket live contacts without extending their observed lifetimes.
+    /// Other-family readers keep the same shared table after the ID changes.
+    pub(super) fn recenter(&self, id: NodeId) {
+        let mut table = self.0.write().expect("DHT table lock");
+        let mut next = RoutingTable::new(id);
+        for contact in table.nearest(&id, false) {
+            next.apply_at(
+                RoutingEvent::NodeResponded {
+                    id: contact.id,
+                    addr: contact.addr,
+                },
+                contact.last_seen,
+            );
+        }
+        *table = next;
+    }
+
+    pub(super) fn apply(&self, event: RoutingEvent) -> Vec<RoutingAction> {
+        self.0.write().expect("DHT table lock").apply(event)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.read().expect("DHT table lock").is_empty()
+    }
+
+    pub(super) fn referrals(&self, target: &NodeId) -> Vec<super::rpc::CompactNodeInfo> {
+        self.0.read().expect("DHT table lock").referrals(target)
+    }
+
+    pub(super) fn lookup_seeds(&self, target: &NodeId) -> Vec<(NodeId, SocketAddr)> {
+        self.0.read().expect("DHT table lock").lookup_seeds(target)
+    }
+
+    pub(super) fn bootstrap_contacts(&self) -> BootstrapNodes {
+        self.0.read().expect("DHT table lock").bootstrap_contacts()
+    }
+
+    pub(super) fn refresh_targets(&self, threshold: Duration) -> Vec<NodeId> {
+        let table = self.0.read().expect("DHT table lock");
+        table
+            .buckets_needing_refresh(threshold)
+            .into_iter()
+            .map(|index| table.random_id_in_bucket(index))
+            .collect()
     }
 }
 
@@ -190,7 +257,7 @@ impl RoutingTable {
                 Vec::new()
             }
             RoutingEvent::NodeResponded { id, addr } => {
-                if id == self.own_id {
+                if id == self.own_id || !id.valid_for(addr.ip()) {
                     return Vec::new();
                 }
                 let fresh = NodeEntry {
@@ -295,7 +362,7 @@ impl RoutingTable {
     }
 
     /// Our own refresh lookups can still probe previously verified idle nodes.
-    pub fn lookup_seeds(&self, target: &NodeId) -> Vec<(NodeId, SocketAddrV4)> {
+    pub fn lookup_seeds(&self, target: &NodeId) -> Vec<(NodeId, SocketAddr)> {
         self.nearest(target, true)
             .into_iter()
             .take(K)
@@ -363,8 +430,8 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    fn make_addr(port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), port)
+    fn make_addr(port: u16) -> SocketAddr {
+        SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), port)
     }
 
     /// Create a node ID at a known XOR distance from `own_id`.

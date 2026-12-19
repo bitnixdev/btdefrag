@@ -70,13 +70,14 @@ impl OutboundHandshake {
         let addr = *peer.as_ref();
         tokio::time::timeout(timeout, async {
             let mut stream = connection.await.context("connect to peer")?;
-            let offer = self.network.offer(self.our_peer_id);
+            let network = self.network.negotiating(&stream, addr)?;
+            let offer = network.offer(self.our_peer_id);
             if let (PeerStream::Right(utp), Some(active)) = (&mut stream, &self.scope) {
                 utp.bind(active)?;
             }
             offer.write(&mut stream).await?;
             let response = Handshake::read(&mut stream).await?;
-            let (id, negotiated) = self.network.accept(&offer, &response)?;
+            let (id, negotiated) = network.accept(&offer, &response)?;
             peer.verify(id)?;
             Ok(IncomingPeer::new(stream, addr, id, negotiated, response)
                 .in_scope(self.scope.clone()))

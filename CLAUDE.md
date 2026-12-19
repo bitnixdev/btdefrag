@@ -136,6 +136,8 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - `UtpPort` owns the shared UDP listener. Each session routes by source endpoint and receive ID, with a separate LEDBAT window. Swarm handshakes run once over the winning `PeerStream`. Graceful shutdown drains data. Cancellation drops the send queue so a revoked private handshake cannot retry.
 - **BEP 31** — `bep/bep_0031`
   - `RetryPolicy` applies per target and hash set. Persist permanent refusal keys without recording tracker URLs.
+- **BEP 32** — `bep/bep_0032`
+  - `DhtBindings` opens one actor per configured address. `Want` selects verified referrals. Reply values, tokens, PORT and announcements stay on their own address. BEP 45 requires distinct local IDs even when a remote shares one across families.
 - **BEP 34** — `bep/bep_0034`
   - `TrackerPreferences` may repair an eligible public endpoint. Never migrate private, tokenized or authenticated requests.
 - **BEP 37** — `bep/bep_0037`
@@ -144,6 +146,12 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - `PeerPriority` uses confirmed external addresses. Keep direct retries rotating and preserve PEX referral budgets.
 - **BEP 41** — `bep/bep_0041`
   - `AnnounceOptions` retains the UDP tracker path and query on announce.
+- **BEP 42** — `bep/bep_0042`
+  - Use `NodeId::valid_for` for lookup convergence and accepting storage tokens. Each UDP socket learns its own external address from correlated KRPC replies and errors.
+- **BEP 43** — `bep/bep_0043`
+  - Use `DhtBindings::open_with_mode` on every socket. Mark outgoing queries at the top level and process their replies. Incoming read-only requesters receive service without a routing entry.
+- **BEP 45** — `bep/bep_0045`
+  - `ListenerSet` excludes overlapping DHT sockets. Each address owns its ID, table, transactions and tokens. Stagger matching lookups across addresses. Keep the negotiated local interface for PORT.
 - **BEP 47** — `bep/bep_0047`
   - `FileProperties` parses file flags, relative symlink targets and SHA-1 hints. Padded ranges contribute known zeros to the v1 digest.
 - **BEP 48** — `bep/bep_0048`

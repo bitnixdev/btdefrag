@@ -1,6 +1,6 @@
 //! Per-swarm scope for discovery and peer negotiation. Private swarms never
 //! receive a DHT handle, even when another swarm in this process uses one.
-use super::transport::Transport;
+use super::transport::{PeerStream, Transport};
 use crate::bep::bep_0003::handshake::Handshake;
 use crate::bep::bep_0003::messages::PeerMessage;
 use crate::bep::bep_0004::{Capabilities, PeerProtocol};
@@ -11,7 +11,7 @@ use crate::bep::bep_0027::{Discovery, TrackerAccess, TrackerRegistry};
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -75,6 +75,7 @@ impl SwarmIdentity {
     pub fn on(self, dht: Option<DhtHandle>) -> SwarmNetwork {
         SwarmNetwork {
             dht: dht.filter(|_| self.discovery.allows_exchange()),
+            dht_source: None,
             identity: self,
             local_discovery: None,
             transport: Transport::default(),
@@ -89,6 +90,7 @@ pub struct SwarmNetwork {
     local_discovery: Option<LocalDiscovery>,
     identity: SwarmIdentity,
     dht: Option<DhtHandle>,
+    dht_source: Option<IpAddr>,
     private_trackers: TrackerRegistry,
 }
 
@@ -169,8 +171,41 @@ impl SwarmNetwork {
         }
     }
 
+    /// BEP 32 limits PORT to the address actually used on this connection.
+    /// A wildcard uTP socket does not establish a specific source interface.
+    pub(super) fn negotiating(&self, stream: &PeerStream, remote: SocketAddr) -> Result<Self> {
+        let via = remote.ip().to_canonical();
+        let local = match stream {
+            PeerStream::Left(tcp) => tcp.local_addr()?.ip().to_canonical(),
+            PeerStream::Right(_) => match self.utp_addr().map(|addr| addr.ip().to_canonical()) {
+                Some(ip) if ip.is_unspecified() && via.is_ipv4() => {
+                    std::net::Ipv4Addr::UNSPECIFIED.into()
+                }
+                Some(ip) => ip,
+                None => {
+                    return Ok(Self {
+                        dht: None,
+                        ..self.clone()
+                    });
+                }
+            },
+        };
+        Ok(self.on_interface(local))
+    }
+
+    pub(crate) fn on_interface(&self, local: IpAddr) -> Self {
+        Self {
+            dht: self
+                .dht
+                .clone()
+                .filter(|node| node.participates(local.to_canonical())),
+            dht_source: Some(local.to_canonical()),
+            ..self.clone()
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
-        if self.dht.is_some() {
+        if self.dht.as_ref().is_some_and(DhtHandle::serves_queries) {
             Capabilities::BASE.with_dht()
         } else {
             Capabilities::BASE
@@ -213,7 +248,7 @@ impl SwarmNetwork {
     fn protocol(&self, reply: &Handshake, common: Capabilities) -> PeerProtocol {
         let v2 =
             self.identity.direct_v2 || self.identity.hybrid.is_some_and(|h| reply.identifies(&h));
-        PeerProtocol::negotiated(common, v2)
+        PeerProtocol::negotiated(common, v2).on_interface(self.dht_source)
     }
 
     pub fn accept(&self, sent: &Handshake, reply: &Handshake) -> Result<([u8; 20], PeerProtocol)> {
@@ -232,16 +267,21 @@ impl SwarmNetwork {
         Ok((response, id, protocol))
     }
 
-    pub fn port_message(&self, negotiated: PeerProtocol) -> Option<PeerMessage> {
+    pub fn port_message(
+        &self,
+        negotiated: PeerProtocol,
+        remote: SocketAddr,
+    ) -> Option<PeerMessage> {
         self.dht
-            .as_ref()
-            .filter(|_| negotiated.dht())
-            .map(DhtHandle::port_message)
+            .as_ref()?
+            .port_message(negotiated.dht_via(remote.ip())?)
     }
 
     pub async fn contact(&self, remote: SocketAddr, port: u16) {
-        if let (Some(node), IpAddr::V4(ip), 1..) = (&self.dht, remote.ip().to_canonical(), port) {
-            let _ = node.ping(SocketAddrV4::new(ip, port)).await;
+        if let (Some(node), 1..) = (&self.dht, port) {
+            let _ = node
+                .ping(SocketAddr::new(remote.ip().to_canonical(), port))
+                .await;
         }
     }
 
@@ -252,12 +292,7 @@ impl SwarmNetwork {
             .dht
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("magnet requires a tracker, x.pe or an enabled DHT"))?;
-        Ok(node
-            .get_peers(hash)
-            .await?
-            .into_iter()
-            .map(SocketAddr::V4)
-            .collect())
+        node.get_peers(hash).await
     }
 
     /// Keep discovery off the peer event loop. A lookup can span several RPC
@@ -304,7 +339,7 @@ impl SwarmNetwork {
                     for hash in network.wire_hashes() {
                         if let Ok(peers) = node.get_peers(hash).await {
                             for peer in peers {
-                                if tx.send((SocketAddr::V4(peer), hash)).await.is_err() {
+                                if tx.send((peer, hash)).await.is_err() {
                                     return;
                                 }
                             }

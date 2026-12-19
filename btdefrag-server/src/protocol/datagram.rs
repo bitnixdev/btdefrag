@@ -52,6 +52,7 @@ impl Endpoint {
 }
 
 pub struct Datagrams {
+    local: SocketAddr,
     endpoint: Endpoint,
     incoming: Option<mpsc::Receiver<(Bytes, SocketAddr)>>,
 }
@@ -60,6 +61,7 @@ impl TryFrom<UdpSocket> for Datagrams {
     type Error = io::Error;
     fn try_from(socket: UdpSocket) -> io::Result<Self> {
         Ok(Self {
+            local: socket.local_addr()?,
             endpoint: Endpoint::new(socket)?,
             incoming: None,
         })
@@ -69,16 +71,34 @@ impl TryFrom<UdpSocket> for Datagrams {
 impl Datagrams {
     pub(crate) fn shared(
         endpoint: Endpoint,
+        local: SocketAddr,
         incoming: mpsc::Receiver<(Bytes, SocketAddr)>,
     ) -> Self {
         Self {
             endpoint,
+            local,
             incoming: Some(incoming),
         }
     }
 
-    pub(crate) fn port(&self) -> u16 {
-        self.endpoint.local.port()
+    /// The requested family may differ from the dual-stack uTP socket.
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// A standalone wildcard v6 socket must leave the IPv4 port available.
+    pub(crate) fn bind(local: SocketAddr) -> io::Result<Self> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(local),
+            socket2::Type::DGRAM,
+            None,
+        )?;
+        if local.is_ipv6() {
+            socket.set_only_v6(true)?
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&local.into())?;
+        Self::try_from(UdpSocket::from_std(socket.into())?)
     }
 
     pub(crate) async fn send_to(

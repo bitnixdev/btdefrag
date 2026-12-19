@@ -149,7 +149,8 @@ impl Route {
     ) -> Result<()> {
         let scope = self.trackers.bind_inbound();
         let handoff = async {
-            let (response, id, negotiated) = self.network.answer(&request, peer_id)?;
+            let network = self.network.negotiating(&stream, addr)?;
+            let (response, id, negotiated) = network.answer(&request, peer_id)?;
             if let (PeerStream::Right(utp), Some(active)) = (&mut stream, &scope) {
                 utp.bind(active)?;
             }
@@ -263,8 +264,13 @@ impl SwarmRoutes {
             )
             .await
             {
-                for addr in addresses.take(2) {
-                    if let SocketAddr::V4(addr) = addr {
+                // Don't let a long run of A records hide the first AAAA.
+                let mut available = [2, 2];
+                for mut addr in addresses {
+                    addr.set_ip(addr.ip().to_canonical());
+                    let budget = &mut available[usize::from(addr.is_ipv6())];
+                    if *budget > 0 {
+                        *budget -= 1;
                         node.add_bootstrap_node(addr).await?;
                     }
                 }

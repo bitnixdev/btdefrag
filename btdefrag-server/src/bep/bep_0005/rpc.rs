@@ -5,10 +5,16 @@
 
 use crate::bep::bep_0003::bencode::Bencoded;
 use crate::bep::bep_0005::node_id::NodeId;
-use anyhow::{Context, Result, bail};
+use crate::bep::bep_0043::DhtMode;
+use crate::bep::{
+    bep_0007::CompactPeersV6,
+    bep_0023::CompactPeersV4,
+    bep_0032::{MAX_PAYLOAD, Referrals, Want},
+};
+use anyhow::{Context, Result, bail, ensure};
 use serde_bencode::value::Value;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddr;
 
 /// KRPC error codes per BEP 5.
 pub const ERR_GENERIC: i64 = 201;
@@ -43,88 +49,57 @@ impl MalformedQuery {
     }
 }
 
-/// Compact node info: 20-byte node ID + 6-byte compact addr (26 bytes).
+/// A 20-byte DHT ID followed by a 6- or 18-byte compact endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactNodeInfo {
     pub id: NodeId,
-    pub addr: SocketAddrV4,
+    pub addr: SocketAddr,
 }
 
 impl CompactNodeInfo {
-    pub const SIZE: usize = 26;
-
-    pub fn encode(&self) -> [u8; 26] {
-        let mut buf = [0u8; 26];
-        buf[..20].copy_from_slice(self.id.as_bytes());
-        buf[20..24].copy_from_slice(&self.addr.ip().octets());
-        let port = self.addr.port().to_be_bytes();
-        buf[24] = port[0];
-        buf[25] = port[1];
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = self.id.as_bytes().to_vec();
+        buf.extend(CompactPeerInfo { addr: self.addr }.encode());
         buf
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        if buf.len() != Self::SIZE {
-            bail!("compact node info has invalid size: {} bytes", buf.len());
-        }
-        let mut id_bytes = [0u8; 20];
-        id_bytes.copy_from_slice(&buf[..20]);
-        let ip = Ipv4Addr::new(buf[20], buf[21], buf[22], buf[23]);
-        let port = u16::from_be_bytes([buf[24], buf[25]]);
+        let (id, endpoint) = buf.split_first_chunk::<20>().context("truncated node ID")?;
         Ok(Self {
-            id: NodeId::from(id_bytes),
-            addr: SocketAddrV4::new(ip, port),
+            id: NodeId::from(*id),
+            addr: CompactPeerInfo::decode(endpoint)?.addr,
         })
-    }
-
-    /// Decode multiple compact node infos from a concatenated buffer.
-    pub fn decode_many(buf: &[u8]) -> Result<Vec<Self>> {
-        if buf.len() % 26 != 0 {
-            bail!(
-                "compact nodes buffer length {} not a multiple of 26",
-                buf.len()
-            );
-        }
-        buf.chunks_exact(26).map(Self::decode).collect()
-    }
-
-    /// Encode multiple compact node infos into a concatenated buffer.
-    pub fn encode_many(nodes: &[Self]) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(nodes.len() * 26);
-        for node in nodes {
-            buf.extend_from_slice(&node.encode());
-        }
-        buf
     }
 }
 
-/// Compact peer info: 4-byte IP + 2-byte port (6 bytes).
+/// KRPC requires exactly one contact per string, even in a hybrid list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactPeerInfo {
-    pub addr: SocketAddrV4,
+    pub addr: SocketAddr,
 }
 
 impl CompactPeerInfo {
-    pub const SIZE: usize = 6;
-
-    pub fn encode(&self) -> [u8; 6] {
-        let mut buf = [0u8; 6];
-        buf[..4].copy_from_slice(&self.addr.ip().octets());
-        let port = self.addr.port().to_be_bytes();
-        buf[4] = port[0];
-        buf[5] = port[1];
-        buf
+    pub fn encode(&self) -> Vec<u8> {
+        if self.addr.is_ipv6() {
+            CompactPeersV6::encode(&[self.addr])
+        } else {
+            CompactPeersV4::encode(&[self.addr])
+        }
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        if buf.len() != Self::SIZE {
-            bail!("compact peer info has invalid size: {} bytes", buf.len());
+        let addr = match buf.len() {
+            6 => CompactPeersV4(buf).decode(),
+            18 => CompactPeersV6(buf).decode(),
+            _ => bail!("invalid compact peer length"),
         }
-        let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
-        let port = u16::from_be_bytes([buf[4], buf[5]]);
-        Ok(Self {
-            addr: SocketAddrV4::new(ip, port),
-        })
+        .pop()
+        .context("zero DHT contact port")?;
+        ensure!(
+            addr.ip().to_canonical() == addr.ip(),
+            "mapped IPv4 in IPv6 DHT contact"
+        );
+        Ok(Self { addr })
     }
 }
 
@@ -153,10 +128,12 @@ pub enum QueryKind {
         id: NodeId,
     },
     FindNode {
+        want: Want,
         id: NodeId,
         target: NodeId,
     },
     GetPeers {
+        want: Want,
         id: NodeId,
         info_hash: [u8; 20],
     },
@@ -181,16 +158,12 @@ pub enum ResponseKind {
     },
     FindNode {
         id: NodeId,
-        nodes: Vec<CompactNodeInfo>,
+        nodes: Referrals,
     },
-    GetPeersNodes {
+    GetPeers {
         id: NodeId,
         token: Vec<u8>,
-        nodes: Vec<CompactNodeInfo>,
-    },
-    GetPeersValues {
-        id: NodeId,
-        token: Vec<u8>,
+        nodes: Referrals,
         values: Vec<CompactPeerInfo>,
     },
     AnnouncePeer {
@@ -217,8 +190,7 @@ impl ResponseKind {
         match self {
             ResponseKind::Ping { id } => id,
             ResponseKind::FindNode { id, .. } => id,
-            ResponseKind::GetPeersNodes { id, .. } => id,
-            ResponseKind::GetPeersValues { id, .. } => id,
+            ResponseKind::GetPeers { id, .. } => id,
             ResponseKind::AnnouncePeer { id } => id,
         }
     }
@@ -236,7 +208,19 @@ fn int_val(n: i64) -> Value {
 
 impl KrpcMessage {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let dict = match self {
+        self.encode_for(None)
+    }
+
+    pub(super) fn encode_for(&self, destination: Option<SocketAddr>) -> Result<Vec<u8>> {
+        self.encode_with_mode(destination, DhtMode::default())
+    }
+
+    pub(super) fn encode_with_mode(
+        &self,
+        destination: Option<SocketAddr>,
+        mode: DhtMode,
+    ) -> Result<Vec<u8>> {
+        let mut dict = match self {
             KrpcMessage::Query {
                 transaction_id,
                 query,
@@ -246,6 +230,7 @@ impl KrpcMessage {
                 d.insert(b"y".to_vec(), bytes_val(b"q"));
                 d.insert(b"v".to_vec(), bytes_val(CLIENT_VERSION));
                 let (q_name, args) = encode_query(query);
+                mode.declare(&mut d);
                 d.insert(b"q".to_vec(), bytes_val(q_name));
                 d.insert(b"a".to_vec(), Value::Dict(args));
                 d
@@ -277,10 +262,54 @@ impl KrpcMessage {
                 d
             }
         };
-        serde_bencode::to_bytes(&Value::Dict(dict)).context("failed to bencode KRPC message")
+        // BEP 42 reports the requester at the top level on normal and
+        // error replies. Include its bytes in BEP 32's packet budget.
+        if !matches!(self, Self::Query { .. })
+            && let Some(addr) = destination
+        {
+            dict.insert(
+                b"ip".to_vec(),
+                Value::Bytes(CompactPeerInfo { addr }.encode()),
+            );
+        }
+        Self::pack(dict)
+    }
+
+    /// Keep requested referrals intact. Trim only whole peer strings from the
+    /// end, accounting for the actual transaction ID and all extension keys.
+    fn pack(dict: HashMap<Vec<u8>, Value>) -> Result<Vec<u8>> {
+        let mut packet = Value::Dict(dict);
+        let bytes = serde_bencode::to_bytes(&packet)?;
+        if bytes.len() <= MAX_PAYLOAD {
+            return Ok(bytes);
+        }
+        let Value::Dict(envelope) = &mut packet else {
+            unreachable!()
+        };
+        if let Some(Value::Dict(body)) = envelope.get_mut(b"r".as_slice())
+            && let Some(Value::List(values)) = body.get_mut(b"values".as_slice())
+        {
+            let mut size = bytes.len();
+            while size > MAX_PAYLOAD && values.len() > 1 {
+                let removed = values.pop().expect("nonempty compact values");
+                size -= serde_bencode::to_bytes(&removed)?.len();
+            }
+            if size <= MAX_PAYLOAD {
+                return Ok(serde_bencode::to_bytes(&packet)?);
+            }
+        }
+        bail!("KRPC datagram exceeds BEP 32 limit")
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
+        Self::received(buf).map(|(message, _)| message)
+    }
+
+    pub(super) fn received(buf: &[u8]) -> Result<(Self, Option<SocketAddr>)> {
+        Self::incoming(buf).map(|(message, report, _)| (message, report))
+    }
+
+    pub(super) fn incoming(buf: &[u8]) -> Result<(Self, Option<SocketAddr>, DhtMode)> {
         Bencoded::new(buf).validate()?;
         let value: Value = serde_bencode::from_bytes(buf).context("failed to decode bencode")?;
         let dict = match value {
@@ -293,23 +322,29 @@ impl KrpcMessage {
 
         let y = get_bytes(&dict, b"y").context("missing message type")?;
 
-        match y.as_slice() {
+        let report = match dict.get(b"ip".as_slice()) {
+            Some(Value::Bytes(bytes)) if y != b"q" => {
+                CompactPeerInfo::decode(bytes).ok().map(|peer| peer.addr)
+            }
+            _ => None,
+        };
+        let message = match y.as_slice() {
             b"q" => {
                 let query = get_bytes(&dict, b"q")
                     .and_then(|q| decode_query(&q, &get_dict(&dict, b"a")?))
                     .with_context(|| MalformedQuery(transaction_id.clone()))?;
-                Ok(KrpcMessage::Query {
+                KrpcMessage::Query {
                     transaction_id,
                     query,
-                })
+                }
             }
             b"r" => {
                 let r = get_dict(&dict, b"r").context("missing response body")?;
                 let response = decode_response(&r)?;
-                Ok(KrpcMessage::Response {
+                KrpcMessage::Response {
                     transaction_id,
                     response,
-                })
+                }
             }
             b"e" => {
                 let e = get_list(&dict, b"e").context("missing error list")?;
@@ -324,14 +359,20 @@ impl KrpcMessage {
                     Value::Bytes(b) => String::from_utf8_lossy(b).to_string(),
                     _ => bail!("error message must be string"),
                 };
-                Ok(KrpcMessage::Error {
+                KrpcMessage::Error {
                     transaction_id,
                     code,
                     message,
-                })
+                }
             }
             _ => bail!("unknown message type: {:?}", y),
-        }
+        };
+        let sender = if y == b"q" {
+            DhtMode::from(dict.get(b"ro".as_slice()))
+        } else {
+            DhtMode::default()
+        };
+        Ok((message, report, sender))
     }
 }
 
@@ -344,12 +385,18 @@ fn encode_query(query: &QueryKind) -> (&[u8], HashMap<Vec<u8>, Value>) {
             args.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
             b"ping".as_slice()
         }
-        QueryKind::FindNode { id, target } => {
+        QueryKind::FindNode { id, target, want } => {
+            want.insert(&mut args);
             args.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
             args.insert(b"target".to_vec(), bytes_val(target.as_bytes()));
             b"find_node"
         }
-        QueryKind::GetPeers { id, info_hash } => {
+        QueryKind::GetPeers {
+            id,
+            info_hash,
+            want,
+        } => {
+            want.insert(&mut args);
             args.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
             args.insert(b"info_hash".to_vec(), bytes_val(info_hash));
             b"get_peers"
@@ -384,12 +431,20 @@ fn decode_query(method: &[u8], args: &HashMap<Vec<u8>, Value>) -> Result<QueryKi
         b"find_node" => {
             let id = get_node_id(args, b"id")?;
             let target = get_node_id(args, b"target")?;
-            Ok(QueryKind::FindNode { id, target })
+            Ok(QueryKind::FindNode {
+                id,
+                target,
+                want: Want::try_from(args.get(b"want".as_slice()))?,
+            })
         }
         b"get_peers" => {
             let id = get_node_id(args, b"id")?;
             let info_hash = get_hash(args, b"info_hash")?;
-            Ok(QueryKind::GetPeers { id, info_hash })
+            Ok(QueryKind::GetPeers {
+                id,
+                info_hash,
+                want: Want::try_from(args.get(b"want".as_slice()))?,
+            })
         }
         b"announce_peer" => {
             let id = get_node_id(args, b"id")?;
@@ -423,84 +478,66 @@ fn decode_query(method: &[u8], args: &HashMap<Vec<u8>, Value>) -> Result<QueryKi
 // -- Response encoding/decoding --
 
 fn encode_response(response: &ResponseKind) -> HashMap<Vec<u8>, Value> {
-    let mut r = HashMap::new();
+    let mut body = HashMap::new();
+    body.insert(b"id".to_vec(), bytes_val(response.sender_id().as_bytes()));
     match response {
-        ResponseKind::Ping { id } => {
-            r.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
-        }
-        ResponseKind::FindNode { id, nodes } => {
-            r.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
-            r.insert(
-                b"nodes".to_vec(),
-                bytes_val(&CompactNodeInfo::encode_many(nodes)),
-            );
-        }
-        ResponseKind::GetPeersNodes { id, token, nodes } => {
-            r.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
-            r.insert(b"token".to_vec(), bytes_val(token));
-            r.insert(
-                b"nodes".to_vec(),
-                bytes_val(&CompactNodeInfo::encode_many(nodes)),
-            );
-        }
-        ResponseKind::GetPeersValues { id, token, values } => {
-            r.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
-            r.insert(b"token".to_vec(), bytes_val(token));
-            let peer_list: Vec<Value> = values
-                .iter()
-                .map(|p| Value::Bytes(p.encode().to_vec()))
-                .collect();
-            r.insert(b"values".to_vec(), Value::List(peer_list));
-        }
-        ResponseKind::AnnouncePeer { id } => {
-            r.insert(b"id".to_vec(), bytes_val(id.as_bytes()));
+        ResponseKind::Ping { .. } | ResponseKind::AnnouncePeer { .. } => {}
+        ResponseKind::FindNode { nodes, .. } => nodes.insert(&mut body),
+        ResponseKind::GetPeers {
+            token,
+            nodes,
+            values,
+            ..
+        } => {
+            body.insert(b"token".to_vec(), bytes_val(token));
+            nodes.insert(&mut body);
+            if !values.is_empty() {
+                body.insert(
+                    b"values".to_vec(),
+                    Value::List(
+                        values
+                            .iter()
+                            .map(|peer| Value::Bytes(peer.encode()))
+                            .collect(),
+                    ),
+                );
+            }
         }
     }
-    r
+    body
 }
 
 fn decode_response(r: &HashMap<Vec<u8>, Value>) -> Result<ResponseKind> {
     let id = get_node_id(r, b"id")?;
-
-    // Check for "values" key → GetPeersValues
-    if let Some(Value::List(values)) = r.get(b"values".as_slice()) {
-        let token = get_bytes(r, b"token").context("missing token in get_peers response")?;
-        let mut peers = Vec::new();
-        for v in values {
-            match v {
-                Value::Bytes(b) => {
-                    peers.push(CompactPeerInfo::decode(b)?);
-                }
-                _ => bail!("values entry must be bytes"),
-            }
-        }
-        return Ok(ResponseKind::GetPeersValues {
+    let nodes = Referrals::try_from(r)?;
+    if r.contains_key(b"token".as_slice()) || r.contains_key(b"values".as_slice()) {
+        let token = get_bytes(r, b"token").context("missing get_peers token")?;
+        let values = match r.get(b"values".as_slice()) {
+            None => Vec::new(),
+            Some(Value::List(peers)) => peers
+                .iter()
+                .map(|peer| match peer {
+                    Value::Bytes(bytes) => CompactPeerInfo::decode(bytes),
+                    _ => bail!("values entry must be bytes"),
+                })
+                .collect::<Result<_>>()?,
+            _ => bail!("values must be a list"),
+        };
+        ensure!(
+            nodes.present() || r.contains_key(b"values".as_slice()),
+            "get_peers without contacts"
+        );
+        return Ok(ResponseKind::GetPeers {
             id,
             token,
-            values: peers,
+            nodes,
+            values,
         });
     }
-
-    // Check for "nodes" key
-    if let Some(Value::Bytes(nodes_buf)) = r.get(b"nodes".as_slice()) {
-        // Could be find_node or get_peers with nodes
-        if r.contains_key(b"token".as_slice()) {
-            let token = get_bytes(r, b"token").context("missing token in get_peers response")?;
-            let nodes = CompactNodeInfo::decode_many(nodes_buf)?;
-            return Ok(ResponseKind::GetPeersNodes { id, token, nodes });
-        }
-        let nodes = CompactNodeInfo::decode_many(nodes_buf)?;
+    if nodes.present() {
         return Ok(ResponseKind::FindNode { id, nodes });
     }
-
-    if [b"values".as_slice(), b"nodes", b"token"]
-        .iter()
-        .any(|key| r.contains_key(*key))
-    {
-        bail!("invalid get_peers or find_node response");
-    }
-
-    // Bare id → ping or announce_peer response (indistinguishable)
+    // A bare id acknowledges ping or announce_peer.
     Ok(ResponseKind::Ping { id })
 }
 
@@ -569,6 +606,7 @@ fn get_hash(dict: &HashMap<Vec<u8>, Value>, key: &[u8]) -> Result<[u8; 20]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     // -- CompactNodeInfo --
 
@@ -576,8 +614,14 @@ mod tests {
     fn compact_contacts_require_exact_wire_width() {
         for size in 0..=38 {
             let bytes = vec![0x77; size];
-            assert_eq!(CompactPeerInfo::decode(&bytes).is_ok(), size == 6);
-            assert_eq!(CompactNodeInfo::decode(&bytes).is_ok(), size == 26);
+            assert_eq!(
+                CompactPeerInfo::decode(&bytes).is_ok(),
+                matches!(size, 6 | 18)
+            );
+            assert_eq!(
+                CompactNodeInfo::decode(&bytes).is_ok(),
+                matches!(size, 26 | 38)
+            );
         }
     }
 
@@ -607,7 +651,7 @@ mod tests {
     fn compact_node_info_roundtrip() {
         let info = CompactNodeInfo {
             id: NodeId::from([0xAA; 20]),
-            addr: SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 100), 6881),
+            addr: SocketAddr::new(Ipv4Addr::new(192, 168, 1, 100).into(), 6881),
         };
         let encoded = info.encode();
         assert_eq!(encoded.len(), 26);
@@ -620,16 +664,19 @@ mod tests {
         let nodes = vec![
             CompactNodeInfo {
                 id: NodeId::from([0x01; 20]),
-                addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 1234),
+                addr: SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), 1234),
             },
             CompactNodeInfo {
                 id: NodeId::from([0x02; 20]),
-                addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 5678),
+                addr: SocketAddr::new(Ipv4Addr::new(10, 0, 0, 2).into(), 5678),
             },
         ];
-        let buf = CompactNodeInfo::encode_many(&nodes);
+        let buf: Vec<_> = nodes.iter().flat_map(CompactNodeInfo::encode).collect();
         assert_eq!(buf.len(), 52);
-        let decoded = CompactNodeInfo::decode_many(&buf).unwrap();
+        let decoded: Vec<_> = buf
+            .chunks_exact(26)
+            .map(|b| CompactNodeInfo::decode(b).unwrap())
+            .collect();
         assert_eq!(decoded, nodes);
     }
 
@@ -640,7 +687,13 @@ mod tests {
 
     #[test]
     fn compact_node_info_decode_many_bad_length() {
-        assert!(CompactNodeInfo::decode_many(&[0; 27]).is_err());
+        assert!(
+            Referrals::try_from(&HashMap::from([(
+                b"nodes".to_vec(),
+                Value::Bytes(vec![0; 27])
+            )]))
+            .is_err()
+        );
     }
 
     // -- CompactPeerInfo --
@@ -648,7 +701,7 @@ mod tests {
     #[test]
     fn compact_peer_info_roundtrip() {
         let info = CompactPeerInfo {
-            addr: SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 8080),
+            addr: SocketAddr::new(Ipv4Addr::new(1, 2, 3, 4).into(), 8080),
         };
         let encoded = info.encode();
         assert_eq!(encoded.len(), 6);
@@ -694,6 +747,7 @@ mod tests {
         let msg = KrpcMessage::Query {
             transaction_id: TransactionId(b"bb".to_vec()),
             query: QueryKind::FindNode {
+                want: Want::default(),
                 id: NodeId::from([0x01; 20]),
                 target: NodeId::from([0x02; 20]),
             },
@@ -708,18 +762,18 @@ mod tests {
         let nodes = vec![
             CompactNodeInfo {
                 id: NodeId::from([0x10; 20]),
-                addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 6881),
+                addr: SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), 6881),
             },
             CompactNodeInfo {
                 id: NodeId::from([0x20; 20]),
-                addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 6882),
+                addr: SocketAddr::new(Ipv4Addr::new(10, 0, 0, 2).into(), 6882),
             },
         ];
         let msg = KrpcMessage::Response {
             transaction_id: TransactionId(b"cc".to_vec()),
             response: ResponseKind::FindNode {
                 id: NodeId::from([0x01; 20]),
-                nodes,
+                nodes: Referrals::v4(nodes),
             },
         };
         let encoded = msg.encode().unwrap();
@@ -734,6 +788,7 @@ mod tests {
         let msg = KrpcMessage::Query {
             transaction_id: TransactionId(b"dd".to_vec()),
             query: QueryKind::GetPeers {
+                want: Want::default(),
                 id: NodeId::from([0x01; 20]),
                 info_hash: [0xFF; 20],
             },
@@ -747,15 +802,16 @@ mod tests {
     fn get_peers_response_with_values_roundtrip() {
         let msg = KrpcMessage::Response {
             transaction_id: TransactionId(b"ee".to_vec()),
-            response: ResponseKind::GetPeersValues {
+            response: ResponseKind::GetPeers {
+                nodes: Referrals::default(),
                 id: NodeId::from([0x01; 20]),
                 token: b"tok".to_vec(),
                 values: vec![
                     CompactPeerInfo {
-                        addr: SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 6881),
+                        addr: SocketAddr::new(Ipv4Addr::new(1, 2, 3, 4).into(), 6881),
                     },
                     CompactPeerInfo {
-                        addr: SocketAddrV4::new(Ipv4Addr::new(5, 6, 7, 8), 6882),
+                        addr: SocketAddr::new(Ipv4Addr::new(5, 6, 7, 8).into(), 6882),
                     },
                 ],
             },
@@ -769,13 +825,14 @@ mod tests {
     fn get_peers_response_with_nodes_roundtrip() {
         let msg = KrpcMessage::Response {
             transaction_id: TransactionId(b"ff".to_vec()),
-            response: ResponseKind::GetPeersNodes {
+            response: ResponseKind::GetPeers {
+                values: vec![],
                 id: NodeId::from([0x01; 20]),
                 token: b"tok2".to_vec(),
-                nodes: vec![CompactNodeInfo {
+                nodes: Referrals::v4(vec![CompactNodeInfo {
                     id: NodeId::from([0x30; 20]),
-                    addr: SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 1), 9999),
-                }],
+                    addr: SocketAddr::new(Ipv4Addr::new(192, 168, 0, 1).into(), 9999),
+                }]),
             },
         };
         let encoded = msg.encode().unwrap();
@@ -966,6 +1023,7 @@ mod tests {
         assert_eq!(QueryKind::Ping { id }.sender_id(), Some(&id));
         assert_eq!(
             QueryKind::FindNode {
+                want: Want::default(),
                 id,
                 target: NodeId::from([0; 20])
             }
@@ -974,6 +1032,7 @@ mod tests {
         );
         assert_eq!(
             QueryKind::GetPeers {
+                want: Want::default(),
                 id,
                 info_hash: [0; 20]
             }
@@ -994,7 +1053,11 @@ mod tests {
         let id = NodeId::from([0x42; 20]);
         assert_eq!(*ResponseKind::Ping { id }.sender_id(), id);
         assert_eq!(
-            *ResponseKind::FindNode { id, nodes: vec![] }.sender_id(),
+            *ResponseKind::FindNode {
+                id,
+                nodes: Referrals::v4(vec![])
+            }
+            .sender_id(),
             id
         );
     }

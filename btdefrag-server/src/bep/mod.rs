@@ -41,6 +41,8 @@ pub mod bep_0027;
 pub mod bep_0029;
 /// Failure retry intervals for tracker queries.
 pub mod bep_0031;
+/// IPv6 DHT extensions.
+pub mod bep_0032;
 /// DNS tracker preferences.
 pub mod bep_0034;
 /// Anonymous BitTorrent over SOCKS5.
@@ -49,6 +51,12 @@ pub mod bep_0037;
 pub mod bep_0040;
 /// UDP tracker URL options.
 pub mod bep_0041;
+/// Security extension for DHT identity and storage.
+pub mod bep_0042;
+/// Read-only DHT nodes.
+pub mod bep_0043;
+/// Multiple-address DHT operation.
+pub mod bep_0045;
 /// File attributes.
 pub mod bep_0047;
 /// HTTP and UDP tracker statistics.

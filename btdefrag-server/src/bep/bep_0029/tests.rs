@@ -55,7 +55,7 @@ impl Loopback {
         if let Some(krpc) = krpc {
             let (node, _) = DhtNode::start_with_socket(krpc, stop.clone()).await?;
             assert!(
-                matches!(node.port_message(),crate::bep::bep_0003::messages::PeerMessage::Port {port} if port==addr.port())
+                matches!(node.port_message(addr.ip()),Some(crate::bep::bep_0003::messages::PeerMessage::Port {port}) if port==addr.port())
             );
             let closed = stop.clone();
             tokio::spawn(async move {

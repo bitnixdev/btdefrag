@@ -1,0 +1,213 @@
+// BEP 43 server on one socket. Each exchange starts with an empty store
+// and either a never-seen caller or a verified but stale BEP 5 contact.
+// Only integer 1 at the top level declares a read-only caller. The caller
+// may still announce its BitTorrent port with a valid token.
+type Marker =
+    | Omitted
+    | One
+    | Zero
+    | Nested
+    | Text
+    | Other
+
+type Request =
+    | Ping
+    | Find
+    | Peers
+    | Announce
+    | BadToken
+    | Malformed
+    | Unknown
+
+struct Server {
+    silent: Bool,
+    caller: Bool,
+    stale: Bool,
+    code: Int,
+    fresh: Bool,
+    stored: Bool,
+    marked: Bool,
+}
+
+impl Server {
+    action init() -> Server {
+        Self {
+            silent: false,
+            caller: false,
+            stale: false,
+            code: -1,
+            fresh: false,
+            stored: false,
+            marked: false,
+        }
+    }
+
+    action receive(self, silent: Bool, flag: Marker, stale: Bool, q: Request) -> Server {
+        let caller = flag == One;
+        let valid = q != Malformed && q != Unknown;
+        Self {
+            silent,
+            caller,
+            stale,
+            code:
+                if silent {
+                    -1
+                } else {
+                    match q {
+                        Unknown => 204,
+                        BadToken => 203,
+                        Malformed => 203,
+                        _ => 0
+                    }
+                },
+            fresh: !silent && !caller && stale && valid,
+            stored: !silent && q == Announce,
+            marked: false,
+        }
+    }
+
+    action next(self) -> Server {
+        any local: Bool,
+        flag: Marker,
+        stale: Bool,
+        q: Request {
+            self.receive(local, flag, stale, q)
+        }
+    }
+
+    fn no_service(self) -> Bool {
+        self.silent ==> (self.code == -1 && !self.fresh && !self.stored)
+    }
+
+    fn unauthenticated(self) -> Bool {
+        self.fresh ==> (self.stale && !self.caller)
+    }
+
+    fn no_reply_marker(self) -> Bool {
+        !self.marked && (self.stored ==> self.code == 0)
+    }
+}
+
+model bep_0043 {
+    init = Server::init;
+    next = Server::next;
+    invariants = [
+        Server::no_service,
+        Server::unauthenticated,
+        Server::no_reply_marker,
+    ];
+}
+
+// BEPs 5, 32, 42, 43. A read-only client can bootstrap, discover peers
+// and announce. Every outbound query is marked even after a valid reply.
+// BEP 5 PORT is suppressed for a client that won't service pings.
+struct Client {
+    opened: Bool,
+    silent: Bool,
+    advertises: Bool,
+    port: Bool,
+    sent: Bool,
+    marked: Bool,
+    nested: Bool,
+    contact: Bool,
+    found: Bool,
+    announced: Bool,
+}
+
+impl Client {
+    action init() -> Client {
+        Self {
+            opened: false,
+            silent: false,
+            advertises: false,
+            port: false,
+            sent: false,
+            marked: false,
+            nested: false,
+            contact: false,
+            found: false,
+            announced: false,
+        }
+    }
+
+    action bind(self, silent: Bool) -> Client {
+        require !self.opened;
+        Self {
+            ..self,
+            opened: true,
+            silent,
+            advertises: !silent,
+            port: !silent,
+        }
+    }
+
+    action bootstrap(self) -> Client {
+        require self.opened;
+        Self {
+            ..self,
+            sent: true,
+            marked: self.silent,
+            contact: true,
+        }
+    }
+
+    action ping(self) -> Client {
+        require self.contact;
+        Self {
+            ..self,
+            marked: self.silent,
+        }
+    }
+
+    action lookup(self) -> Client {
+        require self.contact;
+        Self {
+            ..self,
+            marked: self.silent,
+            found: true,
+        }
+    }
+
+    action announce(self) -> Client {
+        require self.found;
+        Self {
+            ..self,
+            marked: self.silent,
+            announced: true,
+        }
+    }
+
+    action next(self) -> Client {
+        any {
+            any silent: Bool {
+                self.bind(silent)
+            },
+            self.bootstrap(),
+            self.ping(),
+            self.lookup(),
+            self.announce(),
+        }
+    }
+
+    fn query_marker(self) -> Bool {
+        self.sent ==> (self.marked == self.silent && !self.nested)
+    }
+
+    fn can_receive(self) -> Bool {
+        self.opened ==> (self.port == self.advertises && self.advertises != self.silent)
+    }
+
+    fn progress(self) -> Bool {
+        (self.found ==> self.contact) && (self.announced ==> self.found)
+    }
+}
+
+model bep_0043_client {
+    init = Client::init;
+    next = Client::next;
+    invariants = [
+        Client::query_marker,
+        Client::can_receive,
+        Client::progress,
+    ];
+}

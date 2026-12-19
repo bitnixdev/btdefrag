@@ -58,25 +58,39 @@ impl UtpPort {
         dht: Option<SocketAddr>,
         cancel: CancellationToken,
     ) -> io::Result<(Option<Self>, Option<Datagrams>)> {
+        let (listener, mut sockets) = Self::bind_all(utp, dht.as_slice(), cancel).await?;
+        Ok((listener, sockets.pop()))
+    }
+
+    /// A dual-stack wildcard uTP listener can cover two independent DHTs.
+    /// Each family gets only its packets, even if both share the socket.
+    pub async fn bind_all(
+        utp: Option<SocketAddr>,
+        dht: &[SocketAddr],
+        cancel: CancellationToken,
+    ) -> io::Result<(Option<Self>, Vec<Datagrams>)> {
         let endpoint = match utp {
             Some(addr) => Some(Endpoint::new(UdpSocket::bind(addr).await?)?),
             None => None,
         };
-        let mut krpc = None;
-        let dht = match dht {
-            Some(addr) => Some(
-                if let Some(port) = &endpoint
-                    && port.covers(addr)?
-                {
-                    let (tx, rx) = mpsc::channel(128);
-                    krpc = Some(tx);
-                    Datagrams::shared(port.clone(), rx)
-                } else {
-                    Datagrams::try_from(UdpSocket::bind(addr).await?)?
-                },
-            ),
-            None => None,
-        };
+        let mut krpc = [None, None];
+        let mut sockets = Vec::with_capacity(dht.len());
+        for &addr in dht {
+            if let Some(port) = &endpoint
+                && port.covers(addr)?
+            {
+                let (tx, rx) = mpsc::channel(128);
+                if krpc[usize::from(addr.is_ipv6())].replace(tx).is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "duplicate shared DHT binding",
+                    ));
+                }
+                sockets.push(Datagrams::shared(port.clone(), addr, rx));
+            } else {
+                sockets.push(Datagrams::bind(addr)?);
+            }
+        }
         let listener = endpoint.map(|socket| {
             let (dialer, calls) = mpsc::channel(64);
             let (accepted, incoming) = mpsc::channel(64);
@@ -98,7 +112,7 @@ impl UtpPort {
                 incoming,
             }
         });
-        Ok((listener, dht))
+        Ok((listener, sockets))
     }
 
     pub fn dialer(&self) -> UtpDialer {
@@ -135,7 +149,7 @@ struct Datagram {
 
 struct Dispatcher {
     socket: Endpoint,
-    krpc: Option<mpsc::Sender<(Bytes, SocketAddr)>>,
+    krpc: [Option<mpsc::Sender<(Bytes, SocketAddr)>>; 2],
     accepted: mpsc::Sender<(UtpStream, SocketAddr)>,
     sessions: HashMap<Key, mpsc::Sender<Datagram>>,
     tasks: JoinSet<Key>,
@@ -217,7 +231,7 @@ impl Dispatcher {
 
     fn receive(&mut self, peer: SocketAddr, wire: &[u8]) {
         if wire.first() == Some(&b'd') {
-            if let Some(krpc) = &self.krpc {
+            if let Some(krpc) = &self.krpc[usize::from(peer.is_ipv6())] {
                 let _ = krpc.try_send((Bytes::copy_from_slice(wire), peer));
             }
             return;

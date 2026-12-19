@@ -11,7 +11,7 @@
 use crate::bep::bep_0005::node_id::NodeId;
 use crate::bep::bep_0005::routing::K;
 use std::collections::HashSet;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 /// Concurrency parameter for iterative lookups.
 const ALPHA: usize = 3;
@@ -23,7 +23,7 @@ const MAX_PEERS: usize = 512;
 #[derive(Debug, Clone)]
 struct ShortlistEntry {
     id: NodeId,
-    addr: SocketAddrV4,
+    addr: SocketAddr,
     state: ContactState,
 }
 
@@ -40,8 +40,8 @@ pub enum LookupEvent {
     /// A node responded with closer nodes and/or peers.
     Response {
         from_id: NodeId,
-        nodes: Vec<(NodeId, SocketAddrV4)>,
-        peers: Vec<SocketAddrV4>,
+        nodes: Vec<(NodeId, SocketAddr)>,
+        peers: Vec<SocketAddr>,
         token: Option<Vec<u8>>,
     },
     /// A query to a node timed out.
@@ -52,7 +52,7 @@ pub enum LookupEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LookupAction {
     /// Send a query to this node.
-    SendQuery { id: NodeId, addr: SocketAddrV4 },
+    SendQuery { id: NodeId, addr: SocketAddr },
 }
 
 /// Iterative Kademlia lookup state machine.
@@ -61,13 +61,13 @@ pub struct IterativeLookup {
     shortlist: Vec<ShortlistEntry>,
     seen: HashSet<NodeId>,
     in_flight: usize,
-    found_peers: Vec<SocketAddrV4>,
+    found_peers: Vec<SocketAddr>,
     converged: bool,
 }
 
 impl IterativeLookup {
     /// Create a new lookup targeting `target`, seeded with initial nodes from the routing table.
-    pub fn new(target: NodeId, initial_nodes: Vec<(NodeId, SocketAddrV4)>) -> Self {
+    pub fn new(target: NodeId, initial_nodes: Vec<(NodeId, SocketAddr)>) -> Self {
         let mut seen = HashSet::new();
         let mut shortlist = Vec::new();
 
@@ -123,7 +123,15 @@ impl IterativeLookup {
                 token,
                 ..
             } => {
-                self.shortlist[index].state = ContactState::Responded(token);
+                // BEP 42 allows data and referrals from legacy nodes.
+                // Only a compliant respondent can fill a nearest slot or
+                // issue a write token. Keep the ID in seen to avoid retries.
+                let contact = &mut self.shortlist[index];
+                if contact.id.valid_for(contact.addr.ip()) {
+                    contact.state = ContactState::Responded(token);
+                } else {
+                    self.shortlist.remove(index);
+                }
                 // Collect peers
                 for peer in peers {
                     if self.found_peers.len() >= MAX_PEERS {
@@ -191,12 +199,12 @@ impl IterativeLookup {
     }
 
     /// Peers discovered during the lookup.
-    pub fn collected_peers(&self) -> &[SocketAddrV4] {
+    pub fn collected_peers(&self) -> &[SocketAddr] {
         &self.found_peers
     }
 
     #[cfg(test)]
-    pub fn closest_responded(&self, count: usize) -> Vec<(NodeId, SocketAddrV4)> {
+    pub fn closest_responded(&self, count: usize) -> Vec<(NodeId, SocketAddr)> {
         self.shortlist
             .iter()
             .filter(|e| matches!(e.state, ContactState::Responded(_)))
@@ -206,7 +214,7 @@ impl IterativeLookup {
     }
 
     /// Consume the lookup in XOR order. Each token goes only to its issuer.
-    pub fn announcements(self) -> impl Iterator<Item = (NodeId, SocketAddrV4, Vec<u8>)> {
+    pub fn announcements(self) -> impl Iterator<Item = (NodeId, SocketAddr, Vec<u8>)> {
         self.shortlist
             .into_iter()
             .filter_map(|entry| match entry.state {
@@ -222,8 +230,8 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    fn addr(port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), port)
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), port)
     }
 
     fn node_at_distance(target: &NodeId, leading_zeros: u32, suffix: u8) -> NodeId {
@@ -271,7 +279,7 @@ mod tests {
     #[test]
     fn start_returns_alpha_queries() {
         let target = NodeId::from([0x00; 20]);
-        let nodes: Vec<(NodeId, SocketAddrV4)> = (0..8)
+        let nodes: Vec<(NodeId, SocketAddr)> = (0..8)
             .map(|i| (node_at_distance(&target, 0, i + 1), addr(6881 + i as u16)))
             .collect();
 
@@ -335,7 +343,7 @@ mod tests {
     #[test]
     fn converges_when_all_k_closest_queried() {
         let target = NodeId::from([0x00; 20]);
-        let nodes: Vec<(NodeId, SocketAddrV4)> = (0..3)
+        let nodes: Vec<(NodeId, SocketAddr)> = (0..3)
             .map(|i| (node_at_distance(&target, 50, i + 1), addr(6881 + i as u16)))
             .collect();
 
@@ -364,8 +372,8 @@ mod tests {
         let mut lookup = IterativeLookup::new(target, vec![(node1, addr(1)), (node2, addr(2))]);
         lookup.start();
 
-        let peer1 = SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 6881);
-        let peer2 = SocketAddrV4::new(Ipv4Addr::new(5, 6, 7, 8), 6882);
+        let peer1 = SocketAddr::new(Ipv4Addr::new(1, 2, 3, 4).into(), 6881);
+        let peer2 = SocketAddr::new(Ipv4Addr::new(5, 6, 7, 8).into(), 6882);
 
         lookup.apply(LookupEvent::Response {
             from_id: node1,

@@ -1,0 +1,90 @@
+// BEPs 5, 32, 43 and 45. Two independent DHTs, up to two UDP
+// actors per family and two generations of remote contacts. Zero
+// means no verified contact. A saved address is only a hint until
+// that actor receives a reply. Each restart chooses a fresh mode.
+type Hint = 0..=2;
+
+type Count = 0..=2;
+
+struct Restart {
+    ipv4: Hint,
+    ipv6: Hint,
+    probes4: Count,
+    probes6: Count,
+    marked: Int,
+    identities: Int,
+    home: Bool,
+    trusted: Int,
+}
+
+impl Restart {
+    action init() -> Restart {
+        Self {
+            ipv4: 0,
+            ipv6: 0,
+            probes4: 0,
+            probes6: 0,
+            marked: 0,
+            identities: 0,
+            home: true,
+            trusted: 0,
+        }
+    }
+
+    // A successful checkpoint in one DHT cannot erase the other.
+    // New generations replace older ones within each DHT.
+    action save(self, four: Hint, six: Hint) -> Restart {
+        Self {
+            ..self,
+            ipv4: if four != 0 { four } else { self.ipv4 },
+            ipv6: if six != 0 { six } else { self.ipv6 },
+        }
+    }
+
+    action restart(self, four: Count, six: Count, quiet: Bool) -> Restart {
+        require four + six > 0;
+        let a = if self.ipv4 == 0 { 0 } else { four };
+        let b = if self.ipv6 == 0 { 0 } else { six };
+        Self {
+            ..self,
+            probes4: a,
+            probes6: b,
+            marked: if quiet { a + b } else { 0 },
+            identities: a + b,
+            home: true,
+            trusted: 0,
+        }
+    }
+
+    action next(self) -> Restart {
+        any {
+            any four: Hint,
+            six: Hint {
+                self.save(four, six)
+            },
+            any four: Count,
+            six: Count,
+            quiet: Bool {
+                self.restart(four, six, quiet)
+            },
+        }
+    }
+
+    fn preserve(self, next: Restart) -> Bool {
+        (self.ipv4 != 0 ==> next.ipv4 != 0) && (self.ipv6 != 0 ==> next.ipv6 != 0)
+    }
+
+    fn per_socket(self) -> Bool {
+        self.home
+        && self.trusted == 0
+        && self.identities == self.probes4 + self.probes6
+        && (self.marked == 0 || self.marked == self.identities)
+    }
+}
+
+model bep_0045_restart {
+    init = Restart::init;
+    next = Restart::next;
+    invariants = [Restart::per_socket];
+    step_properties = [Restart::preserve];
+}

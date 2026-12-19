@@ -1,0 +1,210 @@
+// BEPs 5 and 32. One info hash, one verified contact per family with the
+// same ID, one possible announcer per family. Flags apply only to referrals.
+// 'future' denotes unknown flags alone. Unknown flags can accompany n4/n6.
+// Observe missing keys separately from empty packed lists.
+type Family =
+    | v4
+    | v6
+
+type Want =
+    | absent
+    | n4
+    | n6
+    | both
+    | future
+    | invalid
+
+struct Dht {
+    verified: Set<Family>,
+    announced: Set<Family>,
+    accepted: Bool,
+    keys: Set<Family>,
+    routes: Set<Family>,
+    peers: Set<Family>,
+    token: Bool,
+    over_mtu: Bool,
+}
+
+impl Dht {
+    action init() -> Dht {
+        Self {
+            verified: {},
+            announced: {},
+            accepted: false,
+            keys: {},
+            routes: {},
+            peers: {},
+            token: false,
+            over_mtu: false,
+        }
+    }
+
+    action verify(self, via: Family) -> Dht {
+        Self {
+            ..self,
+            verified: self.verified | {via},
+        }
+    }
+
+    action announce(self, via: Family, issued: Family) -> Dht {
+        Self {
+            ..self,
+            accepted: via == issued,
+            announced: if via == issued { self.announced | {via} } else { self.announced },
+        }
+    }
+
+    action query(self, via: Family, want: Want, get_peers: Bool) -> Dht {
+        let keys: Set<Family> = match want {
+            absent => ({via}),
+            n4 => ({v4}),
+            n6 => ({v6}),
+            both => ({v4, v6}),
+            _ => ({}),
+        };
+        let issue = get_peers && want != invalid;
+        Self {
+            ..self,
+            accepted: want != invalid,
+            keys,
+            routes: keys & self.verified,
+            peers: if issue { self.announced & {via} } else { {} },
+            token: issue,
+            over_mtu: false,
+        }
+    }
+
+    action next(self) -> Dht {
+        any {
+            any f: Family {
+                self.verify(f)
+            },
+            any f: Family,
+            issued: Family {
+                self.announce(f, issued)
+            },
+            any f: Family,
+            w: Want,
+            g: Bool {
+                self.query(f, w, g)
+            },
+        }
+    }
+
+    fn isolated(self) -> Bool {
+        self.peers.len() <= 1
+        && self.peers <= self.announced
+        && (self.peers.len() > 0 ==> self.token)
+        && self.routes <= self.verified
+        && self.routes <= self.keys
+        && !self.over_mtu
+    }
+
+    fn separate_tables(self, next: Dht) -> Bool {
+        self.verified <= next.verified
+        && self.announced <= next.announced
+        && (next.announced - self.announced).len() + (next.verified - self.verified).len() <= 1
+    }
+}
+
+model bep_0032 {
+    init = Dht::init;
+    next = Dht::next;
+    invariants = [Dht::isolated];
+    step_properties = [Dht::separate_tables];
+}
+
+// Inbound get_peers may contain referrals AND arbitrary mixtures of 6/18
+// octet peers. One representative of each, plus short and long faults.
+type Contacts =
+    | four
+    | six
+    | mixed
+    | short
+    | long
+
+struct Parsed {
+    accepted: Bool,
+    routes: Set<Family>,
+    peers: Set<Family>,
+}
+
+fn families(kind: Contacts) -> Set<Family> {
+    match kind {
+        four => ({v4}),
+        six => ({v6}),
+        mixed => ({v4, v6}),
+        _ => ({}),
+    }
+}
+
+impl Parsed {
+    action init() -> Parsed {
+        Self { accepted: false, routes: {}, peers: {} }
+    }
+
+    action read(self, nodes: Contacts, values: Contacts) -> Parsed {
+        let ok = families(nodes).len() > 0 && families(values).len() > 0;
+        Self {
+            accepted: ok,
+            routes: if ok { families(nodes) } else { {} },
+            peers: if ok { families(values) } else { {} },
+        }
+    }
+
+    action next(self) -> Parsed {
+        any n: Contacts,
+        v: Contacts {
+            self.read(n, v)
+        }
+    }
+
+    fn no_partial_use(self) -> Bool {
+        self.accepted == (self.routes.len() > 0) && self.accepted == (self.peers.len() > 0)
+    }
+}
+
+model bep_0032_receive {
+    init = Parsed::init;
+    next = Parsed::next;
+    invariants = [Parsed::no_partial_use];
+}
+
+// BEP 4 negotiation and BEP 5 PORT. Two concrete local bindings.
+// The other address has the same family but different interface.
+struct Port {
+    advertised: Set<Family>,
+    enabled: Bool,
+}
+
+impl Port {
+    action init() -> Port {
+        Self { advertised: {}, enabled: false }
+    }
+
+    action connect(self, via: Family, local: Bool, public: Bool, remote: Bool) -> Port {
+        Self {
+            enabled: public && local,
+            advertised: if public && local && remote { {via} } else { {} },
+        }
+    }
+
+    action next(self) -> Port {
+        any f: Family,
+        l: Bool,
+        p: Bool,
+        r: Bool {
+            self.connect(f, l, p, r)
+        }
+    }
+
+    fn bound(self) -> Bool {
+        self.advertised.len() <= 1 && (self.advertised.len() > 0 ==> self.enabled)
+    }
+}
+
+model bep_0032_port {
+    init = Port::init;
+    next = Port::next;
+    invariants = [Port::bound];
+}

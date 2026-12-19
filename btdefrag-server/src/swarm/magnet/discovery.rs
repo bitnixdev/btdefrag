@@ -334,12 +334,10 @@ impl Seed {
 }
 
 async fn routes(seen: Arc<Observed>, cancel: CancellationToken, port: u16) -> Result<SwarmRoutes> {
-    let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+    let addr = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port);
     let node = DhtNode::start("127.0.0.1:0".parse()?, cancel.clone()).await?;
     let router = UdpSocket::bind("127.0.0.1:0").await?;
-    let SocketAddr::V4(endpoint) = router.local_addr()? else {
-        unreachable!()
-    };
+    let endpoint = router.local_addr()?;
     tokio::spawn(async move {
         let id = NodeId::from([77; 20]);
         let mut data = [0; 1500];
@@ -358,7 +356,8 @@ async fn routes(seen: Arc<Observed>, cancel: CancellationToken, port: u16) -> Re
             let response = match query {
                 QueryKind::GetPeers { .. } => {
                     seen.dht.store(true, SeqCst);
-                    ResponseKind::GetPeersValues {
+                    ResponseKind::GetPeers {
+                        nodes: Default::default(),
                         id,
                         token: vec![0],
                         values: vec![CompactPeerInfo { addr }],

@@ -138,6 +138,14 @@ Use `btdefrag-server --anonymous-proxy 127.0.0.1:9050` or set `BTDEFRAG_ANONYMOU
 
 A proxy can see destinations. Tracker passkeys and application content can still identify you. Configure PostgreSQL, Bitmagnet, the web UI and gRPC separately. This option does not proxy those services.
 
+### Public DHT discovery
+
+For multiple DHT addresses, repeat `--dht-listen` or set `BTDEFRAG_DHT_LISTEN` to a comma-separated list. You can use several addresses in the same family. Choose one port per IP. A wildcard reserves its whole family. Prefer explicit, globally routable addresses, ideally one IPv6 address per /64 across distinct routes. A standalone IPv6 wildcard prefers a native global address over Teredo when available.
+
+Each address has its own DHT identity and routing table. It probes saved contacts after restart and announces only if the peer listener accepts connections there. UDP traffic grows with the number of addresses and with uptime. Check firewall and NAT capacity before enabling many listeners.
+
+Use `--dht-read-only` or `BTDEFRAG_DHT_READ_ONLY=true` with DHT listeners if your server cannot accept DHT queries. This applies to every configured socket. The server still performs lookups and announces public peers. Omit DHT listeners to disable DHT traffic.
+
 ### Tracker discovery and statistics
 
 The server announces through local addresses covered by `--bt-listen`. To choose specific addresses, repeat `--bt-announce-source` or set `BTDEFRAG_BT_ANNOUNCE_SOURCE` to a comma-separated list. Port zero uses the port assigned by the OS. A second public magnet selection can add trackers to a running swarm. Successful announcements keep their existing interval. Temporary refusals expire in memory and permanent refusals survive restart.
@@ -232,10 +240,14 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [27](btdefrag-server/src/bep/bep_0027.rs) | Private torrents | Tracker-only discovery, per-swarm tracker selection and peer revocation |
 | [29](btdefrag-server/src/bep/bep_0029/mod.rs) | uTP | Optional UDP transport, delay-based congestion control and TCP fallback |
 | [31](btdefrag-server/src/bep/bep_0031.rs) | Failure retry | Timed backoff and persisted tracker refusals |
+| [32](btdefrag-server/src/bep/bep_0032.rs) | IPv6 DHT | Separate tables, dual-family bootstrap, compact contacts and address-specific PORT |
 | [34](btdefrag-server/src/bep/bep_0034.rs) | DNS tracker preferences | TXT endpoint selection for eligible public trackers |
 | [37](btdefrag-server/src/bep/bep_0037/mod.rs) | Anonymous BitTorrent | Outbound SOCKS5, proxy-side DNS and restricted discovery |
 | [40](btdefrag-server/src/bep/bep_0040.rs) | Canonical peer priority | Address consensus, dial order and peer replacement |
 | [41](btdefrag-server/src/bep/bep_0041.rs) | UDP tracker options | Announce URL path and query |
+| [42](btdefrag-server/src/bep/bep_0042/mod.rs) | DHT security extension | Address-bound node IDs and storage token checks |
+| [43](btdefrag-server/src/bep/bep_0043.rs) | Read-only DHT | Query without offering routing service |
+| [45](btdefrag-server/src/bep/bep_0045.rs) | Multiple DHT addresses | Independent IDs, source-specific replies and tokens, staggered lookups |
 | [47](btdefrag-server/src/bep/bep_0047.rs)     | Padding/File Attributes | Padding detection, attr field parsing                                        |
 | [48](btdefrag-server/src/bep/bep_0048.rs) | Tracker scrape | HTTP and UDP statistics for selected hashes |
 | [52](btdefrag-server/src/bep/bep_0052/mod.rs) | Protocol v2             | V2 and hybrid downloads, Merkle proofs and hybrid handshake upgrade |
@@ -243,19 +255,11 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [54](btdefrag-server/src/bep/bep_0054.rs) | Piece withdrawal | Negotiated lt_donthave, FAST rejection and live detach |
 | [55](btdefrag-server/src/bep/bep_0055.rs) | Holepunch | Negotiated uTP introductions between public peers |
 
-### Phase 5: Secure discovery
-
-| BEP | Description                                              |
-| --- | -------------------------------------------------------- |
-| 42  | DHT Security Extension — node ID restrictions            |
-| 43  | Read-only DHT Nodes                                      |
-
 ### Phase 7: Content Discovery
 
 | BEP | Description                 | Why it matters for btdefrag                                |
 | --- | --------------------------- | ---------------------------------------------------------- |
 | 38  | Local Data Hints            | **Natural fit for CAS model** — find local data by content |
-| 32  | DHT IPv6                    | Broader peer discovery                                     |
 | 51  | DHT Indexing                | Crawl the DHT for content                                  |
 | 33  | DHT Scrapes                 | Swarm health without joining                               |
 | 17  | HTTP Seeding (Hoffman)      | Web seed support                                           |

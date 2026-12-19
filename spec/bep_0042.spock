@@ -1,0 +1,202 @@
+// BEP 42 Node ID restriction. First five entries are the published IPv4
+// IDs (high 21 bits). Last two use a bitwise Castagnoli oracle with
+// 2606:4700:1ab:92fe::1 / 255 and 2001:4860:abcd:5555::1 / 64.
+type Vector = 0..7;
+
+type Bit = 0..=160;
+
+const PREFIX: Seq<Int> = [784375, 739229, 1358470, 221284, 1879533, 659922, 1136047];
+
+struct Prefix {
+    prefix: Int,
+    altered: Bool,
+    accepted: Bool,
+}
+
+impl Prefix {
+    action init() -> Prefix {
+        Self { prefix: 0, altered: false, accepted: false }
+    }
+
+    // Bit 160 leaves the vector intact. Bits 157..159 select r.
+    action check(self, index: Vector, bit: Bit) -> Prefix {
+        let altered = bit < 21 || (bit >= 157 && bit < 160);
+        Self { prefix: PREFIX[index], altered, accepted: !altered }
+    }
+
+    action next(self) -> Prefix {
+        any index: Vector,
+        bit: Bit {
+            self.check(index, bit)
+        }
+    }
+
+    fn bound(self) -> Bool {
+        self.prefix == 0 || (self.accepted != self.altered && self.prefix < 2097152)
+    }
+}
+
+model bep_0042 {
+    init = Prefix::init;
+    next = Prefix::next;
+    invariants = [Prefix::bound];
+}
+
+// BEP 5 + BEP 42. A loopback KRPC sender is entitled to an answer on
+// either stack, even for malformed arguments and unsupported methods.
+type Request =
+    | Ping
+    | Find
+    | Peers
+    | Announce
+    | BadToken
+    | Malformed
+    | Unknown
+
+struct Wire {
+    width: Int,
+    exact: Bool,
+    code: Int,
+}
+
+impl Wire {
+    action init() -> Wire {
+        Self { width: 0, exact: false, code: 0 }
+    }
+
+    action reply(self, v6: Bool, method: Request) -> Wire {
+        Self {
+            width: if v6 { 18 } else { 6 },
+            exact: true,
+            code:
+                match method {
+                    Unknown => 204,
+                    BadToken => 203,
+                    Malformed => 203,
+                    _ => 0
+                },
+        }
+    }
+
+    action next(self) -> Wire {
+        any v6: Bool,
+        method: Request {
+            self.reply(v6, method)
+        }
+    }
+
+    fn error_also_reports(self) -> Bool {
+        self.code != 0 ==> self.exact && self.width in {6, 18}
+    }
+}
+
+model bep_0042_wire {
+    init = Wire::init;
+    next = Wire::next;
+    invariants = [Wire::error_also_reports];
+}
+
+// BEPs 5 and 42 Enforcement. Nine candidates ordered by XOR distance.
+// All return tokens. Exactly one of the first eight IDs fails verification.
+// The ninth must be queried, even if the first eight all respond.
+type Rank = 1..=8;
+
+struct Search {
+    bad: Int,
+    heard: Int,
+    finished: Bool,
+    eligible: Set<Rank>,
+    last: Bool,
+}
+
+impl Search {
+    action init() -> Search {
+        Self { bad: 0, heard: 0, finished: false, eligible: {}, last: false }
+    }
+
+    action start(self, rank: Rank) -> Search {
+        require self.bad == 0;
+        Self {
+            ..self,
+            bad: rank,
+        }
+    }
+
+    action respond(self) -> Search {
+        require self.bad > 0 && !self.finished;
+        let end = self.heard == 8;
+        Self {
+            ..self,
+            heard: self.heard + 1,
+            finished: end,
+            eligible: if end { (1..=8) - {self.bad} } else { {} },
+            last: end,
+        }
+    }
+
+    action next(self) -> Search {
+        any {
+            any rank: Rank {
+                self.start(rank)
+            },
+            self.respond(),
+        }
+    }
+
+    fn next_closest(self) -> Bool {
+        !(self.bad in self.eligible)
+        && (self.finished ==> self.eligible.len() == 7 && self.last && self.heard == 9)
+    }
+
+    fn done(self) -> Bool {
+        self.finished
+    }
+}
+
+model bep_0042_lookup {
+    init = Search::init;
+    next = Search::next;
+    invariants = [Search::next_closest];
+    terminal = Search::done;
+}
+
+// One DHT socket. Two BEP 24 reporter prefixes and two candidate IPs.
+// Correlated normal replies and errors vote identically. A split preserves
+// the current binding. A stray, expired or malformed report cannot vote.
+type Choice = 1..=2;
+
+struct Ballot {
+    left: Int,
+    right: Int,
+    bound: Int,
+}
+
+impl Ballot {
+    action init() -> Ballot {
+        Self { left: 0, right: 0, bound: 0 }
+    }
+
+    action report(self, second: Bool, claim: Choice) -> Ballot {
+        let left = if second { self.left } else { claim };
+        let right = if second { claim } else { self.right };
+        Self { left, right, bound: if left == right { claim } else { self.bound } }
+    }
+
+    action stray(self) -> Ballot {
+        self
+    }
+
+    action next(self) -> Ballot {
+        any second: Bool, claim: Choice { self.report(second, claim), self.stray() }
+    }
+
+    fn independent(self, next: Ballot) -> Bool {
+        self.bound != next.bound ==> next.left == next.bound && next.right == next.bound
+    }
+}
+
+model bep_0042_consensus {
+    init = Ballot::init;
+    next = Ballot::next;
+    step_properties = [Ballot::independent];
+}

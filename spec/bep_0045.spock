@@ -1,0 +1,349 @@
+// BEP 45. Two configured sockets. Test both orders of two concrete
+// addresses per family, wildcard overlap, duplicate IP with another
+// port and invalid unicast. An empty or single binding is also valid.
+type Bind = 0..=7;
+
+struct Listeners {
+    configured: Int,
+    accepted: Bool,
+    overlap: Bool,
+}
+
+impl Listeners {
+    action init() -> Listeners {
+        Self { configured: 0, accepted: true, overlap: false }
+    }
+
+    // 0 absent, 1+2 IPv4, 3+4 IPv6, 5+6 respective wildcards, 7 invalid.
+    action bind(self, a: Bind, b: Bind) -> Listeners {
+        let clash = (a != 0 && a == b)
+        || (a == 5 && b in {1, 2})
+        || (b == 5 && a in {1, 2})
+        || (a == 6 && b in {3, 4})
+        || (b == 6 && a in {3, 4});
+        Self {
+            configured: (if a == 0 { 0 } else { 1 }) + (if b == 0 { 0 } else { 1 }),
+            accepted: !clash && a != 7 && b != 7,
+            overlap: clash,
+        }
+    }
+
+    action next(self) -> Listeners {
+        any a: Bind,
+        b: Bind {
+            self.bind(a, b)
+        }
+    }
+
+    fn unambiguous(self) -> Bool {
+        (self.accepted ==> !self.overlap) && (self.overlap ==> self.configured == 2)
+    }
+}
+
+model bep_0045 {
+    init = Listeners::init;
+    next = Listeners::next;
+    invariants = [Listeners::unambiguous];
+}
+
+// BEPs 4, 5, 27, 32 and 45. A and B are local addresses of the
+// SAME family with distinct ports. C is a third, unbound address.
+// Negotiation is scoped. The resulting connection uses a shared swarm.
+type Source = 0..=2;
+
+struct Port {
+    local: Source,
+    negotiated: Bool,
+    advertised: Int,
+}
+
+impl Port {
+    action init() -> Port {
+        Self { local: 2, negotiated: false, advertised: -1 }
+    }
+
+    action connect(self, via: Source, public: Bool, remote: Bool) -> Port {
+        let eligible = via != 2 && public && remote;
+        Self { local: via, negotiated: eligible, advertised: if eligible { via } else { -1 } }
+    }
+
+    action next(self) -> Port {
+        any via: Source,
+        public: Bool,
+        remote: Bool {
+            self.connect(via, public, remote)
+        }
+    }
+
+    fn same_source(self) -> Bool {
+        (self.negotiated ==> self.local == self.advertised)
+        && (!self.negotiated ==> self.advertised == -1)
+    }
+}
+
+model bep_0045_port {
+    init = Port::init;
+    next = Port::next;
+    invariants = [Port::same_source];
+}
+
+// Two independent UDP actors, one remote. Bootstrap targets the local
+// identity. The remote responds to both get_peers queries in either
+// order with source-specific tokens. Swapped transactions must not
+// trigger a write. A second round requires fresh tokens, even for
+// identical targets. Two-bit masks identify participating sockets.
+type Mask = 0..=3;
+
+type Route = 0..=1;
+
+struct Traffic {
+    joined: Bool,
+    home: Bool,
+    distinct: Bool,
+    issued: Mask,
+    queried: Mask,
+    written: Mask,
+    same_source: Bool,
+    fresh: Bool,
+    epoch: Int,
+}
+
+impl Traffic {
+    action init() -> Traffic {
+        Self {
+            joined: false,
+            home: false,
+            distinct: false,
+            issued: 0,
+            queried: 0,
+            written: 0,
+            same_source: true,
+            fresh: true,
+            epoch: 0,
+        }
+    }
+
+    action bootstrap(self) -> Traffic {
+        require !self.joined;
+        Self {
+            ..self,
+            joined: true,
+            home: true,
+            distinct: true,
+        }
+    }
+
+    action lookup(self) -> Traffic {
+        require self.joined && self.epoch < 2 && (self.epoch == 0 || self.written == 3);
+        Self {
+            ..self,
+            queried: 3,
+            issued: 0,
+            written: 0,
+            epoch: self.epoch + 1,
+        }
+    }
+
+    action crossed(self) -> Traffic {
+        require self.queried == 3 && self.issued == 0;
+        self
+    }
+
+    action reply(self, route: Route) -> Traffic {
+        let bit = route + 1;
+        require self.queried == 3 && self.issued < 3 && self.issued != bit;
+        Self {
+            ..self,
+            issued: self.issued + bit,
+            written: self.written + bit,
+        }
+    }
+
+    action next(self) -> Traffic {
+        any {
+            self.bootstrap(),
+            self.lookup(),
+            self.crossed(),
+            any route: Route {
+                self.reply(route)
+            },
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.written == 3 && self.epoch == 2
+    }
+
+    fn own_traffic(self) -> Bool {
+        (self.joined ==> self.home && self.distinct)
+        && self.written == self.issued
+        && self.same_source
+        && self.fresh
+    }
+
+    fn new_round(self, next: Traffic) -> Bool {
+        (next.epoch > self.epoch) ==> next.queried == 3 && next.written == 0
+    }
+}
+
+model bep_0045_traffic {
+    init = Traffic::init;
+    next = Traffic::next;
+    terminal = Traffic::done;
+    invariants = [Traffic::own_traffic];
+    step_properties = [Traffic::new_round];
+}
+
+// An issuance in epoch zero stays valid at its issuer through the first
+// secret rotation. The other socket and an expired epoch must reject it.
+type Epoch = 0..=2;
+
+struct Tokens {
+    age: Epoch,
+    success: Bool,
+    stored: Bool,
+    owner: Bool,
+    sourced: Bool,
+}
+
+impl Tokens {
+    action init() -> Tokens {
+        Self { age: 0, success: false, stored: false, owner: false, sourced: true }
+    }
+
+    action announce(self, issuer: Route, via: Route) -> Tokens {
+        Self {
+            ..self,
+            success: issuer == via && self.age < 2,
+            stored: issuer == via && self.age < 2,
+            owner: issuer == via,
+        }
+    }
+
+    action rotate(self) -> Tokens {
+        require self.age < 2;
+        Self {
+            ..self,
+            age: self.age + 1,
+            success: false,
+            stored: false,
+            owner: false,
+        }
+    }
+
+    action next(self) -> Tokens {
+        any {
+            self.rotate(),
+            any issuer: Route,
+            via: Route {
+                self.announce(issuer, via)
+            },
+        }
+    }
+
+    fn local_only(self) -> Bool {
+        self.sourced && self.stored == self.success && (self.success ==> self.owner && self.age < 2)
+    }
+}
+
+model bep_0045_tokens {
+    init = Tokens::init;
+    next = Tokens::next;
+    invariants = [Tokens::local_only];
+}
+
+// Two same-family sockets share one target. A second get_peers or
+// announce lookup cannot start on another socket in the first interval.
+struct Starts {
+    active: Bool,
+    started: Mask,
+    first: Bool,
+}
+
+impl Starts {
+    action init() -> Starts {
+        Self { active: false, started: 0, first: false }
+    }
+
+    action launch(self) -> Starts {
+        require !self.active;
+        Self { active: true, started: 1, first: true }
+    }
+
+    action tick(self) -> Starts {
+        require self.active;
+        Self {
+            ..self,
+            started: 3,
+            first: false,
+        }
+    }
+
+    action next(self) -> Starts {
+        any { self.launch(), self.tick() }
+    }
+
+    fn spaced(self) -> Bool {
+        (self.first ==> self.started == 1) && (self.active ==> self.started != 0)
+    }
+}
+
+model bep_0045_spacing {
+    init = Starts::init;
+    next = Starts::next;
+    invariants = [Starts::spaced];
+}
+
+// BEPs 24, 42 and 45. Two local sockets behind the same NAT, two
+// independent reporting prefixes. A vote for A cannot help B reach
+// quorum. Acquiring the same external IP cannot merge their identities.
+struct Identities {
+    left: Mask,
+    right: Mask,
+    bound: Mask,
+    distinct: Bool,
+}
+
+impl Identities {
+    action init() -> Identities {
+        Self { left: 0, right: 0, bound: 0, distinct: true }
+    }
+
+    action witness(self, via: Route, prefix: Route) -> Identities {
+        let old = if via == 0 { self.left } else { self.right };
+        let vote = prefix + 1;
+        let votes = if old == 0 || old == vote { vote } else { 3 };
+        let bit = via + 1;
+        let fresh = votes == 3 && old != 3;
+        Self {
+            ..self,
+            left: if via == 0 { votes } else { self.left },
+            right: if via == 1 { votes } else { self.right },
+            bound: if fresh { self.bound + bit } else { self.bound },
+        }
+    }
+
+    action next(self) -> Identities {
+        any via: Route,
+        prefix: Route {
+            self.witness(via, prefix)
+        }
+    }
+
+    fn separate(self) -> Bool {
+        self.distinct
+        && self.bound == (if self.left == 3 { 1 } else { 0 }) + (
+            if self.right == 3 {
+                2
+            } else {
+                0
+            }
+        )
+    }
+}
+
+model bep_0045_identity {
+    init = Identities::init;
+    next = Identities::next;
+    invariants = [Identities::separate];
+}

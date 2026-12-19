@@ -2,7 +2,7 @@
 use crate::bep::bep_0005::node::DhtHandle;
 use crate::db::own::OwnDb;
 use anyhow::Result;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -17,7 +17,7 @@ impl<'a> RoutingContacts<'a> {
 
     pub async fn restore(&self, node: &DhtHandle) -> Result<()> {
         if let Some(json) = self.0.get_setting(CONTACTS).await? {
-            let contacts: Vec<SocketAddrV4> = serde_json::from_str(&json)?;
+            let contacts: Vec<SocketAddr> = serde_json::from_str(&json)?;
             for addr in contacts {
                 node.add_bootstrap_node(addr).await?;
             }
@@ -26,18 +26,26 @@ impl<'a> RoutingContacts<'a> {
     }
 
     async fn checkpoint(&self, node: &DhtHandle) -> Result<()> {
-        let verified: Vec<SocketAddrV4> = node
+        let mut verified: Vec<SocketAddr> = node
             .bootstrap_contacts()
             .await?
             .into_iter()
-            .map(|(ip, port)| Ok(SocketAddrV4::new(ip.parse()?, port)))
+            .map(|(ip, port)| Ok(SocketAddr::new(ip.parse()?, port)))
             .collect::<Result<_>>()?;
-        if !verified.is_empty() {
-            self.0
-                .set_setting(CONTACTS, &serde_json::to_string(&verified)?)
-                .await?;
+        let Some(family) = verified.first().map(SocketAddr::is_ipv6) else {
+            return Ok(());
+        };
+        // BEP 32 separates routing tables. A single-stack session can
+        // refresh one family's hints without losing the other on restart.
+        if verified.iter().all(|addr| addr.is_ipv6() == family)
+            && let Some(json) = self.0.get_setting(CONTACTS).await?
+            && let Ok(saved) = serde_json::from_str::<Vec<SocketAddr>>(&json)
+        {
+            verified.extend(saved.into_iter().filter(|addr| addr.is_ipv6() != family));
         }
-        Ok(())
+        self.0
+            .set_setting(CONTACTS, &serde_json::to_string(&verified)?)
+            .await
     }
 
     pub async fn remember(&self, node: &DhtHandle, cancel: CancellationToken) {
@@ -60,28 +68,27 @@ mod tests {
     use crate::bep::bep_0005::node::DhtNode;
     use crate::bep::bep_0027::Discovery;
     use crate::swarm::network::SwarmIdentity;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use tokio::time::timeout;
 
     struct LocalNode {
         node: DhtHandle,
-        address: SocketAddrV4,
+        address: SocketAddr,
     }
 
     impl LocalNode {
-        async fn start(cancel: &CancellationToken) -> Result<Self> {
-            let node =
-                DhtNode::start(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), cancel.clone()).await?;
-            let PeerMessage::Port { port } = node.port_message() else {
+        async fn start(cancel: &CancellationToken, ip: IpAddr) -> Result<Self> {
+            let node = DhtNode::start(SocketAddr::new(ip, 0), cancel.clone()).await?;
+            let Some(PeerMessage::Port { port }) = node.port_message(ip) else {
                 unreachable!()
             };
             Ok(Self {
                 node,
-                address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+                address: SocketAddr::new(ip, port),
             })
         }
 
-        async fn wait_for(&self, contact: SocketAddrV4) -> Result<()> {
+        async fn wait_for(&self, contact: SocketAddr) -> Result<()> {
             timeout(Duration::from_secs(3), async {
                 loop {
                     if self
@@ -102,21 +109,35 @@ mod tests {
 
     #[tokio::test]
     async fn restart_reprobes_verified_contacts_then_discovers_the_swarm() -> Result<()> {
+        restart(Ipv4Addr::LOCALHOST.into()).await?;
+        restart(Ipv6Addr::LOCALHOST.into()).await
+    }
+
+    async fn restart(ip: IpAddr) -> Result<()> {
         let db = OwnDb::connect_in_memory().await?;
         let cache = RoutingContacts::new(&db);
         let cancel = CancellationToken::new();
-        let router = LocalNode::start(&cancel).await?;
-        let first = LocalNode::start(&cancel).await?;
-        first.node.add_bootstrap_node(router.address).await?;
+        let router = LocalNode::start(&cancel, ip).await?;
+        let first = LocalNode::start(&cancel, ip).await?;
+        let host = router.address.ip().to_string();
+        let metainfo = format!(
+            "d5:nodesll{}:{}i{}eeee",
+            host.len(),
+            host,
+            router.address.port()
+        );
+        super::super::inbound::SwarmRoutes::new(Some(first.node.clone()))
+            .bootstrap(metainfo.as_bytes(), Discovery::Public)
+            .await?;
         first.wait_for(router.address).await?;
         cache.checkpoint(&first.node).await?;
 
-        let restarted = LocalNode::start(&cancel).await?;
+        let restarted = LocalNode::start(&cancel, ip).await?;
         cache.restore(&restarted.node).await?;
         restarted.wait_for(router.address).await?;
         let hash = [0x9b; 20];
         first.node.announce(hash, 36219).await?;
-        let expected = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 36219);
+        let expected = SocketAddr::new(ip, 36219);
         timeout(Duration::from_secs(3), async {
             while !router
                 .node
@@ -133,7 +154,7 @@ mod tests {
         let mut found = public.discover(41237, cancel.clone());
         assert_eq!(
             timeout(Duration::from_secs(3), found.recv()).await?,
-            Some((SocketAddr::V4(expected), hash))
+            Some((expected, hash))
         );
 
         let private = SwarmIdentity::new(hash, Discovery::TrackerOnly).on(Some(restarted.node));
@@ -145,8 +166,11 @@ mod tests {
                 .is_none()
         );
         let (_, _, negotiated) = public.answer(&private.offer([1; 20]), [2; 20])?;
-        assert!(public.port_message(negotiated).is_none());
+        assert!(public.port_message(negotiated, expected).is_none());
         cancel.cancel();
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod restart;

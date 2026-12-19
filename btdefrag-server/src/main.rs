@@ -72,9 +72,14 @@ struct Args {
     #[arg(long, env = "BTDEFRAG_SUPER_SEED")]
     super_seed: bool,
 
-    /// Opt into public DHT discovery on this UDP socket, e.g. 0.0.0.0:6881.
-    #[arg(long, env = "BTDEFRAG_DHT_LISTEN")]
-    dht_listen: Option<std::net::SocketAddrV4>,
+    /// Public DHT socket. Repeat for distinct IPv4 or IPv6 addresses.
+    #[arg(long, env = "BTDEFRAG_DHT_LISTEN", value_delimiter = ',')]
+    dht_listen: Vec<std::net::SocketAddr>,
+
+    /// Query the DHT without serving requests or advertising a DHT port.
+    /// Public peer announcements still go out (BEP 43).
+    #[arg(long, env = "BTDEFRAG_DHT_READ_ONLY", requires = "dht_listen")]
+    dht_read_only: bool,
 
     /// Web UI listen address (empty string to disable)
     #[arg(long, default_value = "[::1]:3000", env = "BTDEFRAG_WEB_LISTEN")]
@@ -114,6 +119,35 @@ mod bep_0037_cli {
             ErrorKind::ValueValidation
         );
     }
+}
+
+#[test]
+fn bep_0043_cli_requires_an_explicit_dht_socket() {
+    use clap::{CommandFactory, error::ErrorKind};
+    let command = Args::command().mut_args(|arg| arg.env(None));
+    let enabled = ["btdefrag-server", "--dht-listen=127.0.0.1:0"];
+    let flag = "--dht-read-only";
+    assert!(
+        !command
+            .clone()
+            .try_get_matches_from(enabled)
+            .unwrap()
+            .get_flag("dht_read_only")
+    );
+    assert!(
+        command
+            .clone()
+            .try_get_matches_from(enabled.into_iter().chain([flag]))
+            .unwrap()
+            .get_flag("dht_read_only")
+    );
+    assert_eq!(
+        command
+            .try_get_matches_from(["btdefrag-server", flag])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MissingRequiredArgument
+    );
 }
 
 #[tokio::main]
@@ -176,21 +210,15 @@ async fn main() -> Result<()> {
             .await
             .with_context(|| format!("failed to bind BT listener on {bt_addr}"))?;
         let bt_addr = listener.local_addr()?;
-        let (utp, dht_socket) = crate::bep::bep_0029::UtpPort::bind(
-            args.utp.then_some(bt_addr),
-            args.dht_listen.map(Into::into),
-            cancel.clone(),
-        )
-        .await
-        .context("bind uTP or DHT listener")?;
-        let dht = match dht_socket {
-            Some(socket) => Some(
-                crate::bep::bep_0005::node::DhtNode::start_with_socket(socket, cancel.clone())
-                    .await?
-                    .0,
-            ),
-            None => None,
-        };
+        let (utp, dht) = crate::bep::bep_0032::DhtBindings::try_from(args.dht_listen)?
+            .open_with_mode(
+                &listener,
+                args.utp,
+                args.dht_read_only.into(),
+                cancel.clone(),
+            )
+            .await
+            .context("bind uTP or DHT listener")?;
         if let (Some(node), Some(db)) = (dht.clone(), own_db.clone()) {
             let stop = cancel.clone();
             let contacts = swarm::dht::RoutingContacts::new(&db);
@@ -336,5 +364,21 @@ async fn main() -> Result<()> {
         .await
         .context("gRPC server failed")?;
 
+    Ok(())
+}
+
+#[test]
+fn bep_0032_dual_stack_arguments_preserve_both_addresses() -> Result<()> {
+    let ipv4 = "127.0.0.1:6881";
+    let ipv6 = "[::1]:6882";
+    let rows = Args::try_parse_from(["server", "--dht-listen", ipv4, "--dht-listen", ipv6])?;
+    let list = format!("{ipv4},{ipv6}");
+    let pair = Args::try_parse_from(["server", "--dht-listen", &list])?;
+    assert_eq!(rows.dht_listen, pair.dht_listen);
+    assert_eq!(
+        rows.dht_listen,
+        [ipv4.parse::<std::net::SocketAddr>()?, ipv6.parse()?]
+    );
+    assert!(Args::try_parse_from(["server", "--dht-listen", "::1:6882"]).is_err());
     Ok(())
 }

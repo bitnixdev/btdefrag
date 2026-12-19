@@ -61,11 +61,26 @@ impl Capabilities {
 pub struct PeerProtocol {
     common: Capabilities,
     v2: bool,
+    dht_source: Option<std::net::IpAddr>,
 }
 
 impl PeerProtocol {
     pub fn negotiated(common: Capabilities, v2: bool) -> Self {
-        Self { common, v2 }
+        Self {
+            common,
+            v2,
+            dht_source: None,
+        }
+    }
+
+    /// The connection may outlive the interface-scoped handshake.
+    pub(crate) fn on_interface(self, dht_source: Option<std::net::IpAddr>) -> Self {
+        Self { dht_source, ..self }
+    }
+
+    pub(crate) fn dht_via(self, remote: std::net::IpAddr) -> Option<std::net::IpAddr> {
+        self.dht_source
+            .filter(|local| self.dht() && local.is_ipv6() == remote.to_canonical().is_ipv6())
     }
     pub fn uses_v2(self) -> bool {
         self.v2

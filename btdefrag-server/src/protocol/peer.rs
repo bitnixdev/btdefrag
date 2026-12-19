@@ -249,7 +249,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         piece_count: u32,
     ) -> Self {
         Self {
-            dht_port: network.port_message(negotiated),
+            dht_port: network.port_message(negotiated, addr),
             peer_extensions: negotiated.extensions().then(|| {
                 let local = LocalExtensionMap::default();
                 let local = if !network.allows_exchange() {
@@ -447,7 +447,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
             }
         }
 
-        if let Some(port) = self.dht_port.take() {
+        if let Some(port) = self.dht_port.clone() {
             if self.framed.send(port).await.is_err() {
                 self.send_disconnected().await;
                 return Ok(());
@@ -843,6 +843,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                     .await;
             }
             PeerMessage::Port { port } => {
+                if self.dht_port.is_none() || port == 0 {
+                    return Ok(());
+                }
                 let _ = self
                     .event_tx
                     .send(PeerEvent::DhtPort {
