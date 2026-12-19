@@ -51,7 +51,7 @@ async fn spock_bep_0015_registration() -> Result<()> {
             TrackerRegistry::default().participate([8; 20], Discovery::Public),
             [8; 20],
             [9; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
             8,
         );
         let mut schedule = TrackerSchedule::default();

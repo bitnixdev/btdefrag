@@ -296,7 +296,7 @@ async fn spock_bep_0017_registry() -> Result<()> {
             OwnDb::connect_in_memory().await?,
             routes.clone(),
             [8; 20],
-            0,
+            std::num::NonZeroU16::new(0),
             Arc::new(TrackerClient::new()),
         )
         .http_seeding(enabled);
@@ -323,7 +323,7 @@ async fn spock_bep_0017_registry() -> Result<()> {
         let mut trace = vec![json!({"state":observe().await})];
         let (tx, _rx) = mpsc::channel(32);
         let added = coordinator
-            .add_torrent(&path("v2.torrent"), directory.to_str().unwrap(), tx)
+            .add_torrent(&path("v2.torrent"), Some(directory.to_str().unwrap()), tx)
             .await?;
         assert_eq!(added.pieces_have, 2);
         trace.push(json!({"action":"publish","args":[enabled],"state":observe().await}));

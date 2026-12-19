@@ -35,7 +35,7 @@ pub(super) enum Registration<'a> {
     Download,
     Seed {
         peer_id: &'a [u8; 20],
-        listen_port: u16,
+        listen_port: Option<std::num::NonZeroU16>,
     },
 }
 
@@ -59,7 +59,9 @@ impl Registration<'_> {
             Self::Seed {
                 peer_id,
                 listen_port,
-            } => query.bind(peer_id.as_slice()).bind(i32::from(listen_port)),
+            } => query
+                .bind(peer_id.as_slice())
+                .bind(listen_port.map(|port| i32::from(port.get()))),
         };
         query
             .execute(&mut *conn)
@@ -76,7 +78,7 @@ impl OwnDb {
         &self,
         meta: &Metainfo,
         peer_id: &[u8; 20],
-        listen_port: u16,
+        listen_port: Option<std::num::NonZeroU16>,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         Registration::Seed {

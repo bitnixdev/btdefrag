@@ -190,7 +190,7 @@ impl Fixture {
             Arc::new(TrackerClient::new()),
             Default::default(),
             [0x32; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         );
         std::fs::write(&path, bytes)?;
         let selected = SourceMembership {
@@ -350,7 +350,7 @@ async fn magnet_exchanges() -> Result<Vec<serde_json::Value>> {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [46; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let resolver = coordinator.sources();
     let db_before = coordinator.db.get_all_torrents().await?.is_empty();
@@ -523,7 +523,7 @@ async fn spock_bep_0009_cached() -> Result<()> {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [9; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let resolver = coordinator.sources();
     let mut trace = vec![json!({"state":{"reused":!db.get_all_torrents().await?.is_empty()}})];

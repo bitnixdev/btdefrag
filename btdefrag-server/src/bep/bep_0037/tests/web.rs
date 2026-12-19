@@ -163,7 +163,7 @@ impl Publisher {
                 tracker.clone(),
                 SwarmRoutes::anonymous(proxy),
                 LOCAL,
-                0,
+                std::num::NonZeroU16::new(0),
             )
             .with_webseeds(true),
         ));

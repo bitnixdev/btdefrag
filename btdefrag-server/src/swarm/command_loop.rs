@@ -5,7 +5,7 @@
 // OwnDb, FileStore, TrackerClient, SwarmRoutes).
 // Only reachable via the command channel.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use log::{info, warn};
 use tokio::sync::mpsc;
 
@@ -13,7 +13,7 @@ use btdefrag_proto::btdefrag::ScanProgress;
 
 use crate::storage::scan::DirectoryScan;
 use crate::swarm::catalog::SeedCatalog;
-use crate::swarm::commands::{Command, ScanCommandResult};
+use crate::swarm::commands::{Command, FileRef, ScanCommandResult};
 use crate::web::events::{EventTx, StateEvent};
 
 pub struct SeedingLoop {
@@ -59,7 +59,7 @@ impl SeedingLoop {
             } => {
                 let result = self
                     .catalog
-                    .add_torrent(&torrent_path, &data_directory, progress_tx)
+                    .add_torrent(&torrent_path, data_directory.as_deref(), progress_tx)
                     .await;
                 if result.is_ok() {
                     self.emit_event();
@@ -118,12 +118,8 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
 
-            Command::UnregisterFile {
-                file_id,
-                file_path,
-                reply,
-            } => {
-                let result = self.handle_unregister_file(file_id, &file_path).await;
+            Command::UnregisterFile { file, reply } => {
+                let result = self.handle_unregister_file(file).await;
                 if result.is_ok() {
                     self.emit_event();
                 }
@@ -163,20 +159,18 @@ impl SeedingLoop {
         }
     }
 
-    async fn handle_unregister_file(
-        &self,
-        file_id: i64,
-        file_path: &str,
-    ) -> Result<(bool, String)> {
+    async fn handle_unregister_file(&self, file: FileRef) -> Result<(bool, String)> {
         let db = self.catalog.db();
-        if file_id != 0 {
-            let ok = db.unregister_file_by_id(file_id).await?;
-            Ok((ok, format!("file_id={}", file_id)))
-        } else if !file_path.is_empty() {
-            let ok = db.unregister_file_by_path(file_path).await?;
-            Ok((ok, file_path.to_string()))
-        } else {
-            bail!("file_id or file_path required")
+        match file {
+            FileRef::Id(file_id) => {
+                let ok = db.unregister_file_by_id(file_id).await?;
+                Ok((ok, format!("file_id={file_id}")))
+            }
+            FileRef::Path(path) => {
+                let path = path.to_string_lossy().into_owned();
+                let ok = db.unregister_file_by_path(&path).await?;
+                Ok((ok, path))
+            }
         }
     }
 

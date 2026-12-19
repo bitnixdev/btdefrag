@@ -189,7 +189,7 @@ async fn exercise(private: bool, incoming: bool, changed: bool, utp: bool) -> Re
         access.clone(),
         TOPIC,
         LOCAL,
-        addr.port(),
+        std::num::NonZeroU16::new(addr.port()),
         1,
     );
     let mut round = access.begin().await;
@@ -311,8 +311,8 @@ async fn traverse(private: bool, enabled: bool) -> Result<Vec<Value>> {
     let sibling = swarm(second, !private)?;
     let mut actor = Rendezvous::new(LOCAL, &active, Default::default());
     let mut trace = vec![json!({"state":{"pending":actor.pending()}})];
-    let mut first = active.discover(addr.port(), stop.clone());
-    let mut other = sibling.discover(addr.port(), stop.clone());
+    let mut first = active.discover(std::num::NonZeroU16::new(addr.port()), stop.clone());
+    let mut other = sibling.discover(std::num::NonZeroU16::new(addr.port()), stop.clone());
     let emitted = local.replay(&[TOPIC, second]).await?;
     assert_eq!(emitted.len(), 1);
     let learned = |item: (SocketAddr, [u8; 20]), hash| {

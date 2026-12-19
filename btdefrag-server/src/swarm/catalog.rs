@@ -32,7 +32,7 @@ pub struct SeedCatalog {
     tracker_client: Arc<TrackerClient>,
     routes: SwarmRoutes,
     peer_id: [u8; 20],
-    listen_port: u16,
+    listen_port: Option<std::num::NonZeroU16>,
     active_swarms: HashMap<[u8; 20], ActiveSwarm>,
 }
 
@@ -41,7 +41,7 @@ impl SeedCatalog {
         db: OwnDb,
         routes: SwarmRoutes,
         peer_id: [u8; 20],
-        listen_port: u16,
+        listen_port: Option<std::num::NonZeroU16>,
         tracker_client: Arc<TrackerClient>,
     ) -> Self {
         let file_store = FileStore::new(db.clone());
@@ -301,17 +301,17 @@ impl SeedCatalog {
             // Check that this piece falls entirely within the file
             let piece_start = first_full_piece as i64 * u.piece_length;
             let piece_end = piece_start + u.piece_length;
-            let file_abs_end = u.file_offset + {
-                // Get file size from torrent_files
-                match self.db.get_torrent_file_sizes(&u.info_hash).await {
-                    Ok(sizes) => sizes
-                        .iter()
-                        .find(|(idx, _)| *idx == u.file_index)
-                        .map(|(_, s)| *s)
-                        .unwrap_or(0),
-                    Err(_) => continue,
-                }
+            let Ok(sizes) = self.db.get_torrent_file_sizes(&u.info_hash).await else {
+                continue;
             };
+            let Some(size) = sizes
+                .iter()
+                .find(|(idx, _)| *idx == u.file_index)
+                .map(|(_, s)| *s)
+            else {
+                continue;
+            };
+            let file_abs_end = u.file_offset + size;
 
             if piece_end > file_abs_end {
                 // File too small for even one full piece — skip, can't verify
@@ -698,7 +698,7 @@ impl SeedCatalog {
     pub async fn add_torrent(
         &mut self,
         torrent_path: &str,
-        data_directory: &str,
+        data_directory: Option<&str>,
         progress_tx: mpsc::Sender<AddTorrentProgress>,
     ) -> Result<AddTorrentResult> {
         let _ = progress_tx
@@ -739,11 +739,7 @@ impl SeedCatalog {
         let hinted = self.db.seed_candidates(&meta.info_hash).await?;
 
         // Resolve each torrent file to a disk path via content-addressed lookup.
-        let data_dir = if data_directory.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(data_directory))
-        };
+        let data_dir = data_directory.map(PathBuf::from);
 
         let mut torrent_files = Vec::new();
         let mut memberships: Vec<(i32, i64, String)> = Vec::new();
@@ -1467,14 +1463,10 @@ impl SeedCatalog {
         }
 
         // Register the target once every piece verifies.
-        let mut file_registered = false;
-        let mut file_id = 0i64;
-
-        if all_verified {
+        let registered = if all_verified {
             match self.file_store.register_file(&target).await {
                 Ok(result) => {
-                    file_registered = true;
-                    file_id = match result {
+                    let file_id = match result {
                         crate::storage::file_store::RegisterResult::Registered(id) => id,
                         crate::storage::file_store::RegisterResult::AlreadyKnown(id) => id,
                     };
@@ -1482,16 +1474,24 @@ impl SeedCatalog {
                         "fill_file: registered {} (file_id={})",
                         target_path, file_id
                     );
+                    Some(file_id)
                 }
                 Err(e) => {
                     warn!("fill_file: failed to register {}: {e}", target_path);
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
 
         info!(
             "fill_file: checked={}, filled={}, already_ok={}, failed={}, registered={}",
-            pieces_checked, pieces_filled, pieces_verified, pieces_failed, file_registered
+            pieces_checked,
+            pieces_filled,
+            pieces_verified,
+            pieces_failed,
+            registered.is_some()
         );
 
         Ok(FillFileResult {
@@ -1499,8 +1499,7 @@ impl SeedCatalog {
             pieces_filled,
             pieces_already_ok: pieces_verified,
             pieces_failed,
-            file_registered,
-            file_id,
+            registered,
         })
     }
 }
@@ -1511,8 +1510,7 @@ pub struct FillFileResult {
     pub pieces_filled: u32,
     pub pieces_already_ok: u32,
     pub pieces_failed: u32,
-    pub file_registered: bool,
-    pub file_id: i64,
+    pub registered: Option<i64>,
 }
 
 pub struct AddTorrentResult {
@@ -1589,7 +1587,13 @@ mod tests {
     async fn test_catalog() -> SeedCatalog {
         let db = OwnDb::connect_in_memory().await.unwrap();
         let routes = SwarmRoutes::default();
-        SeedCatalog::new(db, routes, [0u8; 20], 0, Arc::new(TrackerClient::new()))
+        SeedCatalog::new(
+            db,
+            routes,
+            [0u8; 20],
+            std::num::NonZeroU16::new(0),
+            Arc::new(TrackerClient::new()),
+        )
     }
 
     /// Helper: compute SHA-1 of a chunk.
@@ -1650,7 +1654,7 @@ mod tests {
             std::fs::create_dir(&alias)?;
             let source = alias.join("..");
             let added = coord
-                .add_torrent(&path("bundle.torrent"), source.to_str().unwrap(), tx)
+                .add_torrent(&path("bundle.torrent"), Some(source.to_str().unwrap()), tx)
                 .await?;
             assert_eq!(added.pieces_have, 2);
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1815,7 +1819,11 @@ mod tests {
                 std::fs::write(path("seed.torrent"), torrent)?;
                 let (progress, _updates) = mpsc::channel(16);
                 coord
-                    .add_torrent(&path("seed.torrent"), root.to_str().unwrap(), progress)
+                    .add_torrent(
+                        &path("seed.torrent"),
+                        Some(root.to_str().unwrap()),
+                        progress,
+                    )
                     .await?;
                 views.push(coord.active_swarms[&hash].subscribe());
                 topics.push(hash);
@@ -1945,7 +1953,11 @@ mod tests {
         let mut coord = test_catalog().await;
         let (tx, _rx) = mpsc::channel(32);
         let added = coord
-            .add_torrent(path.to_str().unwrap(), tmp.path().to_str().unwrap(), tx)
+            .add_torrent(
+                path.to_str().unwrap(),
+                Some(tmp.path().to_str().unwrap()),
+                tx,
+            )
             .await?;
         assert_eq!((added.pieces_have, added.pieces_total), (2, 2));
         coord.stop_torrent(&hash).await?;
@@ -2176,7 +2188,11 @@ mod tests {
         let mut coord = test_catalog().await;
         let (tx, _rx) = mpsc::channel(32);
         let added = coord
-            .add_torrent(path.to_str().unwrap(), tmp.path().to_str().unwrap(), tx)
+            .add_torrent(
+                path.to_str().unwrap(),
+                Some(tmp.path().to_str().unwrap()),
+                tx,
+            )
             .await?;
         assert_eq!(added.info_hash, hex::encode(hash));
         assert_eq!((added.pieces_have, added.pieces_total), (3, 3));
@@ -2321,10 +2337,9 @@ mod tests {
         assert_eq!(result.pieces_filled, 2, "pieces 2 and 3 should be filled");
         assert_eq!(result.pieces_failed, 0);
         assert!(
-            result.file_registered,
+            result.registered.is_some_and(|id| id > 0),
             "completed file should be registered"
         );
-        assert!(result.file_id > 0);
 
         // Verify the target file now matches the source
         let final_data = std::fs::read(&target_path).unwrap();

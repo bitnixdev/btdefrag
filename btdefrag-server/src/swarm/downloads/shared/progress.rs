@@ -180,7 +180,7 @@ async fn exercise(pad: bool, private: bool, corrupt: bool, resume: bool) -> Resu
         Arc::new(TrackerClient::new()),
         Default::default(),
         [1; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let mut trace = vec![tracker.idle()];
     let ids = peer

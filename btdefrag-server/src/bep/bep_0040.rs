@@ -42,7 +42,7 @@ impl<const N: usize> Pair<N> {
 /// A lone peer's BEP 10 `yourip` claim is insufficient evidence.
 #[derive(Clone, Copy, Debug)]
 pub struct PeerPriority {
-    listen_port: u16,
+    listen_port: Option<std::num::NonZeroU16>,
     ipv4: Option<Ipv4Addr>,
     ipv6: Option<Ipv6Addr>,
 }
@@ -50,7 +50,7 @@ pub struct PeerPriority {
 impl PeerPriority {
     pub fn new(listen_port: u16) -> Self {
         Self {
-            listen_port,
+            listen_port: std::num::NonZeroU16::new(listen_port),
             ipv4: None,
             ipv6: None,
         }
@@ -88,8 +88,15 @@ impl PeerPriority {
                 }
             }
         }
-        (self.listen_port != 0 && peer.port() != 0)
-            .then(|| Pair(self.listen_port.to_be_bytes(), peer.port().to_be_bytes()).rank())
+        self.listen_port
+            .zip(std::num::NonZeroU16::new(peer.port()))
+            .map(|(listen_port, peer_port)| {
+                Pair(
+                    listen_port.get().to_be_bytes(),
+                    peer_port.get().to_be_bytes(),
+                )
+                .rank()
+            })
     }
 
     /// Prefer larger values. Ties retain discovery order. An address family

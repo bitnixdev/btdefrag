@@ -96,7 +96,7 @@ impl Backup {
             TrackerRegistry::default().participate([9; 20], discovery),
             [9; 20],
             [8; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
             3,
         );
         let traffic = Arc::new(Mutex::new(Traffic::default()));

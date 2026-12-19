@@ -254,7 +254,7 @@ async fn transfer(cancel: bool, corrupt: bool) -> Result<Vec<Value>> {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [1; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     timeout(
         Duration::from_secs(5),
@@ -302,7 +302,7 @@ async fn queued_transfer() -> Result<()> {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [1; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let dir = tempfile::tempdir()?;
     let first = peer.select(&mut coordinator, dir.path(), "0-15").await?;
@@ -412,7 +412,7 @@ async fn three_versions() -> Result<()> {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [0; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let id = PreparedDownload {
         inputs,
@@ -509,7 +509,7 @@ async fn spock_bep_0053_windows() -> Result<()> {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [1; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let mut peers = Vec::new();
     let mut sources = Vec::new();

@@ -395,7 +395,7 @@ mod tests {
                 access,
                 [0x38; 20],
                 [0x13; 20],
-                6881,
+                std::num::NonZeroU16::new(6881),
                 32768,
             )
         }

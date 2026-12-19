@@ -146,7 +146,7 @@ async fn spock_bep_0046_polling_without_push() -> Result<()> {
             Arc::new(TrackerClient::new()),
             Default::default(),
             [1; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         );
         let updates = Updates::new(
             network.clone(),

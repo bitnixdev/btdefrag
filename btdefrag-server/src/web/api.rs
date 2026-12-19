@@ -11,7 +11,7 @@ use std::convert::Infallible;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::db::own::OwnDb;
-use crate::swarm::commands::Command;
+use crate::swarm::commands::{Command, FileRef};
 use crate::web::AppState;
 
 use super::pages::dashboard::{StatCard, StatLabel, StatValue, TdCell, TorrentRowEl, format_bytes};
@@ -691,8 +691,7 @@ pub async fn unregister_file(State(state): State<AppState>, Path(id): Path<i64>)
     let (reply_tx, reply_rx) = oneshot::channel();
     if command_tx
         .send(Command::UnregisterFile {
-            file_id: id,
-            file_path: String::new(),
+            file: FileRef::Id(id),
             reply: reply_tx,
         })
         .await

@@ -365,13 +365,18 @@ impl AnnounceResponse {
             bail!("tracker failure: {failure}");
         }
 
-        let interval = u32::try_from(
-            resp.interval
-                .filter(|&delay| delay > 0)
-                .unwrap_or(1800)
-                .max(resp.min_interval.unwrap_or(0)),
-        )
-        .context("tracker interval out of range")?;
+        let advertised = resp.interval.filter(|&delay| delay > 0);
+        let floor = resp.min_interval.filter(|&delay| delay > 0);
+        let interval = match (advertised, floor) {
+            (Some(delay), min) => std::num::NonZeroU32::new(
+                u32::try_from(delay.max(min.unwrap_or(0)))
+                    .context("tracker interval out of range")?,
+            ),
+            (None, Some(min)) if min > 1800 => std::num::NonZeroU32::new(
+                u32::try_from(min).context("tracker interval out of range")?,
+            ),
+            (None, _) => None,
+        };
 
         let peers = TrackerPeers::try_from((resp.peers, resp.peers6))?;
         let (peers, identities) = if remote_dns {
@@ -645,7 +650,7 @@ mod tests {
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
         let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
-        assert_eq!(resp.interval, 900);
+        assert_eq!(resp.interval, std::num::NonZeroU32::new(900));
         assert_eq!(resp.peers.len(), 1);
         assert_eq!(
             resp.peers[0],
@@ -678,12 +683,28 @@ mod tests {
         let encoded = serde_bencode::to_bytes(&serde_bencode::value::Value::Dict(dict)).unwrap();
         let resp = AnnounceResponse::from_http(&encoded).await.unwrap();
 
-        assert_eq!(resp.interval, 1800);
+        assert_eq!(resp.interval, std::num::NonZeroU32::new(1800));
         assert_eq!(resp.peers.len(), 1);
         assert_eq!(
             resp.peers[0],
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 6881))
         );
+    }
+
+    #[tokio::test]
+    async fn omitted_or_zero_interval_waits_the_default() {
+        for encoded in [
+            b"d5:peers0:e".as_slice(),
+            b"d8:intervali0e5:peers0:e".as_slice(),
+        ] {
+            let resp = AnnounceResponse::from_http(encoded).await.unwrap();
+            assert_eq!(resp.interval, None);
+            assert_eq!(
+                resp.interval
+                    .map_or(crate::tracker::DEFAULT_INTERVAL, std::num::NonZeroU32::get),
+                1800
+            );
+        }
     }
 
     #[tokio::test]

@@ -271,7 +271,7 @@ mod tests {
             .unwrap();
         assert_eq!(sent, vec![a, b]);
         assert_eq!(merged.tracker_id, Some(a.to_string()));
-        assert_eq!(merged.interval, 1800);
+        assert_eq!(merged.interval, std::num::NonZeroU32::new(1800));
         assert_eq!(merged.peers, vec![a, b]);
     }
 
@@ -376,7 +376,7 @@ mod tests {
     fn make_response(interval: u32, peers: Vec<SocketAddr>) -> AnnounceResponse {
         AnnounceResponse {
             identities: Default::default(),
-            interval,
+            interval: std::num::NonZeroU32::new(interval),
             peers,
             warning_message: None,
             tracker_id: None,
@@ -399,14 +399,14 @@ mod tests {
         let a = make_response(1800, vec![]);
         let b = make_response(900, vec![]);
         let merged = a.merge(b);
-        assert_eq!(merged.interval, 1800);
+        assert_eq!(merged.interval, std::num::NonZeroU32::new(1800));
     }
 
     #[test]
     fn merge_preserves_first_non_none_fields() {
         let a = AnnounceResponse {
             identities: Default::default(),
-            interval: 900,
+            interval: std::num::NonZeroU32::new(900),
             peers: vec![],
             warning_message: Some("warn".to_string()),
             tracker_id: None,
@@ -414,7 +414,7 @@ mod tests {
         };
         let b = AnnounceResponse {
             identities: Default::default(),
-            interval: 900,
+            interval: std::num::NonZeroU32::new(900),
             peers: vec![],
             warning_message: None,
             tracker_id: Some("tid".to_string()),
@@ -587,7 +587,7 @@ mod tests {
                     access,
                     [7; 20],
                     [4; 20],
-                    port,
+                    std::num::NonZeroU16::new(port),
                     77,
                 );
                 let mut identity = Identity {
@@ -607,7 +607,7 @@ mod tests {
                     tokio::pin!(round);
                     while let Some(notice) = round.next().await {
                         if let Announcement::Response {response, ..} = notice {
-                            delay = response.interval; accepted = true;
+                            delay = response.interval.map_or(crate::tracker::DEFAULT_INTERVAL, std::num::NonZeroU32::get); accepted = true;
                             received.extend(response.peers);
                         }
                     }
@@ -652,7 +652,7 @@ steps.push(json!({"action":"announce","args":[u8::from(source.is_ipv6()),u8::fro
                     "sent":bound.len(),
                     "identity":bound.iter().all(|(source,addr)| source.is_ipv6()==addr.is_ipv6()),
                     "accepted":result.is_ok(),
-                    "delay":result.as_ref().map(|r|r.interval).unwrap_or_default(),
+                    "delay":result.as_ref().map(|r| r.interval.map_or(crate::tracker::DEFAULT_INTERVAL, std::num::NonZeroU32::get)).unwrap_or(0),
                     "peers":observed(result.map(|r|r.peers).unwrap_or_default())
                 }}));
             }

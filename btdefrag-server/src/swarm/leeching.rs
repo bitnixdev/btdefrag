@@ -84,41 +84,41 @@ struct InFlight {
 // A dial authenticates a listening endpoint. An accepted TCP stream
 // authenticates only its source IP until BEP 10 supplies a listening port.
 #[derive(Clone, Copy)]
-enum PeerListener {
-    Inbound(u16),
-    Outbound,
+enum Reachability {
+    Dialed,
+    Accepted(Option<std::num::NonZeroU16>),
 }
 
-impl From<Direction> for PeerListener {
+impl From<Direction> for Reachability {
     fn from(direction: Direction) -> Self {
         match direction {
-            Direction::Inbound => Self::Inbound(0),
-            Direction::Outbound => Self::Outbound,
+            Direction::Inbound => Self::Accepted(None),
+            Direction::Outbound => Self::Dialed,
         }
     }
 }
 
-impl PeerListener {
+impl Reachability {
     fn negotiated(self, peer: SocketAddr, handshake: &PeerExtensionMap) -> Self {
         match self {
-            Self::Inbound(_) => handshake
-                .listening_at(peer)
-                .map_or(self, |addr| Self::Inbound(addr.port())),
-            Self::Outbound => self,
+            Self::Accepted(_) => handshake.listening_at(peer).map_or(self, |addr| {
+                Self::Accepted(std::num::NonZeroU16::new(addr.port()))
+            }),
+            Self::Dialed => self,
         }
     }
 
     fn rank(self, priority: &PeerPriority, peer: SocketAddr) -> Option<Rank> {
         priority.rank(match self {
-            Self::Inbound(port) => SocketAddr::new(peer.ip(), port),
-            Self::Outbound => peer,
+            Self::Accepted(port) => SocketAddr::new(peer.ip(), port.map_or(0, |port| port.get())),
+            Self::Dialed => peer,
         })
     }
 }
 
 struct LeechingPeerHandle {
     named: Option<NamedPeer>,
-    listener: PeerListener,
+    reachability: Reachability,
     cmd_tx: mpsc::Sender<PeerCommand>,
     addr: SocketAddr,
     choking_us: bool,
@@ -301,7 +301,7 @@ pub struct LeechingSwarm {
     peer_id: [u8; 20],
     trackers: TrackerSession,
     db: OwnDb,
-    listen_port: u16,
+    listen_port: Option<std::num::NonZeroU16>,
     cancel: CancellationToken,
     incoming_rx: mpsc::Receiver<IncomingPeer>,
     peers: HashMap<[u8; 20], LeechingPeerHandle>,
@@ -333,7 +333,7 @@ impl LeechingSwarm {
         tracker_client: Arc<TrackerClient>,
         announce_list: AnnounceList,
         db: OwnDb,
-        listen_port: u16,
+        listen_port: Option<std::num::NonZeroU16>,
         cancel: CancellationToken,
         incoming_rx: mpsc::Receiver<IncomingPeer>,
         piece_count: u32,
@@ -585,13 +585,13 @@ impl LeechingSwarm {
     }
 
     fn priority(&self) -> PeerPriority {
-        self.trackers
-            .observations()
-            .confirmed()
-            .fold(PeerPriority::new(self.listen_port), PeerPriority::observed)
+        self.trackers.observations().confirmed().fold(
+            PeerPriority::new(self.listen_port.map_or(0, |port| port.get())),
+            PeerPriority::observed,
+        )
     }
 
-    fn make_room(&self, listener: PeerListener, addr: SocketAddr) -> bool {
+    fn make_room(&self, reachability: Reachability, addr: SocketAddr) -> bool {
         // Keep the outgoing peer registered through its terminal event. This
         // bounds concurrent replacements at one and lets the normal disconnect
         // path reclaim its requests, bitfield, PEX entry and private scope.
@@ -599,12 +599,12 @@ impl LeechingSwarm {
             return self.peers.len() < MAX_PEERS;
         }
         let priority = self.priority();
-        let Some(challenger) = listener.rank(&priority, addr) else {
+        let Some(challenger) = reachability.rank(&priority, addr) else {
             return false;
         };
         self.peers
             .values()
-            .filter_map(|peer| Some((peer.listener.rank(&priority, peer.addr)?, peer)))
+            .filter_map(|peer| Some((peer.reachability.rank(&priority, peer.addr)?, peer)))
             .min_by_key(|(rank, _)| *rank)
             .is_some_and(|(rank, peer)| {
                 challenger > rank && peer.cmd_tx.try_send(PeerCommand::Shutdown).is_ok()
@@ -673,13 +673,16 @@ impl LeechingSwarm {
             return;
         };
 
-        let listener = PeerListener::from(direction);
-        if !self.make_room(listener, addr) {
+        let reachability = Reachability::from(direction);
+        if !self.make_room(reachability, addr) {
             return;
         }
         let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);
         let peer_conn = NegotiatedPeer::new(stream, addr, remote_peer_id, negotiated)
-            .on(&self.network, Some(self.listen_port))
+            .on(
+                &self.network,
+                self.listen_port.map(std::num::NonZeroU16::get),
+            )
             .leeching(self.piece_count, self.event_tx.clone(), cmd_rx);
 
         self.peers.insert(
@@ -687,7 +690,7 @@ impl LeechingSwarm {
             LeechingPeerHandle {
                 named,
                 cmd_tx: cmd_tx.clone(),
-                listener,
+                reachability,
                 addr,
                 choking_us: true,
                 allowed_fast: negotiated
@@ -907,7 +910,7 @@ impl LeechingSwarm {
                     negotiated.observe_address(peer.addr.ip(), &self.trackers.observations());
                 }
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
-                    handle.listener = handle.listener.negotiated(handle.addr, &negotiated);
+                    handle.reachability = handle.reachability.negotiated(handle.addr, &negotiated);
                     let previous = handle.request_window;
                     handle.request_window = self
                         .network
@@ -1199,10 +1202,8 @@ impl LeechingSwarm {
         let mut busy = self.pending_addrs.clone();
         for peer in self.peers.values().filter(|peer| peer.named.is_none()) {
             busy.insert(peer.addr);
-            if let PeerListener::Inbound(port) = peer.listener
-                && port != 0
-            {
-                busy.insert(SocketAddr::new(peer.addr.ip(), port));
+            if let Reachability::Accepted(Some(port)) = peer.reachability {
+                busy.insert(SocketAddr::new(peer.addr.ip(), port.get()));
             }
         }
         busy
@@ -1377,19 +1378,18 @@ impl LeechingSwarm {
                 )
             })
             .count();
+        let interval = resp
+            .interval
+            .map_or(crate::tracker::DEFAULT_INTERVAL, std::num::NonZeroU32::get);
         info!(
-            "tracker tier {tier} responded: interval={}s, {} peers ({} new), {} known total",
-            resp.interval,
+            "tracker tier {tier} responded: interval={interval}s, {} peers ({} new), {} known total",
             resp.peers.len() + resp.identities.named().count(),
             new_peers + names,
             self.known_peers.len() + self.known_peers.names.len(),
         );
         let _ = self
             .db
-            .update_torrent_announce(
-                &self.info_hash,
-                i32::try_from(resp.interval).unwrap_or(i32::MAX),
-            )
+            .update_torrent_announce(&self.info_hash, i32::try_from(interval).unwrap_or(i32::MAX))
             .await;
         if self.known_peers.is_empty() && self.known_peers.names.is_empty() {
             warn!("no external peers available — this torrent may have no seeders");
@@ -1432,7 +1432,7 @@ mod tests {
             tracker_client,
             announce_list,
             db,
-            6881,
+            std::num::NonZeroU16::new(6881),
             cancel,
             incoming_rx,
             16, // piece_count
@@ -1858,7 +1858,7 @@ mod tests {
             swarm.network.join_trackers(),
             swarm.info_hash,
             swarm.peer_id,
-            6881,
+            std::num::NonZeroU16::new(6881),
             1_000_000,
         );
         other
@@ -2085,7 +2085,7 @@ mod tests {
             LeechingPeerHandle {
                 named: None,
                 cmd_tx,
-                listener: PeerListener::from(Direction::Inbound),
+                reachability: Reachability::from(Direction::Inbound),
                 addr: "127.0.0.1:6881".parse().unwrap(),
                 choking_us: false,
                 allowed_fast: None,
@@ -2649,8 +2649,12 @@ mod tests {
                         if metadata {
                             let uri = format!("magnet:?xt=urn:btih:{}&tr={url}", hex::encode(hash));
                             let magnet = Magnet::try_from(uri.as_str())?;
-                            let resolver =
-                                MagnetLookup::new(Default::default(), client, swarm.peer_id, 6881);
+                            let resolver = MagnetLookup::new(
+                                Default::default(),
+                                client,
+                                swarm.peer_id,
+                                std::num::NonZeroU16::new(6881),
+                            );
                             // The fixture closes as soon as a frame arrives.
                             let _ = resolver.routed(&magnet).await;
                             return Ok::<_, anyhow::Error>(false);
@@ -2661,7 +2665,7 @@ mod tests {
                             swarm.network.join_trackers(),
                             hash,
                             swarm.peer_id,
-                            6881,
+                            std::num::NonZeroU16::new(6881),
                             1,
                         );
                         let notice = swarm

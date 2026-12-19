@@ -80,7 +80,7 @@ struct MetadataPeer {
     local: [u8; 20],
     topic: [u8; 20],
     expected: MetadataIdentity,
-    port: u16,
+    port: Option<std::num::NonZeroU16>,
 }
 
 impl MetadataPeer {
@@ -147,7 +147,7 @@ impl MetadataPeer {
             let map = network.extensions(LocalExtensionMap::default().tracker_only());
             wire.send(map.offer(
                 addr.ip(),
-                (self.port != 0).then_some(self.port),
+                self.port.map(std::num::NonZeroU16::get),
                 None,
                 false,
             ))
@@ -360,7 +360,7 @@ pub struct MagnetLookup {
     routes: SwarmRoutes,
     trackers: Arc<TrackerClient>,
     peer_id: [u8; 20],
-    port: u16,
+    port: Option<std::num::NonZeroU16>,
 }
 
 impl MagnetLookup {
@@ -368,7 +368,7 @@ impl MagnetLookup {
         routes: SwarmRoutes,
         trackers: Arc<TrackerClient>,
         peer_id: [u8; 20],
-        port: u16,
+        port: Option<std::num::NonZeroU16>,
     ) -> Self {
         Self {
             routes,

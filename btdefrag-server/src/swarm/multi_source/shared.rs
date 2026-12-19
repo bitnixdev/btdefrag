@@ -41,7 +41,7 @@ pub(in crate::swarm) struct SwarmPool {
     trackers: Arc<TrackerClient>,
     db: OwnDb,
     peer_id: [u8; 20],
-    port: u16,
+    port: Option<std::num::NonZeroU16>,
     sessions: HashMap<Scope, Weak<Session>>,
     web: Option<crate::bep::bep_0019::WebAccess>,
     empty_files: Arc<Semaphore>,
@@ -53,7 +53,7 @@ impl SwarmPool {
         trackers: Arc<TrackerClient>,
         routes: SwarmRoutes,
         peer_id: [u8; 20],
-        port: u16,
+        port: Option<std::num::NonZeroU16>,
     ) -> Self {
         Self {
             routes,
@@ -713,7 +713,7 @@ async fn spock_bep_0053_windows_admission() -> Result<()> {
             Arc::new(TrackerClient::new()),
             Default::default(),
             [1; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         );
         let transfers: Vec<_> = (1..=17)
             .map(|id| {

@@ -126,7 +126,9 @@ impl Beacon {
         };
         let routes = SwarmRoutes::default()
             .with_local_discovery(enabled.then(|| self.subscriptions.clone()));
-        Ok(routes.network(identity).discover(self.port, cancel.clone()))
+        Ok(routes
+            .network(identity)
+            .discover(std::num::NonZeroU16::new(self.port), cancel.clone()))
     }
 }
 

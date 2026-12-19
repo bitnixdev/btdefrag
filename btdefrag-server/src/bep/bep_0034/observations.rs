@@ -141,7 +141,7 @@ impl Trackers {
                     TrackerRegistry::default().participate([9; 20], access),
                     [9; 20],
                     [8; 20],
-                    6881,
+                    std::num::NonZeroU16::new(6881),
                     3,
                 );
                 out.push(json!({"action":"configure","args":[txt,scope],"state":{"private":!access.allows_exchange(),"protected":origin.contains('?')}}));
@@ -395,7 +395,7 @@ async fn public_redirects_cannot_bypass_a_port_restriction() -> Result<()> {
         TrackerRegistry::default().participate([9; 20], Discovery::Public),
         [9; 20],
         [8; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
         3,
     );
     assert_eq!(

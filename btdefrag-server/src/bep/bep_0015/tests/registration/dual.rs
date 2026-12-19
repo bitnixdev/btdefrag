@@ -77,7 +77,7 @@ impl Pair {
             TrackerRegistry::default().participate([8; 20], Discovery::Public),
             [8; 20],
             [9; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
             8,
         );
         let mut schedule = TrackerSchedule::default();
@@ -135,7 +135,10 @@ async fn a_normal_registration_waits_for_the_longer_interval() -> Result<()> {
     body.put_u32(3600);
     body.put_u64(0);
     pair.other.send(&slower, 1, &body).await?;
-    assert_eq!(timeout(WAIT, round).await??.interval, 3600);
+    assert_eq!(
+        timeout(WAIT, round).await??.interval,
+        std::num::NonZeroU32::new(3600)
+    );
     Ok(())
 }
 

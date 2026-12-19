@@ -185,7 +185,7 @@ async fn exercise(catalog: Catalog, proof: Proof, intact: bool) -> Result<()> {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [1; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let mut tasks = Vec::new();
     let mut ready = false;

@@ -228,7 +228,7 @@ impl HybridSeed {
             Arc::new(TrackerClient::new()),
             Default::default(),
             [42; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         );
         let mut trace = vec![
             json!({"state":{"registered":!db.get_all_torrents().await?.is_empty()}}),
@@ -266,7 +266,7 @@ impl HybridSeed {
             Arc::new(TrackerClient::new()),
             Default::default(),
             [43; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         );
         for cached in [false, true] {
             let (resumed, out) = if cached {

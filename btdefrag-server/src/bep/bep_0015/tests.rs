@@ -106,7 +106,7 @@ async fn rejects_unmatched_replies_without_poisoning_cached_identity() -> Result
     let req = tracker.request(0x11);
     let exchange = async {
         let first = client.announce(&req).await?;
-        assert_eq!(first.interval, 900);
+        assert_eq!(first.interval, std::num::NonZeroU32::new(900));
         assert_eq!(first.peers, ["192.0.2.1:6881".parse::<SocketAddr>()?]);
         assert!(first.external_ip.is_none());
         let error = client.announce(&req).await.unwrap_err();
@@ -182,7 +182,13 @@ async fn concurrent_requests_own_distinct_sockets_despite_reordered_datagrams() 
         tokio::try_join!(client.announce(&first), client.announce(&second), serve)
     })
     .await??;
-    assert_eq!((a.interval, b.interval), (1001, 1002));
+    assert_eq!(
+        (a.interval, b.interval),
+        (
+            std::num::NonZeroU32::new(1001),
+            std::num::NonZeroU32::new(1002)
+        )
+    );
     Ok(())
 }
 

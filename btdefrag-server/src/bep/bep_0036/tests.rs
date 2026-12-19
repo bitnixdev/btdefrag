@@ -260,7 +260,7 @@ fn coordinator(db: OwnDb) -> Downloads {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [1; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     )
 }
 
@@ -471,7 +471,7 @@ async fn anonymous_feed_and_enclosure_require_socks_name_resolution() -> Result<
         tracker.clone(),
         Default::default(),
         [1; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     )));
     let output = tempfile::tempdir()?;
     let request = ReadRssRequest {

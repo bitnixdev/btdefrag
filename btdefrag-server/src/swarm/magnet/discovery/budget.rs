@@ -115,7 +115,7 @@ impl Visits {
             Default::default(),
             Arc::new(TrackerClient::new()),
             [7; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         );
         let observations = Observed::default();
         let before = json!({"state":{"contacted":self.primary.load(SeqCst)>0}});

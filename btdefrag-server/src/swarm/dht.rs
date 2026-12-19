@@ -151,7 +151,7 @@ mod tests {
         })
         .await?;
         let public = SwarmIdentity::new(hash, Discovery::Public).on(Some(restarted.node.clone()));
-        let mut found = public.discover(41237, cancel.clone());
+        let mut found = public.discover(std::num::NonZeroU16::new(41237), cancel.clone());
         assert_eq!(
             timeout(Duration::from_secs(3), found.recv()).await?,
             Some((expected, hash))
@@ -160,7 +160,7 @@ mod tests {
         let private = SwarmIdentity::new(hash, Discovery::TrackerOnly).on(Some(restarted.node));
         assert!(
             private
-                .discover(41237, cancel.clone())
+                .discover(std::num::NonZeroU16::new(41237), cancel.clone())
                 .recv()
                 .await
                 .is_none()

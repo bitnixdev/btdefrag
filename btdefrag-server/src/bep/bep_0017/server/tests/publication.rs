@@ -96,7 +96,7 @@ impl Bundle {
     async fn register(&self, coord: &mut SeedCatalog, path: &str, data: &str) -> Result<u32> {
         fs::write(path, &self.envelope)?;
         let (tx, _rx) = mpsc::channel(32);
-        Ok(coord.add_torrent(path, data, tx).await?.pieces_have)
+        Ok(coord.add_torrent(path, Some(data), tx).await?.pieces_have)
     }
 }
 
@@ -197,7 +197,7 @@ async fn spock_bep_0017_publication() -> Result<()> {
                     db.clone(),
                     routes.clone(),
                     [19; 20],
-                    0,
+                    std::num::NonZeroU16::new(0),
                     Arc::new(TrackerClient::new()),
                 )
                 .http_seeding(true)

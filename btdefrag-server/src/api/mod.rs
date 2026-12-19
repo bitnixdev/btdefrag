@@ -9,7 +9,7 @@ use btdefrag_proto::btdefrag::*;
 use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
-use crate::swarm::commands::Command;
+use crate::swarm::commands::{Command, FileRef};
 use crate::swarm::downloads::Downloads;
 
 /// Shared server state accessible to all API handlers.
@@ -533,10 +533,11 @@ impl BtDefrag for BtDefragRpc {
             });
 
             let (reply_tx, reply_rx) = oneshot::channel();
+            let data_directory = (!req.data_directory.is_empty()).then_some(req.data_directory);
             let send_result = command_tx
                 .send(Command::AddTorrent {
                     torrent_path: req.torrent_path,
-                    data_directory: req.data_directory,
+                    data_directory,
                     progress_tx,
                     reply: reply_tx,
                 })
@@ -915,7 +916,8 @@ impl BtDefrag for BtDefragRpc {
                     bytes_verified: d.bytes_verified,
                     progress_pct,
                     source_count: d.source_count,
-                    peers_connected: d.peers_connected,
+                    peers_connected: i32::try_from(d.peers_connected.unwrap_or(0))
+                        .unwrap_or(i32::MAX),
                 }
             })
             .collect();
@@ -1004,15 +1006,13 @@ impl BtDefrag for BtDefragRpc {
         let command_tx = get_command_tx(&self.state).await?;
 
         let req = request.into_inner();
-        if req.file_id == 0 && req.file_path.is_empty() {
-            return Err(Status::invalid_argument("file_id or file_path required"));
-        }
+        let file =
+            FileRef::from_request(req.file_id, &req.file_path).map_err(Status::invalid_argument)?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         command_tx
             .send(Command::UnregisterFile {
-                file_id: req.file_id,
-                file_path: req.file_path,
+                file,
                 reply: reply_tx,
             })
             .await
@@ -1128,8 +1128,8 @@ impl BtDefrag for BtDefragRpc {
                 pieces_filled: r.pieces_filled,
                 pieces_already_ok: r.pieces_already_ok,
                 pieces_failed: r.pieces_failed,
-                file_registered: r.file_registered,
-                file_id: r.file_id,
+                file_registered: r.registered.is_some(),
+                file_id: r.registered.unwrap_or_default(),
                 error: String::new(),
             })),
             Err(e) => Ok(Response::new(FillFileResponse {

@@ -158,7 +158,7 @@ async fn one_selected_file_cannot_register_an_oversized_torrent() -> Result<()> 
         Arc::new(TrackerClient::new()),
         Default::default(),
         [42; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("oversized.torrent");

@@ -322,7 +322,7 @@ async fn main() -> Result<()> {
         (
             SwarmRoutes::anonymous(proxy),
             tracker::TrackerClient::anonymous(proxy)?,
-            0,
+            None,
             None,
         )
     } else {
@@ -376,7 +376,12 @@ async fn main() -> Result<()> {
             }
         });
 
-        (routes, trackers, bt_addr.port(), dht)
+        (
+            routes,
+            trackers,
+            Some(std::num::NonZeroU16::new(bt_addr.port()).context("listener returned port 0")?),
+            dht,
+        )
     };
     let tracker_client = Arc::new(trackers.with_retry_storage(own_db.clone()));
 
@@ -486,10 +491,14 @@ async fn main() -> Result<()> {
                 .web_listen
                 .parse()
                 .context("invalid web-listen address")?;
-            info!("web UI listening on http://{}", web_addr);
+            let listener = tokio::net::TcpListener::bind(web_addr)
+                .await
+                .context("bind web UI")?;
+            info!("web UI listening on http://{}", listener.local_addr()?);
             tokio::spawn(async move {
-                let listener = tokio::net::TcpListener::bind(web_addr).await.unwrap();
-                axum::serve(listener, web_app).await.unwrap();
+                if let Err(e) = axum::serve(listener, web_app).await {
+                    log::error!("web UI failed: {e}");
+                }
             });
         }
     }

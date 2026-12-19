@@ -35,7 +35,7 @@ impl ProxySwarm {
             swarm.network.join_trackers(),
             swarm.info_hash,
             swarm.peer_id,
-            0,
+            std::num::NonZeroU16::new(0),
             1,
         );
         Ok(Self {
@@ -57,7 +57,7 @@ impl ProxySwarm {
             .handle_announcement(Announcement::Response {
                 tier: 0,
                 response: AnnounceResponse {
-                    interval: 60,
+                    interval: std::num::NonZeroU32::new(60),
                     peers,
                     identities,
                     warning_message: None,

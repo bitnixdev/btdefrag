@@ -57,12 +57,12 @@ async fn register(db: &OwnDb, root: &Path, data: &[u8], changed: bool) -> Result
         db.clone(),
         Default::default(),
         [9; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
         Arc::new(TrackerClient::new()),
     );
     let (tx, _rx) = tokio::sync::mpsc::channel(20);
     let loaded = host
-        .add_torrent(path.to_str().unwrap(), root.to_str().unwrap(), tx)
+        .add_torrent(path.to_str().unwrap(), Some(root.to_str().unwrap()), tx)
         .await?;
     assert_eq!(loaded.pieces_have, 1);
     FileStore::new(db.clone()).register_file(&copy).await?;

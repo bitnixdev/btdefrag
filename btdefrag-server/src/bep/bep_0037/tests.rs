@@ -322,7 +322,13 @@ impl Swarm {
         }
         let dir = tempfile::tempdir()?;
         let db = OwnDb::connect(&dir.path().join("catalog.sqlite")).await?;
-        let mut coordinator = Downloads::new(db, client.clone(), routes, LOCAL, 6881);
+        let mut coordinator = Downloads::new(
+            db,
+            client.clone(),
+            routes,
+            LOCAL,
+            std::num::NonZeroU16::new(6881),
+        );
         let hint = format!(
             "magnet:?xt=urn:btih:{}&x.pe=localhost:{}",
             hex::encode(self.hash),

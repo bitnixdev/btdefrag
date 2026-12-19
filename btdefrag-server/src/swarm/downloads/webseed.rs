@@ -243,7 +243,7 @@ impl Mirrors {
             Arc::new(TrackerClient::new()),
             Default::default(),
             [8; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         );
         coordinator.swarms =
             coordinator

@@ -38,7 +38,7 @@ pub struct Downloads {
     db: OwnDb,
     tracker_client: Arc<TrackerClient>,
     peer_id: [u8; 20],
-    listen_port: u16,
+    listen_port: Option<std::num::NonZeroU16>,
     routes: SwarmRoutes,
     active_downloads: HashMap<i64, ActiveDownload>,
     swarms: SwarmPool,
@@ -54,7 +54,7 @@ pub struct DownloadStatus {
     pub bytes_downloaded: i64,
     pub bytes_verified: i64,
     pub source_count: i32,
-    pub peers_connected: i32,
+    pub peers_connected: Option<u32>,
 }
 
 impl DownloadStatus {
@@ -390,7 +390,7 @@ impl Downloads {
         tracker_client: Arc<TrackerClient>,
         routes: SwarmRoutes,
         peer_id: [u8; 20],
-        listen_port: u16,
+        listen_port: Option<std::num::NonZeroU16>,
     ) -> Self {
         Self {
             swarms: SwarmPool::new(
@@ -562,7 +562,7 @@ impl Downloads {
                 bytes_downloaded: row.bytes_downloaded,
                 bytes_verified: row.bytes_verified,
                 source_count: sources.len() as i32,
-                peers_connected: 0, // Would require querying swarms
+                peers_connected: None,
             });
         }
 
@@ -658,7 +658,7 @@ mod tests {
             Arc::new(TrackerClient::new()),
             Default::default(),
             [0; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         );
         for (h, i, size) in [(hash, 2, 5), (hash, 1, 6), ([0; 20], 1, 5)] {
             assert!(

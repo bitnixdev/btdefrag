@@ -199,7 +199,7 @@ impl<'a> Transaction<'a> {
                 if packet.len() < 12 {
                     return None;
                 }
-                let interval = packet.get_u32();
+                let interval = std::num::NonZeroU32::new(packet.get_u32());
                 let leechers = packet.get_u32();
                 let seeders = packet.get_u32();
                 log::debug!("UDP tracker reports {leechers} leechers and {seeders} seeds");

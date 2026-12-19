@@ -359,14 +359,14 @@ impl SwarmNetwork {
     /// timeouts. Cancellation drops both the pending lookup and its receiver.
     pub fn discover(
         &self,
-        port: u16,
+        port: Option<std::num::NonZeroU16>,
         cancel: CancellationToken,
     ) -> mpsc::Receiver<(SocketAddr, [u8; 20])> {
         self.discover_as(port, cancel, || false)
     }
     pub(super) fn discover_as(
         &self,
-        port: u16,
+        port: Option<std::num::NonZeroU16>,
         cancel: CancellationToken,
         complete: impl Fn() -> bool + Send + Sync + 'static,
     ) -> mpsc::Receiver<(SocketAddr, [u8; 20])> {
@@ -375,9 +375,7 @@ impl SwarmNetwork {
         if self.transport.anonymous_mode() {
             return rx;
         }
-        if let Some(local) = &self.local_discovery
-            && port != 0
-        {
+        if let (Some(local), Some(_)) = (&self.local_discovery, port) {
             local.participate(self.wire_hashes(), &tx, &cancel);
         }
         for contact in self
@@ -412,8 +410,8 @@ impl SwarmNetwork {
                                 }
                             }
                         }
-                        if port != 0 {
-                            let _ = node.announce_as(hash, port, complete()).await;
+                        if let Some(port) = port {
+                            let _ = node.announce_as(hash, port.get(), complete()).await;
                         }
                     }
                     tokio::time::sleep(Duration::from_secs(15 * 60)).await;

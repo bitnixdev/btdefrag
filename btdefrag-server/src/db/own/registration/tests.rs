@@ -64,12 +64,12 @@ async fn seed(db: &OwnDb, bytes: &[u8]) -> Result<()> {
         db.clone(),
         Default::default(),
         [7; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
         Arc::new(TrackerClient::new()),
     );
     let (tx, _rx) = tokio::sync::mpsc::channel(32);
     coordinator
-        .add_torrent(file.path().to_str().unwrap(), "", tx)
+        .add_torrent(file.path().to_str().unwrap(), None, tx)
         .await?;
     Ok(())
 }
@@ -171,9 +171,14 @@ async fn a_failed_reregistration_preserves_the_previous_listener_and_mirrors() -
         let first = Metainfo::parse(&torrent(format, true)?)?;
         let update = Metainfo::parse(&torrent(format, false)?)?;
         assert_eq!(first.identity(), update.identity());
-        db.register_torrent(&first, &[1; 20], 6881).await?;
+        db.register_torrent(&first, &[1; 20], std::num::NonZeroU16::new(6881))
+            .await?;
         sqlx::query("CREATE TRIGGER deny_hint BEFORE INSERT ON torrent_hints BEGIN SELECT RAISE(ABORT,'hint rejected'); END").execute(&db.pool).await?;
-        assert!(db.register_torrent(&update, &[2; 20], 6882).await.is_err());
+        assert!(
+            db.register_torrent(&update, &[2; 20], std::num::NonZeroU16::new(6882))
+                .await
+                .is_err()
+        );
         let listener = sqlx::query_as::<_, (Vec<u8>, i32)>(
             "SELECT our_peer_id, listen_port FROM torrents WHERE info_hash=?",
         )

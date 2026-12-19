@@ -48,7 +48,7 @@ pub struct AnnounceRequest {
 
 #[derive(Debug)]
 pub struct AnnounceResponse {
-    pub interval: u32,
+    pub interval: Option<std::num::NonZeroU32>,
     pub peers: Vec<SocketAddr>,
     pub identities: crate::bep::bep_0023::PeerIdentities,
     pub warning_message: Option<String>,
@@ -75,7 +75,7 @@ pub struct TrackerSession {
     peers: PeerScope,
     info_hash: [u8; 20],
     peer_id: [u8; 20],
-    port: u16,
+    port: Option<std::num::NonZeroU16>,
     left: u64,
     /// BEP 7 correlation key, stable across rounds and address families.
     key: u32,
@@ -92,7 +92,7 @@ impl TrackerSession {
         access: TrackerAccess,
         info_hash: [u8; 20],
         peer_id: [u8; 20],
-        port: u16,
+        port: Option<std::num::NonZeroU16>,
         left: u64,
     ) -> Self {
         Self {
@@ -102,7 +102,7 @@ impl TrackerSession {
             } else {
                 peer_id
             },
-            port: if client.anonymous_mode() { 0 } else { port },
+            port: port.filter(|_| !client.anonymous_mode()),
             client,
             list,
             active: None,
@@ -225,7 +225,12 @@ impl TrackerSession {
         downloaded: u64,
         left: u64,
     ) -> impl Fn(String, AnnounceEvent) -> AnnounceRequest + use<> {
-        let (info_hash, peer_id, port, key) = (self.info_hash, self.peer_id, self.port, self.key);
+        let (info_hash, peer_id, port, key) = (
+            self.info_hash,
+            self.peer_id,
+            self.port.map_or(0, std::num::NonZeroU16::get),
+            self.key,
+        );
         move |tracker_url, event| AnnounceRequest {
             tracker_url,
             info_hash,
@@ -286,12 +291,7 @@ impl TrackerSession {
                 yield Contact::Registering(registration.clone());
             }
             yield match client.announce(&request, true, &query, &registration).await {
-                Ok(mut response) => {
-                    if response.interval == 0 {
-                        response.interval = DEFAULT_INTERVAL;
-                    }
-                    Contact::Cache { address, response }
-                }
+                Ok(response) => Contact::Cache { address, response },
                 Err(_) => Contact::Wait(
                     query
                         .deferred()
@@ -381,10 +381,7 @@ impl TrackerSession {
                         yield Contact::Registering(registration.clone());
                     }
                     match client.announce(&request, round.is_private(), &query, &registration).await {
-                        Ok(mut response) => {
-                            if response.interval == 0 {
-                                response.interval = DEFAULT_INTERVAL;
-                            }
+                        Ok(response) => {
                             yield Contact::Accepted { tier, original, url: request.tracker_url, response };
                             return;
                         }
@@ -408,7 +405,7 @@ impl TrackerSession {
     }
 }
 
-const DEFAULT_INTERVAL: u32 = 1800;
+pub(crate) const DEFAULT_INTERVAL: u32 = 1800;
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// One started request, shared by its network routes. A UDP connection ID
@@ -634,7 +631,11 @@ impl Schedule {
         let deadline = match &result {
             Some(Contact::Accepted { response, .. } | Contact::Cache { response, .. }) => {
                 self.attempted = None;
-                Some(RetryAt::after(response.interval))
+                Some(RetryAt::after(
+                    response
+                        .interval
+                        .map_or(DEFAULT_INTERVAL, std::num::NonZeroU32::get),
+                ))
             }
             Some(Contact::Changed(_)) => None,
             Some(Contact::Wait(at)) => Some(self.deadline.map_or(*at, |prior| prior.min(*at))),

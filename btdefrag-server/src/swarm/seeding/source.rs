@@ -140,7 +140,7 @@ impl VerifiedSeed<'_> {
         self,
         client: Arc<TrackerClient>,
         peer_id: [u8; 20],
-        listen_port: u16,
+        listen_port: Option<std::num::NonZeroU16>,
         serving: Serving,
     ) -> (Topic, ActiveSwarm) {
         let topic = self.view.layout.info_hash;

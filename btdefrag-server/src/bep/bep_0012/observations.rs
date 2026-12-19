@@ -91,7 +91,7 @@ impl Trackers {
             access,
             [5; 20],
             [4; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
             42,
         )
     }
@@ -236,8 +236,11 @@ async fn spock_bep_0012_pace() {
         // both swarm loops, including after changing to a backup tracker.
         time::pause();
         let due = schedule.due(&session).now_or_never().is_some();
-        trace.push(json!({"action":"success","args":[interval,minimum],"state":{"remaining":response.interval,"due":due}}));
-        for _ in 0..response.interval {
+        let remaining = response
+            .interval
+            .map_or(crate::tracker::DEFAULT_INTERVAL, std::num::NonZeroU32::get);
+        trace.push(json!({"action":"success","args":[interval,minimum],"state":{"remaining":remaining,"due":due}}));
+        for _ in 0..remaining {
             time::advance(Duration::from_secs(1)).await;
             let due = schedule.due(&session).now_or_never().is_some();
             trace.push(json!({"action":"tick","args":[],"state":{"due":due}}));
@@ -279,7 +282,7 @@ async fn silent_udp_tracker_does_not_hold_a_swarm_or_keep_retrying_after_shutdow
         Arc::new(TrackerClient::new()),
         AnnounceList::from_torrent(Some(&url), None),
         OwnDb::connect_in_memory().await?,
-        6881,
+        std::num::NonZeroU16::new(6881),
         CancellationToken::new(),
         incoming,
         1,

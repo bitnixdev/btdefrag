@@ -97,7 +97,7 @@ async fn probe(protocol: u8, events: &mut Vec<serde_json::Value>) -> Result<()> 
     let added = coord
         .add_torrent(
             path("fixture.torrent").to_str().unwrap(),
-            dir.path().to_str().unwrap(),
+            Some(dir.path().to_str().unwrap()),
             tx,
         )
         .await?;

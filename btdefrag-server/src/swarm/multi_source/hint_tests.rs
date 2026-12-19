@@ -47,12 +47,12 @@ async fn seed(db: &OwnDb, root: &Path, metainfo: Value) -> Result<()> {
         db.clone(),
         Default::default(),
         [17; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
         Arc::new(TrackerClient::new()),
     );
     let (tx, _rx) = tokio::sync::mpsc::channel(24);
     let result = host
-        .add_torrent(path.to_str().unwrap(), root.to_str().unwrap(), tx)
+        .add_torrent(path.to_str().unwrap(), Some(root.to_str().unwrap()), tx)
         .await?;
     assert_eq!(result.pieces_have, result.pieces_total);
     Ok(())
@@ -70,7 +70,7 @@ async fn selected(db: &OwnDb, path: &Path, raw: &[u8], index: i32) -> Result<Mul
         Arc::new(TrackerClient::new()),
         Default::default(),
         [18; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     Ok(MultiSourceDownload::joined(
         id,
@@ -392,7 +392,7 @@ async fn receive(related: bool) -> Result<serde_json::Value> {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [22; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let membership = SourceMembership::try_from(btdefrag_proto::btdefrag::DownloadSourceMsg {
         info_hash: hex::encode(hash),

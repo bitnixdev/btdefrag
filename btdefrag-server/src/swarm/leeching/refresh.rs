@@ -87,7 +87,7 @@ impl Refresh {
             swarm.network.join_trackers(),
             hash,
             swarm.peer_id,
-            6881,
+            std::num::NonZeroU16::new(6881),
             1,
         );
         let mut sent = 0;

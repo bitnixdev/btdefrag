@@ -33,14 +33,15 @@ async fn spock_bep_0012_selection() -> Result<()> {
         info.push(b'e');
         let meta = Metainfo::restore(&info, vec![], vec![])?;
         let hash = meta.info_hash;
-        db.register_torrent(&meta, &[1; 20], 6881).await?;
+        db.register_torrent(&meta, &[1; 20], std::num::NonZeroU16::new(6881))
+            .await?;
         let dir = tempfile::tempdir()?;
         let mut coordinator = Downloads::new(
             db.clone(),
             Arc::new(TrackerClient::new()),
             Default::default(),
             [1; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let host = listener.local_addr()?;

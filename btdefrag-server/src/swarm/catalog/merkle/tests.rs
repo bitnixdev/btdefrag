@@ -8,7 +8,7 @@ fn host(db: OwnDb) -> SeedCatalog {
         db,
         SwarmRoutes::default(),
         [0; 20],
-        0,
+        std::num::NonZeroU16::new(0),
         Arc::new(TrackerClient::new()),
     )
 }
@@ -56,7 +56,11 @@ async fn spock_bep_0030_storage() -> Result<()> {
         let mut initial = coord().await?;
         let (tx, _rx) = mpsc::channel(32);
         let added = initial
-            .add_torrent(source.to_str().unwrap(), dir.path().to_str().unwrap(), tx)
+            .add_torrent(
+                source.to_str().unwrap(),
+                Some(dir.path().to_str().unwrap()),
+                tx,
+            )
             .await?;
         let have = initial.db.get_have_piece_indices(&hash).await?;
         events.push(json!({"state":{"have":have,"count":added.pieces_have}}));
@@ -125,12 +129,16 @@ async fn bep_0030_seed_registers_repairs_and_revalidates_after_restart() -> Resu
     let mut coord = host(db.clone());
     let (tx, _rx) = mpsc::channel(32);
     let added = coord
-        .add_torrent(seed.to_str().unwrap(), dir.path().to_str().unwrap(), tx)
+        .add_torrent(
+            seed.to_str().unwrap(),
+            Some(dir.path().to_str().unwrap()),
+            tx,
+        )
         .await?;
     assert_eq!(added.pieces_have, 3);
     assert!(coord.active_swarms.contains_key(&hash));
     let fill = coord.fill_file(target.to_str().unwrap(), &hash, 0).await?;
-    assert!(fill.file_registered);
+    assert!(fill.registered.is_some());
     assert_eq!(fill.pieces_filled, 3);
     assert_eq!(std::fs::read(&target)?, b"abc");
     coord.stop_torrent(&hash).await?;

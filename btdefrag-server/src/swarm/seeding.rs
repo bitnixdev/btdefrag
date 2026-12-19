@@ -109,7 +109,7 @@ pub struct SeedingSwarm {
     updates: tokio::sync::watch::Receiver<Arc<SeedView>>,
     trackers: TrackerSession,
     db: OwnDb,
-    listen_port: u16,
+    listen_port: Option<std::num::NonZeroU16>,
     cancel: CancellationToken,
     incoming_rx: mpsc::Receiver<IncomingPeer>,
     peers: HashMap<[u8; 20], PeerHandle>,
@@ -234,7 +234,10 @@ impl SeedingSwarm {
 
         let peer_conn =
             crate::protocol::peer::NegotiatedPeer::new(stream, addr, remote_peer_id, negotiated)
-                .on(&self.network, Some(self.listen_port))
+                .on(
+                    &self.network,
+                    self.listen_port.map(std::num::NonZeroU16::get),
+                )
                 .seeding(
                     view.layout.clone(),
                     view.available.clone(),
@@ -537,19 +540,18 @@ impl SeedingSwarm {
             let _ = self.db.update_peer_count(&self.info_hash, 0).await;
             return;
         };
+        let interval = resp
+            .interval
+            .map_or(crate::tracker::DEFAULT_INTERVAL, std::num::NonZeroU32::get);
         info!(
-            "tracker tier {tier} announced: interval={}, peers={}",
-            resp.interval,
+            "tracker tier {tier} announced: interval={interval}, peers={}",
             resp.peers.len()
         );
 
         // Update announce timing in DB
         let _ = self
             .db
-            .update_torrent_announce(
-                &self.info_hash,
-                i32::try_from(resp.interval).unwrap_or(i32::MAX),
-            )
+            .update_torrent_announce(&self.info_hash, i32::try_from(interval).unwrap_or(i32::MAX))
             .await;
     }
 }

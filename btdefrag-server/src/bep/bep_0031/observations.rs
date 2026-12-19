@@ -96,7 +96,7 @@ impl Trackers {
             TrackerRegistry::default().participate(hash, discovery),
             hash,
             [47; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
             10,
         )
     }

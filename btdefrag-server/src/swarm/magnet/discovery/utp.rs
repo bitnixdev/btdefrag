@@ -140,7 +140,12 @@ async fn resolve(route: u8, private: bool) -> Result<Vec<Value>> {
             )
         }
     };
-    let resolver = MagnetLookup::new(routes, Arc::new(trackers), [7; 20], 6881);
+    let resolver = MagnetLookup::new(
+        routes,
+        Arc::new(trackers),
+        [7; 20],
+        std::num::NonZeroU16::new(6881),
+    );
     let source = if route == 2 {
         format!("tr={url}")
     } else {
@@ -209,10 +214,10 @@ async fn revoke(proof: bool) -> Result<Vec<Value>> {
         access.clone(),
         hash,
         [7; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
         1,
     );
-    let resolver = MagnetLookup::new(routes, trackers, [7; 20], 6881);
+    let resolver = MagnetLookup::new(routes, trackers, [7; 20], std::num::NonZeroU16::new(6881));
     let peer = resolver.peer(expected, hash);
     let mut traffic = Traffic::default();
     let mut trace = vec![json!({"state":{"alternate":traffic.alternate}})];

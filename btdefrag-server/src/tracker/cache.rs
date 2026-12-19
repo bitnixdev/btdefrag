@@ -136,7 +136,7 @@ impl Fixture {
             ),
             hash,
             [2; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
             8,
         )
     }

@@ -241,7 +241,7 @@ async fn fetch(corrupt: bool) -> Result<Vec<serde_json::Value>> {
         Arc::new(TrackerClient::new()),
         Default::default(),
         [1; 20],
-        6881,
+        std::num::NonZeroU16::new(6881),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let magnet = format!(

@@ -46,7 +46,8 @@ impl Catalog {
         .concat();
         let meta = Metainfo::restore(&info, vec![], vec![])?;
         let hash = Sha1::digest(&info).into();
-        db.register_torrent(&meta, &[17; 20], 6881).await?;
+        db.register_torrent(&meta, &[17; 20], std::num::NonZeroU16::new(6881))
+            .await?;
         let downloads = Self::client(&db).await?;
         let peer = TcpListener::bind("127.0.0.1:0").await?;
         Ok(Self {
@@ -68,7 +69,7 @@ impl Catalog {
             )?),
             Default::default(),
             [17; 20],
-            6881,
+            std::num::NonZeroU16::new(6881),
         ))
     }
 

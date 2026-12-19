@@ -2,7 +2,7 @@ mod detach;
 pub(crate) mod hints;
 mod merkle;
 mod registration;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use sqlx::QueryBuilder;
 use sqlx::sqlite::SqlitePool;
 
@@ -51,19 +51,19 @@ pub struct DedupGroup {
 /// Parse tracker URLs from JSON stored in the database.
 /// Handles both the current tiered format `[["url1","url2"],["backup"]]`
 /// and the legacy flat format `["url1","url2","backup"]`.
-fn parse_tracker_urls(json: &str) -> Vec<Vec<String>> {
+fn parse_tracker_urls(json: &str) -> Result<Vec<Vec<String>>> {
     // Try tiered format first
     if let Ok(tiers) = serde_json::from_str::<Vec<Vec<String>>>(json) {
-        return tiers;
+        return Ok(tiers);
     }
     // Fall back to legacy flat format — wrap in a single tier
     if let Ok(flat) = serde_json::from_str::<Vec<String>>(json) {
         if flat.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
-        return vec![flat];
+        return Ok(vec![flat]);
     }
-    vec![]
+    bail!("tracker URLs are not valid JSON")
 }
 
 fn torrent_row_from_db(
@@ -80,20 +80,20 @@ fn torrent_row_from_db(
         Option<Vec<u8>>,
         i32,
     ),
-) -> TorrentRow {
-    TorrentRow {
+) -> Result<TorrentRow> {
+    Ok(TorrentRow {
         info_hash: row.0,
         name: row.1,
         piece_length: row.2,
         total_size: row.3,
-        tracker_url_tiers: parse_tracker_urls(&row.4),
+        tracker_url_tiers: parse_tracker_urls(&row.4)?,
         state: row.5,
         uploaded: row.6,
         peer_count: row.7,
         info_dict: row.8,
         info_hash_v2: row.9,
         meta_version: TorrentVersion::from_db_int(row.10),
-    }
+    })
 }
 
 pub struct DownloadInput {
@@ -995,7 +995,7 @@ impl OwnDb {
         .await
         .context("get_seeding_torrents failed")?;
 
-        Ok(rows.into_iter().map(torrent_row_from_db).collect())
+        rows.into_iter().map(torrent_row_from_db).collect()
     }
 
     /// Get torrents not currently seeding (registered, stopped, etc.) — candidates for resolution.
@@ -1014,7 +1014,7 @@ impl OwnDb {
         .await
         .context("get_registered_torrents failed")?;
 
-        Ok(rows.into_iter().map(torrent_row_from_db).collect())
+        rows.into_iter().map(torrent_row_from_db).collect()
     }
 
     /// Get all torrents.
@@ -1027,7 +1027,7 @@ impl OwnDb {
         .await
         .context("get_all_torrents failed")?;
 
-        Ok(rows.into_iter().map(torrent_row_from_db).collect())
+        rows.into_iter().map(torrent_row_from_db).collect()
     }
 
     // ---- Download tracking methods ----
@@ -1073,24 +1073,35 @@ impl OwnDb {
     pub async fn selected_files(&self, hash: &[u8; 20]) -> Result<std::collections::HashSet<i32>> {
         // History persists after unregister. Only live jobs and a registered
         // output matching its original identity and digest suppress re-adding.
-        let rows =
-            sqlx::query_as::<_, (i32, bool, Option<String>, i64, i64, i64, Option<Vec<u8>>)>(
-                "SELECT DISTINCT ds.file_index, d.state='complete', fl.path, d.target_size,
-                    COALESCE(fl.inode,0), COALESCE(fl.device,0), mf.content_sha256
+        let rows = sqlx::query_as::<
+            _,
+            (
+                i32,
+                bool,
+                Option<String>,
+                i64,
+                Option<i64>,
+                Option<i64>,
+                Option<Vec<u8>>,
+            ),
+        >(
+            "SELECT DISTINCT ds.file_index, d.state='complete', fl.path, d.target_size,
+                    fl.inode, fl.device, mf.content_sha256
              FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
              LEFT JOIN file_locations fl ON fl.file_id=ds.file_id AND fl.path=ds.output_path
              LEFT JOIN managed_files mf ON mf.id=fl.file_id AND mf.size=d.target_size
              WHERE ds.info_hash=?1 AND d.state IN ('pending','downloading','complete')",
-            )
-            .bind(hash.as_slice())
-            .fetch_all(&self.pool)
-            .await?;
+        )
+        .bind(hash.as_slice())
+        .fetch_all(&self.pool)
+        .await?;
         let mut files = std::collections::HashSet::new();
         for (index, complete, path, size, inode, device, digest) in rows {
             if !complete {
                 files.insert(index);
             } else if !files.contains(&index)
-                && let (Some(path), Some(digest)) = (path, digest)
+                && let (Some(path), Some(inode), Some(device), Some(digest)) =
+                    (path, inode, device, digest)
                 && (detach::RegisteredFile {
                     path: &path,
                     size,
@@ -1511,7 +1522,7 @@ impl OwnDb {
         .await
         .context("get_torrent_info failed")?;
 
-        Ok(row.map(torrent_row_from_db))
+        row.map(torrent_row_from_db).transpose()
     }
 
     // ---- BEP 52 piece layer methods ----
@@ -2541,7 +2552,7 @@ mod tests {
     fn parse_tracker_urls_tiered_format() {
         let json =
             r#"[["http://t1.example.com","http://t2.example.com"],["http://backup.example.com"]]"#;
-        let tiers = parse_tracker_urls(json);
+        let tiers = parse_tracker_urls(json).unwrap();
         assert_eq!(tiers.len(), 2);
         assert_eq!(
             tiers[0],
@@ -2554,7 +2565,7 @@ mod tests {
     fn parse_tracker_urls_legacy_flat_format() {
         // Legacy format: flat array wraps into a single tier
         let json = r#"["http://t1.example.com","http://t2.example.com"]"#;
-        let tiers = parse_tracker_urls(json);
+        let tiers = parse_tracker_urls(json).unwrap();
         assert_eq!(tiers.len(), 1);
         assert_eq!(
             tiers[0],
@@ -2564,20 +2575,18 @@ mod tests {
 
     #[test]
     fn parse_tracker_urls_empty_array() {
-        let tiers = parse_tracker_urls("[]");
+        let tiers = parse_tracker_urls("[]").unwrap();
         assert!(tiers.is_empty());
     }
 
     #[test]
     fn parse_tracker_urls_invalid_json() {
-        let tiers = parse_tracker_urls("not json");
-        assert!(tiers.is_empty());
+        assert!(parse_tracker_urls("not json").is_err());
     }
 
     #[test]
     fn parse_tracker_urls_empty_string() {
-        let tiers = parse_tracker_urls("");
-        assert!(tiers.is_empty());
+        assert!(parse_tracker_urls("").is_err());
     }
 
     #[tokio::test]

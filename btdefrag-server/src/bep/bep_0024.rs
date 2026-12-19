@@ -338,7 +338,7 @@ mod replay {
                 registry.participate(hash, discovery),
                 hash,
                 peer_id,
-                local.port(),
+                std::num::NonZeroU16::new(local.port()),
                 1,
             );
             let serve = Announce::new(true, &[8, 8, 4, 4], true).serve(tracker);
