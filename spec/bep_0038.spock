@@ -1,0 +1,301 @@
+// BEP 38. Only local registered copies are candidates. The selected file
+// contains three pieces. The donor may name the target first, appear in
+// the target's similar list, share a collection or have both merged lists.
+// Relations: 0 absent, 1 forward, 2 reverse, 3 collection, 4 malformed,
+// 5 distinct valid inside/outside hints where only the latter matches.
+// Donors: 0 renamed, 1 middle edit plus insertion, 2 missing prefix,
+// 3 prepended byte, 4 stale middle bytes, 5 symlink replacement,
+// 6 entirely different, 7 missing suffix.
+type Hint = 0..=5;
+
+type Donor = 0..=7;
+
+type Piece = 0..=2;
+
+struct Recovery {
+    related: Bool,
+    recovered: Set<Piece>,
+    published: Bool,
+    linked: Bool,
+    network: Nat,
+    donor: Donor,
+}
+
+impl Recovery {
+    action init() -> Recovery {
+        Self {
+            related: false,
+            recovered: {},
+            published: false,
+            linked: false,
+            network: 0,
+            donor: 0,
+        }
+    }
+
+    action open(self, hint: Hint, donor: Donor) -> Recovery {
+        let related = hint in {1, 2, 3, 5};
+        let whole = related && donor in {0, 3};
+        let recovered: Set<Piece> = if whole {
+            {0, 1, 2}
+        } else if !related {
+            {}
+        } else if donor in {1, 4} {
+            {0, 2}
+        } else if donor == 2 {
+            {1, 2}
+        } else if donor == 7 {
+            {0, 1}
+        } else {
+            {}
+        };
+        Self {
+            related,
+            recovered,
+            published: whole,
+            linked: related && donor == 0,
+            network: 0,
+            donor,
+        }
+    }
+
+    action next(self) -> Recovery {
+        any hint: Hint,
+        donor: Donor {
+            self.open(hint, donor)
+        }
+    }
+
+    fn only_eligible_bytes(self) -> Bool {
+        (!self.related || self.donor in {5, 6}) ==> self.recovered.len() == 0
+    }
+
+    fn complete_before_publish(self) -> Bool {
+        self.published == (self.recovered.len() == 3)
+        && (self.linked ==> (self.published && self.donor == 0))
+        && self.network == 0
+        && (self.donor == 4 ==> !(1 in self.recovered))
+    }
+}
+
+model bep_0038 {
+    init = Recovery::init;
+    next = Recovery::next;
+    invariants = [
+        Recovery::only_eligible_bytes,
+        Recovery::complete_before_publish,
+    ];
+}
+
+// A single target file is selected from a same-piece v1 pair. Both file
+// fragments must authenticate, including the unselected neighbor. The
+// preferred path of either may have changed without changing size or inode.
+// An independent registered copy may be absent (0), intact (1) or stale (2).
+type Alternate = 0..=2;
+
+struct Boundary {
+    verified: Bool,
+    published: Bool,
+    linked: Bool,
+    from_backup: Bool,
+}
+
+impl Boundary {
+    action init() -> Boundary {
+        Self { verified: false, published: false, linked: false, from_backup: false }
+    }
+
+    action open(
+        self,
+        left: Bool,
+        right: Bool,
+        a: Alternate,
+        b: Alternate,
+        select_left: Bool
+    ) -> Boundary {
+        let both = (left || a == 1) && (right || b == 1);
+        let selected = if select_left { left } else { right };
+        Self { verified: both, published: both, linked: both, from_backup: both && !selected }
+    }
+
+    action next(self) -> Boundary {
+        any left: Bool,
+        right: Bool,
+        a: Alternate,
+        b: Alternate,
+        select_left: Bool {
+            self.open(left, right, a, b, select_left)
+        }
+    }
+
+    fn no_fragments(self) -> Bool {
+        self.verified == self.published
+        && self.linked == self.verified
+        && (self.from_backup ==> self.linked)
+    }
+}
+
+model bep_0038_boundary {
+    init = Boundary::init;
+    next = Boundary::next;
+    invariants = [Boundary::no_fragments];
+}
+
+// A target may require SHA-256 alone, or both SHA-1 and SHA-256.
+// Conflicting hybrid proofs are a metainfo error. Validating neither
+// simply leaves a stale copy unclaimed. The old topic is a v2 swarm.
+struct Tree {
+    published: Bool,
+    conflict: Bool,
+}
+
+impl Tree {
+    action init() -> Tree {
+        Self { published: false, conflict: false }
+    }
+
+    action open(self, hybrid: Bool, v1: Bool, v2: Bool) -> Tree {
+        Self { published: v2 && (!hybrid || v1), conflict: hybrid && (v1 != v2) }
+    }
+
+    action next(self) -> Tree {
+        any hybrid: Bool,
+        v1: Bool,
+        v2: Bool {
+            self.open(hybrid, v1, v2)
+        }
+    }
+
+    fn consistent(self) -> Bool {
+        !(self.conflict && self.published)
+    }
+}
+
+model bep_0038_tree {
+    init = Tree::init;
+    next = Tree::next;
+    invariants = [Tree::consistent];
+}
+
+// Three actual v1 pieces. A tracker introduces one loopback peer offering
+// them all. The old file contains pieces 0 and 2 plus obsolete data.
+struct Transfer {
+    requests: Set<Piece>,
+    bytes: Nat,
+    published: Bool,
+}
+
+impl Transfer {
+    action init() -> Transfer {
+        Self { requests: {}, bytes: 0, published: false }
+    }
+
+    action receive(self, related: Bool) -> Transfer {
+        let requests: Set<Piece> = if related { {1} } else { {0, 1, 2} };
+        Self { requests, bytes: requests.len() * 4, published: true }
+    }
+
+    action next(self) -> Transfer {
+        any related: Bool {
+            self.receive(related)
+        }
+    }
+
+    fn accounting(self) -> Bool {
+        (self.published ==> 1 in self.requests) && self.bytes == self.requests.len() * 4
+    }
+}
+
+model bep_0038_transfer {
+    init = Transfer::init;
+    next = Transfer::next;
+    invariants = [Transfer::accounting];
+}
+
+// A reverse outer hint survives restart. The original registered location
+// may be current (0), edited in place (1), replaced by a symlink (2) or
+// explicitly detached (3). In case 4 the primary lacks the middle piece
+// and its alternate, if present, has only that piece. Neither can be linked.
+type Change = 0..=4;
+
+type Copy = 0..=2;
+
+struct Catalog {
+    related: Bool,
+    linked: Copy,
+    verified: Nat,
+    available: Nat,
+}
+
+impl Catalog {
+    action init() -> Catalog {
+        Self { related: false, linked: 0, verified: 0, available: 0 }
+    }
+
+    action open(self, change: Change, alternate: Bool) -> Catalog {
+        let linked = if change == 0 { 1 } else if alternate && change != 4 { 2 } else { 0 };
+        let complete = linked > 0 || (change == 4 && alternate);
+        let verified = if complete { 12 } else if change in {1, 4} { 8 } else { 0 };
+        Self {
+            related: alternate || change != 3,
+            linked,
+            verified,
+            available: if complete { 3 } else { 0 },
+        }
+    }
+
+    action next(self) -> Catalog {
+        any change: Change,
+        alternate: Bool {
+            self.open(change, alternate)
+        }
+    }
+
+    fn only_live(self) -> Bool {
+        (self.linked > 0 ==> self.related && self.verified == 12)
+        && (self.verified < 12 ==> self.available == 0)
+    }
+}
+
+model bep_0038_catalog {
+    init = Catalog::init;
+    next = Catalog::next;
+    invariants = [Catalog::only_live];
+}
+
+// Between verification and publication, the link's other name can be
+// modified. An occupied destination also must keep its earlier contents.
+struct Publication {
+    refused: Bool,
+    linked: Bool,
+    available: Nat,
+    preserved: Bool,
+}
+
+impl Publication {
+    action init() -> Publication {
+        Self { refused: false, linked: false, available: 0, preserved: true }
+    }
+
+    action publish(self, edited: Bool, occupied: Bool) -> Publication {
+        let refused = edited || occupied;
+        Self { refused, linked: !refused, available: if refused { 0 } else { 3 }, preserved: true }
+    }
+
+    action next(self) -> Publication {
+        any edited: Bool,
+        occupied: Bool {
+            self.publish(edited, occupied)
+        }
+    }
+
+    fn protect(self) -> Bool {
+        self.preserved && (self.refused ==> self.available == 0 && !self.linked)
+    }
+}
+
+model bep_0038_publish {
+    init = Publication::init;
+    next = Publication::next;
+    invariants = [Publication::protect];
+}

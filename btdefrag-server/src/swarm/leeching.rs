@@ -488,7 +488,7 @@ impl LeechingSwarm {
             let state = progress.observe();
             if state.completed {
                 schedule
-                    .complete(&self.trackers, self.uploaded, state.downloaded)
+                    .complete(&mut self.trackers, self.uploaded, state.downloaded)
                     .await;
             }
             let event = self.trackers.event();
@@ -566,10 +566,11 @@ impl LeechingSwarm {
         }
 
         // The last publication and cancellation may wake this actor together.
+        schedule.settle(&mut self.trackers).await;
         let state = progress.observe();
         if state.completed {
             schedule
-                .complete(&self.trackers, self.uploaded, state.downloaded)
+                .complete(&mut self.trackers, self.uploaded, state.downloaded)
                 .await;
         }
         drop(schedule);

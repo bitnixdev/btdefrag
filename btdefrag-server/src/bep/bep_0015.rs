@@ -4,7 +4,7 @@
 mod transaction;
 
 use crate::bep::bep_0007::{AnnounceSources, TrackerAddresses};
-use crate::tracker::{AnnounceRequest, AnnounceResponse};
+use crate::tracker::{AnnounceRequest, AnnounceResponse, Registration};
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::collections::VecDeque;
@@ -115,6 +115,7 @@ impl Connections {
         route: Route,
         request: Operation<'_>,
         succeeded: &AtomicBool,
+        registration: &Registration,
     ) -> Result<Reply> {
         let (socket, cached) = self.acquire(route).await?;
         let mut pending = Transaction::begin(request, cached, Instant::now());
@@ -125,6 +126,7 @@ impl Connections {
                 .send(&pending.packet()?)
                 .await
                 .context("send UDP tracker request")?;
+            pending.sent(registration);
             let deadline = Instant::now() + pending.delay();
             loop {
                 if Instant::now() >= deadline {
@@ -181,7 +183,16 @@ impl UdpTrackerClient {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn announce(&self, req: &AnnounceRequest) -> Result<AnnounceResponse> {
+        self.announce_with(req, &Registration::default()).await
+    }
+
+    pub(crate) async fn announce_with(
+        &self,
+        req: &AnnounceRequest,
+        registration: &Registration,
+    ) -> Result<AnnounceResponse> {
         let tracker = Tracker::try_from(req.tracker_url.as_str())?;
         let succeeded = AtomicBool::new(false);
         let answered = &succeeded;
@@ -192,7 +203,7 @@ impl UdpTrackerClient {
                 let route = Route { source, tracker };
                 match self
                     .connections
-                    .exchange(route, Operation::Announce(req), answered)
+                    .exchange(route, Operation::Announce(req), answered, registration)
                     .await?
                 {
                     Reply::Announced(result) => Ok(result),
@@ -217,6 +228,7 @@ impl UdpTrackerClient {
         let mut rows = Vec::with_capacity(hashes.len());
         for batch in hashes.chunks(Operation::BATCH_SIZE) {
             let answered = AtomicBool::new(false);
+            let registration = Registration::default();
             let mut requests = addresses
                 .routes(&self.sources)
                 .map(|(source, tracker)| {
@@ -224,6 +236,7 @@ impl UdpTrackerClient {
                         Route { source, tracker },
                         Operation::Scrape(batch),
                         &answered,
+                        &registration,
                     )
                 })
                 .collect::<FuturesUnordered<_>>();

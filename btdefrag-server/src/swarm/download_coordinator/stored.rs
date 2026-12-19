@@ -34,7 +34,8 @@ impl StoredLayout {
             } else {
                 Vec::new()
             };
-            let meta = Metainfo::restore(info, layers, torrent.tracker_url_tiers)?;
+            let meta = Metainfo::restore(info, layers, torrent.tracker_url_tiers)?
+                .with_web_seeds(db.web_seeds(&hash).await?);
             ensure!(
                 meta.info_hash == hash
                     && meta.version() == version

@@ -1,0 +1,80 @@
+// Two independent BEP 53 selections in one live swarm. The first file
+// receives a BEP 17 wait of 600 seconds or a BEP 19 corrupt body. Hold
+// its next request while a second file joins. No retry time elapses.
+// Change 0 keeps the affected endpoint, 1 rotates a query token, 2 uses
+// the other protocol at that URL, 3 removes it. The second selection
+// alone supplies its backup. A fresh swarm can reuse the original URL.
+type Change = 0..=3;
+
+struct Leases {
+    script: Bool,
+    primary: Nat,
+    other: Nat,
+    backup: Nat,
+    held: Nat,
+    published: Nat,
+}
+
+impl Leases {
+    action init() -> Leases {
+        Self { script: false, primary: 0, other: 0, backup: 0, held: 0, published: 0 }
+    }
+
+    action decline(self, script: Bool) -> Leases {
+        require self.held == 0;
+        Self {
+            ..self,
+            script,
+            primary: 1,
+            held: 1,
+        }
+    }
+
+    action join(self, change: Change) -> Leases {
+        require self.held == 1 && self.published == 0;
+        let blocked = change == 0 || change == 3;
+        Self {
+            ..self,
+            other: if blocked { 0 } else { 1 },
+            backup: if blocked { 1 } else { 0 },
+            published: 1,
+        }
+    }
+
+    action fresh(self) -> Leases {
+        require self.published == 1;
+        Self {
+            ..self,
+            primary: self.primary + 1,
+            published: 2,
+        }
+    }
+
+    action next(self) -> Leases {
+        any {
+            any script: Bool {
+                self.decline(script)
+            },
+            any change: Change {
+                self.join(change)
+            },
+            self.fresh(),
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.published == 2
+    }
+
+    fn honors(self) -> Bool {
+        (self.published < 2 ==> self.primary <= 1)
+        && (self.published > 0 ==> self.other + self.backup == 1 && self.held == 1)
+    }
+}
+
+model bep_0019_leases {
+    init = Leases::init;
+    next = Leases::next;
+    invariants = [Leases::honors];
+    terminal = Leases::done;
+}

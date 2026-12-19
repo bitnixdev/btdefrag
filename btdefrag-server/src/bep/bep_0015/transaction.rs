@@ -120,6 +120,12 @@ impl<'a> Transaction<'a> {
         Duration::from_secs(15 << self.attempt)
     }
 
+    pub(super) fn sent(&self, registration: &super::Registration) {
+        if self.action() == ANNOUNCE {
+            registration.submitted();
+        }
+    }
+
     pub(super) fn retry(self, now: Instant) -> Result<Self> {
         ensure!(
             self.attempt < 8,

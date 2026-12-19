@@ -25,6 +25,10 @@ pub mod bep_0014;
 pub mod bep_0015;
 /// Initial distribution for full seeds.
 pub mod bep_0016;
+/// HTTP seed scripts with per-endpoint retry control.
+pub mod bep_0017;
+/// GetRight webseeds and the shared HTTP seed client.
+pub mod bep_0019;
 /// Peer ID conventions.
 pub mod bep_0020;
 /// Partial seeds.
@@ -49,6 +53,8 @@ pub mod bep_0033;
 pub mod bep_0034;
 /// Anonymous BitTorrent over SOCKS5.
 pub mod bep_0037;
+/// Local file reuse via similar and collections hints.
+pub mod bep_0038;
 /// Canonical peer priority.
 pub mod bep_0040;
 /// UDP tracker URL options.

@@ -120,6 +120,10 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - `UdpTrackerClient` negotiates connection IDs by source and destination and validates transaction IDs on announce and scrape.
 - **BEP 16** — `bep/bep_0016`
   - `SuperSeed` tracks redistribution. `Offers` limits each recipient's visible inventory, requests and FAST grants. Skip this policy for incomplete or empty seeds.
+- **BEP 17** — `bep/bep_0017`
+  - `HttpSeeds` reads outer script URLs. Each `HttpSeed` shares its retry deadline across files. `HttpService` serves public pieces on a separate opt-in listener and rechecks the live seed view after disk reads.
+- **BEP 19** — `bep/bep_0019`
+  - `WebSeeds` retains outer URL hints independently from the hash-bearing info dictionary. Enabled downloads rotate mirrors and BEP 17 scripts, request contiguous gaps and authenticate complete pieces. Discard a corrupt mirror. Suppress both kinds for private and BEP 30 torrents. Keep HTTP routing under the same anonymous proxy as the trackers.
 - **BEP 20** — `bep/bep_0020`
   - Generate an opaque 20-byte `PeerId` using rand. Its Display output is only a client hint. Never infer capabilities or trust from the prefix.
 - **BEP 21** — `bep/bep_0021`
@@ -144,6 +148,8 @@ Run `nix develop -c check-beps` for model formatting, linting, exact Spock searc
   - `TrackerPreferences` may repair an eligible public endpoint. Never migrate private, tokenized or authenticated requests.
 - **BEP 37** — `bep/bep_0037`
   - Route peer, metadata and HTTP(S) tracker traffic through `AnonymousProxy`. Keep UDP, listening sockets for peers and discovery services off. Control services are independently configured.
+- **BEP 38** — `bep/bep_0038`
+  - Treat `similar` and `collections` as candidate hints. Verify the bytes in the requested layout before linking or copying. Never fetch a hinted swarm merely because it is referenced.
 - **BEP 40** — `bep/bep_0040`
   - `PeerPriority` uses confirmed external addresses. Keep direct retries rotating and preserve PEX referral budgets.
 - **BEP 41** — `bep/bep_0041`

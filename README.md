@@ -174,6 +174,26 @@ With `--dht-listen` enabled, `btdefrag dht-sample <public-IP:port> [40-hex-targe
 
 For a registered public torrent, use `btdefrag dht-scrape <full-v1-or-v2-hash>` with `--dht-listen` enabled on the server. The server verifies the stored info dictionary before sending the hash. It tries up to eight registered tracker URLs in tier order for up to ten seconds total. If none supplies statistics, the server queries DHT nodes. DHT counts estimate unique seed and non-seed IP addresses. They can undercount clients behind NAT. The server runs one DHT scrape at a time and reuses estimates for about five minutes.
 
+### Reuse files from related torrents
+
+The server uses `similar` and `collections` hints to look for files already in the local catalog. It checks candidate bytes against the requested torrent, then reuses verified pieces. A fully reusable file may become a hard link. Editing any of its names changes all of them.
+
+Hints do not trigger network discovery or access to arbitrary paths. The server checks direct neighbors and known file boundaries. Re-register older torrents to include hints from the outer metadata that earlier versions did not store.
+
+### Download from webseeds
+
+Start the server with `--webseeds` or `BTDEFRAG_WEBSEEDS=true` to use public torrents' HTTP and HTTPS mirrors (BEP 19) and seed scripts (BEP 17). This defaults off. Mirrors see the requested paths and byte ranges. Scripts also receive the torrent's info hash. Webseeds can complete a transfer without peers. The server verifies every piece against the same hashes used for peer downloads.
+
+Keep the outer `url-list` or `httpseeds` entries in the original torrent. The catalog retains URLs, including query parameters, across restarts. Unknown protocols such as FTP stay inactive. Private torrents and BEP 30 Merkle torrents never use webseeds. Each list supports up to 1,024 distinct URLs of up to 8,192 bytes. Pieces over 64 MiB use peers.
+
+The client rejects embedded credentials, redirects, local hostnames and non-public IP addresses, including loopback. With `--anonymous-proxy`, the proxy handles DNS and must enforce its own destination restrictions. An unreachable proxy stops the request.
+
+### Serve public pieces over HTTP
+
+Start the daemon with `--http-seed-listen 127.0.0.1:8080` to serve BEP 17 requests on a separate HTTP socket. The listener defaults off. Anyone who can reach it and knows a public torrent's info hash can request its available pieces. Use `http://127.0.0.1:8080/seed` in the outer `httpseeds` list for local clients. Use an address reachable by the intended clients for remote access.
+
+The socket serves active, verified public pieces. Private torrents, BEP 30 Merkle torrents and unknown metadata stay unavailable. The listener conflicts with `--anonymous-proxy` and `--super-seed`. The default average upload budget is 4 MiB/s, with a burst of one request. Set `--http-seed-rate` in bytes per second to change it. A request may include up to 256 ranges totaling at most 64 MiB. A busy server sends HTTP 503 with a retry delay in seconds.
+
 ### Initial distribution
 
 When seeding a new torrent to several peers, start the server with `--super-seed` or `BTDEFRAG_SUPER_SEED=true`. A complete seed reveals pieces individually. It waits for evidence that other peers received each piece before offering more to the recipient. A lone downloader can stall, so this mode defaults off. Partial seeds continue to advertise only the pieces they hold.
@@ -242,6 +262,8 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [14](btdefrag-server/src/bep/bep_0014.rs) | Local service discovery | Opt-in public swarm announcements over IPv4 and IPv6 multicast |
 | [15](btdefrag-server/src/bep/bep_0015.rs)     | UDP Tracker             | Binary connect-announce, transparent dispatch                                |
 | [16](btdefrag-server/src/bep/bep_0016.rs) | Super-seeding | Selective announcements for initial distribution |
+| [17](btdefrag-server/src/bep/bep_0017.rs) | HTTP seeding | Opt-in piece requests and public seed endpoint |
+| [19](btdefrag-server/src/bep/bep_0019/mod.rs) | Webseeds | HTTP(S) file ranges and mirror fallback |
 | [20](btdefrag-server/src/bep/bep_0020.rs)     | Peer ID Conventions     | Azureus-style `-BD0010-`, client identification                              |
 | [21](btdefrag-server/src/bep/bep_0021.rs)     | Partial Seeds           | upload_only handshake, paused announce event                                 |
 | [23](btdefrag-server/src/bep/bep_0023.rs) | Tracker peer lists | Compact IPv4 and IPv6, expanded peers and handshake identity checks |
@@ -254,6 +276,7 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [33](btdefrag-server/src/bep/bep_0033.rs) | DHT scrape | Estimate public swarm sizes when tracker data is unavailable |
 | [34](btdefrag-server/src/bep/bep_0034.rs) | DNS tracker preferences | TXT endpoint selection for eligible public trackers |
 | [37](btdefrag-server/src/bep/bep_0037/mod.rs) | Anonymous BitTorrent | Outbound SOCKS5, proxy-side DNS and restricted discovery |
+| [38](btdefrag-server/src/bep/bep_0038.rs) | Local data hints | Find verified copies in the local file catalog |
 | [40](btdefrag-server/src/bep/bep_0040.rs) | Canonical peer priority | Address consensus, dial order and peer replacement |
 | [41](btdefrag-server/src/bep/bep_0041.rs) | UDP tracker options | Announce URL path and query |
 | [42](btdefrag-server/src/bep/bep_0042/mod.rs) | DHT security extension | Address-bound node IDs and storage token checks |
@@ -268,14 +291,6 @@ Run `nix develop -c check-beps` to check the bounded [Spock](https://github.com/
 | [53](btdefrag-server/src/bep/bep_0053.rs) | Magnet file selection | Combined ranges, zero-length files and repeated links |
 | [54](btdefrag-server/src/bep/bep_0054.rs) | Piece withdrawal | Negotiated lt_donthave, FAST rejection and live detach |
 | [55](btdefrag-server/src/bep/bep_0055.rs) | Holepunch | Negotiated uTP introductions between public peers |
-
-### Phase 7: Content Discovery
-
-| BEP | Description                 | Why it matters for btdefrag                                |
-| --- | --------------------------- | ---------------------------------------------------------- |
-| 38  | Local Data Hints            | **Natural fit for CAS model** — find local data by content |
-| 17  | HTTP Seeding (Hoffman)      | Web seed support                                           |
-| 19  | HTTP/FTP Seeding (GetRight) | Web seed support                                           |
 
 ### Phase 8: Advanced DHT
 

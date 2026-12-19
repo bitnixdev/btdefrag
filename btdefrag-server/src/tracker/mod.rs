@@ -11,6 +11,7 @@ use crate::bep::bep_0048::{Scrape, ScrapeReport};
 use anyhow::Result;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AnnounceEvent {
@@ -182,7 +183,7 @@ impl TrackerSession {
         let mut contacts = self.all_contacts(event, uploaded, downloaded, left);
         // Shutdown is best effort. A lost UDP reply must not hold a stopped
         // swarm through the full retransmission schedule.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
             while contacts.next().await.is_some() {}
         })
         .await;
@@ -190,7 +191,7 @@ impl TrackerSession {
 
     fn apply(&mut self, contact: Contact) -> Option<Announcement> {
         Some(match contact {
-            Contact::Wait(_) => return None,
+            Contact::Wait(_) | Contact::Registering(_) => return None,
             Contact::Cache { address, response } => {
                 self.cache = Some(address);
                 Announcement::Response {
@@ -254,21 +255,23 @@ impl TrackerSession {
         let last = self.cache;
         let request_for = self.requests(uploaded, downloaded, left);
         let info_hash = self.info_hash;
-        futures::stream::once(async move {
+        async_stream::stream! {
             let address = if event.registered_only() {
                 last
             } else {
                 client.discover_cache().await
             };
             let Some(address) = address else {
-                return Contact::Wait(RetryAt::after(60));
+                yield Contact::Wait(RetryAt::after(60));
+                return;
             };
             // BEP 25 supplies an IP, with no path or port. Start a fresh
             // BEP 3 HTTP announce at that exact address, without redirects.
             let url = format!("http://{address}/announce");
             let query = client.retries.announce(&url, info_hash);
             if let Some(at) = query.deferred().await {
-                return Contact::Wait(at);
+                yield Contact::Wait(at);
+                return;
             }
             let event = match event {
                 AnnounceEvent::Started | AnnounceEvent::None if Some(address) == last => {
@@ -278,7 +281,11 @@ impl TrackerSession {
                 other => other,
             };
             let request = request_for(url, event);
-            match client.announce(&request, true, &query).await {
+            let registration = Registration::from(event);
+            if event == AnnounceEvent::Started {
+                yield Contact::Registering(registration.clone());
+            }
+            yield match client.announce(&request, true, &query, &registration).await {
                 Ok(mut response) => {
                     if response.interval == 0 {
                         response.interval = DEFAULT_INTERVAL;
@@ -291,8 +298,8 @@ impl TrackerSession {
                         .await
                         .unwrap_or_else(|| RetryAt::after(DEFAULT_INTERVAL)),
                 ),
-            }
-        })
+            };
+        }
         .boxed()
     }
 
@@ -369,7 +376,11 @@ impl TrackerSession {
                         yield Contact::Changed(peers.clone());
                     }
                     let request = request_for(tracker_url, event);
-                    match client.announce(&request, round.is_private(), &query).await {
+                    let registration = Registration::from(event);
+                    if event == AnnounceEvent::Started {
+                        yield Contact::Registering(registration.clone());
+                    }
+                    match client.announce(&request, round.is_private(), &query, &registration).await {
                         Ok(mut response) => {
                             if response.interval == 0 {
                                 response.interval = DEFAULT_INTERVAL;
@@ -378,6 +389,11 @@ impl TrackerSession {
                             return;
                         }
                         Err(_) => {
+                            // A closing swarm may collect this reply but must
+                            // never continue into another candidate.
+                            if event == AnnounceEvent::Started {
+                                yield Contact::Registering(Registration::default());
+                            }
                             let retry = query.deferred().await
                                 .unwrap_or_else(|| RetryAt::after(DEFAULT_INTERVAL));
                             earliest = earliest.min(retry);
@@ -393,10 +409,35 @@ impl TrackerSession {
 }
 
 const DEFAULT_INTERVAL: u32 = 1800;
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// One started request, shared by its network routes. A UDP connection ID
+/// alone carries no torrent or peer identity and requires no terminal event.
+#[derive(Clone, Default)]
+pub(crate) struct Registration(Option<Arc<AtomicBool>>);
+
+impl From<AnnounceEvent> for Registration {
+    fn from(event: AnnounceEvent) -> Self {
+        Self((event == AnnounceEvent::Started).then(Arc::default))
+    }
+}
+
+impl Registration {
+    pub(crate) fn submitted(&self) {
+        if let Some(sent) = &self.0 {
+            sent.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn awaiting_reply(self) -> bool {
+        self.0.is_some_and(|sent| sent.load(Ordering::Relaxed))
+    }
+}
 
 /// A tracker switch is delivered before the next HTTP or UDP attempt.
 /// Unlike a spawned task this stream cannot race ahead of swarm cleanup.
 enum Contact {
+    Registering(Registration),
     Wait(RetryAt),
     Changed(PeerScope),
     Cache {
@@ -421,16 +462,29 @@ pub(crate) struct TrackerSchedule {
 }
 
 impl TrackerSchedule {
+    /// A fast transfer can finish while the tracker is acknowledging
+    /// started. Drain only that exchange, never start a new announce.
+    pub(crate) async fn settle(&mut self, session: &mut TrackerSession) {
+        let (tier, cache) = tokio::join!(self.tiers.receipt(), self.cache.receipt());
+        for contact in [tier, cache].into_iter().flatten() {
+            session.apply(contact);
+        }
+    }
+
     /// Completion is an event, independent of the next periodic deadline.
     /// A pending private round can hold the selection lock. Release it
     /// before contacting the accepted endpoints with their same identity.
     pub(crate) async fn complete(
         &mut self,
-        session: &TrackerSession,
+        session: &mut TrackerSession,
         uploaded: u64,
         downloaded: u64,
     ) {
-        if self.completed || (session.active.is_none() && session.cache.is_none()) {
+        if self.completed {
+            return;
+        }
+        self.settle(session).await;
+        if session.active.is_none() && session.cache.is_none() {
             return;
         }
         self.completed = true;
@@ -468,6 +522,7 @@ impl TrackerSchedule {
 
 #[derive(Default)]
 struct Schedule {
+    registering: Registration,
     // A failed round can continue into newly supplied public tiers. The
     // snapshot depth also records which tiers an in-flight request covers.
     attempted: Option<usize>,
@@ -476,6 +531,19 @@ struct Schedule {
 }
 
 impl Schedule {
+    async fn receipt(&mut self) -> Option<Contact> {
+        use futures::StreamExt;
+        if !std::mem::take(&mut self.registering).awaiting_reply() {
+            return None;
+        }
+        let mut pending = self.pending.take()?;
+        let reply = tokio::time::timeout(SHUTDOWN_TIMEOUT, pending.next())
+            .await
+            .ok()
+            .flatten();
+        self.received(reply)
+    }
+
     async fn due(&mut self, session: &TrackerSession, depth: usize) -> usize {
         if let Some(at) = self.deadline {
             if let Some(done) = self.attempted
@@ -506,7 +574,19 @@ impl Schedule {
             self.pending = Some(prepare(start));
             self.attempted = Some(depth);
         }
-        let result = self.pending.as_mut().unwrap().next().await;
+        let result = loop {
+            match self.pending.as_mut().unwrap().next().await {
+                Some(Contact::Registering(active)) => self.registering = active,
+                reply => {
+                    self.registering = Registration::default();
+                    break reply;
+                }
+            }
+        };
+        self.received(result)
+    }
+
+    fn received(&mut self, result: Option<Contact>) -> Option<Contact> {
         let deadline = match &result {
             Some(Contact::Accepted { response, .. } | Contact::Cache { response, .. }) => {
                 self.attempted = None;
@@ -514,7 +594,7 @@ impl Schedule {
             }
             Some(Contact::Changed(_)) => None,
             Some(Contact::Wait(at)) => Some(self.deadline.map_or(*at, |prior| prior.min(*at))),
-            None => Some(RetryAt::after(DEFAULT_INTERVAL)),
+            Some(Contact::Registering(_)) | None => Some(RetryAt::after(DEFAULT_INTERVAL)),
         };
         if let Some(at) = deadline {
             self.pending = None;
@@ -720,19 +800,21 @@ impl TrackerClient {
         req: &AnnounceRequest,
         private: bool,
         query: &TrackerQuery<'_>,
+        registration: &Registration,
     ) -> Result<AnnounceResponse> {
         if req
             .tracker_url
             .get(..6)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("udp://"))
         {
-            return self.udp().await?.announce(req).await;
+            return self.udp().await?.announce_with(req, registration).await;
         }
         let http = if private {
             self.non_redirecting().await?
         } else {
             &self.http
         };
+        registration.submitted();
         http.announce_with_policy(req, query).await
     }
 }

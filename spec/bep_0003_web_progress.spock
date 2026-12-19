@@ -1,0 +1,115 @@
+// BEPs 3, 17, 19. One eight-byte output, two four-byte pieces, a
+// local peer and a script or mirror. The tracker accepts every start.
+// It can acknowledge just after the download ends. Events are the actual
+// started (1), regular (2), completed (3), stopped (4) GETs, in order.
+// A script fetches one piece. A mirror can fetch the entire eight bytes.
+type Outcome =
+    | Clean
+    | Corrupt
+    | Busy
+    | Duplicate
+    | Cancel
+
+struct Accounting {
+    phase: 0..=3,
+    script: Bool,
+    delayed: Bool,
+    events: Seq<Int>,
+    left: Nat,
+    downloaded: Nat,
+    written: Nat,
+}
+
+impl Accounting {
+    action init() -> Accounting {
+        Self {
+            phase: 0,
+            script: false,
+            delayed: false,
+            events: [],
+            left: 8,
+            downloaded: 0,
+            written: 0,
+        }
+    }
+
+    action start(self, script: Bool, delayed: Bool) -> Accounting {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            script,
+            delayed,
+            events: [1],
+        }
+    }
+
+    // The HTTP response is still held while the peer sends piece zero.
+    action peer(self) -> Accounting {
+        require self.phase == 1 && !self.delayed;
+        Self {
+            ..self,
+            phase: 2,
+            events: [2],
+            left: 4,
+            downloaded: 4,
+        }
+    }
+
+    action finish(self, outcome: Outcome) -> Accounting {
+        require self.phase == 1 || self.phase == 2;
+        require !self.delayed || outcome == Clean || outcome == Cancel;
+        require if self.phase == 2 {
+            outcome == Duplicate || outcome == Cancel
+        } else {
+            outcome != Duplicate
+        };
+        let cancelled = outcome == Cancel;
+        let rejected = if outcome == Corrupt { if self.script { 4 } else { 8 } } else { 0 };
+        // A duplicate is a real receipt. A 503 delay is not payload.
+        // Aborting deletes the temporary output, so both pieces are missing.
+        Self {
+            ..self,
+            phase: 3,
+            events: if cancelled { [4] } else { [3, 4] },
+            left: if cancelled { 8 } else { 0 },
+            written: if cancelled { 0 } else { 8 },
+            downloaded: self.downloaded + if cancelled { 0 } else { 8 + rejected },
+        }
+    }
+
+    action next(self) -> Accounting {
+        any {
+            any script: Bool,
+            delayed: Bool {
+                self.start(script, delayed)
+            },
+            self.peer(),
+            any outcome: Outcome {
+                self.finish(outcome)
+            },
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 3
+    }
+
+    fn shutdown(self) -> Bool {
+        self.done() ==> self.events == if self.written == 0 { [4] } else { [3, 4] }
+    }
+
+    fn published(self) -> Bool {
+        self.done() ==> self.left + self.written == 8 && self.downloaded >= self.written
+    }
+}
+
+model bep_0003_web_progress {
+    init = Accounting::init;
+    next = Accounting::next;
+    terminal = Accounting::done;
+    invariants = [
+        Accounting::shutdown,
+        Accounting::published,
+    ];
+}

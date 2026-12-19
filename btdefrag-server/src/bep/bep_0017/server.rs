@@ -1,0 +1,254 @@
+//! A dedicated HTTP seed listener exposes only approved active swarms.
+//! Piece data stays separate from the administrative web UI.
+use super::{ByteRanges, MAX_RANGES, MAX_URL, SeedQuery};
+use crate::{
+    bep::{bep_0003::bencode::Bencoded, bep_0009::MetadataSource},
+    swarm::{inbound::SwarmRoutes, network::SwarmNetwork, seeding::SeedView},
+};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Router,
+    extract::{RawQuery, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use bytes::Bytes;
+use percent_encoding::percent_decode_str;
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard, watch},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+/// The peer route also owns authorization for an optional HTTP listener.
+/// Never keep an active seed alive on behalf of an HTTP request.
+#[derive(Clone)]
+pub(crate) struct Publication {
+    view: watch::Receiver<Arc<SeedView>>,
+    stop: CancellationToken,
+}
+
+impl Publication {
+    pub(crate) fn for_swarm(
+        network: &SwarmNetwork,
+        info: Option<&Arc<Vec<u8>>>,
+        selective: bool,
+        contents: &watch::Sender<Arc<SeedView>>,
+        stop: &CancellationToken,
+    ) -> Option<Self> {
+        if selective || !network.allows_exchange() {
+            return None;
+        }
+        let info = info?;
+        if Bencoded::new(info)
+            .dictionary_value(b"root hash")
+            .ok()?
+            .is_some()
+        {
+            return None;
+        }
+        MetadataSource::verified(network.wire_hashes().next()?, Some(info.clone())).size()?;
+        Some(Self {
+            view: contents.subscribe(),
+            stop: stop.clone(),
+        })
+    }
+
+    fn current(&self, initial: &Arc<SeedView>) -> bool {
+        !self.stop.is_cancelled()
+            && self.view.has_changed().is_ok()
+            && Arc::ptr_eq(initial, &self.view.borrow())
+    }
+}
+
+impl TryFrom<&str> for SeedQuery {
+    type Error = anyhow::Error;
+    fn try_from(query: &str) -> Result<Self> {
+        ensure!(query.len() <= MAX_URL, "HTTP seed query too long");
+        let mut hash = None;
+        let mut piece = None;
+        let mut ranges = None;
+        // Form parsing through strings would replace non-UTF8 hash bytes.
+        for field in query.split('&') {
+            let (key, value) = field.split_once('=').unwrap_or((field, ""));
+            let key = percent_decode_str(key).decode_utf8()?;
+            let value = value.replace('+', " ");
+            let decoded = percent_decode_str(&value);
+            match key.as_ref() {
+                "info_hash" => {
+                    ensure!(hash.is_none(), "duplicate info hash");
+                    hash = Some(
+                        decoded
+                            .collect::<Vec<u8>>()
+                            .try_into()
+                            .ok()
+                            .context("invalid info hash length")?,
+                    );
+                }
+                "piece" => {
+                    ensure!(piece.is_none(), "duplicate piece");
+                    let digits = decoded.decode_utf8()?;
+                    ensure!(digits.bytes().all(|v| v.is_ascii_digit()), "invalid piece");
+                    piece = Some(digits.parse()?);
+                }
+                "ranges" => {
+                    ensure!(ranges.is_none(), "duplicate ranges");
+                    let mut spans = Vec::new();
+                    for range in decoded.decode_utf8()?.split(',') {
+                        ensure!(spans.len() < MAX_RANGES, "too many HTTP seed ranges");
+                        let (left, right) = range.split_once('-').context("invalid range")?;
+                        ensure!(
+                            left.bytes()
+                                .chain(right.bytes())
+                                .all(|c| c.is_ascii_digit()),
+                            "invalid bound"
+                        );
+                        let end = right
+                            .parse::<u32>()?
+                            .checked_add(1)
+                            .context("range overflow")?;
+                        spans.push(left.parse()?..end);
+                    }
+                    let requested = ByteRanges(spans);
+                    requested.size()?;
+                    ranges = Some(requested);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            hash: hash.context("missing info hash")?,
+            piece: piece.context("missing piece")?,
+            ranges,
+        })
+    }
+}
+
+/// Hold the permit while the response is queued, so a slow reader
+/// cannot force multiple large pieces to be buffered simultaneously.
+struct Upload {
+    contents: Vec<u8>,
+    _permit: OwnedMutexGuard<Instant>,
+}
+
+impl AsRef<[u8]> for Upload {
+    fn as_ref(&self) -> &[u8] {
+        &self.contents
+    }
+}
+
+enum Rejection {
+    Malformed,
+    Missing,
+    Busy(u64),
+}
+
+impl IntoResponse for Rejection {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Malformed => StatusCode::BAD_REQUEST.into_response(),
+            Self::Missing => StatusCode::NOT_FOUND.into_response(),
+            Self::Busy(seconds) => {
+                (StatusCode::SERVICE_UNAVAILABLE, seconds.to_string()).into_response()
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct HttpService {
+    routes: SwarmRoutes,
+    bytes_per_second: NonZeroU32,
+    next: Arc<Mutex<Instant>>,
+}
+
+impl HttpService {
+    pub fn new(routes: SwarmRoutes, bytes_per_second: NonZeroU32) -> Self {
+        Self {
+            routes,
+            bytes_per_second,
+            next: Arc::new(Mutex::new(Instant::now())),
+        }
+    }
+
+    pub fn router(self) -> Router {
+        Router::new()
+            .route("/seed", get(Self::request))
+            .with_state(self)
+    }
+
+    async fn request(
+        State(server): State<Self>,
+        RawQuery(raw): RawQuery,
+    ) -> Result<impl IntoResponse, Rejection> {
+        let query = SeedQuery::try_from(raw.as_deref().unwrap_or_default())
+            .map_err(|_| Rejection::Malformed)?;
+        let body = server.serve(query).await?;
+        Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Bytes::from_owner(body),
+        ))
+    }
+
+    async fn serve(&self, query: SeedQuery) -> Result<Upload, Rejection> {
+        let source = self
+            .routes
+            .http_seed(&query.hash)
+            .await
+            .ok_or(Rejection::Missing)?;
+        let view = source.view.borrow().clone();
+        if !source.current(&view) {
+            return Err(Rejection::Missing);
+        }
+        let layout = view.source_for(query.piece).ok_or(Rejection::Missing)?;
+        let length = layout
+            .piece_size(query.piece)
+            .map_err(|_| Rejection::Missing)?;
+        let ranges = query.ranges.unwrap_or_else(|| ByteRanges(vec![0..length]));
+        let requested = ranges.size().map_err(|_| Rejection::Malformed)?;
+        if ranges.0.iter().any(|r| r.end > length) {
+            return Err(Rejection::Malformed);
+        }
+        let mut permit = self
+            .next
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Rejection::Busy(1))?;
+        let now = Instant::now();
+        if *permit > now {
+            return Err(Rejection::Busy((*permit - now).as_secs_f64().ceil() as u64));
+        }
+        // A request can burst up to one piece. Reserve the byte cost
+        // before opening any file, including failed reads.
+        let nanos =
+            (u64::from(requested) * 1_000_000_000).div_ceil(u64::from(self.bytes_per_second.get()));
+        *permit = now + Duration::from_nanos(nanos);
+        let mut contents = Vec::new();
+        for span in ranges.0 {
+            let block = layout
+                .read_block(query.piece, span.start, span.end - span.start)
+                .await
+                .map_err(|_| Rejection::Busy(1))?;
+            if !source.current(&view) {
+                return Err(Rejection::Missing);
+            }
+            if contents.is_empty() {
+                contents = block;
+                contents
+                    .try_reserve_exact(requested as usize - contents.len())
+                    .map_err(|_| Rejection::Busy(1))?;
+            } else {
+                contents.extend_from_slice(&block);
+            }
+        }
+        Ok(Upload {
+            contents,
+            _permit: permit,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

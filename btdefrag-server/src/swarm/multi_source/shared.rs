@@ -43,6 +43,7 @@ pub(in crate::swarm) struct SwarmPool {
     peer_id: [u8; 20],
     port: u16,
     sessions: HashMap<Scope, Weak<Session>>,
+    web: Option<crate::bep::bep_0019::WebAccess>,
     empty_files: Arc<Semaphore>,
 }
 
@@ -61,7 +62,15 @@ impl SwarmPool {
             peer_id,
             port,
             sessions: HashMap::new(),
+            web: None,
             empty_files: Arc::new(Semaphore::new(OPEN_OUTPUTS)),
+        }
+    }
+
+    pub(in crate::swarm) fn with_webseeds(self, web: crate::bep::bep_0019::WebAccess) -> Self {
+        Self {
+            web: Some(web),
+            ..self
         }
     }
 
@@ -141,6 +150,7 @@ impl SwarmPool {
         let (reports, offers) = watch::channel(Bitfield::empty(source.proof.count()));
         let (additions, contacts) = Contacts::watch(source);
         let session = Arc::new(Session {
+            web: self.web.as_ref().map(|access| Arc::new(access.for_swarm())),
             account: swarm.account.clone(),
             offers,
             verified: verified.clone(),
@@ -250,6 +260,7 @@ impl ContactUpdates {
 /// Dropping the last session closes the subscription channel, which stops
 /// the swarm. Queued files hold a lease without opening a file or a socket.
 struct Session {
+    web: Option<Arc<crate::bep::bep_0019::WebAccess>>,
     account: Account,
     offers: watch::Receiver<Bitfield>,
     verified: VerifiedPieces,
@@ -275,6 +286,18 @@ pub(super) struct Transfer {
 }
 
 impl Transfer {
+    pub(super) fn web_downloads(&self) -> super::web::WebDownloads {
+        super::web::WebDownloads::new(
+            self.sessions
+                .iter()
+                .map(|slot| slot.session.web.clone())
+                .collect(),
+        )
+    }
+
+    pub(super) fn web_payload(&self, origin: usize, count: u64) {
+        self.sessions[origin].session.account.received(count);
+    }
     pub(super) fn verified(&self, origin: usize, count: u64) {
         let file = &self.sessions[origin];
         file.session.account.verified(file.offset, file.job, count);
@@ -638,6 +661,7 @@ async fn spock_bep_0053_windows_admission() -> Result<()> {
     use serde_json::json;
     let source = |id| {
         let meta = Metainfo {
+            web_seeds: Default::default(),
             info_hash: [id; 20],
             name: "file".into(),
             piece_length: 4,
@@ -693,6 +717,7 @@ async fn busy_swarm_receives_new_public_contacts_once_in_join_order() -> Result<
     use futures::FutureExt;
     let source = |port: u16| {
         let meta = Metainfo {
+            web_seeds: Default::default(),
             info_hash: [42; 20],
             name: "file".into(),
             piece_length: 4,

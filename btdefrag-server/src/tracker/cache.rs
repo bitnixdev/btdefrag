@@ -16,7 +16,9 @@ use tokio::{net::TcpListener, time::timeout};
 
 #[derive(Default)]
 struct Calls {
+    starts: usize,
     sent: BTreeSet<u8>,
+    completed: BTreeSet<u8>,
     stopped: BTreeSet<u8>,
     leaked: bool,
     queries: usize,
@@ -24,6 +26,7 @@ struct Calls {
 
 struct Fixture {
     host: SocketAddr,
+    ack: Arc<tokio::sync::Notify>,
     calls: Arc<Mutex<Calls>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -51,15 +54,26 @@ impl CacheLookup for LocalCache {
 
 impl Fixture {
     async fn listen(up: [bool; 2]) -> Result<Self> {
+        Self::holding(up, None).await
+    }
+    async fn holding(up: [bool; 2], delayed: Option<u8>) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let host = listener.local_addr()?;
         let calls = Arc::new(Mutex::new(Calls::default()));
         let log = calls.clone();
+        let ack = Arc::new(tokio::sync::Notify::new());
+        let release = ack.clone();
+        let arrivals = Arc::new(tokio::sync::Barrier::new(2));
         let app = Router::new().fallback(get(move |uri: Uri| {
             let source = u8::from(uri.path() == "/announce");
             let mut obs = log.lock().unwrap();
             let query = uri.query().unwrap_or_default();
             let stopped = query.contains("event=stopped");
+            let started = query.contains("event=started");
+            obs.starts += usize::from(started);
+            if query.contains("event=completed") {
+                obs.completed.insert(source);
+            }
             if stopped {
                 obs.stopped.insert(source);
             } else {
@@ -68,7 +82,15 @@ impl Fixture {
             obs.leaked |=
                 source == 1 && (query.contains("secret") || uri.path().contains("secret"));
             let live = up[source as usize];
+            let release = release.clone();
+            let arrivals = arrivals.clone();
             async move {
+                if started && let Some(slow) = delayed {
+                    arrivals.wait().await;
+                    if slow == source {
+                        release.notified().await;
+                    }
+                }
                 if !live {
                     return (StatusCode::SERVICE_UNAVAILABLE, Vec::new());
                 }
@@ -79,7 +101,12 @@ impl Fixture {
             }
         }));
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Ok(Self { host, calls, task })
+        Ok(Self {
+            host,
+            calls,
+            task,
+            ack,
+        })
     }
     fn session(&self, enabled: bool, private: bool, confirmed: bool) -> TrackerSession {
         let mut client = TrackerClient::new();
@@ -113,6 +140,61 @@ impl Fixture {
             8,
         )
     }
+}
+
+#[tokio::test]
+async fn closing_on_late_refusal_or_timeout_does_not_try_another_tier() -> Result<()> {
+    for silent in [false, true] {
+        let harness = Fixture::holding([false, true], Some(0)).await?;
+        let mut session = harness.session(true, false, true);
+        session.list = AnnounceList::from_tiers_unshuffled(vec![
+            vec![format!("http://{}/busy", harness.host)],
+            vec![format!("http://{}/backup", harness.host)],
+        ]);
+        let mut schedule = TrackerSchedule::default();
+        let opening = schedule.next(&mut session, AnnounceEvent::Started, 0, 0, Some(8));
+        assert!(timeout(Duration::from_secs(3), opening).await?.is_some());
+        if silent {
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            schedule.settle(&mut session).await;
+            assert!(
+                (SHUTDOWN_TIMEOUT..SHUTDOWN_TIMEOUT + Duration::from_secs(1))
+                    .contains(&start.elapsed())
+            );
+            tokio::time::resume();
+            harness.ack.notify_one();
+        } else {
+            harness.ack.notify_one();
+            schedule.settle(&mut session).await;
+        }
+        drop(schedule);
+        assert!(session.active.is_none());
+        session.stop(0, 0, Some(8)).await;
+        let calls = harness.calls.lock().unwrap();
+        assert_eq!(calls.starts, 2);
+        assert_eq!(calls.stopped, BTreeSet::from([1]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_registered_trackers_receive_completion_despite_reordered_replies() -> Result<()> {
+    for slow in [0, 1] {
+        let harness = Fixture::holding([true, true], Some(slow)).await?;
+        let mut session = harness.session(true, false, true);
+        let mut schedule = TrackerSchedule::default();
+        let opening = schedule.next(&mut session, AnnounceEvent::Started, 0, 0, Some(8));
+        assert!(timeout(Duration::from_secs(3), opening).await?.is_some());
+        harness.ack.notify_one();
+        schedule.complete(&mut session, 0, 8).await;
+        drop(schedule);
+        session.stop(0, 8, Some(0)).await;
+        let calls = harness.calls.lock().unwrap();
+        assert_eq!(calls.completed, BTreeSet::from([0, 1]));
+        assert_eq!(calls.stopped, BTreeSet::from([0, 1]));
+    }
+    Ok(())
 }
 
 #[tokio::test]

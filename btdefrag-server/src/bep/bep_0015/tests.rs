@@ -9,6 +9,8 @@ use tokio::time::{advance, pause, resume, timeout};
 
 const WAIT: Duration = Duration::from_secs(3);
 
+mod registration;
+
 struct Fixture(UdpSocket);
 
 struct Packet {
@@ -333,7 +335,12 @@ async fn alternate_family_success_only_suppresses_retransmissions() -> Result<()
     let request = tracker.request(4);
     let operation = tokio::spawn(async move {
         Connections::default()
-            .exchange(route, Operation::Announce(&request), &AtomicBool::new(true))
+            .exchange(
+                route,
+                Operation::Announce(&request),
+                &AtomicBool::new(true),
+                &Registration::default(),
+            )
             .await
     });
     tracker.connect(42).await?;

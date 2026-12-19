@@ -1,0 +1,295 @@
+// BEP 17. One script, eight bytes per piece. The optional two ranges
+// request 0..=1 then 6..=7. Replies are exact 200, 503 with a seven-second
+// delay, malformed 503, other HTTP status, or 200 with a wrong length.
+// Failures 1..3 wait 30 seconds. Model up to the first doubled retry.
+// A call during a delay must never contact the server or deliver bytes.
+type Reply = 0..=4;
+
+struct Script {
+    failures: Nat,
+    delay: Nat,
+    contacted: Bool,
+    delivered: Nat,
+    reply: Int,
+    ranges: Bool,
+}
+
+impl Script {
+    action init() -> Script {
+        Self { failures: 0, delay: 0, contacted: false, delivered: 0, reply: -1, ranges: false }
+    }
+
+    action request(self, ranges: Bool, reply: Reply) -> Script {
+        require self.failures < 4 || self.delay > 0;
+        if self.delay > 0 {
+            Self {
+                ..self,
+                contacted: false,
+                delivered: 0,
+            }
+        } else {
+            let failures = if reply == 0 {
+                0
+            } else if reply == 1 {
+                self.failures
+            } else {
+                self.failures + 1
+            };
+            Self {
+                failures,
+                delay:
+                    if reply == 0 {
+                        0
+                    } else if reply == 1 {
+                        7
+                    } else if failures <= 3 {
+                        30
+                    } else {
+                        60
+                    },
+                contacted: true,
+                delivered: if reply == 0 { if ranges { 4 } else { 8 } } else { 0 },
+                reply,
+                ranges,
+            }
+        }
+    }
+
+    action wait(self, early: Bool) -> Script {
+        require self.delay > 0;
+        Self {
+            ..self,
+            delay: if early { 1 } else { 0 },
+            contacted: false,
+            delivered: 0,
+        }
+    }
+
+    action next(self) -> Script {
+        any {
+            any ranges: Bool,
+            reply: Reply {
+                self.request(ranges, reply)
+            },
+            any early: Bool {
+                self.wait(early)
+            },
+        }
+    }
+
+    fn valid_delivery(self) -> Bool {
+        self.delivered > 0
+        ==> (
+            self.contacted && self.reply == 0 && self.failures == 0 && self.delay == 0
+            && self.delivered == (if self.ranges { 4 } else { 8 })
+        )
+    }
+
+    fn paused(self, next: Script) -> Bool {
+        self.delay > 0 ==> (!next.contacted && next.delivered == 0)
+    }
+
+    fn retries(self) -> Bool {
+        self.contacted
+        ==> (
+            (self.reply == 1 ==> self.delay == 7) && (self.reply >= 2 ==> self.delay >= 30)
+            && (self.failures == 4 ==> self.delay > 30)
+        )
+    }
+
+    fn done(self) -> Bool {
+        self.failures == 4 && self.delay == 0
+    }
+}
+
+model bep_0017 {
+    init = Script::init;
+    next = Script::next;
+    terminal = Script::done;
+    invariants = [
+        Script::valid_delivery,
+        Script::retries,
+    ];
+    step_properties = [Script::paused];
+}
+
+// Public, private, unclassified, invalid flags, or BEP 30 info.
+// Include a second URL, duplicates, unsupported URLs and nested keys.
+type Scope = 0..=4;
+
+type List = 0..=3;
+
+struct Metainfo {
+    scope: Scope,
+    layout: List,
+    seeds: Seq<Int>,
+}
+
+impl Metainfo {
+    action init() -> Metainfo {
+        Self { scope: 2, layout: 0, seeds: [] }
+    }
+
+    action parse(self, scope: Scope, layout: List) -> Metainfo {
+        let seeds = if scope != 0 || layout == 0 {
+            []
+        } else if layout == 1 {
+            [0]
+        } else if layout == 2 {
+            [0, 1]
+        } else {
+            [1]
+        };
+        Self { scope, layout, seeds }
+    }
+
+    action next(self) -> Metainfo {
+        any scope: Scope,
+        layout: List {
+            self.parse(scope, layout)
+        }
+    }
+
+    fn authorized(self) -> Bool {
+        (self.scope != 0 ==> self.seeds == []) && (self.layout == 0 ==> self.seeds == [])
+    }
+}
+
+model bep_0017_scope {
+    init = Metainfo::init;
+    next = Metainfo::next;
+    invariants = [Metainfo::authorized];
+}
+
+// BEPs 17, 27, 30, 37, 54. One active public eight-byte piece straddling
+// two files. A service grants it whole or in reverse file order. Private,
+// missing, stopped, super-seeding, Merkle, anonymous, and unclassified
+// sources must remain undisclosed. Start with an unknown source.
+// 0 public, 1 private, 2 absent piece, 3 cancelled, 4 super-seed,
+// 5 Merkle, 6 anonymous, 7 duplicate parameter, 8 throttled, 9 closed
+// watch, 10 unknown, 11 mismatched identity, 12 range outside piece,
+// 13 read failure, 14 retired peer route. Busy replies include a delay.
+type Source = 0..=14;
+
+struct Service {
+    source: Source,
+    partial: Bool,
+    code: Int,
+    payload: Int,
+    delay: Bool,
+}
+
+impl Service {
+    action init() -> Service {
+        Self { source: 10, partial: false, code: 404, payload: 0, delay: false }
+    }
+
+    action query(self, source: Source, partial: Bool) -> Service {
+        let code = if source == 0 {
+            200
+        } else if source == 7 || source == 12 {
+            400
+        } else if source == 8 || source == 13 {
+            503
+        } else {
+            404
+        };
+        Self {
+            source,
+            partial,
+            code,
+            payload: if source == 0 { if partial { 2 } else { 1 } } else { 0 },
+            delay: source == 8 || source == 13,
+        }
+    }
+
+    action next(self) -> Service {
+        any source: Source,
+        partial: Bool {
+            self.query(source, partial)
+        }
+    }
+
+    fn hidden(self) -> Bool {
+        self.source != 0 ==> (self.code != 200 && self.payload == 0)
+    }
+
+    fn complete(self) -> Bool {
+        (self.code == 200 ==> self.payload == (if self.partial { 2 } else { 1 }))
+        && ((self.code == 503) == self.delay)
+    }
+}
+
+model bep_0017_service {
+    init = Service::init;
+    next = Service::next;
+    invariants = [
+        Service::hidden,
+        Service::complete,
+    ];
+}
+
+// Real coordinator with one BEP 52 torrent of two short files. One piece
+// per file. Detaching one file keeps the other live. Stopping hides both.
+struct Registry {
+    phase: Nat,
+    enabled: Bool,
+    first: Bool,
+    second: Bool,
+}
+
+impl Registry {
+    action init() -> Registry {
+        Self { phase: 0, enabled: false, first: false, second: false }
+    }
+
+    action publish(self, enabled: Bool) -> Registry {
+        require self.phase == 0;
+        Self { phase: 1, enabled, first: enabled, second: enabled }
+    }
+
+    action detach(self) -> Registry {
+        require self.phase == 1;
+        Self {
+            ..self,
+            phase: 2,
+            first: false,
+        }
+    }
+
+    action stop(self) -> Registry {
+        require self.phase == 1 || self.phase == 2;
+        Self {
+            ..self,
+            phase: 3,
+            first: false,
+            second: false,
+        }
+    }
+
+    action next(self) -> Registry {
+        any {
+            any enabled: Bool {
+                self.publish(enabled)
+            },
+            self.detach(),
+            self.stop(),
+        }
+    }
+
+    fn only_live(self) -> Bool {
+        (self.first ==> (self.enabled && self.phase == 1))
+        && (self.second ==> (self.enabled && (self.phase == 1 || self.phase == 2)))
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 3
+    }
+}
+
+model bep_0017_registry {
+    init = Registry::init;
+    next = Registry::next;
+    terminal = Registry::done;
+    invariants = [Registry::only_live];
+}

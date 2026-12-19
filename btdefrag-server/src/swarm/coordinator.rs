@@ -32,6 +32,7 @@ struct ActiveSwarm {
 }
 
 pub struct SeedingCoordinator {
+    http_seed: bool,
     super_seed: bool,
     db: OwnDb,
     file_store: FileStore,
@@ -60,6 +61,14 @@ impl SeedingCoordinator {
             listen_port,
             active_swarms: HashMap::new(),
             super_seed: false,
+            http_seed: false,
+        }
+    }
+
+    pub fn http_seeding(self, enabled: bool) -> Self {
+        Self {
+            http_seed: enabled,
+            ..self
         }
     }
 
@@ -746,6 +755,30 @@ impl SeedingCoordinator {
             })
             .await;
 
+        // Insert torrent into DB
+        let info_hash_v2_ref = meta.v2().map(|v2| v2.identity_bytes());
+        self.db
+            .upsert_torrent(
+                &meta.info_hash,
+                &meta.name,
+                meta.piece_length,
+                total_size,
+                &meta.tracker_url_tiers,
+                &self.peer_id,
+                self.listen_port as i32,
+                Some(&meta.info_dict_bytes),
+                info_hash_v2_ref,
+                version,
+            )
+            .await?;
+
+        self.db.remember_web_seeds(&meta).await?;
+        let hints = crate::bep::bep_0038::FileHints::default()
+            .including(&meta.info_dict_bytes)
+            .including(&raw_torrent_bytes);
+        self.db.record_hints(&meta.info_hash, &hints).await?;
+        let hinted = self.db.seed_candidates(&meta.info_hash).await?;
+
         // Resolve each torrent file to a disk path via content-addressed lookup.
         let data_dir = if data_directory.is_empty() {
             None
@@ -774,7 +807,9 @@ impl SeedingCoordinator {
 
             let candidates = self.db.find_managed_files_by_size(fm.size).await?;
 
-            let resolved_path = if let Some((file_id, disk_path)) = candidates.first() {
+            let resolved_path = if let Some((file_id, disk_path)) =
+                hinted.preferred(&fm.path, &candidates)
+            {
                 info!(
                     "resolved torrent file {:?} (size={}) → {} (file_id={})",
                     fm.path, fm.size, disk_path, file_id
@@ -840,23 +875,6 @@ impl SeedingCoordinator {
                 ..Default::default()
             })
             .await;
-
-        // Insert torrent into DB
-        let info_hash_v2_ref = meta.v2().map(|v2| v2.identity_bytes());
-        self.db
-            .upsert_torrent(
-                &meta.info_hash,
-                &meta.name,
-                meta.piece_length,
-                total_size,
-                &meta.tracker_url_tiers,
-                &self.peer_id,
-                self.listen_port as i32,
-                Some(&meta.info_dict_bytes),
-                info_hash_v2_ref,
-                version,
-            )
-            .await?;
 
         // Insert torrent files
         self.db
@@ -1284,6 +1302,17 @@ impl SeedingCoordinator {
 
         let (contents, updates) =
             tokio::sync::watch::channel(Arc::new(SeedView::new(layout, have_bitfield)?));
+        let http = if self.http_seed {
+            crate::bep::bep_0017::Publication::for_swarm(
+                &network,
+                info_metadata.as_ref(),
+                self.super_seed,
+                &contents,
+                &cancel,
+            )
+        } else {
+            None
+        };
         let swarm = SeedingSwarm::new(
             info_hash,
             self.peer_id,
@@ -1300,7 +1329,9 @@ impl SeedingCoordinator {
         )
         .superseeding(self.super_seed);
 
-        self.routes.register(&network, &incoming_tx, true).await;
+        self.routes
+            .register_route(&network, &incoming_tx, true, http)
+            .await;
 
         self.active_swarms.insert(
             info_hash,

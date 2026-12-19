@@ -63,6 +63,10 @@ impl SeedView {
                 .is_ok_and(|bytes| bytes == expected)
     }
 
+    pub(crate) fn source_for(&self, index: u32) -> Option<Arc<TorrentLayout>> {
+        self.serves(index).then(|| self.layout.clone())
+    }
+
     pub(crate) fn serves(&self, index: u32) -> bool {
         self.available.contains(index)
     }

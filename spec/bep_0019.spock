@@ -1,0 +1,220 @@
+// BEPs 19, 27, 30 and 47. A single URL (0), mixed list with
+// duplicate, second valid URL and bad entries (1), unknown scheme (2),
+// no seeds (3), or URL credentials (4). Paths distinguish a direct
+// file (1), directory + name (2), or directory + name + path (3).
+type Form = 0..=4;
+
+struct Catalog {
+    count: Nat,
+    first: Nat,
+    restricted: Bool,
+}
+
+impl Catalog {
+    action init() -> Catalog {
+        Self { count: 0, first: 0, restricted: false }
+    }
+
+    action load(
+        self,
+        kind: Form,
+        private: Bool,
+        merkle: Bool,
+        multi: Bool,
+        directory: Bool
+    ) -> Catalog {
+        let restricted = private || merkle;
+        let count = if restricted || kind > 1 { 0 } else { kind + 1 };
+        Self {
+            count,
+            first: if count == 0 { 0 } else if multi { 3 } else if directory { 2 } else { 1 },
+            restricted,
+        }
+    }
+
+    action next(self) -> Catalog {
+        any kind: Form,
+        private: Bool,
+        merkle: Bool,
+        multi: Bool,
+        directory: Bool {
+            self.load(kind, private, merkle, multi, directory)
+        }
+    }
+
+    fn bounded(self) -> Bool {
+        self.count <= 2
+        && ((self.first == 0) == (self.count == 0))
+        && (self.restricted ==> self.count == 0)
+    }
+}
+
+model bep_0019 {
+    init = Catalog::init;
+    next = Catalog::next;
+    invariants = [Catalog::bounded];
+}
+
+// One loopback mirror for bytes 4..7 of an eight-byte file.
+// 0 exact 206, 1 corrupt bytes, 2 busy 503, 3 ignored Range,
+// 4 wrong Content-Range, 5 short, 6 long, 7 redirect.
+// Retry on transport problems after a cooldown. Retire only on a
+// completed body with a wrong piece digest, including after a cooldown.
+type Reply = 0..=7;
+
+struct Mirror {
+    cooling: Bool,
+    retired: Bool,
+    contacted: Bool,
+    accepted: Bool,
+}
+
+impl Mirror {
+    action init() -> Mirror {
+        Self { cooling: false, retired: false, contacted: false, accepted: false }
+    }
+
+    action attempt(self, kind: Reply, elapsed: Bool) -> Mirror {
+        let send = !self.retired && (!self.cooling || elapsed);
+        Self {
+            cooling: if send { kind > 1 } else { self.cooling },
+            retired: self.retired || (send && kind == 1),
+            contacted: send,
+            accepted: send && kind == 0,
+        }
+    }
+
+    action next(self) -> Mirror {
+        any kind: Reply,
+        elapsed: Bool {
+            self.attempt(kind, elapsed)
+        }
+    }
+
+    fn verified(self) -> Bool {
+        (self.accepted ==> self.contacted && !self.retired && !self.cooling)
+        && !(self.retired && self.cooling)
+    }
+
+    fn discard_corrupt(self, next: Mirror) -> Bool {
+        self.retired ==> next.retired && !next.contacted
+    }
+}
+
+model bep_0019_mirror {
+    init = Mirror::init;
+    next = Mirror::next;
+    invariants = [Mirror::verified];
+    step_properties = [Mirror::discard_corrupt];
+}
+
+// A file-centric download of the last file from a two-piece torrent.
+// IDs 0 and 1 are files at the same base URL. File 0 supplies the first
+// three bytes of piece zero, unless it is synthetic padding. The target's
+// bytes in pieces zero and one come from a single contiguous HTTP request.
+// Aligned v2 files and padded hybrids have the same network behavior
+// as padding=true. No HTTP bytes come from a neighboring file.
+// A corrupt first mirror (1), busy mirror (2), or one which becomes
+// busy on the target (3) must yield to the second. Count file zero's
+// completed HTTP payload even if file one's transfer subsequently fails.
+type Source = 0..=3;
+
+struct Transfer {
+    files: Seq<Int>,
+    first_used: Nat,
+    fallback: Bool,
+    written: Nat,
+    downloaded: Nat,
+}
+
+impl Transfer {
+    action init() -> Transfer {
+        Self { files: [], first_used: 0, fallback: false, written: 0, downloaded: 0 }
+    }
+
+    action download(self, first: Source, padding: Bool) -> Transfer {
+        let requests = if padding { 1 } else { 2 };
+        let payload = if padding { 5 } else { 8 };
+        Self {
+            files: if padding { [1] } else { [0, 1] },
+            first_used: if first == 2 { 1 } else { requests },
+            fallback: first != 0,
+            written: 5,
+            downloaded:
+                if first == 1 {
+                    payload * 2
+                } else if first == 3 && !padding {
+                    payload + 3
+                } else {
+                    payload
+                },
+        }
+    }
+
+    action next(self) -> Transfer {
+        any first: Source,
+        padding: Bool {
+            self.download(first, padding)
+        }
+    }
+
+    fn integrity(self) -> Bool {
+        self.written == 0
+        || (
+            self.written == 5
+            && self.downloaded >= self.written
+            && (self.files == [1] || self.files == [0, 1])
+            && (self.downloaded > 8 ==> self.fallback)
+        )
+    }
+}
+
+model bep_0019_transfer {
+    init = Transfer::init;
+    next = Transfer::next;
+    invariants = [Transfer::integrity];
+}
+
+// BEPs 17, 19 and 47. Two pieces and two advertised HTTP scripts.
+// Avoid sending padding bytes over the wire. A busy GetRight mirror
+// must leave both scripts usable without delaying their two requests.
+struct Scripts {
+    endpoints: Seq<Int>,
+    written: Nat,
+    downloaded: Nat,
+}
+
+impl Scripts {
+    action init() -> Scripts {
+        Self { endpoints: [], written: 0, downloaded: 0 }
+    }
+
+    action select(self, busy: Bool, padding: Bool) -> Scripts {
+        Self {
+            endpoints: if busy { [0, 1, 2] } else { [1, 2] },
+            written: 5,
+            downloaded: if padding { 5 } else { 8 },
+        }
+    }
+
+    action next(self) -> Scripts {
+        any busy: Bool,
+        padding: Bool {
+            self.select(busy, padding)
+        }
+    }
+
+    fn both(self) -> Bool {
+        self.written == 0
+        || (
+            (self.endpoints == [0, 1, 2] || self.endpoints == [1, 2])
+            && self.downloaded >= self.written
+        )
+    }
+}
+
+model bep_0019_scripts {
+    init = Scripts::init;
+    next = Scripts::next;
+    invariants = [Scripts::both];
+}

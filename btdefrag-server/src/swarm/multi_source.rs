@@ -22,7 +22,12 @@ use crate::bep::bep_0003::piece::PieceHash;
 use crate::bep::bep_0003::piece_map::PieceMap;
 use crate::db::own::OwnDb;
 use crate::storage::output::OutputFile;
+#[cfg(test)]
+mod hint_tests;
+mod local;
 mod shared;
+mod web;
+use crate::bep::bep_0019::WebTorrent;
 pub(super) use shared::SwarmPool;
 use shared::{Piece, Transfer, Window};
 
@@ -31,6 +36,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 /// A file selected from a validated torrent. Keep its wire piece grid distinct
 /// from its contribution to the tracker's byte counters.
 pub struct DownloadSource {
+    web: Option<Arc<WebTorrent>>,
     info_hash: [u8; 20],
     total_size: i64,
     payload_size: u64,
@@ -84,6 +90,7 @@ struct Outputs {
 }
 
 pub struct MultiSourceDownload {
+    web: web::WebDownloads,
     download_id: i64,
     target_path: PathBuf,
     target_size: i64,
@@ -97,6 +104,7 @@ pub struct MultiSourceDownload {
 /// A magnet may select thousands of files. Compute the wire offsets,
 /// discovery policy and shared piece table once for the entire selection.
 pub(super) struct SourceLayout<M> {
+    web: Option<Arc<WebTorrent>>,
     meta: M,
     positions: Vec<(i64, usize)>,
     total_size: i64,
@@ -132,6 +140,7 @@ impl<M: std::borrow::Borrow<Metainfo>> SourceLayout<M> {
             Verification::V2(_) => None,
         };
         Ok(Self {
+            web: meta.web_seeds.bind(meta, &positions)?,
             positions,
             hashes,
             total_size: meta.total_size(),
@@ -209,6 +218,7 @@ impl<M: std::borrow::Borrow<Metainfo>> SourceLayout<M> {
             file_offset,
             size: file.size,
             map,
+            web: self.web.clone(),
             tracker_url_tiers: self.tiers.clone(),
             proof,
             identity: self.identity.clone(),
@@ -242,6 +252,7 @@ impl DownloadSource {
             size,
             file_offset: offset,
             map: PieceMap::new(row.piece_length, row.total_size, offset, size),
+            web: None,
             tracker_url_tiers: Arc::new(row.tracker_url_tiers.clone()),
             identity: SwarmIdentity::from_info(
                 hash,
@@ -260,7 +271,11 @@ impl DownloadSource {
     }
 
     pub(super) fn registration(&self, index: i32, torrent: Option<Metainfo>) -> DownloadInput {
+        let local_hints = torrent.as_ref().map_or_else(Default::default, |meta| {
+            crate::bep::bep_0038::FileHints::default().including(&meta.info_dict_bytes)
+        });
         DownloadInput {
+            local_hints,
             info_hash: self.info_hash,
             file_index: index,
             file_offset: self.file_offset,
@@ -367,6 +382,7 @@ impl MultiSourceDownload {
             db,
             cancel,
             sources,
+            web: transfer.web_downloads(),
             transfer,
             bytes_downloaded: 0,
         }
@@ -389,10 +405,18 @@ impl MultiSourceDownload {
             {
                 window.fill(source, file).await?;
             }
+            self.web.fill(&self.sources, &outputs.files);
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return self.cancelled().await,
                 _ = progress_timer.tick() => self.record_progress(&outputs.files).await?,
+                response = self.web.receive() => {
+                    let (origin, batch) = response?;
+                    self.accept_web(origin, batch, &mut outputs.files).await?;
+                    if self.publish_ready(&mut outputs).await? {
+                        return Ok(DownloadOutcome::Complete);
+                    }
+                }
                 result = Window::receive(&mut windows) => {
                     let Some((origin, piece)) = result? else { continue };
                     self.accept(origin, piece, &mut outputs.files).await?;
@@ -419,6 +443,28 @@ impl MultiSourceDownload {
         self.db
             .update_download_progress(self.download_id, self.bytes_downloaded, verified)
             .await
+    }
+
+    /// A batch can include network bytes from a rejected mirror.
+    /// Never count synthesized padding, peer cache hits or a second
+    /// copy of the web bytes as peer traffic.
+    async fn accept_web(
+        &mut self,
+        origin: usize,
+        batch: crate::bep::bep_0019::Batch,
+        files: &mut [OutputFile],
+    ) -> Result<()> {
+        self.bytes_downloaded += i64::try_from(batch.payload)?;
+        self.transfer.web_payload(origin, batch.payload);
+        for (index, bytes) in batch.pieces {
+            let piece = Piece {
+                index,
+                bytes: Arc::new(bytes),
+                transferred: 0,
+            };
+            self.accept(origin, piece, files).await?;
+        }
+        Ok(())
     }
 
     async fn accept(
@@ -501,9 +547,13 @@ impl MultiSourceDownload {
                 .files
                 .push(OutputFile::temporary(&self.target_path, size).await?);
         }
-        for (i, id) in outputs.file_ids.iter().enumerate() {
-            if id.is_some() {
-                for index in self.sources[i].piece_map().pieces() {
+        self.recover_local(&rows, &mut outputs).await?;
+        for i in 0..outputs.files.len() {
+            if outputs.files[i].bytes_verified == 0 {
+                continue;
+            }
+            for index in self.sources[i].piece_map().pieces() {
+                if outputs.files[i].covers(self.sources[i].map.file_slice(index).0) {
                     self.share_verified(i, index, &mut outputs.files).await?;
                 }
             }
@@ -695,6 +745,7 @@ mod tests {
             file_offset: offset,
             size: 8,
             map: PieceMap::new(length as i64, bytes.len() as i64, offset, 8),
+            web: None,
             tracker_url_tiers: Arc::default(),
             proof: PieceProof::V1(
                 bytes

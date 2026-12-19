@@ -5,6 +5,8 @@ use super::*;
 use axum::{Router, http::Uri, routing::get};
 use tokio::sync::mpsc;
 
+mod web;
+
 struct Recorder {
     endpoint: String,
     requests: mpsc::UnboundedReceiver<Uri>,

@@ -134,6 +134,7 @@ impl IncomingPeer {
 
 #[derive(Clone)]
 struct Route {
+    http: Option<crate::bep::bep_0017::Publication>,
     network: SwarmNetwork,
     trackers: TrackerAccess,
     sender: mpsc::Sender<IncomingPeer>,
@@ -229,9 +230,33 @@ impl SwarmRoutes {
         sender: &mpsc::Sender<IncomingPeer>,
         seeding: bool,
     ) {
+        self.register_route(network, sender, seeding, None).await;
+    }
+
+    pub(crate) async fn http_seed(
+        &self,
+        hash: &[u8; 20],
+    ) -> Option<crate::bep::bep_0017::Publication> {
+        self.active
+            .read()
+            .await
+            .get(hash)?
+            .iter()
+            .filter(|route| !route.sender.is_closed() && route.network.allows_exchange())
+            .find_map(|route| route.http.clone())
+    }
+
+    pub(crate) async fn register_route(
+        &self,
+        network: &SwarmNetwork,
+        sender: &mpsc::Sender<IncomingPeer>,
+        seeding: bool,
+        http: Option<crate::bep::bep_0017::Publication>,
+    ) {
         let mut active = self.active.write().await;
         for hash in network.wire_hashes() {
             let route = Route {
+                http: http.clone(),
                 network: network.clone(),
                 trackers: network.join_trackers(),
                 sender: sender.clone(),

@@ -23,6 +23,8 @@ use crate::torrent::Metainfo;
 use crate::tracker::TrackerClient;
 
 mod stored;
+#[cfg(test)]
+mod webseed;
 use stored::Resumption;
 
 struct ActiveDownload {
@@ -155,7 +157,8 @@ impl SourceResolver {
                     }
                 }
             }
-            let meta = Metainfo::restore(info, layers, tiers)?;
+            let meta = Metainfo::restore(info, layers, tiers)?
+                .with_web_seeds(self.db.web_seeds(&row.info_hash).await?);
             ensure!(
                 meta.info_hash.as_slice() == row.info_hash
                     && meta.v2().map(|v| v.identity_bytes()) == row.info_hash_v2.as_deref(),
@@ -186,7 +189,7 @@ impl SourceResolver {
             file_index,
             torrent_path,
         } = membership;
-        let (meta, direct) = match TorrentReference::from(torrent_path.as_str()) {
+        let (meta, direct, envelope) = match TorrentReference::from(torrent_path.as_str()) {
             TorrentReference::Magnet(uri) => {
                 let link = self.select(uri).await?;
                 ensure!(
@@ -194,7 +197,7 @@ impl SourceResolver {
                         .permits(file_index, link.meta.file_metas.len())?,
                     "file excluded by magnet selection"
                 );
-                (link.meta, link.peers)
+                (link.meta, link.peers, None)
             }
             TorrentReference::File(path) => {
                 let bytes = tokio::fs::read(path)
@@ -204,7 +207,7 @@ impl SourceResolver {
                 ensure!(expected.authenticates(&meta), "info hash mismatch");
                 let discovery = Discovery::try_from(meta.info_dict_bytes.as_slice())?;
                 self.routes.bootstrap(&bytes, discovery).await?;
-                (meta, None)
+                (meta, None, Some(bytes))
             }
         };
         ensure!(expected.authenticates(&meta), "info hash mismatch");
@@ -213,7 +216,12 @@ impl SourceResolver {
             source.file_length() == target_size,
             "source does not match the target size"
         );
-        Ok((source.registration(file_index, Some(meta)), source))
+        let input = source.registration(file_index, Some(meta));
+        let input = match envelope {
+            Some(raw) => input.including_envelope(&raw),
+            None => input,
+        };
+        Ok((input, source))
     }
 
     pub async fn prepare(
@@ -383,6 +391,17 @@ impl DownloadCoordinator {
             listen_port,
             routes,
             active_downloads: HashMap::new(),
+        }
+    }
+
+    pub fn with_webseeds(self, enabled: bool) -> Self {
+        if !enabled {
+            return self;
+        }
+        let web = crate::bep::bep_0019::WebAccess::new(self.tracker_client.clone());
+        Self {
+            swarms: self.swarms.with_webseeds(web),
+            ..self
         }
     }
 
@@ -640,6 +659,7 @@ mod tests {
             .parse_source(membership(hash, 1), 5)
             .await?;
         let invalid = DownloadInput {
+            local_hints: Default::default(),
             info_hash: [0; 20],
             file_index: 0,
             file_offset: 0,

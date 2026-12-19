@@ -17,6 +17,7 @@ pub enum Verification {
 }
 
 pub struct Metainfo {
+    pub web_seeds: crate::bep::bep_0019::WebSeeds,
     pub info_hash: [u8; 20],
     pub name: String,
     pub piece_length: i64,
@@ -28,6 +29,15 @@ pub struct Metainfo {
 
 impl Metainfo {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let meta = Self::envelope(bytes)?;
+        Ok(meta.with_web_seeds(crate::bep::bep_0019::WebSeeds::from_metainfo(bytes)))
+    }
+
+    pub(crate) fn with_web_seeds(self, web_seeds: crate::bep::bep_0019::WebSeeds) -> Self {
+        Self { web_seeds, ..self }
+    }
+
+    fn envelope(bytes: &[u8]) -> Result<Self> {
         let version = TorrentVersion::detect(bytes).context("failed to detect torrent version")?;
         if version == TorrentVersion::V1Only {
             return Self::v1(bytes, None);
@@ -84,6 +94,7 @@ impl Metainfo {
             piece_length: meta.piece_length,
             tracker_url_tiers: meta.tracker_tiers.into_tiers(),
             info_dict_bytes: meta.info_dict,
+            web_seeds: Default::default(),
             verification: match v2 {
                 Some(v2) => Verification::Hybrid {
                     hashes: meta.hashes,

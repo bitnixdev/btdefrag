@@ -12,12 +12,18 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
 
+enum VersionDigest {
+    Unknown,
+    Linked([u8; 32]),
+    Verified([u8; 32]),
+}
+
 /// One version of the target file. Ranges are disjoint, non-adjacent
 /// half-open file offsets. Only successfully written bytes count as verified.
 pub struct OutputFile {
     file: File,
     temporary: Option<TempPath>,
-    digest: Option<[u8; 32]>,
+    digest: VersionDigest,
     size: u64,
     ranges: BTreeMap<u64, u64>,
     pub bytes_verified: u64,
@@ -58,10 +64,43 @@ impl OutputFile {
         Ok(Self {
             file,
             temporary,
-            digest: None,
+            digest: VersionDigest::Unknown,
             size,
             ranges: BTreeMap::new(),
             bytes_verified: 0,
+        })
+    }
+
+    /// Stage a hard link under a random, no-clobber name. Keep it read-only
+    /// until the receiving torrent verifies every piece. Reject symlinks
+    /// even if the original registration changed during link creation.
+    pub(crate) async fn linked(
+        target: &Path,
+        source: &Path,
+        size: u64,
+        digest: [u8; 32],
+    ) -> Result<Self> {
+        let parent = target
+            .parent()
+            .context("missing output directory")?
+            .to_owned();
+        let source = source.to_owned();
+        let staged = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new().make_in(parent, |new| std::fs::hard_link(&source, new))
+        })
+        .await??
+        .into_temp_path();
+        ensure!(
+            tokio::fs::symlink_metadata(&staged).await?.is_file(),
+            "invalid local copy"
+        );
+        let copy = Self::restore(&staged, size, digest)
+            .await?
+            .context("missing local copy")?;
+        Ok(Self {
+            temporary: Some(staged),
+            digest: VersionDigest::Linked(digest),
+            ..copy
         })
     }
 
@@ -81,11 +120,28 @@ impl OutputFile {
         Ok(Some(Self {
             file,
             temporary: None,
-            digest: Some(digest),
+            digest: VersionDigest::Verified(digest),
             size,
             ranges: BTreeMap::from([(0, size)]),
             bytes_verified: size,
         }))
+    }
+
+    /// Prefer the start of the largest contiguous hole for HTTP ranges.
+    /// The range map contains only bytes verified against this version.
+    pub(crate) fn largest_gap(&self) -> Option<Range<u64>> {
+        let mut offset = 0;
+        let mut largest = 0..0;
+        for (&start, &end) in &self.ranges {
+            if start - offset > largest.end - largest.start {
+                largest = offset..start;
+            }
+            offset = end;
+        }
+        if self.size - offset > largest.end - largest.start {
+            largest = offset..self.size;
+        }
+        (!largest.is_empty()).then_some(largest)
     }
 
     pub fn covers(&self, range: Range<u64>) -> bool {
@@ -107,14 +163,18 @@ impl OutputFile {
 
     pub async fn digest(&mut self) -> Result<[u8; 32]> {
         ensure!(self.bytes_verified == self.size, "incomplete target file");
-        // Complete ranges are immutable. Reuse the digest at publication.
-        if let Some(hash) = self.digest {
+        if let VersionDigest::Verified(hash) = self.digest {
             return Ok(hash);
         }
         self.file.flush().await?;
         self.file.rewind().await?;
         let hash = Self::hash_file(&mut self.file, self.size).await?;
-        self.digest = Some(hash);
+        // A temporary hard link shares its inode with a mutable source.
+        // Check for changes since its piece-by-piece authentication.
+        if let VersionDigest::Linked(expected) = self.digest {
+            ensure!(hash == expected, "local copy changed before publication");
+        }
+        self.digest = VersionDigest::Verified(hash);
         Ok(hash)
     }
 

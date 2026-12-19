@@ -112,6 +112,11 @@ impl TorrentLayout {
         Ok(missing)
     }
 
+    pub(crate) fn piece_size(&self, index: u32) -> Result<u32> {
+        let range = self.piece_range(index)?;
+        Ok(u32::try_from(range.end - range.start)?)
+    }
+
     fn piece_range(&self, index: u32) -> Result<Range<i64>> {
         if index >= self.total_pieces {
             bail!("piece index {index} out of range");

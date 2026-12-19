@@ -1,0 +1,90 @@
+// BEPs 3, 12, 15. One UDP tracker. A valid cached lease bypasses CONNECT.
+// Only sending ANNOUNCE with started (event 2) can register a peer.
+// A late acceptance permits completed (1) and stopped (3) on that lease.
+struct Shutdown {
+    phase: 0..=3,
+    action_id: Nat,
+    waiting: Bool,
+    registered: Bool,
+    events: Seq<Int>,
+}
+
+impl Shutdown {
+    action init() -> Shutdown {
+        Self { phase: 0, action_id: 0, waiting: false, registered: false, events: [] }
+    }
+
+    action send(self, cached: Bool) -> Shutdown {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            action_id: if cached { 1 } else { 0 },
+            events: if cached { [2] } else { [] },
+        }
+    }
+
+    action lease(self) -> Shutdown {
+        require self.phase == 1 && self.action_id == 0;
+        Self {
+            ..self,
+            action_id: 1,
+            events: [2],
+        }
+    }
+
+    action close(self) -> Shutdown {
+        require self.phase == 1;
+        Self {
+            ..self,
+            phase: 2,
+            waiting: self.action_id == 1,
+        }
+    }
+
+    action reply(self, accepted: Bool) -> Shutdown {
+        require self.waiting;
+        Self {
+            ..self,
+            phase: 3,
+            waiting: false,
+            registered: accepted,
+            events: if accepted { [1, 3] } else { [] },
+        }
+    }
+
+    action next(self) -> Shutdown {
+        any {
+            any cached: Bool {
+                self.send(cached)
+            },
+            self.lease(),
+            self.close(),
+            any accepted: Bool {
+                self.reply(accepted)
+            },
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 3 || (self.phase == 2 && !self.waiting)
+    }
+
+    fn only_announces(self) -> Bool {
+        (self.phase == 2) ==> self.waiting == (self.events == [2])
+    }
+
+    fn accepted_only(self) -> Bool {
+        (self.phase == 3) ==> self.events == if self.registered { [1, 3] } else { [] }
+    }
+}
+
+model bep_0015_registration {
+    init = Shutdown::init;
+    next = Shutdown::next;
+    terminal = Shutdown::done;
+    invariants = [
+        Shutdown::only_announces,
+        Shutdown::accepted_only,
+    ];
+}

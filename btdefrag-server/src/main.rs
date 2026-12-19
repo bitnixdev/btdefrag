@@ -59,6 +59,10 @@ struct Args {
     #[arg(long, env = "BTDEFRAG_BT_ANNOUNCE_SOURCE", value_delimiter = ',')]
     bt_announce_source: Vec<std::net::IpAddr>,
 
+    /// Download from HTTP and HTTPS mirrors listed in public torrents (BEPs 17, 19).
+    #[arg(long, env = "BTDEFRAG_WEBSEEDS")]
+    webseeds: bool,
+
     /// Discover ISP cache trackers and announce public torrents to them (BEP 25).
     #[arg(long, env = "BTDEFRAG_CACHE_DISCOVERY")]
     cache_discovery: bool,
@@ -80,6 +84,14 @@ struct Args {
     /// Public peer announcements still go out (BEP 43).
     #[arg(long, env = "BTDEFRAG_DHT_READ_ONLY", requires = "dht_listen")]
     dht_read_only: bool,
+
+    /// Offer public pieces via GET /seed on a dedicated BEP 17 socket.
+    #[arg(long, env = "BTDEFRAG_HTTP_SEED_LISTEN", value_name = "IP:PORT", conflicts_with_all = ["anonymous_proxy", "super_seed"])]
+    http_seed_listen: Option<std::net::SocketAddr>,
+
+    /// Maximum average upload bytes per second on the BEP 17 socket.
+    #[arg(long, env = "BTDEFRAG_HTTP_SEED_RATE", default_value = "4194304")]
+    http_seed_rate: std::num::NonZeroU32,
 
     /// Web UI listen address (empty string to disable)
     #[arg(long, default_value = "[::1]:3000", env = "BTDEFRAG_WEB_LISTEN")]
@@ -147,6 +159,49 @@ fn bep_0043_cli_requires_an_explicit_dht_socket() {
             .unwrap_err()
             .kind(),
         ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn bep_0017_listener_requires_an_explicit_compatible_socket() {
+    use clap::error::ErrorKind;
+    let listen = ["btdefrag-server", "--http-seed-listen=127.0.0.1:0"];
+    assert!(
+        Args::try_parse_from(listen)
+            .unwrap()
+            .http_seed_listen
+            .is_some()
+    );
+    for extra in ["--anonymous-proxy=127.0.0.1:1080", "--super-seed"] {
+        let error = Args::try_parse_from(listen.into_iter().chain([extra])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+    assert!(Args::try_parse_from(listen.into_iter().chain(["--http-seed-rate=0"])).is_err());
+}
+
+#[test]
+fn bep_0019_webseeds_require_opt_in_and_accept_anonymous_routing() {
+    use clap::CommandFactory;
+    let command = Args::command().mut_args(|argument| argument.env(None));
+    let daemon = ["btdefrag-server"];
+    assert!(
+        !command
+            .clone()
+            .try_get_matches_from(daemon)
+            .unwrap()
+            .get_flag("webseeds")
+    );
+    let routed = [
+        "btdefrag-server",
+        "--anonymous-proxy=127.0.0.1:9050",
+        "--webseeds",
+    ];
+    assert!(
+        command
+            .try_get_matches_from(routed)
+            .unwrap()
+            .get_flag("webseeds")
     );
 }
 
@@ -263,7 +318,8 @@ async fn main() -> Result<()> {
             listen_port,
             tracker_client.clone(),
         )
-        .superseeding(args.super_seed);
+        .superseeding(args.super_seed)
+        .http_seeding(args.http_seed_listen.is_some());
 
         // Create command channel (buffer 64 for natural backpressure)
         let (tx, rx) = tokio::sync::mpsc::channel::<Command>(64);
@@ -303,7 +359,9 @@ async fn main() -> Result<()> {
             peer_id,
             listen_port,
         );
-        let dl_coord = Arc::new(tokio::sync::Mutex::new(dl_coord));
+        let dl_coord = Arc::new(tokio::sync::Mutex::new(
+            dl_coord.with_webseeds(args.webseeds),
+        ));
 
         // Resume any in-progress downloads from previous session
         {
@@ -319,6 +377,19 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    if let Some(addr) = args.http_seed_listen {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .context("bind HTTP seed")?;
+        let app = bep::bep_0017::HttpService::new(routes.clone(), args.http_seed_rate).router();
+        info!("HTTP seed listening on {}", listener.local_addr()?);
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                log::error!("HTTP seed failed: {e}");
+            }
+        });
+    }
 
     // Spawn web UI if configured
     if !args.web_listen.is_empty() {
