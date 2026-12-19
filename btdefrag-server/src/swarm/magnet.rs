@@ -44,6 +44,11 @@ impl ResolvedMagnet {
             hints: Arc::new(PeerHints::from((topic, peers))),
         }
     }
+
+    fn preferring_tracker(mut self, index: usize) -> Self {
+        self.meta.tracker_url_tiers[..=index].rotate_right(1);
+        self
+    }
 }
 
 const INACTIVITY: Duration = Duration::from_secs(15);
@@ -51,8 +56,17 @@ const INACTIVITY: Duration = Duration::from_secs(15);
 /// Preserve a private dictionary's decision even if the connection that
 /// authenticated it cannot be used to retrieve anything else.
 enum Supply {
-    Verified(Metainfo),
+    Verified(Box<Metainfo>),
     TrackerRequired,
+}
+
+impl Supply {
+    fn resolve(self, topic: [u8; 20], peers: Vec<SocketAddr>) -> Result<ResolvedMagnet> {
+        match self {
+            Self::Verified(meta) => Ok(ResolvedMagnet::new(*meta, topic, peers)),
+            Self::TrackerRequired => bail!("private torrent requires its tracker"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -183,11 +197,8 @@ impl MetadataPeer {
             }
             layers.push(plan.finish(hashes)?);
         }
-        Ok(Supply::Verified(Metainfo::restore(
-            &info,
-            layers,
-            tiers.to_vec(),
-        )?))
+        let meta = Metainfo::restore(&info, layers, tiers.to_vec())?;
+        Ok(Supply::Verified(Box::new(meta)))
     }
 }
 
@@ -416,13 +427,8 @@ impl MagnetResolver {
                     .race(&endpoints, &tiers, Origin::Untrusted)
                     .await
                 {
-                    Some(Supply::Verified(meta)) => {
-                        return Ok(ResolvedMagnet::new(meta, hash, endpoints));
-                    }
-                    Some(Supply::TrackerRequired) => {
-                        ensure!(!tiers.is_empty(), "private torrent requires its tracker");
-                        break;
-                    }
+                    Some(Supply::TrackerRequired) if !tiers.is_empty() => break,
+                    Some(supply) => return supply.resolve(hash, endpoints),
                     None => {}
                 }
             }
@@ -439,11 +445,10 @@ impl MagnetResolver {
                     let now = Instant::now();
                     let until = now + deadline.saturating_duration_since(now) / turns;
                     turns -= 1;
-                    if let Some(mut meta) =
+                    if let Some(supply) =
                         self.via_tracker(identity, hash, &tiers, index, until).await
                     {
-                        meta.tracker_url_tiers[..=index].rotate_right(1);
-                        return Ok(ResolvedMagnet::new(meta, hash, Vec::new()));
+                        return Ok(supply.resolve(hash, Vec::new())?.preferring_tracker(index));
                     }
                 }
             }
@@ -456,16 +461,12 @@ impl MagnetResolver {
             let Ok(found) = public.locate(hash).await else {
                 continue;
             };
-            match self
+            if let Some(supply) = self
                 .peer(identity, hash)
                 .race(&found, &tiers, Origin::Untrusted)
                 .await
             {
-                Some(Supply::Verified(meta)) => {
-                    return Ok(ResolvedMagnet::new(meta, hash, Vec::new()));
-                }
-                Some(Supply::TrackerRequired) => bail!("private torrent requires its tracker"),
-                None => {}
+                return supply.resolve(hash, Vec::new());
             }
         }
         bail!("no peer supplied authenticated magnet metadata")
@@ -478,7 +479,7 @@ impl MagnetResolver {
         tiers: &[Vec<String>],
         index: usize,
         until: Instant,
-    ) -> Option<Metainfo> {
+    ) -> Option<Supply> {
         let network = self.routes.network(SwarmIdentity::new(
             identity.wire_hash(),
             Discovery::TrackerOnly,
@@ -516,10 +517,7 @@ impl MagnetResolver {
                 .collect::<Vec<_>>(),
         )
         .await;
-        match result {
-            Some(Some(Supply::Verified(meta))) => Some(meta),
-            _ => None,
-        }
+        result.flatten()
     }
 }
 

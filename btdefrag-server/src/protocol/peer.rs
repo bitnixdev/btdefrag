@@ -1,6 +1,4 @@
-// BEP 3 peer wire protocol - async TCP peer connection state machine.
-//
-// Supports both seeding and leeching modes.
+//! BEP 3 peer wire protocol over TCP or uTP.
 
 use anyhow::Result;
 use futures::SinkExt;
@@ -176,7 +174,7 @@ pub enum PeerCommand {
     SendHashResponse(HashResponse),
 }
 
-/// Per-peer connection state machine for seeding.
+/// Peer wire actor for both seeding and leeching.
 pub struct PeerConnection<S = TcpStream> {
     peer_id: [u8; 20],
     addr: SocketAddr,
@@ -205,166 +203,125 @@ pub struct PeerConnection<S = TcpStream> {
     info_metadata: MetadataSource,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
-    pub fn new(
-        peer_id: [u8; 20],
-        addr: SocketAddr,
-        stream: S,
-        layout: Arc<TorrentLayout>,
-        have_bitfield: Bitfield,
-        event_tx: mpsc::Sender<PeerEvent>,
-        cmd_rx: mpsc::Receiver<PeerCommand>,
-        negotiated: PeerProtocol,
-        network: &SwarmNetwork,
-        listen_port: Option<u16>,
-        info_metadata: MetadataSource,
-        status: SeedStatus,
-    ) -> Self {
-        let piece_count = layout.total_pieces;
+/// A completed handshake binds its peer ID and protocol to one stream.
+pub struct NegotiatedPeer<S> {
+    stream: S,
+    addr: SocketAddr,
+    peer_id: [u8; 20],
+    protocol: PeerProtocol,
+}
+
+impl<S> NegotiatedPeer<S> {
+    pub fn new(stream: S, addr: SocketAddr, peer_id: [u8; 20], protocol: PeerProtocol) -> Self {
         Self {
-            layout: Some(layout),
-            upload: network.upload_for(negotiated),
-            have_bitfield,
-            info_metadata,
-            status,
-            ..Self::new_leeching(
-                peer_id,
-                addr,
-                stream,
-                event_tx,
-                cmd_rx,
-                negotiated,
-                network,
-                listen_port,
-                piece_count,
-            )
+            stream,
+            addr,
+            peer_id,
+            protocol,
         }
     }
 
-    pub fn new_leeching(
-        peer_id: [u8; 20],
-        addr: SocketAddr,
-        stream: S,
-        event_tx: mpsc::Sender<PeerEvent>,
-        cmd_rx: mpsc::Receiver<PeerCommand>,
-        negotiated: PeerProtocol,
-        network: &SwarmNetwork,
-        listen_port: Option<u16>,
-        piece_count: u32,
-    ) -> Self {
-        Self {
-            dht_port: network.port_message(negotiated, addr),
-            peer_extensions: negotiated.extensions().then(|| {
-                let local = LocalExtensionMap::default();
-                let local = if let Some(tree) = network.piece_protocol() {
-                    tree.offer(local)
-                } else {
-                    local
-                };
-                let local = if !network.allows_exchange() {
-                    local.tracker_only()
-                } else if network.supports_utp() {
-                    local
-                        .with::<Holepunch>(UT_HOLEPUNCH_ID)
-                        .expect("distinct holepunch ID")
-                } else {
-                    local
-                };
-                Arc::new(network.extensions(local))
-            }),
-            merkle: network.piece_protocol(),
-            fast: negotiated.into(),
+    pub fn on(self, network: &SwarmNetwork, listen_port: Option<u16>) -> SwarmPeer<'_, S> {
+        SwarmPeer {
+            peer: self,
+            network,
             listen_port,
-            ..Self::connected(peer_id, addr, stream, event_tx, cmd_rx, piece_count)
         }
+    }
+
+    fn extensions(
+        &self,
+        network: &SwarmNetwork,
+        merkle: Option<&MerkleTorrent>,
+    ) -> Option<Arc<PeerExtensionMap>> {
+        if !self.protocol.extensions() {
+            return None;
+        }
+        let local = LocalExtensionMap::default();
+        let local = if let Some(tree) = merkle {
+            tree.offer(local)
+        } else {
+            local
+        };
+        let local = if !network.allows_exchange() {
+            local.tracker_only()
+        } else if network.supports_utp() {
+            local
+                .with::<Holepunch>(UT_HOLEPUNCH_ID)
+                .expect("distinct holepunch ID")
+        } else {
+            local
+        };
+        Some(Arc::new(network.extensions(local)))
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
-    fn connected(
-        peer_id: [u8; 20],
-        addr: SocketAddr,
-        stream: S,
+/// Apply the local swarm's transport and discovery policy to the handshake.
+/// Only a seeding connection receives upload authority.
+pub struct SwarmPeer<'a, S> {
+    peer: NegotiatedPeer<S>,
+    network: &'a SwarmNetwork,
+    listen_port: Option<u16>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> SwarmPeer<'_, S> {
+    pub fn seeding(
+        self,
+        layout: Arc<TorrentLayout>,
+        have_bitfield: Bitfield,
+        status: SeedStatus,
+        info_metadata: MetadataSource,
         event_tx: mpsc::Sender<PeerEvent>,
         cmd_rx: mpsc::Receiver<PeerCommand>,
+    ) -> PeerConnection<S> {
+        let piece_count = layout.total_pieces;
+        PeerConnection {
+            layout: Some(layout),
+            upload: self.network.upload_for(self.peer.protocol),
+            have_bitfield,
+            info_metadata,
+            status,
+            ..self.leeching(piece_count, event_tx, cmd_rx)
+        }
+    }
+
+    pub fn leeching(
+        self,
         piece_count: u32,
-    ) -> Self {
-        Self {
-            peer_id,
-            addr,
+        event_tx: mpsc::Sender<PeerEvent>,
+        cmd_rx: mpsc::Receiver<PeerCommand>,
+    ) -> PeerConnection<S> {
+        let merkle = self.network.piece_protocol();
+        let peer_extensions = self.peer.extensions(self.network, merkle.as_ref());
+        PeerConnection {
+            peer_id: self.peer.peer_id,
+            addr: self.peer.addr,
+            dht_port: self
+                .network
+                .port_message(self.peer.protocol, self.peer.addr),
+            fast: self.peer.protocol.into(),
+            framed: Framed::new(self.peer.stream, PeerCodec::for_pieces(piece_count)),
+            peer_extensions,
+            merkle,
+            listen_port: self.listen_port,
             am_choking: true,
             peer_choking: true,
             am_interested: false,
             status: SeedStatus::Downloading,
-            framed: Framed::new(stream, PeerCodec::for_pieces(piece_count)),
             layout: None,
             seed_updates: None,
             offers: Offers::default(),
             have_bitfield: Bitfield::default(),
             event_tx,
             cmd_rx,
-            dht_port: None,
-            peer_extensions: None,
-            merkle: None,
             upload: None,
             pex: PexSession::default(),
-            listen_port: None,
-            fast: FastExtension::default(),
             info_metadata: MetadataSource::default(),
         }
     }
+}
 
-    #[cfg(test)]
-    fn new_test_seeding(
-        peer_id: [u8; 20],
-        addr: SocketAddr,
-        stream: S,
-        have_bitfield: Bitfield,
-        event_tx: mpsc::Sender<PeerEvent>,
-        cmd_rx: mpsc::Receiver<PeerCommand>,
-    ) -> Self {
-        Self {
-            status: SeedStatus::from_bitfield(&have_bitfield),
-            have_bitfield,
-            ..Self::connected(peer_id, addr, stream, event_tx, cmd_rx, 0)
-        }
-    }
-
-    #[cfg(test)]
-    fn new_test_seeding_with_extensions(
-        peer_id: [u8; 20],
-        addr: SocketAddr,
-        stream: S,
-        have_bitfield: Bitfield,
-        event_tx: mpsc::Sender<PeerEvent>,
-        cmd_rx: mpsc::Receiver<PeerCommand>,
-        peer_supports_extensions: bool,
-        listen_port: Option<u16>,
-    ) -> Self {
-        Self {
-            peer_extensions: peer_supports_extensions.then(Arc::default),
-            listen_port,
-            ..Self::new_test_seeding(peer_id, addr, stream, have_bitfield, event_tx, cmd_rx)
-        }
-    }
-
-    #[cfg(test)]
-    fn new_test_leeching_with_extensions(
-        peer_id: [u8; 20],
-        addr: SocketAddr,
-        stream: S,
-        event_tx: mpsc::Sender<PeerEvent>,
-        cmd_rx: mpsc::Receiver<PeerCommand>,
-        peer_supports_extensions: bool,
-        listen_port: Option<u16>,
-    ) -> Self {
-        Self {
-            peer_extensions: peer_supports_extensions.then(Arc::default),
-            listen_port,
-            ..Self::connected(peer_id, addr, stream, event_tx, cmd_rx, 0)
-        }
-    }
-
+impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
     pub fn distributing(self, offers: Offers, grants: AllowedFastSet) -> Self {
         let peer = self.offering(offers.grants(grants));
         Self { offers, ..peer }
@@ -1091,6 +1048,30 @@ mod tests {
     use tokio::io::DuplexStream;
     use tokio_util::codec::Framed;
 
+    fn test_peer(
+        stream: DuplexStream,
+        events: mpsc::Sender<PeerEvent>,
+        commands: mpsc::Receiver<PeerCommand>,
+        available: Option<Bitfield>,
+        extensions: bool,
+        port: Option<u16>,
+    ) -> PeerConnection<DuplexStream> {
+        use crate::{bep::bep_0027::Discovery, swarm::network::SwarmIdentity};
+        let network = SwarmIdentity::new([1; 20], Discovery::Public).on(None);
+        let protocol = Capabilities::from([0, 0, 0, 0, 0, if extensions { 16 } else { 0 }, 0, 0]);
+        let peer = NegotiatedPeer::new(stream, test_addr(), test_peer_id(), protocol.into())
+            .on(&network, port)
+            .leeching(0, events, commands);
+        match available {
+            Some(bits) => PeerConnection {
+                status: SeedStatus::from_bitfield(&bits),
+                have_bitfield: bits,
+                ..peer
+            },
+            None => peer,
+        }
+    }
+
     // -- State machine tests --
 
     #[tokio::test]
@@ -1100,15 +1081,7 @@ mod tests {
         let (stream, _wire) = tokio::io::duplex(2048);
         let (events, mut rx) = mpsc::channel(4);
         let (_tx, commands) = mpsc::channel(4);
-        let mut peer = PeerConnection::new_test_leeching_with_extensions(
-            test_peer_id(),
-            test_addr(),
-            stream,
-            events,
-            commands,
-            true,
-            None,
-        );
+        let mut peer = test_peer(stream, events, commands, None, true, None);
         let payload = 42u32.to_be_bytes();
         peer.handle_extended(LT_DONTHAVE_ID, &payload).await?;
         assert!(
@@ -1149,13 +1122,11 @@ mod tests {
             let (local, remote) = tokio::io::duplex(4096);
             let (events, _rx) = mpsc::channel(4);
             let (_tx, commands) = mpsc::channel(4);
-            let mut peer = PeerConnection::new_test_seeding_with_extensions(
-                test_peer_id(),
-                test_addr(),
+            let mut peer = test_peer(
                 local,
-                complete.clone(),
                 events,
                 commands,
+                Some(complete.clone()),
                 handshake.is_some(),
                 None,
             );
@@ -1224,31 +1195,14 @@ mod tests {
             let (events, mut rx) = mpsc::channel(4);
             let (_tx, commands) = mpsc::channel(4);
             let mut peer = match status {
-                SeedStatus::Downloading => PeerConnection::new_test_leeching_with_extensions(
-                    test_peer_id(),
-                    test_addr(),
-                    stream,
-                    events,
-                    commands,
-                    true,
-                    None,
-                ),
+                SeedStatus::Downloading => test_peer(stream, events, commands, None, true, None),
                 _ => {
                     let bits = if status == SeedStatus::Partial {
                         Bitfield::from_indices(2, &[1])
                     } else {
                         Bitfield::complete(2)
                     };
-                    PeerConnection::new_test_seeding_with_extensions(
-                        test_peer_id(),
-                        test_addr(),
-                        stream,
-                        bits,
-                        events,
-                        commands,
-                        true,
-                        None,
-                    )
+                    test_peer(stream, events, commands, Some(bits), true, None)
                 }
             };
             peer.handle_extended(0, b"d1:mdee").await?;
@@ -1461,14 +1415,7 @@ mod tests {
         let (local, remote) = tokio::io::duplex(8192);
         let (event_tx, event_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let peer = PeerConnection::new_test_seeding(
-            test_peer_id(),
-            test_addr(),
-            local,
-            have_bitfield,
-            event_tx,
-            cmd_rx,
-        );
+        let peer = test_peer(local, event_tx, cmd_rx, Some(have_bitfield), false, None);
         (peer, remote, event_rx, cmd_tx)
     }
 
@@ -1482,8 +1429,7 @@ mod tests {
         let (local, remote) = tokio::io::duplex(8192);
         let (event_tx, event_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let peer =
-            PeerConnection::connected(test_peer_id(), test_addr(), local, event_tx, cmd_rx, 0);
+        let peer = test_peer(local, event_tx, cmd_rx, None, false, None);
         (peer, remote, event_rx, cmd_tx)
     }
 
@@ -1657,13 +1603,11 @@ mod tests {
         let (local, remote) = tokio::io::duplex(8192);
         let (event_tx, event_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let peer = PeerConnection::new_test_seeding_with_extensions(
-            test_peer_id(),
-            test_addr(),
+        let peer = test_peer(
             local,
-            have_bitfield,
             event_tx,
             cmd_rx,
+            Some(have_bitfield),
             peer_supports_extensions,
             listen_port,
         );
@@ -1944,14 +1888,7 @@ mod tests {
         let (local, remote) = tokio::io::duplex(8192);
         let (event_tx, event_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let mut peer = PeerConnection::new_test_seeding(
-            test_peer_id(),
-            test_addr(),
-            local,
-            have_bitfield,
-            event_tx,
-            cmd_rx,
-        );
+        let mut peer = test_peer(local, event_tx, cmd_rx, Some(have_bitfield), false, None);
         peer.fast = FastExtension::from(Capabilities::BASE)
             .offering(our_allowed_fast_set.unwrap_or_default());
         (peer, remote, event_rx, cmd_tx)
@@ -1966,8 +1903,7 @@ mod tests {
         let (local, remote) = tokio::io::duplex(8192);
         let (event_tx, event_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let mut peer =
-            PeerConnection::connected(test_peer_id(), test_addr(), local, event_tx, cmd_rx, 0);
+        let mut peer = test_peer(local, event_tx, cmd_rx, None, false, None);
         peer.fast = FastExtension::from(Capabilities::BASE);
         (peer, remote, event_rx, cmd_tx)
     }
@@ -2971,13 +2907,11 @@ mod tests {
         let (local, remote) = tokio::io::duplex(8192);
         let (event_tx, event_rx) = mpsc::channel(32);
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let peer = PeerConnection::new_test_seeding_with_extensions(
-            test_peer_id(),
-            test_addr(),
+        let peer = test_peer(
             local,
-            Bitfield::default(),
             event_tx,
             cmd_rx,
+            Some(Bitfield::default()),
             true,
             Some(6881),
         );

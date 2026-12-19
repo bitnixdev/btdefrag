@@ -10,7 +10,7 @@ use btdefrag_server::{
         bep_0004::Capabilities,
         bep_0052::metainfo::TorrentVersion,
     },
-    protocol::peer::{PeerCommand as Command, PeerConnection, PeerEvent as Event},
+    protocol::peer::{NegotiatedPeer, PeerCommand as Command, PeerEvent as Event},
     swarm::network::SwarmIdentity,
 };
 use futures::{SinkExt, StreamExt};
@@ -63,17 +63,9 @@ async fn exchange(route: u8, fast: bool, scenario: u8) -> Result<Outcome> {
     let (local, other) = duplex(4096);
     let (commands, queue) = mpsc::channel(8);
     let (events, mut reports) = mpsc::channel(32);
-    let connection = PeerConnection::new_leeching(
-        remote,
-        "127.0.0.1:6881".parse()?,
-        local,
-        events,
-        queue,
-        negotiated,
-        &network,
-        None,
-        1,
-    );
+    let connection = NegotiatedPeer::new(local, "127.0.0.1:6881".parse()?, remote, negotiated)
+        .on(&network, None)
+        .leeching(1, events, queue);
     let task = tokio::spawn(connection.run());
     let mut wire = Framed::new(other, PeerCodec::default());
     let mut outcome = Outcome::default();

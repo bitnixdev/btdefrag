@@ -31,20 +31,9 @@ async fn spock_bep_0012_selection() -> Result<()> {
             info.extend(b"7:privatei1e");
         }
         info.push(b'e');
-        let hash: [u8; 20] = Sha1::digest(&info).into();
-        db.upsert_torrent(
-            &hash,
-            "set",
-            4,
-            3,
-            &[],
-            &[1; 20],
-            6881,
-            Some(&info),
-            None,
-            TorrentVersion::V1Only,
-        )
-        .await?;
+        let meta = Metainfo::restore(&info, vec![], vec![])?;
+        let hash = meta.info_hash;
+        db.register_torrent(&meta, &[1; 20], 6881).await?;
         let dir = tempfile::tempdir()?;
         let mut coordinator = DownloadCoordinator::new(
             db.clone(),

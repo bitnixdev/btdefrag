@@ -6,32 +6,23 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 use btdefrag_proto::btdefrag::{AddTorrentProgress, ScanProgress};
 
 use crate::bep::{
     bep_0003::{bitfield::Bitfield, piece::PieceHash},
-    bep_0012::AnnounceList,
     bep_0052::{layers::PieceLayers, layout::VerificationPlan, metainfo::TorrentVersion},
 };
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
 use crate::storage::layout::{TorrentFile, TorrentLayout};
 use crate::storage::scan::DirectoryScan;
-use crate::swarm::inbound::{IncomingPeer, SwarmRoutes};
-use crate::swarm::network::SwarmIdentity;
-use crate::swarm::seeding::{SeedView, SeedingSwarm};
+use crate::swarm::inbound::SwarmRoutes;
+use crate::swarm::seeding::{ActiveSwarm, SeedSource, SeedView, Serving};
 use crate::torrent::{Metainfo, Verification};
 use crate::tracker::TrackerClient;
 
 mod merkle;
-
-struct ActiveSwarm {
-    contents: tokio::sync::watch::Sender<Arc<SeedView>>,
-    cancel: CancellationToken,
-    incoming_tx: mpsc::Sender<IncomingPeer>,
-}
 
 pub struct SeedingCoordinator {
     http_seed: bool,
@@ -108,6 +99,7 @@ impl SeedingCoordinator {
         for t in torrents {
             let info_hash: [u8; 20] = t
                 .info_hash
+                .as_slice()
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
 
@@ -161,26 +153,14 @@ impl SeedingCoordinator {
             } else {
                 t.meta_version
             };
-            let piece_layers = if version.has_v2() {
-                self.load_piece_layers_for_torrent(&info_hash, t.piece_length)
-                    .await
-            } else {
-                PieceLayers::default()
+            let name = t.name.clone();
+            let restored = crate::db::own::TorrentRow {
+                meta_version: version,
+                ..t
             };
-            match self
-                .start_swarm(
-                    info_hash,
-                    &t.name,
-                    t.piece_length,
-                    t.tracker_url_tiers,
-                    t.info_dict,
-                    version,
-                    piece_layers,
-                )
-                .await
-            {
-                Ok(()) => info!("resumed seeding: {} ({})", t.name, hex::encode(info_hash)),
-                Err(e) => warn!("failed to resume {}: {e}", t.name),
+            match self.restore_swarm(restored).await {
+                Ok(()) => info!("resumed seeding: {} ({})", name, hex::encode(info_hash)),
+                Err(e) => warn!("failed to resume {}: {e}", name),
             }
         }
 
@@ -261,6 +241,7 @@ impl SeedingCoordinator {
         for t in torrents {
             let info_hash: [u8; 20] = t
                 .info_hash
+                .as_slice()
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
 
@@ -268,28 +249,15 @@ impl SeedingCoordinator {
                 continue;
             }
 
-            match self
-                .try_resolve_and_seed(
-                    info_hash,
-                    &t.name,
-                    t.piece_length,
-                    t.tracker_url_tiers,
-                    t.info_dict,
-                    t.meta_version,
-                )
-                .await
-            {
+            let name = t.name.clone();
+            match self.try_resolve_and_seed(info_hash, t).await {
                 Ok(true) => info!(
                     "promoted registered → seeding: {} ({})",
-                    t.name,
+                    name,
                     hex::encode(info_hash)
                 ),
-                Ok(false) => debug!(
-                    "still no files for: {} ({})",
-                    t.name,
-                    hex::encode(info_hash)
-                ),
-                Err(e) => warn!("failed to check {}: {e}", t.name),
+                Ok(false) => debug!("still no files for: {} ({})", name, hex::encode(info_hash)),
+                Err(e) => warn!("failed to check {}: {e}", name),
             }
         }
         Ok(())
@@ -421,12 +389,11 @@ impl SeedingCoordinator {
     async fn try_resolve_and_seed(
         &mut self,
         info_hash: [u8; 20],
-        name: &str,
-        piece_length: i64,
-        tracker_url_tiers: Vec<Vec<String>>,
-        info_dict: Option<Vec<u8>>,
-        meta_version: TorrentVersion,
+        row: crate::db::own::TorrentRow,
     ) -> Result<bool> {
+        let piece_length = row.piece_length;
+        let meta_version = row.meta_version;
+        let info_dict = &row.info_dict;
         // Get torrent file list from DB
         let db_file_layout = self
             .db
@@ -511,19 +478,7 @@ impl SeedingCoordinator {
 
         if pieces_have > 0 {
             self.db.update_torrent_state(&info_hash, "seeding").await?;
-            let piece_layers = self
-                .load_piece_layers_for_torrent(&info_hash, piece_length)
-                .await;
-            self.start_swarm(
-                info_hash,
-                name,
-                piece_length,
-                tracker_url_tiers,
-                info_dict,
-                meta_version,
-                piece_layers,
-            )
-            .await?;
+            self.restore_swarm(row).await?;
             Ok(true)
         } else {
             // Back to registered
@@ -658,19 +613,7 @@ impl SeedingCoordinator {
 
         let state = if pieces_have > 0 {
             self.db.update_torrent_state(info_hash, "seeding").await?;
-            let piece_layers = self
-                .load_piece_layers_for_torrent(info_hash, torrent_info.piece_length)
-                .await;
-            self.start_swarm(
-                *info_hash,
-                &torrent_info.name,
-                torrent_info.piece_length,
-                torrent_info.tracker_url_tiers,
-                torrent_info.info_dict,
-                torrent_info.meta_version,
-                piece_layers,
-            )
-            .await?;
+            self.restore_swarm(torrent_info).await?;
             "seeding"
         } else {
             self.db
@@ -729,13 +672,12 @@ impl SeedingCoordinator {
         let mut closed = Vec::new();
         for (hash, (view, result)) in changes.torrents {
             if let Some(swarm) = self.active_swarms.get(&hash) {
-                swarm.contents.send_replace(view);
+                swarm.publish(view);
             }
             if result.pieces_have == 0
                 && let Some(swarm) = self.active_swarms.remove(&hash)
             {
-                swarm.cancel.cancel();
-                closed.push(swarm.incoming_tx);
+                closed.push(swarm.cancel());
             }
             if topic.is_some() {
                 summary = result;
@@ -773,7 +715,6 @@ impl SeedingCoordinator {
         let meta = Metainfo::parse(&raw_torrent_bytes)
             .with_context(|| format!("failed to parse torrent: {torrent_path}"))?;
         let version = meta.version();
-        let total_size = meta.total_size();
         let info_hash_hex = hex::encode(meta.info_hash);
         if self.active_swarms.contains_key(&meta.info_hash) {
             bail!("torrent already seeding");
@@ -792,26 +733,8 @@ impl SeedingCoordinator {
             })
             .await;
 
-        // Insert torrent into DB
-        let info_hash_v2_ref = meta.v2().map(|v2| v2.identity_bytes());
         self.db
-            .upsert_torrent(
-                &meta.info_hash,
-                &meta.name,
-                meta.piece_length,
-                total_size,
-                &meta.tracker_url_tiers,
-                &self.peer_id,
-                self.listen_port as i32,
-                Some(&meta.info_dict_bytes),
-                info_hash_v2_ref,
-                version,
-            )
-            .await?;
-
-        self.db.remember_web_seeds(&meta).await?;
-        self.db
-            .record_hints(&meta.info_hash, &meta.local_hints)
+            .register_torrent(&meta, &self.peer_id, self.listen_port)
             .await?;
         let hinted = self.db.seed_candidates(&meta.info_hash).await?;
 
@@ -1018,23 +941,13 @@ impl SeedingCoordinator {
             0
         };
 
+        let name = meta.name.clone();
         let state = if pieces_have > 0 {
             self.db
                 .update_torrent_state(&meta.info_hash, "seeding")
                 .await?;
 
-            let piece_layers = meta.v2().map(PieceLayers::from).unwrap_or_default();
-            self.start_swarm(
-                meta.info_hash,
-                &meta.name,
-                meta.piece_length,
-                meta.tracker_url_tiers,
-                Some(meta.info_dict_bytes),
-                version,
-                piece_layers,
-            )
-            .await?;
-
+            self.start_swarm(SeedSource::from(meta)).await?;
             "seeding"
         } else {
             self.db
@@ -1046,7 +959,7 @@ impl SeedingCoordinator {
 
         Ok(AddTorrentResult {
             info_hash: info_hash_hex,
-            name: meta.name,
+            name,
             pieces_total: total_pieces,
             pieces_have,
             state: state.to_string(),
@@ -1295,131 +1208,35 @@ impl SeedingCoordinator {
         )
     }
 
-    async fn start_swarm(
-        &mut self,
-        info_hash: [u8; 20],
-        name: &str,
-        piece_length: i64,
-        tracker_url_tiers: Vec<Vec<String>>,
-        info_dict: Option<Vec<u8>>,
-        meta_version: TorrentVersion,
-        piece_layers: PieceLayers,
-    ) -> Result<()> {
-        info!("seeding enabled: {} ({})", name, hex::encode(info_hash));
-        // Build layout from DB
-        let layout = self
-            .db
-            .get_torrent_layout(&info_hash, meta_version, piece_length)
-            .await?;
-
-        // Build have-bitfield from DB
-        let have_indices = self.db.get_have_piece_indices(&info_hash).await?;
-        let total_pieces = layout.total_pieces;
-        let have_bitfield = Bitfield::from_indices(total_pieces, &have_indices);
-
-        let cancel = CancellationToken::new();
-        let (incoming_tx, incoming_rx) = mpsc::channel(64);
-
-        let roots = if meta_version.has_v2() {
-            self.db
-                .get_torrent_files_with_pieces_root(&info_hash)
-                .await?
+    async fn restore_swarm(&mut self, row: crate::db::own::TorrentRow) -> Result<()> {
+        let layers = if row.meta_version.has_v2() {
+            self.load_piece_layers_for_torrent(&row.info_hash, row.piece_length)
+                .await
         } else {
-            Vec::new()
+            PieceLayers::default()
         };
-        let hashes = crate::bep::bep_0052::hashes::HashSource::new(
-            piece_length as u64,
-            piece_layers,
-            &layout,
-            roots,
-        );
-        let version = hashes.seeding_version(meta_version);
-        let checks = crate::storage::verification::PieceChecks::for_seed(
-            &self.db,
-            info_hash,
-            version,
-            info_dict.as_deref(),
-        )
-        .await?;
-        let network = self.routes.network(SwarmIdentity::from_info(
-            info_hash,
-            version,
-            info_dict.as_deref(),
-        )?);
-        let network = if meta_version == TorrentVersion::Merkle {
-            let tree = self
-                .db
-                .merkle_tree(&layout, info_dict.as_deref(), piece_length)
-                .await?;
-            anyhow::ensure!(
-                have_indices.iter().all(|&i| tree.knows(i as u32)),
-                "Merkle availability without proofs"
-            );
-            network.with_merkle(Some(tree))
-        } else {
-            network
-        };
-        let info_metadata = info_dict.map(Arc::new);
+        self.start_swarm(SeedSource::restored(row, layers)?).await
+    }
 
-        let (contents, updates) =
-            tokio::sync::watch::channel(Arc::new(SeedView::new(layout, have_bitfield)?));
-        let http = if self.http_seed {
-            crate::bep::bep_0017::Publication::for_swarm(
-                &network,
-                info_metadata.as_ref(),
-                checks.clone(),
-                self.super_seed,
-                &contents,
-                &cancel,
+    async fn start_swarm(&mut self, source: SeedSource) -> Result<()> {
+        let inventory = source.inventory(&self.db, &self.routes).await?;
+        let (topic, active) = inventory
+            .start(
+                self.tracker_client.clone(),
+                self.peer_id,
+                self.listen_port,
+                Serving::requested(self.super_seed, self.http_seed),
             )
-        } else {
-            None
-        };
-        let network = network.for_seed(checks)?;
-        let swarm = SeedingSwarm::new(
-            info_hash,
-            self.peer_id,
-            updates,
-            self.tracker_client.clone(),
-            AnnounceList::from_tiers(tracker_url_tiers),
-            self.db.clone(),
-            self.listen_port,
-            cancel.clone(),
-            incoming_rx,
-            info_metadata,
-            hashes,
-            network.clone(),
-        )
-        .superseeding(self.super_seed);
-
-        self.routes
-            .register_route(&network, &incoming_tx, true, http)
             .await;
-
-        self.active_swarms.insert(
-            info_hash,
-            ActiveSwarm {
-                contents,
-                cancel: cancel.clone(),
-                incoming_tx,
-            },
-        );
-
-        // Spawn the swarm
-        tokio::spawn(async move {
-            swarm.run().await;
-        });
-
+        self.active_swarms.insert(topic, active);
+        info!("seeding enabled: {}", hex::encode(topic));
         Ok(())
     }
 
-    /// Start (or resume) seeding a torrent that is stopped or registered.
     /// Stop seeding a torrent.
     pub async fn stop_torrent(&mut self, info_hash: &[u8; 20]) -> Result<()> {
         if let Some(swarm) = self.active_swarms.remove(info_hash) {
-            swarm.cancel.cancel();
-            // Remove route
-            self.routes.unregister(&swarm.incoming_tx).await;
+            self.routes.unregister(&swarm.cancel()).await;
             self.db.update_torrent_state(info_hash, "stopped").await?;
             info!("stopped seeding {}", hex::encode(info_hash));
         } else {
@@ -1839,17 +1656,14 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let remote = TcpStream::connect(listener.local_addr()?).await?;
             let (socket, addr) = listener.accept().await?;
-            let incoming = IncomingPeer::new(
+            let incoming = crate::swarm::inbound::IncomingPeer::new(
                 crate::swarm::transport::PeerStream::Left(socket),
                 addr,
                 [7; 20],
                 crate::bep::bep_0004::PeerProtocol::negotiated(Capabilities::BASE, false),
                 Handshake::new(hash, [8; 20]),
             );
-            coord.active_swarms[&hash]
-                .incoming_tx
-                .send(incoming)
-                .await?;
+            coord.active_swarms[&hash].admit(incoming).await?;
             let mut peer = Framed::new(remote, PeerCodec::default());
             assert_eq!(peer.next().await.unwrap()?, PeerMessage::HaveAll);
             let PeerMessage::Extended { ext_id: 0, payload } = peer.next().await.unwrap()? else {
@@ -2003,7 +1817,7 @@ mod tests {
                 coord
                     .add_torrent(&path("seed.torrent"), root.to_str().unwrap(), progress)
                     .await?;
-                views.push(coord.active_swarms[&hash].contents.subscribe());
+                views.push(coord.active_swarms[&hash].subscribe());
                 topics.push(hash);
             }
             if !spare && !rescan {

@@ -105,14 +105,14 @@ async fn probe(protocol: u8, events: &mut Vec<serde_json::Value>) -> Result<()> 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let stream = TcpStream::connect(listener.local_addr()?).await?;
     let (socket, addr) = listener.accept().await?;
-    let peer = IncomingPeer::new(
+    let peer = crate::swarm::inbound::IncomingPeer::new(
         PeerStream::Left(socket),
         addr,
         [7; 20],
         PeerProtocol::negotiated(Capabilities::BASE, matches!(protocol, 2 | 4)),
         Handshake::new(wire_hash, [8; 20]),
     );
-    coord.active_swarms[&hash].incoming_tx.send(peer).await?;
+    coord.active_swarms[&hash].admit(peer).await?;
     let mut wire = Framed::new(stream, PeerCodec::default());
     assert_eq!(wire.next().await.unwrap()?, PeerMessage::HaveAll);
     assert!(matches!(

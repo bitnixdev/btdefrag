@@ -99,12 +99,7 @@ impl TryFrom<&str> for ExpectedHash {
 impl ExpectedHash {
     fn authenticates(&self, meta: &Metainfo) -> bool {
         match self {
-            Self::Wire(hash) => {
-                *hash == meta.info_hash
-                    || meta
-                        .v2()
-                        .is_some_and(|v| v.identity_bytes().starts_with(hash))
-            }
+            Self::Wire(hash) => meta.identity().accepts_wire_hash(*hash),
             Self::Sha256(hash) => meta.v2().is_some_and(|v| v.identity_bytes() == hash),
         }
     }

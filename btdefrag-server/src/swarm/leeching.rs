@@ -23,7 +23,7 @@ use crate::bep::bep_0012::AnnounceList;
 use crate::bep::bep_0023::{NamedPeer, PeerEndpoint, PeerTarget};
 use crate::bep::bep_0040::{PeerPriority, Rank};
 use crate::db::own::OwnDb;
-use crate::protocol::peer::{PeerCommand, PeerConnection, PeerEvent};
+use crate::protocol::peer::{NegotiatedPeer, PeerCommand, PeerEvent};
 use crate::swarm::outbound::OutboundHandshake;
 use crate::tracker::{Announcement, TrackerClient, TrackerSchedule, TrackerSession};
 
@@ -678,17 +678,9 @@ impl LeechingSwarm {
             return;
         }
         let (cmd_tx, cmd_rx) = mpsc::channel(PEER_CHANNEL_SIZE);
-        let peer_conn = PeerConnection::new_leeching(
-            remote_peer_id,
-            addr,
-            stream,
-            self.event_tx.clone(),
-            cmd_rx,
-            negotiated,
-            &self.network,
-            Some(self.listen_port),
-            self.piece_count,
-        );
+        let peer_conn = NegotiatedPeer::new(stream, addr, remote_peer_id, negotiated)
+            .on(&self.network, Some(self.listen_port))
+            .leeching(self.piece_count, self.event_tx.clone(), cmd_rx);
 
         self.peers.insert(
             remote_peer_id,

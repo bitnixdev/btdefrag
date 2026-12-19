@@ -138,7 +138,8 @@
           "spock_bep_0044_listeners",
           "spock_bep_0045_restart",
           "spock_bep_0050_port",
-          "spock_bep_0050_transaction"
+          "spock_bep_0050_transaction",
+          "spock_bep_0005_fallback"
         ],
         "status": "shadow",
         "tool": "command"
@@ -148,7 +149,7 @@
       "provenance": "BEP 32 packet admission, BEP 44 token reuse and BEP 45 and 50 independent listeners",
       "rule": "Match replies to their requests and retain the originating socket for each DHT transaction, token and advertised port. Preserve other active listeners across restarts.",
       "scope": "DHT listener identity and response routing",
-      "verifiedBy": "spock_bep_0032_envelope, spock_bep_0044_listeners, spock_bep_0045_restart, spock_bep_0050_port, spock_bep_0050_transaction"
+      "verifiedBy": "spock_bep_0032_envelope, spock_bep_0044_listeners, spock_bep_0045_restart, spock_bep_0050_port, spock_bep_0050_transaction, spock_bep_0005_fallback"
     },
     {
       "enforcement": {
@@ -170,7 +171,10 @@
           "spock_bep_0046_publication",
           "spock_bep_0049_admission",
           "spock_bep_0053_feeds",
-          "spock_bep_0049_printed"
+          "spock_bep_0049_printed",
+          "spock_bep_0036_media",
+          "spock_bep_0046_polling_without_push",
+          "spock_bep_0050_publication"
         ],
         "status": "shadow",
         "tool": "command"
@@ -180,7 +184,7 @@
       "provenance": "BEP 39 and 46 stale feed admission, cancelled publication and BEP 49 and 53 lost file indexes",
       "rule": "Bind a feed revision to the authorized publisher and explicit file selection. Refuse stale or invalid changes without advancing the cursor or widening the selection. Promote local publications only after a positive storage acknowledgement.",
       "scope": "Signed revisions, feed cursors and magnet selections",
-      "verifiedBy": "spock_bep_0039_admission, spock_bep_0046_admission, spock_bep_0046_publication, spock_bep_0049_admission, spock_bep_0053_feeds, spock_bep_0049_printed"
+      "verifiedBy": "spock_bep_0039_admission, spock_bep_0046_admission, spock_bep_0046_publication, spock_bep_0049_admission, spock_bep_0053_feeds, spock_bep_0049_printed, spock_bep_0036_media, spock_bep_0046_polling_without_push, spock_bep_0050_publication"
     },
     {
       "enforcement": {
@@ -201,7 +205,8 @@
           "spock_bep_0015_registration",
           "spock_bep_0019_leases",
           "spock_bep_0029_handoff",
-          "spock_bep_0055_identity"
+          "spock_bep_0055_identity",
+          "spock_bep_0007_receipt"
         ],
         "status": "shadow",
         "tool": "command"
@@ -211,7 +216,36 @@
       "provenance": "BEP 3 and 15 event loss, BEP 19 retry reset across selections and BEP 29 and 55 peer handoff",
       "rule": "Keep progress, retry deadlines and transport permissions with their live swarm and source. Do not start another attempt during a requested backoff or carry a revoked peer into the next tracker session.",
       "scope": "Tracker sessions, webseed retry and peer handoff",
-      "verifiedBy": "spock_bep_0003_web_progress, spock_bep_0015_registration, spock_bep_0019_leases, spock_bep_0029_handoff, spock_bep_0055_identity"
+      "verifiedBy": "spock_bep_0003_web_progress, spock_bep_0015_registration, spock_bep_0019_leases, spock_bep_0029_handoff, spock_bep_0055_identity, spock_bep_0007_receipt"
+    },
+    {
+      "enforcement": {
+        "argv": [
+          "nix",
+          "develop",
+          "--no-write-lock-file",
+          "-c",
+          "cargo",
+          "test",
+          "-p",
+          "btdefrag-server",
+          "--lib",
+          "--locked",
+          "--",
+          "--include-ignored",
+          "spock_bep_0038_registration",
+          "spock_bep_0038_feeds_signed",
+          "a_failed_reregistration_preserves_the_previous_listener_and_mirrors"
+        ],
+        "status": "shadow",
+        "tool": "command"
+      },
+      "id": "INV-008",
+      "owner": "btdefrag maintainers",
+      "provenance": "BEP 3, 17, 19, 30, 38 and 52 registration failures left an unpaired listener or a download under the wrong topic",
+      "rule": "Register the authenticated torrent identity, listener, local hints and webseed URLs in one transaction. Preserve prior registrations on failure. A download cannot attach metadata for another topic.",
+      "scope": "Seed and download registration",
+      "verifiedBy": "spock_bep_0038_registration, spock_bep_0038_feeds_signed, a_failed_reregistration_preserves_the_previous_listener_and_mirrors"
     }
   ],
   "schemaVersion": 1

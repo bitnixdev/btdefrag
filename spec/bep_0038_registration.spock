@@ -1,0 +1,82 @@
+// BEPs 3, 30, 38 and 52. A registration covers one one-byte file.
+// Formats 0..3 are v1, Merkle, pure v2 and hybrid.
+// Each action uses a new database. Operations 0..5 are download, seed,
+// download then seed, seed then download, wrong source topic, and a
+// rejected hint write on the seed path. A rejection leaves no partial row.
+type Format = 0..=3;
+
+type Operation = 0..=5;
+
+struct Registration {
+    format: Format,
+    accepted: Bool,
+    stored: Bool,
+    exact: Bool,
+    v2: Bool,
+    hints: Bool,
+    web: Bool,
+    listener: Bool,
+    left: Nat,
+    downloads: Nat,
+}
+
+impl Registration {
+    action init() -> Registration {
+        Self {
+            format: 0,
+            accepted: false,
+            stored: false,
+            exact: false,
+            v2: false,
+            hints: false,
+            web: false,
+            listener: false,
+            left: 0,
+            downloads: 0,
+        }
+    }
+
+    action remember(self, format: Format, op: Operation) -> Registration {
+        let accepted = op < 4;
+        Self {
+            format,
+            accepted,
+            stored: accepted,
+            exact: accepted,
+            v2: accepted && format >= 2,
+            hints: accepted,
+            web: accepted,
+            listener: op in {1, 2, 3},
+            left: if op in {0, 2} { 1 } else { 0 },
+            downloads: if op in {0, 2, 3} { 1 } else { 0 },
+        }
+    }
+
+    action next(self) -> Registration {
+        any format: Format,
+        op: Operation {
+            self.remember(format, op)
+        }
+    }
+
+    fn coherent(self) -> Bool {
+        self.accepted == self.stored
+        && self.exact == self.stored
+        && (self.stored ==> self.v2 == (self.format >= 2))
+    }
+
+    fn atomic(self) -> Bool {
+        self.hints == self.stored
+        && self.web == self.stored
+        && (!self.stored ==> self.downloads == 0 && !self.listener)
+    }
+}
+
+model bep_0038_registration {
+    init = Registration::init;
+    next = Registration::next;
+    invariants = [
+        Registration::coherent,
+        Registration::atomic,
+    ];
+}

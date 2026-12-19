@@ -27,14 +27,11 @@ impl TryFrom<&str> for Topic {
     }
 }
 
-/// Only HEADs can name an update authority or previous revision.
-/// Both HEADs and archives can point to an older archive.
-enum Position {
-    Head {
-        previous: Option<Topic>,
-        publisher: Option<UpdateSource>,
-    },
-    Archive,
+/// Only a HEAD can name a previous revision or an update authority.
+/// Older archive links belong to both kinds of edition.
+struct Head {
+    previous: Option<Topic>,
+    publisher: Option<Box<UpdateSource>>,
 }
 
 struct Item {
@@ -45,7 +42,7 @@ struct Item {
 
 /// The original index identifies each item, even for duplicate filenames.
 pub(crate) struct Edition {
-    position: Position,
+    head: Option<Head>,
     older: Option<Topic>,
     items: BTreeMap<i32, Item>,
     file_count: usize,
@@ -86,17 +83,20 @@ impl TryFrom<&Metainfo> for Edition {
         let previous = text(b"prev")?.map(Topic::try_from).transpose()?;
         let older = text(b"archive next")?.map(Topic::try_from).transpose()?;
         let source = text(b"bep46 source")?;
-        let position = if archive {
+        let head = if archive {
             ensure!(
                 previous.is_none() && source.is_none(),
                 "BEP 49 archives cannot contain prev or bep46 source"
             );
-            Position::Archive
+            None
         } else {
-            Position::Head {
+            Some(Head {
                 previous,
-                publisher: source.map(UpdateSource::try_from).transpose()?,
-            }
+                publisher: source
+                    .map(UpdateSource::try_from)
+                    .transpose()?
+                    .map(Box::new),
+            })
         };
 
         let mut items = BTreeMap::new();
@@ -120,7 +120,7 @@ impl TryFrom<&Metainfo> for Edition {
             .v2()
             .map_or(torrent.info_hash.as_slice(), |v| v.identity_bytes());
         Ok(Self {
-            position,
+            head,
             older,
             items,
             file_count: torrent.file_metas.len(),
@@ -133,22 +133,23 @@ impl Edition {
     pub(crate) fn follow(&self, hop: Hop, contacts: FeedContacts) -> Result<Magnet> {
         let link = match hop {
             Hop::Archive => self.older.as_ref().context("feed has no older archive"),
-            Hop::Previous => match &self.position {
-                Position::Head { previous, .. } => {
-                    previous.as_ref().context("feed has no previous revision")
-                }
-                Position::Archive => bail!("archive has no previous revision"),
-            },
+            Hop::Previous => self
+                .head
+                .as_ref()
+                .context("archive has no previous revision")?
+                .previous
+                .as_ref()
+                .context("feed has no previous revision"),
         }?;
         Ok(link.0.in_feed(|tracker| contacts.permits_tracker(tracker)))
     }
 
     pub(crate) fn reached(&self, hop: Hop) -> Result<()> {
         ensure!(
-            matches!(
-                (&self.position, hop),
-                (Position::Archive, Hop::Archive) | (Position::Head { .. }, Hop::Previous)
-            ),
+            match hop {
+                Hop::Archive => self.head.is_none(),
+                Hop::Previous => self.head.is_some(),
+            },
             "feed link resolved to the wrong kind of edition"
         );
         Ok(())

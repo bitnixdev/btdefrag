@@ -210,7 +210,7 @@ These are the most common change patterns when implementing BEPs. They save sign
 3. `ours()` — add parameter if outgoing. Boolean toggles: `bool` → `Some(true)` / `None`
 4. All struct literals in tests (~15 across `bep_0010.rs` and `peer.rs`) — use `None` for unrelated tests
 5. `PeerEvent::ExtensionHandshake` — add field, map from `hs.field_name` in `handle_extended()`
-6. `PeerConnection` struct — if advertised outbound, thread through `new()`, `new_leeching()`, all 4 test constructors, both swarms' `handle_incoming_peer()` + `connect_to_new_peers()`
+6. Bind outbound features on `NegotiatedPeer` and the swarm network. Exercise the negotiated map for seeding and leeching.
 
 ### Adding Variants to `AnnounceEvent`
 
@@ -228,7 +228,7 @@ Check the negotiated capabilities before handling gated messages, including PORT
 
 ### Adding Fields to SeedingSwarm / LeechingSwarm
 
-**`SeedingSwarm::new()`** call sites (via `start_swarm()`): `resume_seeding()`, `check_inactive_torrents()`, `add_torrent()`, `attach_paths()`, `detach_paths()`.
+`SeedingCoordinator::start_swarm()` accepts a `SeedSource` from an import or a stored torrent. `VerifiedSeed::start()` publishes a checked view for peer and HTTP reads. `ActiveSwarm` propagates file withdrawals and cancels its route.
 
 **`LeechingSwarm::new()`** runs in `SwarmPool::join()` when no live session matches the source and its discovery policy.
 
@@ -236,23 +236,22 @@ Data flows: `TorrentRow` (DB) → coordinator → swarm constructor. Raw types i
 
 ### Adding a Column to the `torrents` Table
 
-6 places in `db/own.rs` + migration:
+Keep the schema, reads and both registration paths in sync.
 
 1. Migration file in `migrations/`
 2. `TorrentRow` struct
 3. `torrent_row_from_db()` — extend tuple type
 4. All 4 SELECT queries (`get_seeding_torrents`, `get_inactive_torrents`, `get_all_torrents`, `get_torrent_info`) — missing one = runtime error, not compile error
-5. `upsert_torrent()` — param, INSERT columns, `.bind()`, ON CONFLICT
-6. All `upsert_torrent` call sites (~9 across `coordinator.rs`, `download_coordinator.rs`, tests)
+5. Add the column to the seed and download statements in `db/own/registration.rs`, including conflict handling. Bind values from the parsed `Metainfo` in `Registration::persist`.
+6. Keep the synthetic legacy rows in the test-only `upsert_torrent` fixture aligned. Production code uses `OwnDb::register_torrent` or a download transaction.
 
 Nullable columns: use `COALESCE(EXCLUDED.col, torrents.col)` in ON CONFLICT (see `info_dict`).
 
 ### Adding Fields to PeerConnection
 
-1. Struct + both peer stream constructors (`new`, `new_leeching`)
-2. All `#[cfg(test)]` constructors (sensible defaults)
-3. Both swarms' `handle_incoming_peer` + `connect_to_new_peers`
-4. If from handshake: update `IncomingPeer`, `inbound.rs`, `outbound.rs`
+1. `NegotiatedPeer::new` binds the stream, address, peer ID and handshake. `on` selects the local network and listening port.
+2. `SwarmPeer::seeding` and `SwarmPeer::leeching` bind file availability and channels to the connection.
+3. Keep inbound and outbound negotiations consistent. Use `test_peer` for in-memory connections.
 
 ### Adding Fields to `AnnounceResponse`
 
@@ -300,7 +299,7 @@ The seeding and download paths share `V1Metainfo` from BEP 3. BEP 9 preserves th
 ## Protocol Testing Patterns
 
 - **Wire codecs**: test encode/decode on `BytesMut` — no async
-- **PeerConnection**: generic over stream. Use `new_test_seeding()`/`new_test_leeching()` with `DuplexStream` + `mpsc`
+- Peer tests use `test_peer` with `DuplexStream` and `mpsc` channels. Integration drivers use `NegotiatedPeer` on the real swarm network.
 - **Extension wire tests**: 4-step setup: (1) read our ext handshake, (2) send remote ext handshake, (3) consume `PeerEvent::ExtensionHandshake`, (4) send/receive extension messages. Reference: `make_seeding_peer_with_metadata()` in `protocol/peer.rs`
 - **UDP protocols**: `UdpSocket::bind("127.0.0.1:0")`, `timeout()` on recv, `[0u8; 128]`+ buffers (small buffers silently truncate)
 - **Background tasks**: `start_with_socket()` test constructor, `CancellationToken` cleanup

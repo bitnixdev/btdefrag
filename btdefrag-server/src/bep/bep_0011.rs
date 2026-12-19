@@ -713,7 +713,7 @@ mod tests {
             bep_0010::UT_PEX_ID,
             bep_0027::Discovery,
         };
-        use crate::protocol::peer::{PeerCommand, PeerConnection, PeerEvent};
+        use crate::protocol::peer::{NegotiatedPeer, PeerCommand, PeerEvent};
         use crate::swarm::network::SwarmIdentity;
         use futures::{SinkExt, StreamExt};
         use tokio::{sync::mpsc, time::timeout};
@@ -723,17 +723,14 @@ mod tests {
         let (events, mut reports) = mpsc::channel(8);
         let (commands, queue) = mpsc::channel(8);
         let network = SwarmIdentity::new([31; 20], Discovery::Public).on(None);
-        let connection = PeerConnection::new_leeching(
-            [4; 20],
-            address(4),
+        let connection = NegotiatedPeer::new(
             local,
-            events,
-            queue,
+            address(4),
+            [4; 20],
             Capabilities::from([0, 0, 0, 0, 0, 0x10, 0, 0]).into(),
-            &network,
-            Some(6881),
-            1,
-        );
+        )
+        .on(&network, Some(6881))
+        .leeching(1, events, queue);
         let peer = tokio::spawn(connection.run());
         let mut remote = Framed::new(remote, PeerCodec::default());
         assert!(matches!(

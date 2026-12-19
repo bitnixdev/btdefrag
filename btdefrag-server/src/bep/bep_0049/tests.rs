@@ -238,10 +238,13 @@ fn publisher_preserves_insertion_order_file_hints_and_boundary_pieces() -> Resul
         let Verification::V1(hashes) = meta.verification else {
             bail!("expected v1")
         };
+        let (pieces, tail) = content.as_chunks::<16_384>();
+        assert!(tail.is_empty());
         assert!(
-            hashes.iter().map(|hash| hash.as_slice()).eq(content
-                .chunks_exact(16_384)
-                .map(|piece| Sha1::digest(piece).to_vec()))
+            hashes
+                .iter()
+                .map(|hash| hash.as_slice())
+                .eq(pieces.iter().map(|piece| Sha1::digest(piece).to_vec()))
         );
         fs::write(&newest, b"replacement")?;
         assert!(publish()?.create.execute().is_err());

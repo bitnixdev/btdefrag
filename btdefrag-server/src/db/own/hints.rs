@@ -14,16 +14,6 @@ use std::{
 type Topic = [u8; 20];
 
 impl OwnDb {
-    pub(crate) async fn record_hints(&self, topic: &Topic, hints: &FileHints) -> Result<()> {
-        if hints.into_iter().len() == 0 {
-            return Ok(());
-        }
-        let mut tx = self.pool.begin().await?;
-        Self::insert_hints(&mut tx, topic, hints).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     pub(super) async fn insert_hints(
         conn: &mut SqliteConnection,
         topic: &Topic,

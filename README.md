@@ -41,6 +41,8 @@ btdefrag-server       daemon process
 
 [The BEP index](btdefrag-server/src/bep/mod.rs) follows the numbers in [bittorrent.org](bittorrent.org). For example, BEP 3 owns wire framing, BEP 10 negotiates extension IDs, and BEP 11 owns PEX messages. A peer connection asks its negotiated extension map to frame a PEX message for that peer. Swarms decide when to send it.
 
+For Rust callers, `Metainfo::identity()` supplies the authenticated topics. Pass the parsed object to `OwnDb::register_torrent` to store a seed and its metadata in one transaction. Use `NegotiatedPeer::new(...).on(...)` to open a seeding or leeching connection. These APIs replace direct field access, raw torrent registration and the old peer constructors.
+
 Run `cargo test -p btdefrag-server -- bep::bep_0011` to exercise a single specification. Run `cargo test --workspace` for the interactions between them.
 
 A [torrent layout](btdefrag-server/src/storage/layout.rs) gives imports and restored swarms the same piece boundaries. In v2-only torrents, each file starts on a piece boundary and its final piece can be short. Hybrid torrents use the v1 file order, including explicit padding, for SHA-1 verification and retain the v2 piece layers for hash exchange.
@@ -380,7 +382,7 @@ Metainfo can have unsorted outer dictionary keys. The hashed info dictionary mus
 | [35](bittorrent.org/bep_0035.rst) | [Torrent signing](btdefrag-server/src/bep/bep_0035.rs) | Offline RSA signing, multiple publishers and explicit X.509 trust | [main](spec/bep_0035.spock) |
 | [36](bittorrent.org/bep_0036.rst) | [Torrent RSS feeds](btdefrag-server/src/bep/bep_0036/mod.rs) | Preview, selected downloads and subscription refresh | [main](spec/bep_0036.spock), [media](spec/bep_0036_media.spock), [refresh](spec/bep_0036_refresh.spock), [trackers](spec/bep_0036_trackers.spock) |
 | [37](bittorrent.org/bep_0037.rst) | [Anonymous BitTorrent](btdefrag-server/src/bep/bep_0037/mod.rs) | Outbound SOCKS5, proxy-side DNS and restricted discovery | [main](spec/bep_0037.spock), [targets](spec/bep_0037_targets.spock), [web](spec/bep_0037_web.spock) |
-| [38](bittorrent.org/bep_0038.rst) | [Local data hints](btdefrag-server/src/bep/bep_0038.rs) | Find verified copies in the local file catalog | [main](spec/bep_0038.spock), [feeds](spec/bep_0038_feeds.spock), [progress](spec/bep_0038_progress.spock) |
+| [38](bittorrent.org/bep_0038.rst) | [Local data hints](btdefrag-server/src/bep/bep_0038.rs) | Find verified copies in the local file catalog | [main](spec/bep_0038.spock), [feeds](spec/bep_0038_feeds.spock), [progress](spec/bep_0038_progress.spock), [registration](spec/bep_0038_registration.spock) |
 | [39](bittorrent.org/bep_0039.rst) | [Torrent updates](btdefrag-server/src/bep/bep_0039/mod.rs) | Manual fetch and automatic subscriptions pinned to a BEP 35 publisher | [main](spec/bep_0039.spock), [admission](spec/bep_0039_admission.spock), [publication](spec/bep_0039_publication.spock) |
 | [40](bittorrent.org/bep_0040.rst) | [Canonical peer priority](btdefrag-server/src/bep/bep_0040.rs) | Address consensus, dial order and peer replacement | [main](spec/bep_0040.spock) |
 | [41](bittorrent.org/bep_0041.rst) | [UDP tracker options](btdefrag-server/src/bep/bep_0041.rs) | Announce URL path and query | [main](spec/bep_0041.spock) |

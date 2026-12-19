@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use super::layers::PieceLayers;
 use super::merkle::{BLOCK_SIZE, Hash256, MerkleVerification};
+use crate::bep::bep_0009::MetadataIdentity;
 use crate::bep::bep_0012::TrackerTiers;
 use crate::bep::bep_0047::FileProperties;
 
@@ -410,6 +411,16 @@ impl V2TorrentInfo {
             })
     }
 
+    pub(crate) fn identity(&self) -> MetadataIdentity {
+        match self.info_hash_v1 {
+            Some(v1) => MetadataIdentity::Hybrid {
+                v1,
+                v2: self.info_hash_v2,
+            },
+            None => MetadataIdentity::V2(self.info_hash_v2),
+        }
+    }
+
     pub fn identity_bytes(&self) -> &[u8] {
         &self.info_hash_v2
     }
@@ -453,9 +464,15 @@ impl From<&V2TorrentInfo> for PieceLayers {
     }
 }
 
-impl From<Box<V2TorrentInfo>> for Metainfo {
-    fn from(torrent: Box<V2TorrentInfo>) -> Self {
-        Self {
+impl TryFrom<Box<V2TorrentInfo>> for Metainfo {
+    type Error = anyhow::Error;
+
+    fn try_from(torrent: Box<V2TorrentInfo>) -> Result<Self> {
+        ensure!(
+            torrent.version == TorrentVersion::V2Only,
+            "hybrid metadata requires its verified v1 layout"
+        );
+        Ok(Self {
             info_hash: torrent.info_hash_v2_truncated,
             name: torrent.name.clone(),
             piece_length: torrent.piece_length as i64,
@@ -478,7 +495,7 @@ impl From<Box<V2TorrentInfo>> for Metainfo {
                 .including(&torrent.info_dict_bytes),
             info_dict_bytes: torrent.info_dict_bytes.clone(),
             verification: Verification::V2(torrent),
-        }
+        })
     }
 }
 

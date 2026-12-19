@@ -3,6 +3,9 @@
 // One SeedingSwarm per actively-seeded torrent. Manages peer connections,
 // tracker announces, and choking decisions.
 
+mod source;
+pub(super) use source::{ActiveSwarm, SeedSource, Serving};
+
 use super::{inbound::IncomingPeer, network::SwarmNetwork};
 use log::{debug, info};
 use std::collections::HashMap;
@@ -117,64 +120,6 @@ pub struct SeedingSwarm {
 }
 
 impl SeedingSwarm {
-    pub(super) fn new(
-        info_hash: [u8; 20],
-        peer_id: [u8; 20],
-        updates: tokio::sync::watch::Receiver<Arc<SeedView>>,
-        tracker_client: Arc<TrackerClient>,
-        announce_list: AnnounceList,
-        db: OwnDb,
-        listen_port: u16,
-        cancel: CancellationToken,
-        incoming_rx: mpsc::Receiver<IncomingPeer>,
-        info_metadata: Option<Arc<Vec<u8>>>,
-        hashes: HashSource,
-        network: SwarmNetwork,
-    ) -> Self {
-        let (event_tx, event_rx) = mpsc::channel(256);
-        let left = updates.borrow().left;
-        Self {
-            info_hash,
-            updates,
-            rendezvous: super::rendezvous::Rendezvous::new(
-                peer_id,
-                &network,
-                tracker_client.observations(),
-            ),
-            trackers: TrackerSession::new(
-                tracker_client,
-                announce_list,
-                network.join_trackers(),
-                info_hash,
-                peer_id,
-                listen_port,
-                left,
-            ),
-            db,
-            listen_port,
-            cancel,
-            incoming_rx,
-            peers: HashMap::new(),
-            choking: UploadSlots::new(4),
-            event_tx,
-            event_rx,
-            uploaded_total: 0,
-            distribution: None,
-            info_metadata: crate::bep::bep_0009::MetadataSource::verified(info_hash, info_metadata),
-            hashes,
-            network,
-            pex_state: PexState::default(),
-        }
-    }
-
-    pub(super) fn superseeding(self, requested: bool) -> Self {
-        let view = self.updates.borrow().clone();
-        Self {
-            distribution: SuperSeed::activate(requested, view.layout.total_pieces, &view.available),
-            ..self
-        }
-    }
-
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
@@ -281,22 +226,19 @@ impl SeedingSwarm {
             .map(|seed| seed.join(remote_peer_id))
             .unwrap_or_default();
 
-        let peer_conn = PeerConnection::new(
-            remote_peer_id,
-            addr,
-            stream,
-            view.layout.clone(),
-            view.available.clone(),
-            self.event_tx.clone(),
-            cmd_rx,
-            negotiated,
-            &self.network,
-            Some(self.listen_port),
-            self.info_metadata.clone(),
-            view.status,
-        )
-        .distributing(offers, grants)
-        .watching(updates);
+        let peer_conn =
+            crate::protocol::peer::NegotiatedPeer::new(stream, addr, remote_peer_id, negotiated)
+                .on(&self.network, Some(self.listen_port))
+                .seeding(
+                    view.layout.clone(),
+                    view.available.clone(),
+                    view.status,
+                    self.info_metadata.clone(),
+                    self.event_tx.clone(),
+                    cmd_rx,
+                )
+                .distributing(offers, grants)
+                .watching(updates);
 
         self.peers.insert(
             remote_peer_id,

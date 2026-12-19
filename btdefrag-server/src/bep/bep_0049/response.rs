@@ -1,5 +1,5 @@
 //! Only the RPC boundary needs printable digests and wire messages.
-use super::{Edition, Item, Position, Topic, UpdateSource};
+use super::{Edition, Head, Item, Topic, UpdateSource};
 use crate::bep::bep_0009::MetadataIdentity;
 use btdefrag_proto::btdefrag::{DistributedFeedItem, DistributedFeedResponse};
 
@@ -37,23 +37,30 @@ impl Item {
     }
 }
 
+impl Head {
+    /// The authenticated lookup identifies the publisher, even when this
+    /// same HEAD was also published under another key.
+    fn print_links(&self, lookup: Option<&UpdateSource>) -> (Option<String>, Option<String>) {
+        (
+            self.previous.as_ref().map(ToString::to_string),
+            lookup
+                .or(self.publisher.as_deref())
+                .map(UpdateSource::as_magnet),
+        )
+    }
+}
+
 impl Edition {
     pub(crate) fn report(
         self,
         lookup: Option<&UpdateSource>,
         download_ids: Vec<i64>,
     ) -> DistributedFeedResponse {
-        let (archive, previous, update_source) = match self.position {
-            Position::Archive => (true, None, None),
-            Position::Head {
-                previous,
-                publisher,
-            } => (
-                false,
-                previous.as_ref().map(ToString::to_string),
-                lookup.or(publisher.as_ref()).map(UpdateSource::as_magnet),
-            ),
-        };
+        let (previous, update_source) = self
+            .head
+            .as_ref()
+            .map(|head| head.print_links(lookup))
+            .unwrap_or_default();
         DistributedFeedResponse {
             info_hash: hex::encode(self.identity),
             items: self
@@ -62,7 +69,7 @@ impl Edition {
                 .map(|(index, item)| item.report(index))
                 .collect(),
             archive_next: self.older.as_ref().map(ToString::to_string),
-            archive,
+            archive: self.head.is_none(),
             previous,
             update_source,
             download_ids,

@@ -73,7 +73,7 @@ impl MetadataIdentity {
         }
     }
 
-    fn accepts_wire_hash(self, expected: [u8; 20]) -> bool {
+    pub(crate) fn accepts_wire_hash(self, expected: [u8; 20]) -> bool {
         self.wire_hash() == expected
             || matches!(self, Self::Hybrid{ v2, .. } if Self::V2(v2).wire_hash() == expected)
     }

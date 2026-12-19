@@ -9,7 +9,7 @@ use crate::{
         bep_0027::Discovery,
         bep_0052::metainfo::TorrentVersion,
     },
-    protocol::peer::{PeerCommand, PeerConnection, PeerEvent},
+    protocol::peer::{NegotiatedPeer, PeerCommand, PeerEvent},
     storage::layout::{TorrentFile, TorrentLayout},
     swarm::network::SwarmIdentity,
 };
@@ -61,20 +61,16 @@ async fn upload(merkle: bool, fast: bool, remote: u8, first: bool) -> Result<ser
     let (events, _rx) = mpsc::channel(32);
     let (commands, receiver) = mpsc::channel(8);
     let protocol = Capabilities::from([0, 0, 0, 0, 0, 16, 0, if fast { 4 } else { 0 }]).into();
-    let peer = PeerConnection::new(
-        [1; 20],
-        "127.0.0.1:5151".parse()?,
-        local,
-        layout,
-        Bitfield::complete(1),
-        events,
-        receiver,
-        protocol,
-        &net,
-        None,
-        MetadataSource::default(),
-        SeedStatus::Complete,
-    );
+    let peer = NegotiatedPeer::new(local, "127.0.0.1:5151".parse()?, [1; 20], protocol)
+        .on(&net, None)
+        .seeding(
+            layout,
+            Bitfield::complete(1),
+            SeedStatus::Complete,
+            MetadataSource::default(),
+            events,
+            receiver,
+        );
     let mut wire = Framed::new(stream, PeerCodec::default());
     let task = tokio::spawn(peer.run());
     assert!(matches!(
@@ -172,7 +168,7 @@ async fn accepts_only_negotiated_hashpieces_and_correlates_fast_requests() -> Re
             let (local,stream)=tokio::io::duplex(4096);
             let (events,mut rx)=mpsc::channel(32);
             let (commands,receiver)=mpsc::channel(8);
-            let peer=PeerConnection::new_leeching([1;20],"127.0.0.1:5151".parse()?,local,events,receiver,Capabilities::BASE.into(),&net,None,3);
+            let peer=NegotiatedPeer::new(local,"127.0.0.1:5151".parse()?,[1;20],Capabilities::BASE.into()).on(&net,None).leeching(3,events,receiver);
             let mut wire=Framed::new(stream,PeerCodec::default());
             let task=tokio::spawn(peer.run());
             assert_eq!(wire.next().await.unwrap()?,PeerMessage::HaveNone);

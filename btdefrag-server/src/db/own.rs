@@ -1,6 +1,7 @@
 mod detach;
 pub(crate) mod hints;
 mod merkle;
+mod registration;
 use anyhow::{Context, Result};
 use sqlx::QueryBuilder;
 use sqlx::sqlite::SqlitePool;
@@ -723,50 +724,6 @@ impl OwnDb {
 
     // ---- Torrent seeding methods ----
 
-    /// Insert or update a torrent record.
-    pub async fn upsert_torrent(
-        &self,
-        info_hash: &[u8],
-        name: &str,
-        piece_length: i64,
-        total_size: i64,
-        tracker_url_tiers: &[Vec<String>],
-        our_peer_id: &[u8],
-        listen_port: i32,
-        info_dict: Option<&[u8]>,
-        info_hash_v2: Option<&[u8]>,
-        meta_version: TorrentVersion,
-    ) -> Result<()> {
-        let tracker_json =
-            serde_json::to_string(tracker_url_tiers).unwrap_or_else(|_| "[]".to_string());
-        sqlx::query(
-            "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, our_peer_id, listen_port, info_dict, info_hash_v2, meta_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT (info_hash) DO UPDATE SET
-                name = EXCLUDED.name,
-                tracker_urls = EXCLUDED.tracker_urls,
-                our_peer_id = EXCLUDED.our_peer_id,
-                listen_port = EXCLUDED.listen_port,
-                info_dict = COALESCE(EXCLUDED.info_dict, torrents.info_dict),
-                info_hash_v2 = COALESCE(EXCLUDED.info_hash_v2, torrents.info_hash_v2),
-                meta_version = EXCLUDED.meta_version",
-        )
-        .bind(info_hash)
-        .bind(name)
-        .bind(piece_length)
-        .bind(total_size)
-        .bind(&tracker_json)
-        .bind(our_peer_id)
-        .bind(listen_port)
-        .bind(info_dict)
-        .bind(info_hash_v2)
-        .bind(meta_version.to_db_int())
-        .execute(&self.pool)
-        .await
-        .context("upsert_torrent failed")?;
-        Ok(())
-    }
-
     /// Delete a torrent and all associated data (files, pieces via CASCADE).
     pub async fn delete_torrent(&self, info_hash: &[u8]) -> Result<()> {
         sqlx::query("DELETE FROM torrents WHERE info_hash = ?1")
@@ -1186,26 +1143,13 @@ impl OwnDb {
             for input in inputs {
                 let hash = &input.info_hash[..];
                 if let Some(t) = &input.torrent {
-                    sqlx::query(
-                    "INSERT INTO torrents (info_hash, name, piece_length, total_size, tracker_urls, info_dict, left_bytes, info_hash_v2, meta_version)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                     ON CONFLICT(info_hash) DO UPDATE SET
-                        tracker_urls = excluded.tracker_urls, info_dict = excluded.info_dict,
-                        info_hash_v2 = excluded.info_hash_v2, meta_version = excluded.meta_version",
-                )
-                .bind(hash)
-                .bind(&t.name)
-                .bind(t.piece_length)
-                .bind(t.total_size())
-                .bind(serde_json::to_string(&t.tracker_url_tiers)?)
-                .bind(&t.info_dict_bytes)
-                .bind(t.total_size())
-                .bind(t.v2().map(|v| v.identity_bytes()))
-                .bind(t.version().to_db_int())
-                .execute(&mut *tx)
-                .await?;
-                    Self::save_web_seeds(&mut tx, t).await?;
-                    Self::insert_hints(&mut tx, &input.info_hash, &t.local_hints).await?;
+                    anyhow::ensure!(
+                        input.info_hash == t.info_hash,
+                        "download source does not match torrent identity"
+                    );
+                    registration::Registration::Download
+                        .persist(&mut tx, t)
+                        .await?;
                     for f in &t.file_metas {
                         sqlx::query(
                             "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding)

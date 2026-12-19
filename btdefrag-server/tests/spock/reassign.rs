@@ -14,7 +14,7 @@ use btdefrag_server::{
         bep_0027::Discovery,
         bep_0052::metainfo::TorrentVersion,
     },
-    protocol::peer::{PeerCommand, PeerConnection, PeerEvent},
+    protocol::peer::{NegotiatedPeer, PeerCommand, PeerEvent},
     storage::layout::{TorrentFile, TorrentLayout},
     swarm::network::SwarmIdentity,
 };
@@ -95,21 +95,17 @@ async fn exchange(
         0,
         if fast { 4 } else { 0 },
     ]);
-    let peer = PeerConnection::new(
-        a,
-        "127.0.0.1:6881".parse()?,
-        local,
-        Arc::new(layout),
-        bits,
-        events,
-        queue,
-        flags.into(),
-        &network,
-        None,
-        Default::default(),
-        SeedStatus::Complete,
-    )
-    .distributing(offers, AllowedFastSet::default());
+    let peer = NegotiatedPeer::new(local, "127.0.0.1:6881".parse()?, a, flags.into())
+        .on(&network, None)
+        .seeding(
+            Arc::new(layout),
+            bits,
+            SeedStatus::Complete,
+            Default::default(),
+            events,
+            queue,
+        )
+        .distributing(offers, AllowedFastSet::default());
     let mut run = Box::pin(peer.run());
     let mut wire = Framed::new(remote, PeerCodec::default());
     wire.send(Frame::Bitfield { bitfield: vec![0] }).await?;

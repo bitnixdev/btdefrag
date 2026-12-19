@@ -8,7 +8,7 @@ use crate::{
         bep_0029::UtpPort,
         conformance::trace,
     },
-    protocol::peer::{PeerCommand, PeerConnection},
+    protocol::peer::{NegotiatedPeer, PeerCommand},
     swarm::{inbound::SwarmRoutes, network::SwarmIdentity},
 };
 use anyhow::{Context, Result};
@@ -40,17 +40,14 @@ async fn spock_bep_0055_offer() -> Result<()> {
             let (stream, remote) = duplex(8192);
             let (tx, mut events) = mpsc::channel(8);
             let (commands, rx) = mpsc::channel(8);
-            let peer = PeerConnection::new_leeching(
-                [5; 20],
-                "127.0.0.1:6881".parse()?,
+            let peer = NegotiatedPeer::new(
                 stream,
-                tx,
-                rx,
+                "127.0.0.1:6881".parse()?,
+                [5; 20],
                 Capabilities::BASE.into(),
-                &network,
-                Some(6881),
-                1,
-            );
+            )
+            .on(&network, Some(6881))
+            .leeching(1, tx, rx);
             let task = tokio::spawn(peer.run());
             let mut wire = Framed::new(remote, PeerCodec::default());
             assert_eq!(

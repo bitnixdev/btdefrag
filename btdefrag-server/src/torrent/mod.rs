@@ -5,6 +5,7 @@ pub(crate) use output::TorrentOutput;
 
 use crate::bep::{
     bep_0003::metainfo::{FileEntry, V1Hashes, V1Metainfo},
+    bep_0009::MetadataIdentity,
     bep_0052::metainfo::{TorrentVersion, V2TorrentInfo},
 };
 use anyhow::{Context, Result};
@@ -19,16 +20,17 @@ pub enum Verification {
     },
 }
 
+/// Keep the registered identity, its raw info and the validated layout together.
 pub struct Metainfo {
     pub(crate) local_hints: crate::bep::bep_0038::FileHints,
-    pub web_seeds: crate::bep::bep_0019::WebSeeds,
-    pub info_hash: [u8; 20],
-    pub name: String,
-    pub piece_length: i64,
-    pub file_metas: Vec<FileEntry>,
-    pub tracker_url_tiers: Vec<Vec<String>>,
-    pub info_dict_bytes: Vec<u8>,
-    pub verification: Verification,
+    pub(crate) web_seeds: crate::bep::bep_0019::WebSeeds,
+    pub(crate) info_hash: [u8; 20],
+    pub(crate) name: String,
+    pub(crate) piece_length: i64,
+    pub(crate) file_metas: Vec<FileEntry>,
+    pub(crate) tracker_url_tiers: Vec<Vec<String>>,
+    pub(crate) info_dict_bytes: Vec<u8>,
+    pub(crate) verification: Verification,
 }
 
 impl Metainfo {
@@ -55,7 +57,7 @@ impl Metainfo {
         if version == TorrentVersion::Hybrid {
             return Self::v1(bytes, Some(v2));
         }
-        Ok(v2.into())
+        v2.try_into()
     }
 
     /// Preserve the identity-defining bytes exactly. The outer dictionary
@@ -112,6 +114,14 @@ impl Metainfo {
             web_seeds: Default::default(),
             verification,
         })
+    }
+
+    /// A hybrid can be selected by either of its authenticated topics.
+    pub fn identity(&self) -> MetadataIdentity {
+        match &self.verification {
+            Verification::V1(_) | Verification::Merkle(_) => MetadataIdentity::V1(self.info_hash),
+            Verification::V2(info) | Verification::Hybrid { v2: info, .. } => info.identity(),
+        }
     }
 
     /// Map v2 roots onto persisted file indices. Hybrid file lists also contain
@@ -226,6 +236,15 @@ mod tests {
             };
             assert_eq!(meta.version(), version);
             assert_eq!(meta.info_hash, expected);
+            assert_eq!(meta.identity().wire_hash(), expected);
+            assert!(meta.identity().verify(&raw));
+            let alternate = (version == TorrentVersion::Hybrid)
+                .then(|| Sha256::digest(&raw)[..20].try_into().unwrap());
+            assert_eq!(meta.identity().alternate(), alternate);
+            if version == TorrentVersion::Hybrid {
+                let partial = Box::new(V2TorrentInfo::parse(&bytes).unwrap());
+                assert!(Metainfo::try_from(partial).is_err());
+            }
             assert_eq!(meta.info_dict_bytes, raw);
             assert_eq!(meta.piece_count(), 1);
             assert_eq!(meta.total_size(), 5);

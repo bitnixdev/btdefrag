@@ -51,7 +51,7 @@ impl SourceResolver {
                     .latest(dht.context("BEP 46 requires DHT")?, &self.db)
                     .await?
                     .context("no signed update for feed")?;
-                let files = self.select_magnet(&revision.magnet()).await?.public()?;
+                let files = self.select_magnet(revision.magnet()).await?.public()?;
                 origin = Some((source, revision));
                 files
             }

@@ -16,6 +16,7 @@ impl OwnDb {
         Ok(value.map(|record| record.0).unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub(crate) async fn remember_web_seeds(&self, meta: &Metainfo) -> Result<()> {
         let mut connection = self.pool.acquire().await?;
         Self::save_web_seeds(&mut connection, meta).await
