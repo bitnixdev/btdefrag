@@ -14,8 +14,9 @@ use crate::bep::{
     bep_0052::{layers::PieceLayers, layout::VerificationPlan, metainfo::TorrentVersion},
 };
 use crate::db::own::{OwnDb, TorrentState};
-use crate::storage::file_store::FileStore;
+use crate::storage::file_store::{FileStore, RegisterResult};
 use crate::storage::layout::{TorrentFile, TorrentLayout};
+use crate::storage::resolve::CandidateProof;
 use crate::storage::scan::{DirectoryScan, ScanProgress, ScanResult};
 use crate::swarm::commands::FileRef;
 use crate::swarm::inbound::SwarmRoutes;
@@ -145,6 +146,11 @@ impl SeedCatalog {
         let result = DirectoryScan::new(self.file_store.clone())
             .scan_directories(paths, include_dotfiles, progress_tx)
             .await?;
+
+        if !result.invalidated_torrents.is_empty() {
+            self.sync_invalidated_swarms(&result.invalidated_torrents)
+                .await;
+        }
 
         let _ = progress_tx
             .send(ScanProgress::Reconciling {
@@ -349,93 +355,226 @@ impl SeedCatalog {
         Ok(())
     }
 
+    async fn sync_invalidated_swarms(&mut self, topics: &[[u8; 20]]) {
+        let mut seen = std::collections::HashSet::new();
+        let mut closed = Vec::new();
+        for &topic in topics {
+            if !seen.insert(topic) || !self.active_swarms.contains_key(&topic) {
+                continue;
+            }
+            let Ok(Some(row)) = self.db.get_torrent_info(&topic).await else {
+                continue;
+            };
+            let Ok(layout) = self
+                .db
+                .get_torrent_layout(&topic, row.meta_version, row.piece_length)
+                .await
+            else {
+                continue;
+            };
+            let Ok(indices) = self.db.get_have_piece_indices(&topic).await else {
+                continue;
+            };
+            let available = Bitfield::from_indices(layout.total_pieces, &indices);
+            let pieces_have = available.count_ones();
+            if let Ok(view) = SeedView::measured(layout, available)
+                && let Some(swarm) = self.active_swarms.get(&topic)
+            {
+                swarm.publish(Arc::new(view));
+            }
+            if pieces_have == 0
+                && let Some(swarm) = self.active_swarms.remove(&topic)
+            {
+                closed.push(swarm.cancel());
+            }
+        }
+        for route in closed {
+            self.routes.unregister(&route).await;
+        }
+    }
+
+    fn candidate_proof_for_metainfo(meta: &Metainfo) -> Arc<CandidateProof> {
+        let mut proof = match &meta.verification {
+            Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
+                CandidateProof::v1(meta.piece_length, meta.total_size(), hashes.clone())
+            }
+            Verification::V2(_) => CandidateProof::v2(meta.piece_length, meta.total_size()),
+            Verification::Merkle(tree) => {
+                CandidateProof::merkle(meta.piece_length, meta.total_size(), Some(tree.clone()))
+            }
+        };
+        let sizes: HashMap<i32, i64> = meta
+            .file_metas
+            .iter()
+            .map(|f| (f.file_index, f.size))
+            .collect();
+        for fm in &meta.file_metas {
+            if fm.is_padding() || fm.is_symlink() {
+                proof = proof.with_synthetic(fm.file_index);
+            } else if let Ok(sha1) = fm.require_sha1_hint() {
+                proof = proof.with_sha1_hint(fm.file_index, sha1);
+            }
+        }
+        for (file_index, root, layer) in meta.rooted_files() {
+            if let Some(&size) = sizes.get(&file_index) {
+                proof = proof.with_v2_file(file_index, size, root, layer);
+            }
+        }
+        Arc::new(proof)
+    }
+
+    async fn candidate_proof_for_stored(
+        &self,
+        info_hash: &[u8; 20],
+        meta_version: TorrentVersion,
+        piece_length: i64,
+        total_size: i64,
+        info_dict: Option<&[u8]>,
+    ) -> Result<Arc<CandidateProof>> {
+        let mut proof = match meta_version {
+            TorrentVersion::Merkle => {
+                let tree = if let Some(info) = info_dict {
+                    let meta = Metainfo::restore(info, Vec::new(), Vec::new())?;
+                    if let Verification::Merkle(tree) = meta.verification {
+                        self.db.load_merkle_proofs(info_hash, &tree).await?;
+                        Some(tree)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                CandidateProof::merkle(piece_length, total_size, tree)
+            }
+            TorrentVersion::V2Only => CandidateProof::v2(piece_length, total_size),
+            TorrentVersion::V1Only | TorrentVersion::Hybrid => {
+                let hashes = self
+                    .db
+                    .wire_hashes(info_hash, meta_version, info_dict)
+                    .await?
+                    .into_hashes();
+                CandidateProof::v1(piece_length, total_size, hashes)
+            }
+        };
+        if let Some(info) = info_dict {
+            let layers_raw = if meta_version.has_v2() {
+                self.db.get_all_piece_layers(info_hash).await?
+            } else {
+                Vec::new()
+            };
+            if let Ok(meta) = Metainfo::restore(info, layers_raw, Vec::new()) {
+                for fm in &meta.file_metas {
+                    if fm.is_padding() || fm.is_symlink() {
+                        proof = proof.with_synthetic(fm.file_index);
+                    } else if let Ok(sha1) = fm.require_sha1_hint() {
+                        proof = proof.with_sha1_hint(fm.file_index, sha1);
+                    }
+                }
+            }
+        }
+        if meta_version.has_v2() {
+            let files = self
+                .db
+                .get_torrent_files_with_pieces_root(info_hash)
+                .await?;
+            let layers: HashMap<Vec<u8>, Vec<u8>> = self
+                .db
+                .get_all_piece_layers(info_hash)
+                .await?
+                .into_iter()
+                .collect();
+            for (file_index, size, root_bytes) in files {
+                let Some(root_bytes) = root_bytes else {
+                    continue;
+                };
+                let Ok(root): Result<[u8; 32], _> = root_bytes.as_slice().try_into() else {
+                    continue;
+                };
+                let layer = layers.get(&root_bytes).map(Vec::as_slice);
+                proof = proof.with_v2_file(file_index, size, root, layer);
+            }
+        }
+        Ok(Arc::new(proof))
+    }
+
     /// Reconcile memberships for all torrents:
     /// 1. Bulk-create memberships where disk_path already matches a file_location.
-    /// 2. For remaining unresolved torrent files, verify candidates by reading a piece
-    ///    from disk and comparing its SHA-1 against the stored piece hash.
+    /// 2. For remaining unresolved torrent files, verify candidates by piece hash
+    ///    or BEP 52 Merkle proof.
     pub async fn reconcile_memberships(&self) -> Result<u64> {
         // Fast path: bulk insert for torrent_files with a known disk_path
         let mut created = self.db.reconcile_memberships_by_disk_path().await?;
 
-        // Slow path: verify unresolved files by piece hash
+        // Slow path: verify unresolved files by piece hash or v2 root
         let unresolved = self.db.find_unresolved_torrent_files().await?;
         if unresolved.is_empty() {
             return Ok(created);
         }
 
         info!(
-            "verifying {} unresolved torrent file candidate(s) by piece hash",
+            "verifying {} unresolved torrent file candidate(s) by content hash",
             unresolved.len()
         );
 
+        let mut proofs: HashMap<Vec<u8>, Arc<CandidateProof>> = HashMap::new();
+        let mut file_sizes: HashMap<Vec<u8>, HashMap<i32, i64>> = HashMap::new();
+
         for u in &unresolved {
-            // Pure v2 and legacy hybrid rows may contain placeholder SHA-1 hashes.
-            // These files will be verified during the full piece verification pass instead.
-            if u.meta_version.has_v2() || u.meta_version == TorrentVersion::Merkle {
+            let Ok(hash_arr): Result<[u8; 20], _> = u.info_hash.as_slice().try_into() else {
+                continue;
+            };
+            let sizes = match file_sizes.entry(u.info_hash.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Ok(rows) = self.db.get_torrent_file_sizes(&u.info_hash).await else {
+                        continue;
+                    };
+                    e.insert(rows.into_iter().collect())
+                }
+            };
+            let Some(&size) = sizes.get(&u.file_index) else {
+                continue;
+            };
+            let proof = match proofs.entry(u.info_hash.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let info_dict = self
+                        .db
+                        .get_torrent_info(&hash_arr)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.info_dict);
+                    let total_size: i64 = sizes.values().copied().sum();
+                    let Ok(p) = self
+                        .candidate_proof_for_stored(
+                            &hash_arr,
+                            u.meta_version,
+                            u.piece_length,
+                            total_size,
+                            info_dict.as_deref(),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    Arc::clone(e.insert(p))
+                }
+            };
+
+            if proof.is_synthetic(u.file_index) {
                 continue;
             }
 
-            // Find the first piece index that falls entirely within this file
-            let first_full_piece = if u.file_offset % u.piece_length == 0 {
-                // File starts on a piece boundary
-                (u.file_offset / u.piece_length) as u32
-            } else {
-                // First full piece starts at next boundary
-                ((u.file_offset / u.piece_length) + 1) as u32
-            };
-
-            // Check that this piece falls entirely within the file
-            let piece_start = first_full_piece as i64 * u.piece_length;
-            let piece_end = piece_start + u.piece_length;
-            let Ok(sizes) = self.db.get_torrent_file_sizes(&u.info_hash).await else {
-                continue;
-            };
-            let Some(size) = sizes
-                .iter()
-                .find(|(idx, _)| *idx == u.file_index)
-                .map(|(_, s)| *s)
-            else {
-                continue;
-            };
-            let file_abs_end = u.file_offset + size;
-
-            if piece_end > file_abs_end {
-                // File too small for even one full piece — skip, can't verify
-                // For small files, fall back to reading whatever we can
-                continue;
-            }
-
-            // Get the expected hash for this piece
-            let piece_hashes = match self.db.get_piece_hashes(&u.info_hash).await {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            let expected = piece_hashes
-                .iter()
-                .find(|(idx, _)| *idx == first_full_piece as i32)
-                .map(|(_, h)| *h);
-            let Some(expected_hash) = expected else {
-                continue;
-            };
-
-            // Read the piece data from the candidate file
-            let read_offset = piece_start - u.file_offset; // offset within the file
-            let read_len = u.piece_length as usize;
-            let disk_path = u.disk_path.clone();
-
-            let hash_result = tokio::task::spawn_blocking(move || {
-                use std::io::{Read, Seek, SeekFrom};
-
-                let mut f = std::fs::File::open(&disk_path)?;
-                f.seek(SeekFrom::Start(read_offset as u64))?;
-                let mut buf = vec![0u8; read_len];
-                f.read_exact(&mut buf)?;
-
-                Ok::<_, std::io::Error>(PieceHash::from(expected_hash).matches(&buf))
+            let disk_path = PathBuf::from(&u.disk_path);
+            let file_index = u.file_index;
+            let file_offset = u.file_offset;
+            let outcome = tokio::task::spawn_blocking(move || {
+                proof.verify_path_sync(file_index, file_offset, size, &disk_path)
             })
             .await;
-            if matches!(hash_result, Ok(Ok(true))) {
-                // Verified — create membership and update disk_path
+
+            if matches!(outcome, Ok(crate::storage::resolve::MatchOutcome::Verified)) {
                 self.db
                     .update_torrent_file_disk_path(&u.info_hash, u.file_index, &u.disk_path)
                     .await?;
@@ -456,7 +595,7 @@ impl SeedCatalog {
                 );
             } else {
                 debug!(
-                    "piece hash mismatch for file_id={} candidate for {}:{}",
+                    "content proof did not verify file_id={} candidate for {}:{}",
                     u.file_id,
                     hex::encode(&u.info_hash),
                     u.file_index
@@ -485,29 +624,42 @@ impl SeedCatalog {
             .db
             .get_torrent_layout(&info_hash, meta_version, piece_length)
             .await?;
+        let total_size: i64 = db_file_layout.files.iter().map(|f| f.size).sum();
+        let proof = self
+            .candidate_proof_for_stored(
+                &info_hash,
+                meta_version,
+                piece_length,
+                total_size,
+                info_dict.as_deref(),
+            )
+            .await?;
 
-        // Try to resolve unresolved files via managed_files
+        // Try to resolve unresolved files via content-verified managed_files lookup
         let mut any_resolved = false;
         for f in db_file_layout.files.iter() {
+            if f.is_padding || proof.is_synthetic(f.file_index) {
+                continue;
+            }
             // Skip files that already have a valid disk path
             if !f.disk_path.as_os_str().is_empty() && tokio::fs::try_exists(&f.disk_path).await? {
                 any_resolved = true;
                 continue;
             }
 
-            // Try content-based resolution
             let candidates = self.db.find_managed_files_by_size(f.size).await?;
-            if let Some((file_id, disk_path)) = candidates.first() {
+            let ordered: Vec<&(i64, String)> = candidates.iter().collect();
+            if let Some((file_id, disk_path)) = proof
+                .select_candidate(f.file_index, f.offset_in_torrent, f.size, &ordered)
+                .await?
+            {
                 info!(
                     "resolved torrent file index {} (size={}) → {} (file_id={})",
                     f.file_index, f.size, disk_path, file_id
                 );
-                // Update the cached disk_path in torrent_files
                 self.db
                     .update_torrent_file_disk_path(&info_hash, f.file_index, disk_path)
                     .await?;
-                // Create membership
-                // We need the path_in_torrent from torrent_files
                 let path_in_torrent = self
                     .db
                     .get_torrent_file_path(&info_hash, f.file_index)
@@ -618,11 +770,28 @@ impl SeedCatalog {
                 torrent_info.piece_length,
             )
             .await?;
+        let total_size: i64 = db_file_layout.files.iter().map(|f| f.size).sum();
+        let proof = self
+            .candidate_proof_for_stored(
+                info_hash,
+                torrent_info.meta_version,
+                torrent_info.piece_length,
+                total_size,
+                torrent_info.info_dict.as_deref(),
+            )
+            .await?;
         let mut files_resolved = 0u32;
 
         for f in db_file_layout.files.iter() {
+            if f.is_padding || proof.is_synthetic(f.file_index) {
+                continue;
+            }
             let candidates = self.db.find_managed_files_by_size(f.size).await?;
-            if let Some((file_id, disk_path)) = candidates.first() {
+            let ordered: Vec<&(i64, String)> = candidates.iter().collect();
+            if let Some((file_id, disk_path)) = proof
+                .select_candidate(f.file_index, f.offset_in_torrent, f.size, &ordered)
+                .await?
+            {
                 self.db
                     .update_torrent_file_disk_path(info_hash, f.file_index, disk_path)
                     .await?;
@@ -833,10 +1002,15 @@ impl SeedCatalog {
         // Resolve each torrent file to a disk path via content-addressed lookup.
         let data_dir = data_directory.map(PathBuf::from);
 
+        let proof = Self::candidate_proof_for_metainfo(&meta);
         let mut torrent_files = Vec::new();
         let mut memberships: Vec<(i32, i64, String)> = Vec::new();
+        let mut file_offset = 0i64;
 
         for fm in &meta.file_metas {
+            let current_offset = file_offset;
+            file_offset += fm.size;
+
             if fm.is_padding() || fm.is_symlink() {
                 debug!(
                     "synthetic entry {:?} (size={}) — skipping resolution",
@@ -853,9 +1027,11 @@ impl SeedCatalog {
             }
 
             let candidates = self.db.find_managed_files_by_size(fm.size).await?;
+            let ordered = hinted.ordered(&fm.path, &candidates);
 
-            let resolved_path = if let Some((file_id, disk_path)) =
-                hinted.preferred(&fm.path, &candidates)
+            let resolved_path = if let Some((file_id, disk_path)) = proof
+                .select_candidate(fm.file_index, current_offset, fm.size, &ordered)
+                .await?
             {
                 info!(
                     "resolved torrent file {:?} (size={}) → {} (file_id={})",
@@ -874,21 +1050,43 @@ impl SeedCatalog {
                 // Registration stores canonical locations. Detach needs that
                 // same path to reroute or revoke this piece even through an alias.
                 if let Ok(fallback) = tokio::fs::canonicalize(&fallback).await {
-                    let fallback_path = fallback.to_string_lossy().into_owned();
-                    info!(
-                        "resolved torrent file {:?} via data_directory fallback → {:?}",
-                        fm.path, fallback
-                    );
-                    match self.file_store.register_file(&fallback).await {
-                        Ok(_) => {
-                            let candidates = self.db.find_managed_files_by_size(fm.size).await?;
-                            if let Some((file_id, _)) = candidates.first() {
-                                memberships.push((fm.file_index, *file_id, fm.path.clone()));
+                    let check_proof = Arc::clone(&proof);
+                    let check_path = fallback.clone();
+                    let file_index = fm.file_index;
+                    let file_size = fm.size;
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        check_proof.verify_path_sync(
+                            file_index,
+                            current_offset,
+                            file_size,
+                            &check_path,
+                        )
+                    })
+                    .await?;
+                    if outcome != crate::storage::resolve::MatchOutcome::Verified {
+                        warn!(
+                            "rejected data_directory fallback {:?} for {:?}: content verification did not verify ({:?})",
+                            fallback, fm.path, outcome
+                        );
+                        String::new()
+                    } else {
+                        let fallback_path = fallback.to_string_lossy().into_owned();
+                        info!(
+                            "resolved torrent file {:?} via data_directory fallback → {:?}",
+                            fm.path, fallback
+                        );
+                        match self.file_store.register_file(&fallback).await {
+                            Ok(RegisterResult::Registered(file_id))
+                            | Ok(RegisterResult::AlreadyKnown(file_id)) => {
+                                memberships.push((fm.file_index, file_id, fm.path.clone()));
+                                fallback_path
+                            }
+                            Err(e) => {
+                                warn!("failed to register fallback file {:?}: {e}", fallback);
+                                String::new()
                             }
                         }
-                        Err(e) => warn!("failed to register fallback file {:?}: {e}", fallback),
                     }
-                    fallback_path
                 } else {
                     warn!(
                         "unresolved torrent file {:?} (size={}) — no matching managed file, fallback {:?} not found",
@@ -2505,5 +2703,194 @@ mod tests {
         assert_eq!(&result[0..10], &(10..20u8).collect::<Vec<u8>>());
         // Rest should still be zeros
         assert!(result[10..].iter().all(|&b| b == 0));
+    }
+
+    #[tokio::test]
+    async fn catalog_rejects_decoy_fallback_resolves_real_and_invalidates_on_edit() -> Result<()> {
+        use serde_bencode::value::Value;
+        use std::collections::HashMap;
+
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+        let data_dir = tmp.path().join("data");
+        let attach_dir = tmp.path().join("attach");
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&attach_dir)?;
+
+        let piece_length = 16_384i64;
+        let real_bytes: Vec<u8> = (0..(piece_length as usize * 2))
+            .map(|i| ((i * 31) % 251) as u8)
+            .collect();
+        let mut decoy_bytes = real_bytes.clone();
+        // Equal-prefix decoy: piece 0 matches, piece 1 differs!
+        decoy_bytes[piece_length as usize + 7] ^= 0xFF;
+
+        let pieces: Vec<u8> = real_bytes
+            .chunks(piece_length as usize)
+            .flat_map(|c| sha1_hash(c))
+            .collect();
+        let mut info = HashMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"payload.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(piece_length));
+        info.insert(b"length".to_vec(), Value::Int(real_bytes.len() as i64));
+        info.insert(b"pieces".to_vec(), Value::Bytes(pieces));
+        let mut torrent = HashMap::new();
+        torrent.insert(b"info".to_vec(), Value::Dict(info));
+        let torrent_bytes = serde_bencode::to_bytes(&Value::Dict(torrent))?;
+        let torrent_path = tmp.path().join("payload.torrent");
+        std::fs::write(&torrent_path, &torrent_bytes)?;
+
+        // Place an equal-prefix decoy at the exact data_directory fallback path AND register it.
+        let decoy_fallback = data_dir.join("payload.bin");
+        std::fs::write(&decoy_fallback, &decoy_bytes)?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [1u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        catalog.register_file(&decoy_fallback).await?;
+
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(
+                torrent_path.to_string_lossy().as_ref(),
+                Some(data_dir.to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        let info_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        assert_eq!(added.pieces_have, 0, "decoy fallback must not be bound");
+        let layout = db
+            .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
+            .await?;
+        assert!(
+            layout.files[0].disk_path.as_os_str().is_empty(),
+            "rejected decoy must leave disk_path empty"
+        );
+
+        // Attach a directory containing both another decoy and the true file.
+        let decoy2 = attach_dir.join("aaa_decoy.bin");
+        let real_path = attach_dir.join("zzz_real.bin");
+        std::fs::write(&decoy2, &decoy_bytes)?;
+        std::fs::write(&real_path, &real_bytes)?;
+
+        let attached = catalog
+            .attach_paths(&info_hash, &[attach_dir.to_string_lossy().into_owned()])
+            .await?;
+        assert_eq!(attached.pieces_have, 2);
+        assert_eq!(attached.state, "seeding");
+        assert!(
+            catalog.active_swarms.contains_key(&info_hash),
+            "seeding swarm must be active after attach"
+        );
+
+        // Now overwrite the seeded file in-place with same-size different content and rescan.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&real_path, &decoy_bytes)?;
+        let (scan_tx, _scan_rx) = mpsc::channel(16);
+        catalog
+            .scan(
+                &[attach_dir.to_string_lossy().into_owned()],
+                false,
+                &scan_tx,
+            )
+            .await?;
+
+        // Stale disk_path must be cleared, pieces invalidated, state downgraded to registered,
+        // live swarm cancelled, and reconciliation must NOT re-link the edited file.
+        assert!(
+            !catalog.active_swarms.contains_key(&info_hash),
+            "active swarm must be cancelled when all pieces are invalidated by edit"
+        );
+        let layout_after = db
+            .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
+            .await?;
+        assert!(
+            layout_after.files[0].disk_path.as_os_str().is_empty(),
+            "edited file's stale disk_path must be cleared"
+        );
+        assert_eq!(db.count_have_pieces(&info_hash).await?.0, 0);
+        let row = db.get_torrent_info(&info_hash).await?.unwrap();
+        assert_eq!(row.state, TorrentState::Registered);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn editing_one_hardlink_invalidates_sibling_binding_and_active_swarm() -> Result<()> {
+        use crate::storage::deduplication::Deduplication;
+        use serde_bencode::value::Value;
+        use std::collections::HashMap;
+
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_b)?;
+
+        let piece_length = 16_384i64;
+        let data = vec![0x5Au8; piece_length as usize];
+        let path_a = dir_a.join("file.bin");
+        let path_b = dir_b.join("file.bin");
+        std::fs::write(&path_a, &data)?;
+        std::fs::write(&path_b, &data)?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [2u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        catalog.register_file(&path_a).await?;
+        catalog.register_file(&path_b).await?;
+        let dedup = Deduplication::new(FileStore::new(db.clone()))
+            .deduplicate()
+            .await?;
+        assert_eq!(dedup.links_created, 1);
+
+        let mut info = HashMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"file.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(piece_length));
+        info.insert(b"length".to_vec(), Value::Int(data.len() as i64));
+        info.insert(b"pieces".to_vec(), Value::Bytes(sha1_hash(&data).to_vec()));
+        let mut torrent = HashMap::new();
+        torrent.insert(b"info".to_vec(), Value::Dict(info));
+        let torrent_path = tmp.path().join("file.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(torrent))?,
+        )?;
+
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(torrent_path.to_string_lossy().as_ref(), None, tx)
+            .await?;
+        let info_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        assert_eq!(added.pieces_have, 1);
+        assert!(catalog.active_swarms.contains_key(&info_hash));
+
+        // Edit only dir_a/file.bin in-place (which shares its inode with dir_b/file.bin)
+        // and scan ONLY dir_a!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path_a, vec![0xA5u8; piece_length as usize])?;
+        let (scan_tx, _scan_rx) = mpsc::channel(16);
+        catalog
+            .scan(&[dir_a.to_string_lossy().into_owned()], false, &scan_tx)
+            .await?;
+
+        assert!(
+            !catalog.active_swarms.contains_key(&info_hash),
+            "editing one hardlink alias must cancel live swarm bound to either alias"
+        );
+        assert_eq!(db.count_have_pieces(&info_hash).await?.0, 0);
+        let layout = db
+            .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
+            .await?;
+        assert!(layout.files[0].disk_path.as_os_str().is_empty());
+        Ok(())
     }
 }

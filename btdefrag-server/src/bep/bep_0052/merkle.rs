@@ -113,6 +113,37 @@ pub struct MerkleVerification {
 }
 
 impl MerkleVerification {
+    pub(crate) fn from_layer(
+        root: Hash256,
+        piece_length: u64,
+        file_size: u64,
+        layer: Option<&[u8]>,
+    ) -> Option<Self> {
+        if file_size == 0 || piece_length == 0 {
+            return None;
+        }
+        let count = file_size.div_ceil(piece_length);
+        let tree = if count == 1 {
+            None
+        } else {
+            let bytes = layer?;
+            if bytes.len() % 32 != 0 {
+                return None;
+            }
+            let hashes: Vec<Hash256> = bytes
+                .chunks_exact(32)
+                .map(|c| {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(c);
+                    h
+                })
+                .collect();
+            Some(Arc::new(MerkleTree::from_pieces(piece_length, hashes)))
+        };
+        let verification = Self::new(root, piece_length, file_size, tree);
+        verification.tree.is_some().then_some(verification)
+    }
+
     pub(super) fn new(
         root: Hash256,
         piece_length: u64,

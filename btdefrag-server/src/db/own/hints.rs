@@ -387,23 +387,23 @@ impl LocalTorrent {
 pub(crate) struct SeedCandidates(HashMap<(i64, String), Vec<PathBuf>>);
 
 impl SeedCandidates {
-    /// Preserve the store's prior order for ties. All candidates are still
-    /// subject to the seeding coordinator's piece verification.
-    pub(crate) fn preferred<'a>(
+    /// Order same-size candidates with hint-preferred entries first, preserving
+    /// the store's prior order for ties.
+    pub(crate) fn ordered<'a>(
         &self,
         path: &str,
         candidates: &'a [(i64, String)],
-    ) -> Option<&'a (i64, String)> {
+    ) -> Vec<&'a (i64, String)> {
+        let mut refs: Vec<&'a (i64, String)> = candidates.iter().collect();
         if self.0.is_empty() {
-            return candidates.first();
+            return refs;
         }
         let name = Path::new(path).file_name();
-        candidates
-            .iter()
-            .min_by_key(|candidate| match self.0.get(*candidate) {
-                Some(names) if names.iter().any(|n| n.file_name() == name) => 0,
-                Some(_) => 1,
-                None => 2,
-            })
+        refs.sort_by_key(|candidate| match self.0.get(*candidate) {
+            Some(names) if names.iter().any(|n| n.file_name() == name) => 0,
+            Some(_) => 1,
+            None => 2,
+        });
+        refs
     }
 }

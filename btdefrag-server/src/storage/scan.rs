@@ -30,6 +30,7 @@ pub struct ScanResult {
     pub files_skipped: u64,
     pub errors: Vec<String>,
     pub file_paths: Vec<String>,
+    pub invalidated_torrents: Vec<[u8; 20]>,
 }
 
 /// A directory scan that walks paths and registers files via FileStore.
@@ -64,7 +65,7 @@ impl DirectoryScan {
                     match entry {
                         Ok(e) => {
                             let name = e.file_name().to_string_lossy();
-                            if !include_dotfiles && name.starts_with('.') {
+                            if !include_dotfiles && e.depth() > 0 && name.starts_with('.') {
                                 if e.file_type().is_dir() {
                                     it.skip_current_dir();
                                 }
@@ -90,6 +91,7 @@ impl DirectoryScan {
         let mut files_registered = 0u64;
         let mut files_skipped = 0u64;
         let mut errors = Vec::new();
+        let mut invalidated_torrents = Vec::new();
 
         let _ = progress_tx
             .send(ScanProgress::Registering {
@@ -105,25 +107,14 @@ impl DirectoryScan {
                 info!("scan progress: {}/{} files", i + 1, files_found);
             }
 
-            // Skip empty files.
-            match tokio::fs::metadata(path).await {
-                Ok(meta) if meta.len() == 0 => {
-                    files_skipped += 1;
-                    continue;
-                }
-                Err(e) => {
-                    errors.push(format!("{}: {}", path.display(), e));
-                    continue;
-                }
-                _ => {}
-            }
-
-            match self.file_store.register_file(path).await {
-                Ok(RegisterResult::Registered(_)) => {
+            match self.file_store.register_file_tracking(path).await {
+                Ok((RegisterResult::Registered(_), invalidated)) => {
                     files_registered += 1;
+                    invalidated_torrents.extend(invalidated);
                 }
-                Ok(RegisterResult::AlreadyKnown(_)) => {
+                Ok((RegisterResult::AlreadyKnown(_), invalidated)) => {
                     files_skipped += 1;
+                    invalidated_torrents.extend(invalidated);
                 }
                 Err(e) => {
                     errors.push(format!("{}: {}", path.display(), e));
@@ -157,6 +148,37 @@ impl DirectoryScan {
             files_skipped,
             errors,
             file_paths,
+            invalidated_torrents,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::own::OwnDb;
+
+    #[tokio::test]
+    async fn scan_registers_empty_zero_byte_files() -> Result<()> {
+        let db = OwnDb::connect_in_memory().await?;
+        let store = FileStore::new(db.clone());
+        let dir = tempfile::tempdir()?;
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, b"")?;
+
+        let (tx, _rx) = mpsc::channel(16);
+        let res = DirectoryScan::new(store)
+            .scan_directories(&[dir.path().to_string_lossy().into_owned()], false, &tx)
+            .await?;
+
+        assert_eq!(res.files_found, 1);
+        assert_eq!(res.files_registered, 1);
+        assert_eq!(res.files_skipped, 0);
+        assert!(res.errors.is_empty());
+
+        let files = db.list_managed_files().await?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0.size, 0);
+        Ok(())
     }
 }
