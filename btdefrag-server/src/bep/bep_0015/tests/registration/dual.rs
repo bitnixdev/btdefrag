@@ -24,6 +24,17 @@ impl Pair {
         Ok(Self { first, other, port })
     }
 
+    // A sandbox may list only 127.0.0.1 for localhost even when ::1 works.
+    fn client(&self) -> Result<UdpTrackerClient> {
+        Ok(UdpTrackerClient {
+            loopback: Some(|port| TrackerAddresses::Dual {
+                ipv4: (std::net::Ipv4Addr::LOCALHOST, port).into(),
+                ipv6: (std::net::Ipv6Addr::LOCALHOST, port).into(),
+            }),
+            ..UdpTrackerClient::from_sources(AnnounceSources::default())?
+        })
+    }
+
     async fn capture(&self, connecting: bool, early: bool) -> Result<(Packet, Packet)> {
         let (_, connect) = tokio::try_join!(self.first.connect(61), self.other.read())?;
         assert_eq!(connect.action(), 0);
@@ -68,8 +79,9 @@ impl Pair {
     }
 
     async fn play(self, connecting: bool, early: bool, accepted: bool) -> Result<()> {
-        let client =
-            TrackerClient::new().with_loopback_txt(&format!("BITTORRENT UDP:{}", self.port));
+        let client = TrackerClient::new()
+            .with_udp_client(self.client()?)
+            .with_loopback_txt(&format!("BITTORRENT UDP:{}", self.port));
         let url = format!("udp://localhost:{}/announce", self.port);
         let mut session = TrackerSession::new(
             Arc::new(client),
@@ -122,7 +134,7 @@ impl Pair {
 #[tokio::test]
 async fn a_normal_registration_waits_for_the_longer_interval() -> Result<()> {
     let pair = Pair::open(true).await?;
-    let client = UdpTrackerClient::from_sources(AnnounceSources::default())?;
+    let client = pair.client()?;
     let mut request = pair.first.request(8);
     request.tracker_url = format!("udp://localhost:{}/announce", pair.port);
     let registration = Registration::from(request.event);

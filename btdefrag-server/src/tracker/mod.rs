@@ -711,6 +711,14 @@ impl TrackerClient {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_udp_client(self, client: UdpTrackerClient) -> Self {
+        Self {
+            udp_client: tokio::sync::OnceCell::new_with(Some(client)),
+            ..self
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_loopback_txt(self, declaration: &str) -> Self {
         Self {
             loopback_txt: Some(declaration.as_bytes().to_vec()),

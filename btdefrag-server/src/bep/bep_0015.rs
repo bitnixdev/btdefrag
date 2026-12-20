@@ -47,14 +47,6 @@ impl TryFrom<&str> for Tracker {
     }
 }
 
-impl Tracker {
-    async fn addresses(&self) -> Result<TrackerAddresses> {
-        let host = self.0.host_str().context("missing tracker host")?;
-        let port = self.0.port().context("missing tracker port")?;
-        TrackerAddresses::udp(host, port).await
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Route {
     source: IpAddr,
@@ -169,6 +161,8 @@ impl Connections {
 pub(crate) struct UdpTrackerClient {
     sources: AnnounceSources,
     connections: Connections,
+    #[cfg(test)]
+    loopback: Option<fn(u16) -> TrackerAddresses>,
 }
 
 impl UdpTrackerClient {
@@ -180,7 +174,21 @@ impl UdpTrackerClient {
         Ok(Self {
             sources,
             connections: Connections::default(),
+            #[cfg(test)]
+            loopback: None,
         })
+    }
+
+    async fn destinations(&self, tracker: &Tracker) -> Result<TrackerAddresses> {
+        let host = tracker.0.host_str().context("missing tracker host")?;
+        let port = tracker.0.port().context("missing tracker port")?;
+        #[cfg(test)]
+        if host == "localhost"
+            && let Some(resolve) = self.loopback
+        {
+            return Ok(resolve(port));
+        }
+        TrackerAddresses::udp(host, port).await
     }
 
     #[cfg(test)]
@@ -196,8 +204,7 @@ impl UdpTrackerClient {
         let tracker = Tracker::try_from(req.tracker_url.as_str())?;
         let succeeded = AtomicBool::new(false);
         let answered = &succeeded;
-        tracker
-            .addresses()
+        self.destinations(&tracker)
             .await?
             .announce(&self.sources, |source, tracker| {
                 registration.route(async move {
@@ -226,7 +233,7 @@ impl UdpTrackerClient {
             !hashes.is_empty(),
             "UDP trackers do not support a full scrape"
         );
-        let addresses = Tracker::try_from(url)?.addresses().await?;
+        let addresses = self.destinations(&Tracker::try_from(url)?).await?;
         let mut rows = Vec::with_capacity(hashes.len());
         for batch in hashes.chunks(Operation::BATCH_SIZE) {
             let answered = AtomicBool::new(false);
