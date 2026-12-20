@@ -117,6 +117,23 @@ impl From<DownloadStatus> for btdefrag_proto::btdefrag::DownloadInfo {
     }
 }
 
+impl From<DownloadStatus> for btdefrag_web_types::DownloadSummary {
+    fn from(status: DownloadStatus) -> Self {
+        let progress_pct = status.progress_pct();
+        Self {
+            download_id: status.download_id,
+            target_path: status.target_path,
+            target_size: status.target_size,
+            state: status.state.to_string(),
+            bytes_downloaded: status.bytes_downloaded,
+            bytes_verified: status.bytes_verified,
+            progress_pct,
+            source_count: status.source_count,
+            peers_connected: status.peers_connected.unwrap_or(0),
+        }
+    }
+}
+
 /// A wire identity can be exactly twenty bytes. A full v2 identity must
 /// match the complete digest even when the wire prefix already matches.
 enum ExpectedHash {

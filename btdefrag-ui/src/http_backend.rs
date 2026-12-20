@@ -1,16 +1,39 @@
-use btdefrag_web_types::{ActionOutcome, DashboardSnapshot, TorrentDetailSnapshot};
+use std::cell::RefCell;
+
+use btdefrag_web_types::{
+    ActionOutcome, AddMagnetOutcome, AddMagnetRequest, DashboardSnapshot, TorrentDetailSnapshot,
+    UploadTorrentOutcome,
+};
+use js_sys::Uint8Array;
 use js_sys::futures::{JsFuture, spawn_local};
 use serde::de::DeserializeOwned;
-use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::{Event, EventSource, Headers, RequestInit, Response};
+use wasm_bindgen::{JsCast, JsValue};
+use web_sys::{
+    Event, EventSource, File, Headers, HtmlElement, HtmlInputElement, RequestInit, Response,
+};
 
 use crate::backend::{
-    Backend, BackendError, BackendReply, BackendSink, EventSink, EventSubscription,
+    Backend, BackendError, BackendReply, BackendSink, EventSink, EventSubscription, FilePickSink,
 };
 use crate::domain::{
     ActionKind, DashboardViewData, InfoHashHex, TorrentDetailViewData, parse_http_error_message,
 };
+
+struct ActiveFilePicker {
+    input: HtmlInputElement,
+    _on_change: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for ActiveFilePicker {
+    fn drop(&mut self) {
+        self.input.remove();
+    }
+}
+
+thread_local! {
+    static ACTIVE_PICKER: RefCell<Option<ActiveFilePicker>> = const { RefCell::new(None) };
+}
 
 /// Browser `fetch` + `EventSource` implementation of `Backend`.
 #[derive(Default)]
@@ -45,16 +68,33 @@ impl Drop for SseSubscription {
 }
 
 async fn request_json<T: DeserializeOwned>(method: &str, url: &str) -> Result<T, BackendError> {
+    request_json_with_body(method, url, None, None).await
+}
+
+async fn request_json_with_body<T: DeserializeOwned>(
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    body: Option<&JsValue>,
+) -> Result<T, BackendError> {
     let window =
         web_sys::window().ok_or_else(|| BackendError::Network("no browser window".to_owned()))?;
     let headers = Headers::new().map_err(|err| BackendError::Network(format!("{err:?}")))?;
     headers
         .set("Accept", "application/json")
         .map_err(|err| BackendError::Network(format!("{err:?}")))?;
+    if let Some(ct) = content_type {
+        headers
+            .set("Content-Type", ct)
+            .map_err(|err| BackendError::Network(format!("{err:?}")))?;
+    }
 
     let init = RequestInit::new();
     init.set_method(method);
-    init.set_headers_headers(&headers);
+    init.set_headers(&headers);
+    if let Some(payload) = body {
+        init.set_body(payload);
+    }
 
     let promise = window.fetch_with_str_and_init(url, &init);
     let response: Response = JsFuture::from(promise)
@@ -67,18 +107,83 @@ async fn request_json<T: DeserializeOwned>(method: &str, url: &str) -> Result<T,
     let text_promise = response
         .text()
         .map_err(|err| BackendError::Network(format!("{err:?}")))?;
-    let body = JsFuture::from(text_promise)
+    let body_text = JsFuture::from(text_promise)
         .await
         .map_err(|err| BackendError::Network(format!("{err:?}")))?
         .as_string()
         .ok_or_else(|| BackendError::Decode("non-string response body".to_owned()))?;
 
     if !response.ok() {
-        let message = parse_http_error_message(status, &body);
+        let message = parse_http_error_message(status, &body_text);
         return Err(BackendError::from_status(status, message));
     }
 
-    serde_json::from_str(&body).map_err(|err| BackendError::Decode(err.to_string()))
+    serde_json::from_str(&body_text).map_err(|err| BackendError::Decode(err.to_string()))
+}
+
+async fn read_browser_file(file: File) -> Result<(String, Vec<u8>), String> {
+    let name = file.name();
+    let buf = JsFuture::from(file.array_buffer())
+        .await
+        .map_err(|err| format!("failed to read {name}: {err:?}"))?;
+    let bytes = Uint8Array::new(&buf).to_vec();
+    Ok((name, bytes))
+}
+
+/// Opens an ephemeral `<input type="file" accept=".torrent">` and delivers `(expected_gen, filename, bytes)`.
+pub fn pick_torrent_file(expected_gen: u64, sink: FilePickSink) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        sink(expected_gen, Err("no browser document".to_owned()));
+        return;
+    };
+    let Some(body) = document.body() else {
+        sink(expected_gen, Err("no document body".to_owned()));
+        return;
+    };
+    let Ok(el) = document.create_element("input") else {
+        sink(expected_gen, Err("failed to create file input".to_owned()));
+        return;
+    };
+    let Ok(input) = el.dyn_into::<HtmlInputElement>() else {
+        sink(expected_gen, Err("unexpected input element".to_owned()));
+        return;
+    };
+    input.set_type("file");
+    input.set_accept(".torrent");
+    if let Some(html_el) = input.dyn_ref::<HtmlElement>() {
+        let _ = html_el.style().set_property("display", "none");
+    }
+
+    let input_for_cb = input.clone();
+    let on_change = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        let file = input_for_cb.files().and_then(|list| list.get(0));
+        input_for_cb.remove();
+        let sink = sink.clone();
+        spawn_local(async move {
+            ACTIVE_PICKER.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            if let Some(file) = file {
+                sink(expected_gen, read_browser_file(file).await);
+            }
+        });
+    });
+
+    if input
+        .add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref())
+        .is_err()
+    {
+        return;
+    }
+
+    let _ = body.append_child(&input);
+    ACTIVE_PICKER.with(|slot| {
+        *slot.borrow_mut() = Some(ActiveFilePicker {
+            input: input.clone(),
+            _on_change: on_change,
+        });
+    });
+    input.click();
 }
 
 impl Backend for HttpBackend {
@@ -112,14 +217,83 @@ impl Backend for HttpBackend {
     fn execute_action(&self, action: ActionKind, action_id: u64, reply: BackendSink) {
         let key = action.key();
         let (method, url) = action.method_and_path();
-        spawn_local(async move {
-            let result = request_json::<ActionOutcome>(method, &url).await;
-            reply(BackendReply::Action {
-                key,
-                action_id,
-                result,
-            });
-        });
+        match action {
+            ActionKind::AddMagnet {
+                uri,
+                output_directory,
+            } => {
+                spawn_local(async move {
+                    let payload = AddMagnetRequest {
+                        uri,
+                        output_directory,
+                    };
+                    let result = match serde_json::to_string(&payload) {
+                        Ok(json) => {
+                            let body = JsValue::from_str(&json);
+                            request_json_with_body::<AddMagnetOutcome>(
+                                method,
+                                &url,
+                                Some("application/json"),
+                                Some(&body),
+                            )
+                            .await
+                            .map(|out| ActionOutcome {
+                                ok: out.ok,
+                                message: out.message,
+                            })
+                        }
+                        Err(err) => Err(BackendError::Decode(err.to_string())),
+                    };
+                    reply(BackendReply::Action {
+                        key,
+                        action_id,
+                        result,
+                    });
+                });
+            }
+            ActionKind::UploadTorrent { bytes, .. } => {
+                spawn_local(async move {
+                    let array = Uint8Array::from(bytes.as_slice());
+                    let body: JsValue = array.into();
+                    let outcome = request_json_with_body::<UploadTorrentOutcome>(
+                        method,
+                        &url,
+                        Some("application/octet-stream"),
+                        Some(&body),
+                    )
+                    .await;
+                    let (result, info_hash) = match outcome {
+                        Ok(out) => {
+                            let hash = out.info_hash.as_deref().and_then(InfoHashHex::parse);
+                            (
+                                Ok(ActionOutcome {
+                                    ok: out.ok,
+                                    message: out.message,
+                                }),
+                                hash,
+                            )
+                        }
+                        Err(err) => (Err(err), None),
+                    };
+                    reply(BackendReply::TorrentUploaded {
+                        key,
+                        action_id,
+                        result,
+                        info_hash,
+                    });
+                });
+            }
+            _ => {
+                spawn_local(async move {
+                    let result = request_json::<ActionOutcome>(method, &url).await;
+                    reply(BackendReply::Action {
+                        key,
+                        action_id,
+                        result,
+                    });
+                });
+            }
+        }
     }
 
     fn subscribe_events(&self, sink: EventSink) -> Option<Box<dyn EventSubscription>> {
@@ -145,5 +319,9 @@ impl Backend for HttpBackend {
             on_data_changed,
             on_open,
         }))
+    }
+
+    fn pick_torrent_file(&self, expected_gen: u64, sink: FilePickSink) {
+        pick_torrent_file(expected_gen, sink);
     }
 }

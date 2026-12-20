@@ -1,13 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rune::Tx;
+use rune::{FileHandle, TextEdit, Tx};
 
-use crate::backend::{Backend, BackendError, BackendReply, BackendSink, EventSink};
+use crate::backend::{Backend, BackendError, BackendReply, BackendSink, EventSink, FilePickSink};
 use crate::domain::{
-    ActionKey, ActionKind, DashboardViewData, InfoHashHex, Route, ToastNotice,
-    TorrentDetailViewData,
+    ActionKey, ActionKind, DashboardViewData, DownloadId, FileId, InfoHashHex, Route, ToastNotice,
+    TorrentDetailViewData, TransferFilter,
 };
 
 const DOWNLOAD_POLL_SECS: f64 = 1.5;
@@ -40,11 +40,185 @@ impl<T> LoadState<T> {
     }
 }
 
+/// Closed state of the expandable dashboard add-transfer composer.
+#[derive(Default)]
+pub enum AddComposer {
+    #[default]
+    Closed,
+    Magnet {
+        uri: TextEdit,
+        output_dir: TextEdit,
+    },
+    Upload {
+        data_dir: TextEdit,
+        file_name: Option<String>,
+        file_bytes: Option<Vec<u8>>,
+        drag_hover: bool,
+    },
+}
+
+/// Dashboard filter, search query, and expandable add-transfer composer state.
+#[derive(Default)]
+pub struct WorkspaceControls {
+    pub filter: TransferFilter,
+    pub search: TextEdit,
+    pub composer: AddComposer,
+    composer_gen: u64,
+}
+
+impl WorkspaceControls {
+    pub fn composer_gen(&self) -> u64 {
+        self.composer_gen
+    }
+
+    pub fn bump_composer_gen(&mut self) -> u64 {
+        self.composer_gen = self.composer_gen.wrapping_add(1);
+        self.composer_gen
+    }
+
+    pub fn open_magnet(&mut self) {
+        if !matches!(self.composer, AddComposer::Magnet { .. }) {
+            self.bump_composer_gen();
+            self.composer = AddComposer::Magnet {
+                uri: TextEdit::default(),
+                output_dir: TextEdit::default(),
+            };
+        }
+    }
+
+    pub fn open_upload(&mut self) {
+        if !matches!(self.composer, AddComposer::Upload { .. }) {
+            self.bump_composer_gen();
+            self.composer = AddComposer::Upload {
+                data_dir: TextEdit::default(),
+                file_name: None,
+                file_bytes: None,
+                drag_hover: false,
+            };
+        }
+    }
+
+    pub fn close_composer(&mut self) {
+        if !matches!(self.composer, AddComposer::Closed) {
+            self.bump_composer_gen();
+            self.composer = AddComposer::Closed;
+        }
+    }
+
+    pub fn close_composer_if_gen(&mut self, expected_gen: u64) -> bool {
+        if self.composer_gen == expected_gen && !matches!(self.composer, AddComposer::Closed) {
+            self.bump_composer_gen();
+            self.composer = AddComposer::Closed;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_upload_file_if_gen(
+        &mut self,
+        expected_gen: u64,
+        name: String,
+        bytes: Vec<u8>,
+    ) -> bool {
+        if self.composer_gen != expected_gen {
+            return false;
+        }
+        if let AddComposer::Upload {
+            file_name,
+            file_bytes,
+            drag_hover,
+            ..
+        } = &mut self.composer
+        {
+            *file_name = Some(name);
+            *file_bytes = Some(bytes);
+            *drag_hover = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_upload_file(&mut self, name: String, bytes: Vec<u8>) {
+        if let AddComposer::Upload {
+            file_name,
+            file_bytes,
+            drag_hover,
+            ..
+        } = &mut self.composer
+        {
+            *file_name = Some(name);
+            *file_bytes = Some(bytes);
+            *drag_hover = false;
+        } else {
+            self.bump_composer_gen();
+            self.composer = AddComposer::Upload {
+                data_dir: TextEdit::default(),
+                file_name: Some(name),
+                file_bytes: Some(bytes),
+                drag_hover: false,
+            };
+        }
+    }
+
+    pub fn set_drag_hover(&mut self, hover: bool) {
+        if let AddComposer::Upload { drag_hover, .. } = &mut self.composer {
+            *drag_hover = hover;
+        }
+    }
+}
+
+/// Captured draft fields for an async submission so late replies never discard newer edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SubmittedDraft {
+    Magnet {
+        uri: String,
+        output_dir: Option<String>,
+    },
+    Upload {
+        filename: String,
+        data_dir: Option<String>,
+    },
+}
+
+impl SubmittedDraft {
+    fn matches(&self, composer: &AddComposer) -> bool {
+        match (self, composer) {
+            (
+                Self::Magnet { uri, output_dir },
+                AddComposer::Magnet {
+                    uri: cur_uri,
+                    output_dir: cur_out,
+                },
+            ) => cur_uri.text.trim() == uri && trimmed_non_empty(&cur_out.text) == *output_dir,
+            (
+                Self::Upload { filename, data_dir },
+                AddComposer::Upload {
+                    data_dir: cur_dir,
+                    file_name: Some(cur_name),
+                    ..
+                },
+            ) => cur_name == filename && trimmed_non_empty(&cur_dir.text) == *data_dir,
+            _ => false,
+        }
+    }
+}
+
+/// Captured composer generation, draft fields, and originating route for an async submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubmissionContext {
+    composer_gen: u64,
+    origin_route: Route,
+    draft: SubmittedDraft,
+}
+
 /// Tracks active mutation keys so pending buttons disable and prevent double-submission.
 #[derive(Default)]
 struct ActionTracker {
     seq: u64,
     active: BTreeSet<ActionKey>,
+    submissions: BTreeMap<u64, SubmissionContext>,
 }
 
 impl ActionTracker {
@@ -56,8 +230,15 @@ impl ActionTracker {
         Some(self.seq)
     }
 
-    fn finish(&mut self, key: &ActionKey) {
+    fn begin_submission(&mut self, key: ActionKey, context: SubmissionContext) -> Option<u64> {
+        let action_id = self.begin(key)?;
+        self.submissions.insert(action_id, context);
+        Some(action_id)
+    }
+
+    fn finish(&mut self, key: &ActionKey, action_id: u64) -> Option<SubmissionContext> {
         self.active.remove(key);
+        self.submissions.remove(&action_id)
     }
 
     fn contains(&self, key: &ActionKey) -> bool {
@@ -65,12 +246,13 @@ impl ActionTracker {
     }
 }
 
-/// Holds loaded snapshots, pending action deduplication keys, and the active toast banner.
+/// Holds loaded snapshots, workspace controls, pending action keys, and the active toast banner.
 pub struct ViewStore {
     dashboard: LoadState<Arc<DashboardViewData>>,
     torrent: LoadState<Arc<TorrentDetailViewData>>,
     actions: ActionTracker,
     toast: Option<ToastNotice>,
+    controls: WorkspaceControls,
 }
 
 impl Default for ViewStore {
@@ -80,6 +262,7 @@ impl Default for ViewStore {
             torrent: LoadState::Idle,
             actions: ActionTracker::default(),
             toast: None,
+            controls: WorkspaceControls::default(),
         }
     }
 }
@@ -124,10 +307,11 @@ impl RefreshGate {
     }
 }
 
-/// Pairs the active `Backend` with the UI's reply sink.
+/// Pairs the active `Backend` with the UI's reply and file-pick sinks.
 pub struct Transport {
     backend: Arc<dyn Backend>,
     sink: Option<BackendSink>,
+    file_sink: Option<FilePickSink>,
 }
 
 impl Transport {
@@ -135,6 +319,7 @@ impl Transport {
         Self {
             backend,
             sink: None,
+            file_sink: None,
         }
     }
 
@@ -142,11 +327,21 @@ impl Transport {
         self.sink = Some(sink);
     }
 
+    pub fn attach_file_sink(&mut self, sink: FilePickSink) {
+        self.file_sink = Some(sink);
+    }
+
     pub fn subscribe_events(
         &self,
         sink: EventSink,
     ) -> Option<Box<dyn crate::backend::EventSubscription>> {
         self.backend.subscribe_events(sink)
+    }
+
+    fn pick_torrent_file(&self, expected_gen: u64) {
+        if let Some(sink) = self.file_sink.clone() {
+            self.backend.pick_torrent_file(expected_gen, sink);
+        }
     }
 
     fn dispatch_route(&self, route: &Route, epoch: u64, initial: bool) {
@@ -192,6 +387,10 @@ impl UiState {
         self.transport.attach_sink(sink);
     }
 
+    pub fn attach_file_sink(&mut self, sink: FilePickSink) {
+        self.transport.attach_file_sink(sink);
+    }
+
     pub fn route(&self) -> &Route {
         &self.route
     }
@@ -208,12 +407,250 @@ impl UiState {
         self.view.toast.as_ref()
     }
 
+    pub fn filter(&self) -> TransferFilter {
+        self.view.controls.filter
+    }
+
+    pub fn search_edit(&self) -> &TextEdit {
+        &self.view.controls.search
+    }
+
+    pub fn search_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.view.controls.search
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.view.controls.search.text
+    }
+
+    pub fn composer(&self) -> &AddComposer {
+        &self.view.controls.composer
+    }
+
     pub fn is_action_pending(&self, key: &ActionKey) -> bool {
         self.view.actions.contains(key)
     }
 
     pub fn dismiss_toast(&mut self) {
         self.view.toast = None;
+    }
+
+    pub fn set_filter(&mut self, filter: TransferFilter) {
+        self.view.controls.filter = filter;
+    }
+
+    pub fn open_magnet_composer(&mut self) {
+        self.view.controls.open_magnet();
+    }
+
+    pub fn open_upload_composer(&mut self) {
+        self.view.controls.open_upload();
+    }
+
+    pub fn close_composer(&mut self) {
+        self.view.controls.close_composer();
+    }
+
+    pub fn magnet_uri_edit_mut(&mut self) -> Option<&mut TextEdit> {
+        match &mut self.view.controls.composer {
+            AddComposer::Magnet { uri, .. } => Some(uri),
+            _ => None,
+        }
+    }
+
+    pub fn magnet_output_dir_edit_mut(&mut self) -> Option<&mut TextEdit> {
+        match &mut self.view.controls.composer {
+            AddComposer::Magnet { output_dir, .. } => Some(output_dir),
+            _ => None,
+        }
+    }
+
+    pub fn upload_data_dir_edit_mut(&mut self) -> Option<&mut TextEdit> {
+        match &mut self.view.controls.composer {
+            AddComposer::Upload { data_dir, .. } => Some(data_dir),
+            _ => None,
+        }
+    }
+
+    pub fn set_upload_drag_hover(&mut self, hover: bool) {
+        self.view.controls.set_drag_hover(hover);
+    }
+
+    pub fn set_upload_file(&mut self, name: String, bytes: Vec<u8>) {
+        self.view.controls.set_upload_file(name, bytes);
+    }
+
+    pub fn open_file_picker(&mut self) {
+        if matches!(self.view.controls.composer, AddComposer::Upload { .. }) {
+            let expected_gen = self.view.controls.bump_composer_gen();
+            self.transport.pick_torrent_file(expected_gen);
+        }
+    }
+
+    pub fn apply_picked_file(
+        &mut self,
+        expected_gen: u64,
+        result: Result<(String, Vec<u8>), String>,
+    ) -> bool {
+        if self.view.controls.composer_gen() != expected_gen
+            || !matches!(self.view.controls.composer, AddComposer::Upload { .. })
+        {
+            return false;
+        }
+        match result {
+            Ok((name, bytes)) => {
+                self.view
+                    .controls
+                    .set_upload_file_if_gen(expected_gen, name, bytes);
+            }
+            Err(message) => {
+                self.view.toast = Some(ToastNotice::new(false, message));
+            }
+        }
+        true
+    }
+
+    pub fn on_torrent_files_dropped(&mut self, files: &[FileHandle]) -> bool {
+        self.view.controls.set_drag_hover(false);
+        if !matches!(self.view.controls.composer, AddComposer::Upload { .. }) {
+            return false;
+        }
+        let Some(handle) = files.first().cloned() else {
+            return false;
+        };
+        let expected_gen = self.view.controls.bump_composer_gen();
+        let name = handle.name().to_owned();
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(sink) = self.transport.file_sink.clone() {
+                js_sys::futures::spawn_local(async move {
+                    let result = handle
+                        .read()
+                        .await
+                        .map(|bytes| (name.clone(), bytes))
+                        .map_err(|err| format!("failed to read {name}: {err}"));
+                    sink(expected_gen, result);
+                });
+            }
+            true
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if handle.path().is_none() {
+                let result = handle
+                    .read_bytes()
+                    .map(|bytes| (name.clone(), bytes))
+                    .map_err(|err| format!("failed to read {name}: {err}"));
+                return self.apply_picked_file(expected_gen, result);
+            }
+            if let Some(sink) = self.transport.file_sink.clone() {
+                let _ = std::thread::Builder::new()
+                    .name("btdefrag-read-torrent".to_owned())
+                    .spawn(move || {
+                        let result = handle
+                            .read_bytes()
+                            .map(|bytes| (name.clone(), bytes))
+                            .map_err(|err| format!("failed to read {name}: {err}"));
+                        sink(expected_gen, result);
+                    });
+            }
+            true
+        }
+    }
+
+    pub fn on_torrent_files_rejected(&mut self, files: &[FileHandle]) -> bool {
+        self.view.controls.set_drag_hover(false);
+        let name = files
+            .first()
+            .map(FileHandle::name)
+            .unwrap_or("file")
+            .to_owned();
+        self.view.toast = Some(ToastNotice::new(
+            false,
+            format!("Unsupported file \"{name}\" — drop a .torrent file"),
+        ));
+        true
+    }
+
+    pub fn submit_magnet(&mut self) -> bool {
+        let (uri, output_directory) = match &self.view.controls.composer {
+            AddComposer::Magnet { uri, output_dir } => {
+                let trimmed_uri = uri.text.trim().to_owned();
+                if trimmed_uri.is_empty() {
+                    return false;
+                }
+                let out_dir = trimmed_non_empty(&output_dir.text);
+                (trimmed_uri, out_dir)
+            }
+            _ => return false,
+        };
+        let context = SubmissionContext {
+            composer_gen: self.view.controls.composer_gen(),
+            origin_route: self.route.clone(),
+            draft: SubmittedDraft::Magnet {
+                uri: uri.clone(),
+                output_dir: output_directory.clone(),
+            },
+        };
+        self.trigger_submission(
+            ActionKind::AddMagnet {
+                uri,
+                output_directory,
+            },
+            context,
+        )
+    }
+
+    pub fn submit_upload(&mut self) -> bool {
+        let (filename, bytes, data_directory) = match &self.view.controls.composer {
+            AddComposer::Upload {
+                data_dir,
+                file_name: Some(name),
+                file_bytes: Some(bytes),
+                ..
+            } => (
+                name.clone(),
+                bytes.clone(),
+                trimmed_non_empty(&data_dir.text),
+            ),
+            _ => return false,
+        };
+        let context = SubmissionContext {
+            composer_gen: self.view.controls.composer_gen(),
+            origin_route: self.route.clone(),
+            draft: SubmittedDraft::Upload {
+                filename: filename.clone(),
+                data_dir: data_directory.clone(),
+            },
+        };
+        self.trigger_submission(
+            ActionKind::UploadTorrent {
+                filename,
+                bytes,
+                data_directory,
+            },
+            context,
+        )
+    }
+
+    pub fn start_torrent(&mut self, hash: InfoHashHex) -> bool {
+        self.trigger_action(ActionKind::StartTorrent(hash))
+    }
+
+    pub fn stop_torrent(&mut self, hash: InfoHashHex) -> bool {
+        self.trigger_action(ActionKind::StopTorrent(hash))
+    }
+
+    pub fn pause_file(&mut self, id: FileId) -> bool {
+        self.trigger_action(ActionKind::PauseFile(id))
+    }
+
+    pub fn resume_file(&mut self, id: FileId) -> bool {
+        self.trigger_action(ActionKind::ResumeFile(id))
+    }
+
+    pub fn cancel_download(&mut self, id: DownloadId) -> bool {
+        self.trigger_action(ActionKind::CancelDownload(id))
     }
 
     pub fn start_initial_load(&mut self, initial_url: Option<&str>, tx: &mut Tx) -> bool {
@@ -271,6 +708,15 @@ impl UiState {
         true
     }
 
+    fn trigger_submission(&mut self, action: ActionKind, context: SubmissionContext) -> bool {
+        let key = action.key();
+        let Some(action_id) = self.view.actions.begin_submission(key, context) else {
+            return false;
+        };
+        self.transport.dispatch_action(action, action_id);
+        true
+    }
+
     pub fn apply_reply(&mut self, reply: BackendReply, tx: &mut Tx) -> bool {
         match reply {
             BackendReply::Dashboard {
@@ -282,6 +728,7 @@ impl UiState {
                     return false;
                 }
                 self.apply_dashboard_result(result, initial, tx);
+                self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
                 }
@@ -304,16 +751,62 @@ impl UiState {
             }
             BackendReply::Action {
                 key,
-                action_id: _,
+                action_id,
                 result,
             } => {
-                self.view.actions.finish(&key);
+                let submission = self.view.actions.finish(&key, action_id);
                 match result {
                     Ok(outcome) => {
                         let ok = outcome.ok;
                         self.view.toast = Some(ToastNotice::from_outcome(outcome));
                         if ok {
+                            if key == ActionKey::new("add-magnet")
+                                && let Some(ctx) = submission
+                                && ctx.draft.matches(&self.view.controls.composer)
+                            {
+                                self.view.controls.close_composer_if_gen(ctx.composer_gen);
+                            }
                             self.request_refresh(false);
+                        }
+                    }
+                    Err(err) => {
+                        self.view.toast = Some(ToastNotice::new(false, err.to_string()));
+                    }
+                }
+                true
+            }
+            BackendReply::TorrentUploaded {
+                key,
+                action_id,
+                result,
+                info_hash,
+            } => {
+                let submission = self.view.actions.finish(&key, action_id);
+                match result {
+                    Ok(outcome) => {
+                        let ok = outcome.ok;
+                        self.view.toast = Some(ToastNotice::from_outcome(outcome));
+                        if ok {
+                            let same_submission = submission.as_ref().is_some_and(|ctx| {
+                                ctx.composer_gen == self.view.controls.composer_gen()
+                                    && ctx.draft.matches(&self.view.controls.composer)
+                            });
+                            let same_route = submission
+                                .as_ref()
+                                .is_some_and(|ctx| ctx.origin_route == self.route);
+                            if let Some(ctx) = submission
+                                && same_submission
+                            {
+                                self.view.controls.close_composer_if_gen(ctx.composer_gen);
+                            }
+                            if same_submission
+                                && same_route
+                                && let Some(hash) = info_hash
+                            {
+                                self.navigate(Route::TorrentDetail(hash), true, tx);
+                            } else {
+                                self.request_refresh(false);
+                            }
                         }
                     }
                     Err(err) => {
@@ -325,7 +818,7 @@ impl UiState {
         }
     }
 
-    /// Bounded periodic refresh strictly while viewing a torrent with active downloads.
+    /// Bounded periodic refresh strictly while viewing a route with active downloads.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         if !self.active_has_downloads() {
             self.refresh.next_poll_at = None;
@@ -430,12 +923,19 @@ impl UiState {
     }
 
     fn active_has_downloads(&self) -> bool {
-        matches!(self.route, Route::TorrentDetail(_))
-            && self
+        match self.route {
+            Route::Dashboard => self
+                .view
+                .dashboard
+                .ready()
+                .is_some_and(|d| d.has_active_downloads()),
+            Route::TorrentDetail(_) => self
                 .view
                 .torrent
                 .ready()
-                .is_some_and(|d| d.has_active_downloads())
+                .is_some_and(|d| d.has_active_downloads()),
+            Route::NotFound(_) => false,
+        }
     }
 
     fn sync_download_poll(&mut self, tx: &mut Tx) {
@@ -448,4 +948,9 @@ impl UiState {
             self.refresh.next_poll_at = None;
         }
     }
+}
+
+fn trimmed_non_empty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }

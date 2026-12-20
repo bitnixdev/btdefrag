@@ -28,6 +28,33 @@ use merkle::PieceEvidence;
 
 mod merkle;
 
+/// Expected transfer-control failures distinct from unexpected I/O or DB errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogError {
+    NotFound(String),
+    Conflict(String),
+}
+
+impl CatalogError {
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self::NotFound(message.into())
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
+    }
+}
+
+impl std::fmt::Display for CatalogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(message) | Self::Conflict(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CatalogError {}
+
 async fn verify_v2_file<E: PieceEvidence>(
     layout: &TorrentLayout,
     evidence: &merkle::Reported<E>,
@@ -233,63 +260,25 @@ impl SeedCatalog {
                 .as_slice()
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
-
-            if t.meta_version == TorrentVersion::Merkle {
-                let layout = self
-                    .db
-                    .get_torrent_layout(&info_hash, t.meta_version, t.piece_length)
-                    .await?;
-                match self
-                    .verify_merkle(&layout, t.info_dict.as_deref(), t.piece_length)
-                    .await
-                {
-                    Ok(0) => {
-                        self.db
-                            .update_torrent_state(&info_hash, TorrentState::Registered)
-                            .await?;
-                        continue;
-                    }
-                    Err(error) => {
-                        warn!("cannot authenticate restored Merkle seed: {error}");
-                        continue;
-                    }
-                    Ok(_) => {}
-                }
-            }
-            let version = if t.meta_version == TorrentVersion::Hybrid {
-                match self
-                    .resume_hybrid(
-                        info_hash,
-                        t.info_dict.as_deref(),
-                        t.info_hash_v2.as_deref(),
-                        t.piece_length,
-                    )
-                    .await
-                {
-                    Ok(Some(version)) => version,
-                    Ok(None) => {
-                        self.db
-                            .update_torrent_state(&info_hash, TorrentState::Registered)
-                            .await?;
-                        continue;
-                    }
-                    Err(error) => {
-                        warn!(
-                            "failed to authenticate restored hybrid {}: {error}",
-                            hex::encode(info_hash)
-                        );
-                        continue;
-                    }
-                }
-            } else {
-                t.meta_version
-            };
             let name = t.name.clone();
-            let restored = crate::db::own::TorrentRow {
-                meta_version: version,
-                ..t
+            let source = match self.prepare_restored_seed(info_hash, t).await {
+                Ok(Some(source)) => source,
+                Ok(None) => {
+                    self.db
+                        .update_torrent_state(&info_hash, TorrentState::Registered)
+                        .await?;
+                    continue;
+                }
+                Err(error) => {
+                    warn!(
+                        "failed to authenticate restored seed {} ({}): {error}",
+                        name,
+                        hex::encode(info_hash)
+                    );
+                    continue;
+                }
             };
-            match self.restore_swarm(restored).await {
+            match self.start_swarm(source).await {
                 Ok(()) => info!("resumed seeding: {} ({})", name, hex::encode(info_hash)),
                 Err(e) => warn!("failed to resume {}: {e}", name),
             }
@@ -301,6 +290,56 @@ impl SeedCatalog {
         Ok(())
     }
 
+    /// Authenticate persisted Merkle or hybrid metadata before constructing a
+    /// restored seed source. Returns `Ok(None)` when authentication verifies
+    /// zero pieces.
+    async fn prepare_restored_seed(
+        &self,
+        info_hash: [u8; 20],
+        row: crate::db::own::TorrentRow,
+    ) -> Result<Option<SeedSource>> {
+        if row.meta_version == TorrentVersion::Merkle {
+            let layout = self
+                .db
+                .get_torrent_layout(&info_hash, row.meta_version, row.piece_length)
+                .await?;
+            if self
+                .verify_merkle(&layout, row.info_dict.as_deref(), row.piece_length)
+                .await?
+                == 0
+            {
+                return Ok(None);
+            }
+        }
+        let version = if row.meta_version == TorrentVersion::Hybrid {
+            match self
+                .resume_hybrid(
+                    info_hash,
+                    row.info_dict.as_deref(),
+                    row.info_hash_v2.as_deref(),
+                    row.piece_length,
+                )
+                .await?
+            {
+                Some(version) => version,
+                None => return Ok(None),
+            }
+        } else {
+            row.meta_version
+        };
+        let restored = crate::db::own::TorrentRow {
+            meta_version: version,
+            ..row
+        };
+        let layers = if restored.meta_version.has_v2() {
+            self.load_piece_layers_for_torrent(&restored.info_hash, restored.piece_length)
+                .await
+        } else {
+            PieceLayers::default()
+        };
+        Ok(Some(SeedSource::restored(restored, layers)?))
+    }
+
     /// Older have bits may reflect SHA-1 alone, even when v2 roots were
     /// persisted. Reconstruct the original file tree before advertising v2.
     async fn resume_hybrid(
@@ -310,7 +349,14 @@ impl SeedCatalog {
         full_hash: Option<&[u8]>,
         length: i64,
     ) -> Result<Option<TorrentVersion>> {
-        let bytes = info.context("missing hybrid info dictionary")?;
+        let bytes = info.ok_or_else(|| CatalogError::conflict("missing hybrid info dictionary"))?;
+        if let Some(expected_v2) = full_hash {
+            use sha2::Digest as _;
+            let computed = sha2::Sha256::digest(bytes);
+            if computed.as_slice() != expected_v2 {
+                return Err(CatalogError::conflict("inconsistent restored hybrid digest").into());
+            }
+        }
         let records = self.db.get_torrent_files_with_pieces_root(&hash).await?;
         if full_hash.is_none() || !records.iter().any(|(_, _, root)| root.is_some()) {
             return Ok(Some(TorrentVersion::V1Only));
@@ -321,30 +367,31 @@ impl SeedCatalog {
             Vec::new(),
         )?;
         let Verification::Hybrid { hashes, v2 } = &meta.verification else {
-            bail!("expected hybrid metainfo")
+            return Err(CatalogError::conflict("expected hybrid metainfo").into());
         };
         let layout = self
             .db
             .get_torrent_layout(&hash, TorrentVersion::Hybrid, length)
             .await?;
-        anyhow::ensure!(
-            meta.info_hash == hash
-                && Some(v2.identity_bytes()) == full_hash
-                && meta.piece_length == length
-                && meta.file_metas.len() == layout.files.len()
-                && meta
-                    .file_metas
-                    .iter()
-                    .zip(layout.files.iter())
-                    .all(|(a, b)| a.file_index == b.file_index
+        if !(meta.info_hash == hash
+            && Some(v2.identity_bytes()) == full_hash
+            && meta.piece_length == length
+            && meta.file_metas.len() == layout.files.len()
+            && meta
+                .file_metas
+                .iter()
+                .zip(layout.files.iter())
+                .all(|(a, b)| {
+                    a.file_index == b.file_index
                         && a.size == b.size
-                        && a.is_padding() == b.is_padding)
-                && meta.rooted_files().all(|(i, root, _)| records
-                    .get(i as usize)
-                    .and_then(|(_, _, r)| r.as_deref())
-                    == Some(root.as_slice())),
-            "inconsistent restored hybrid metadata"
-        );
+                        && a.is_padding() == b.is_padding
+                })
+            && meta.rooted_files().all(|(i, root, _)| {
+                records.get(i as usize).and_then(|(_, _, r)| r.as_deref()) == Some(root.as_slice())
+            }))
+        {
+            return Err(CatalogError::conflict("inconsistent restored hybrid metadata").into());
+        }
         let (progress, _) = mpsc::channel(1);
         let verified = self
             .verify_pieces_v2(
@@ -1102,7 +1149,7 @@ impl SeedCatalog {
         let version = meta.version();
         let info_hash_hex = hex::encode(meta.info_hash);
         if self.active_swarms.contains_key(&meta.info_hash) {
-            bail!("torrent already seeding");
+            return Err(CatalogError::conflict("torrent already seeding").into());
         }
 
         let discovery = crate::bep::bep_0027::Discovery::try_from(meta.info_dict_bytes.as_slice())?;
@@ -1653,6 +1700,47 @@ impl SeedCatalog {
         Ok(())
     }
 
+    /// Start seeding a registered or stopped torrent that has at least one verified piece.
+    pub async fn start_torrent(&mut self, info_hash: &[u8; 20]) -> Result<()> {
+        if self.active_swarms.contains_key(info_hash) {
+            return Err(CatalogError::conflict("torrent already actively seeding").into());
+        }
+        let row = self
+            .db
+            .get_torrent_info(info_hash)
+            .await?
+            .ok_or_else(|| CatalogError::not_found("torrent not found"))?;
+        let Some(source) = self.prepare_restored_seed(*info_hash, row).await? else {
+            return Err(CatalogError::conflict(
+                "cannot start seeding: torrent has no verified pieces",
+            )
+            .into());
+        };
+        let (have, _) = self.db.count_have_pieces(info_hash).await?;
+        if have == 0 {
+            return Err(CatalogError::conflict(
+                "cannot start seeding: torrent has no verified pieces",
+            )
+            .into());
+        }
+        let inventory = source.inventory(&self.db, &self.routes).await?;
+        self.db
+            .update_torrent_state(info_hash, TorrentState::Seeding)
+            .await?;
+        let (topic, active) = inventory
+            .start(
+                self.tracker_client.clone(),
+                self.peer_id,
+                self.listen_port,
+                Serving::requested(self.super_seed, self.http_seed),
+            )
+            .await;
+        self.active_swarms.insert(topic, active);
+        info!("seeding enabled: {}", hex::encode(topic));
+        info!("started seeding {}", hex::encode(info_hash));
+        Ok(())
+    }
+
     /// Stop seeding a torrent.
     pub async fn stop_torrent(&mut self, info_hash: &[u8; 20]) -> Result<()> {
         if let Some(swarm) = self.active_swarms.remove(info_hash) {
@@ -1661,10 +1749,12 @@ impl SeedCatalog {
                 .update_torrent_state(info_hash, TorrentState::Stopped)
                 .await?;
             info!("stopped seeding {}", hex::encode(info_hash));
+            Ok(())
+        } else if self.db.get_torrent_info(info_hash).await?.is_none() {
+            Err(CatalogError::not_found("torrent not found").into())
         } else {
-            bail!("torrent not actively seeding");
+            Err(CatalogError::conflict("torrent not actively seeding").into())
         }
-        Ok(())
     }
 
     /// Pause sharing a managed file across all torrents (content-level) without
@@ -1945,9 +2035,8 @@ impl SeedCatalog {
                 let Some(row) = self.db.get_torrent_info(&topic).await? else {
                     continue;
                 };
-                if row.state == TorrentState::Stopped {
-                    continue;
-                }
+                // Re-verify even when Stopped so a later Start sees accurate piece credit;
+                // commit_resume_file preserves Stopped and Phase 1 skips swarm promotion.
                 let mut layout = self
                     .db
                     .get_torrent_layout(&topic, row.meta_version, row.piece_length)
@@ -4367,6 +4456,459 @@ mod tests {
                 .any(|(f, locs)| f.id == orphan_id && locs.is_empty()),
             "locationless paused orphan must remain visible in list_managed_files"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_torrent_validates_existence_pieces_and_active_state() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = OwnDb::connect_in_memory().await?;
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::default(),
+            [0x33; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+
+        let missing_hash = [0x99; 20];
+        let err = catalog.start_torrent(&missing_hash).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CatalogError>(),
+                Some(CatalogError::NotFound(_))
+            ),
+            "unexpected: {err}"
+        );
+        let err = catalog.stop_torrent(&missing_hash).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CatalogError>(),
+                Some(CatalogError::NotFound(_))
+            ),
+            "unexpected: {err}"
+        );
+
+        let empty_hash = [0x44; 20];
+        db.upsert_torrent(
+            &empty_hash,
+            "empty",
+            16384,
+            16384,
+            &[],
+            &[0; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await?;
+        db.insert_torrent_pieces(&empty_hash, &[[1; 20]]).await?;
+        let err = catalog.start_torrent(&empty_hash).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CatalogError>(),
+                Some(CatalogError::Conflict(_))
+            ),
+            "unexpected: {err}"
+        );
+        assert!(
+            err.to_string().contains("no verified pieces"),
+            "unexpected: {err}"
+        );
+        assert_eq!(
+            db.get_torrent_info(&empty_hash).await?.unwrap().state,
+            TorrentState::Discovered
+        );
+
+        // Real torrent with 1 verified piece: stop -> start -> reject duplicate start.
+        use serde_bencode::value::Value;
+        let piece_len = 16_384i64;
+        let data = vec![0xab; piece_len as usize];
+        let data_path = tmp.path().join("seed.bin");
+        std::fs::write(&data_path, &data)?;
+        let mut info = HashMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"seed.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(piece_len));
+        info.insert(b"length".to_vec(), Value::Int(data.len() as i64));
+        info.insert(b"pieces".to_vec(), Value::Bytes(sha1_hash(&data).to_vec()));
+        let mut torrent = HashMap::new();
+        torrent.insert(b"info".to_vec(), Value::Dict(info));
+        let torrent_path = tmp.path().join("start-test.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(torrent))?,
+        )?;
+        let (tx, _rx) = mpsc::channel(8);
+        let added = catalog
+            .add_torrent(
+                torrent_path.to_string_lossy().as_ref(),
+                Some(tmp.path().to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        let info_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        assert_eq!(added.pieces_have, 1);
+
+        let err = catalog.start_torrent(&info_hash).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CatalogError>(),
+                Some(CatalogError::Conflict(_))
+            ),
+            "unexpected: {err}"
+        );
+        assert!(
+            err.to_string().contains("already actively seeding"),
+            "unexpected: {err}"
+        );
+
+        catalog.stop_torrent(&info_hash).await?;
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Stopped
+        );
+        let err = catalog.stop_torrent(&info_hash).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CatalogError>(),
+                Some(CatalogError::Conflict(_))
+            ),
+            "unexpected: {err}"
+        );
+
+        catalog.start_torrent(&info_hash).await?;
+        assert!(catalog.active_swarms.contains_key(&info_hash));
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Seeding
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_torrent_authenticates_hybrid_and_rejects_inconsistency_and_stale_credit()
+    -> Result<()> {
+        use serde_bencode::value::Value::{Bytes, Dict, Int};
+        use sha2::{Digest, Sha256};
+
+        let tmp = TempDir::new()?;
+        let data = b"hybrid bytes";
+        let size = data.len() as i64;
+        let path = tmp.path().join("sample");
+        std::fs::write(&path, data)?;
+
+        let build_info = |v2_data: &[u8]| {
+            serde_bencode::to_bytes(&Dict(
+                [
+                    (b"name".to_vec(), Bytes(b"sample".to_vec())),
+                    (b"meta version".to_vec(), Int(2)),
+                    (b"length".to_vec(), Int(size)),
+                    (b"piece length".to_vec(), Int(16384)),
+                    (b"pieces".to_vec(), Bytes(sha1_hash(data).to_vec())),
+                    (
+                        b"file tree".to_vec(),
+                        Dict([(b"sample".to_vec(), v2_leaf(v2_data))].into()),
+                    ),
+                ]
+                .into(),
+            ))
+            .unwrap()
+        };
+
+        // 1. Inconsistent persisted info_hash_v2 must be rejected with Conflict.
+        let mut catalog = test_catalog().await;
+        let info = build_info(data);
+        let hash = sha1_hash(&info);
+        let db = catalog.db.clone();
+        db.upsert_torrent(
+            &hash,
+            "sample",
+            16384,
+            size,
+            &[],
+            &[0; 20],
+            0,
+            Some(&info),
+            Some(&[0xEE; 32]),
+            TorrentVersion::Hybrid,
+        )
+        .await?;
+        db.insert_torrent_files(
+            &hash,
+            &[TorrentFile {
+                file_index: 0,
+                path: "sample".into(),
+                size,
+                disk_path: path.to_string_lossy().into_owned(),
+                is_padding: false,
+            }],
+        )
+        .await?;
+        db.update_torrent_file_pieces_root(&hash, 0, &Sha256::digest(data))
+            .await?;
+        db.insert_torrent_pieces(&hash, &[sha1_hash(data)]).await?;
+        db.mark_pieces_have(&hash, &[0]).await?;
+        db.update_torrent_state(&hash, TorrentState::Stopped)
+            .await?;
+
+        let err = catalog.start_torrent(&hash).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CatalogError>(),
+                Some(CatalogError::Conflict(_))
+            ),
+            "expected Conflict for inconsistent hybrid metadata, got: {err}"
+        );
+        assert!(!catalog.active_swarms.contains_key(&hash));
+
+        // 2. Stale have=1 credit where v2 root mismatches disk bytes must clear credit
+        //    and reject start_torrent with Conflict.
+        let mut catalog = test_catalog().await;
+        let bad_v2 = b"different v2";
+        let info = build_info(bad_v2);
+        let hash = sha1_hash(&info);
+        let db = catalog.db.clone();
+        db.upsert_torrent(
+            &hash,
+            "sample",
+            16384,
+            size,
+            &[],
+            &[0; 20],
+            0,
+            Some(&info),
+            Some(&Sha256::digest(&info)),
+            TorrentVersion::Hybrid,
+        )
+        .await?;
+        db.insert_torrent_files(
+            &hash,
+            &[TorrentFile {
+                file_index: 0,
+                path: "sample".into(),
+                size,
+                disk_path: path.to_string_lossy().into_owned(),
+                is_padding: false,
+            }],
+        )
+        .await?;
+        db.update_torrent_file_pieces_root(&hash, 0, &Sha256::digest(bad_v2))
+            .await?;
+        db.insert_torrent_pieces(&hash, &[sha1_hash(data)]).await?;
+        db.mark_pieces_have(&hash, &[0]).await?;
+        db.update_torrent_state(&hash, TorrentState::Stopped)
+            .await?;
+
+        let err = catalog.start_torrent(&hash).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CatalogError>(),
+                Some(CatalogError::Conflict(_))
+            ),
+            "expected Conflict for stale hybrid credit, got: {err}"
+        );
+        assert!(!catalog.active_swarms.contains_key(&hash));
+        assert!(db.get_have_piece_indices(&hash).await?.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_pause_resume_start_preserves_stopped_and_credits_pieces() -> Result<()> {
+        use serde_bencode::value::Value;
+
+        let tmp = TempDir::new()?;
+        let mut catalog = test_catalog().await;
+        let db = catalog.db.clone();
+        let piece_len = 16_384i64;
+        let data = vec![0xcd; piece_len as usize];
+        let data_path = tmp.path().join("single.bin");
+        std::fs::write(&data_path, &data)?;
+        let canonical = tokio::fs::canonicalize(&data_path).await?;
+
+        let mut info = HashMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"single.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(piece_len));
+        info.insert(b"length".to_vec(), Value::Int(data.len() as i64));
+        info.insert(b"pieces".to_vec(), Value::Bytes(sha1_hash(&data).to_vec()));
+        let mut torrent = HashMap::new();
+        torrent.insert(b"info".to_vec(), Value::Dict(info));
+        let torrent_path = tmp.path().join("single.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(torrent))?,
+        )?;
+
+        let (tx, _rx) = mpsc::channel(8);
+        let added = catalog
+            .add_torrent(
+                torrent_path.to_string_lossy().as_ref(),
+                Some(tmp.path().to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        let info_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        assert_eq!(added.pieces_have, 1);
+
+        // Stop -> Pause -> Resume: must re-verify and credit piece 0 while staying Stopped.
+        catalog.stop_torrent(&info_hash).await?;
+        catalog.stop_file(&canonical.to_string_lossy()).await?;
+        assert_eq!(db.count_have_pieces(&info_hash).await?.0, 0);
+
+        let resumed = catalog.resume_file(&canonical.to_string_lossy()).await?;
+        assert!(resumed.is_empty());
+        assert!(!catalog.active_swarms.contains_key(&info_hash));
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Stopped
+        );
+        assert_eq!(db.count_have_pieces(&info_hash).await?.0, 1);
+
+        // Subsequent Start must succeed and promote the torrent to Seeding.
+        catalog.start_torrent(&info_hash).await?;
+        assert!(catalog.active_swarms.contains_key(&info_hash));
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Seeding
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_torrent_db_failure_does_not_leak_active_swarm() -> Result<()> {
+        use serde_bencode::value::Value;
+
+        let tmp = TempDir::new()?;
+        let db_path = tmp.path().join("state.db");
+        let db = OwnDb::connect(&db_path).await?;
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::default(),
+            [0x55; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+
+        let piece_len = 16_384i64;
+        let data = vec![0xef; piece_len as usize];
+        let data_path = tmp.path().join("fail-start.bin");
+        std::fs::write(&data_path, &data)?;
+        let mut info = HashMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"fail-start.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(piece_len));
+        info.insert(b"length".to_vec(), Value::Int(data.len() as i64));
+        info.insert(b"pieces".to_vec(), Value::Bytes(sha1_hash(&data).to_vec()));
+        let mut torrent = HashMap::new();
+        torrent.insert(b"info".to_vec(), Value::Dict(info));
+        let torrent_path = tmp.path().join("fail-start.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(torrent))?,
+        )?;
+
+        let (tx, _rx) = mpsc::channel(8);
+        let added = catalog
+            .add_torrent(
+                torrent_path.to_string_lossy().as_ref(),
+                Some(tmp.path().to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        let info_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        catalog.stop_torrent(&info_hash).await?;
+
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", db_path.display())).await?;
+        sqlx::query(
+            "CREATE TRIGGER abort_start_state BEFORE UPDATE OF state ON torrents
+             WHEN NEW.state = 'seeding' BEGIN SELECT RAISE(ABORT, 'test state failure'); END",
+        )
+        .execute(&pool)
+        .await?;
+        pool.close().await;
+
+        let err = catalog.start_torrent(&info_hash).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<CatalogError>().is_none(),
+            "DB failure must remain an internal error, got: {err}"
+        );
+        assert!(
+            !catalog.active_swarms.contains_key(&info_hash),
+            "failed DB state update must not leave swarm active"
+        );
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Stopped
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_torrent_hybrid_without_roots_still_rejects_mismatched_v2_digest() -> Result<()> {
+        use serde_bencode::value::Value;
+        use sha2::{Digest, Sha256};
+
+        let tmp = TempDir::new()?;
+        let data = b"hybrid no-roots test";
+        let size = data.len() as i64;
+        let path = tmp.path().join("sample.bin");
+        std::fs::write(&path, data)?;
+
+        let mut info = HashMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"sample.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(16384));
+        info.insert(b"length".to_vec(), Value::Int(size));
+        info.insert(b"pieces".to_vec(), Value::Bytes(sha1_hash(data).to_vec()));
+        info.insert(b"meta version".to_vec(), Value::Int(2));
+        let info_bytes = serde_bencode::to_bytes(&Value::Dict(info))?;
+        let hash = sha1_hash(&info_bytes);
+
+        let mut catalog = test_catalog().await;
+        let db = catalog.db.clone();
+        // Deliberately store a mismatched info_hash_v2 WITHOUT any pieces_root rows.
+        let wrong_v2 = Sha256::digest(b"wrong v2 digest");
+        db.upsert_torrent(
+            &hash,
+            "sample",
+            16384,
+            size,
+            &[],
+            &[0; 20],
+            0,
+            Some(&info_bytes),
+            Some(&wrong_v2),
+            TorrentVersion::Hybrid,
+        )
+        .await?;
+        db.insert_torrent_files(
+            &hash,
+            &[TorrentFile {
+                file_index: 0,
+                path: "sample.bin".into(),
+                size,
+                disk_path: path.to_string_lossy().into_owned(),
+                is_padding: false,
+            }],
+        )
+        .await?;
+        db.insert_torrent_pieces(&hash, &[sha1_hash(data)]).await?;
+        db.mark_pieces_have(&hash, &[0]).await?;
+        db.update_torrent_state(&hash, TorrentState::Stopped)
+            .await?;
+
+        let err = catalog.start_torrent(&hash).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<CatalogError>(),
+                Some(CatalogError::Conflict(_))
+            ),
+            "expected Conflict for mismatched v2 digest even without pieces_root rows, got: {err}"
+        );
+        assert!(!catalog.active_swarms.contains_key(&hash));
+
         Ok(())
     }
 }

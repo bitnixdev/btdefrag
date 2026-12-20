@@ -847,8 +847,8 @@ impl OwnDb {
         &self,
         info_hash: &[u8],
     ) -> Result<Vec<ContributingFile>> {
-        let rows = sqlx::query_as::<_, (i64, i64, i32, String, String)>(
-            "SELECT mf.id, mf.size, tm.file_index, tm.path_in_torrent,
+        let rows = sqlx::query_as::<_, (i64, i64, i32, String, i64, String)>(
+            "SELECT mf.id, mf.size, tm.file_index, tm.path_in_torrent, mf.paused,
                     COALESCE(GROUP_CONCAT(fl.path, '\n'), '')
              FROM torrent_memberships tm
              JOIN managed_files mf ON mf.id = tm.file_id
@@ -865,16 +865,19 @@ impl OwnDb {
         Ok(rows
             .into_iter()
             .map(
-                |(file_id, size, file_index, path_in_torrent, disk_paths)| ContributingFile {
-                    file_id,
-                    size,
-                    file_index,
-                    path_in_torrent,
-                    disk_paths: disk_paths
-                        .split('\n')
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .collect(),
+                |(file_id, size, file_index, path_in_torrent, paused, disk_paths)| {
+                    ContributingFile {
+                        file_id,
+                        size,
+                        file_index,
+                        path_in_torrent,
+                        paused: paused != 0,
+                        disk_paths: disk_paths
+                            .split('\n')
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect(),
+                    }
                 },
             )
             .collect())
@@ -923,7 +926,7 @@ impl OwnDb {
             "SELECT COUNT(DISTINCT d.id)
              FROM downloads d
              JOIN download_sources ds ON ds.download_id = d.id
-             WHERE ds.info_hash = ?1 AND d.state NOT IN ('complete', 'cancelled')",
+             WHERE ds.info_hash = ?1 AND d.state IN ('pending', 'downloading')",
         )
         .bind(info_hash)
         .fetch_one(&self.pool)
@@ -2098,7 +2101,7 @@ impl OwnDb {
     }
 
     /// Get available files for a torrent: files described in torrent metadata that
-    /// have no membership AND no active download in progress.
+    /// have no membership AND no non-terminal download source in progress.
     pub async fn get_torrent_inactive_files(
         &self,
         info_hash: &[u8],
@@ -2108,11 +2111,15 @@ impl OwnDb {
              FROM torrent_files tf
              LEFT JOIN torrent_memberships tm
                ON tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index
-             LEFT JOIN download_sources ds
-               ON ds.info_hash = tf.info_hash AND ds.file_index = tf.file_index
-               AND ds.state = 'active'
              WHERE tf.info_hash = ?1 AND tf.is_padding = 0
-               AND tm.id IS NULL AND ds.id IS NULL
+               AND tm.id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM download_sources ds
+                 JOIN downloads d ON d.id = ds.download_id
+                 WHERE ds.info_hash = tf.info_hash AND ds.file_index = tf.file_index
+                   AND ds.state = 'active'
+                   AND d.state NOT IN ('cancelled', 'failed')
+               )
              ORDER BY tf.file_index",
         )
         .bind(info_hash)
@@ -2137,7 +2144,7 @@ impl OwnDb {
     ) -> Result<Vec<DownloadingTorrentFile>> {
         sqlx::query_as(
             "SELECT tf.file_index, tf.path AS path_in_torrent, tf.size,
-                    d.id AS download_id, d.bytes_downloaded, d.bytes_verified,
+                    d.id AS download_id, d.state, d.bytes_downloaded, d.bytes_verified,
                     d.target_size * (SELECT COUNT(*) FROM download_sources WHERE download_id = d.id) AS total_size
              FROM torrent_files tf
              JOIN download_sources ds
@@ -2215,6 +2222,7 @@ pub struct DownloadingTorrentFile {
     pub path_in_torrent: String,
     pub size: i64,
     pub download_id: i64,
+    pub state: DownloadState,
     pub bytes_downloaded: i64,
     pub bytes_verified: i64,
 }
@@ -2289,6 +2297,7 @@ pub struct ContributingFile {
     pub size: i64,
     pub file_index: i32,
     pub path_in_torrent: String,
+    pub paused: bool,
     pub disk_paths: Vec<String>,
 }
 
@@ -3048,5 +3057,55 @@ mod tests {
 
         let row = db.get_torrent_info(&info_hash).await.unwrap().unwrap();
         assert!(row.tracker_url_tiers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn count_torrent_downloading_files_excludes_terminal_and_failed_states() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let db_path = dir.path().join("dl-counts.db");
+        let db = OwnDb::connect(&db_path).await?;
+        let hash = [0xD1u8; 20];
+        db.upsert_torrent(
+            &hash,
+            "counts",
+            16384,
+            500,
+            &[],
+            &[0u8; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await?;
+
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", db_path.display())).await?;
+        for (idx, state) in ["pending", "downloading", "failed", "complete", "cancelled"]
+            .iter()
+            .enumerate()
+        {
+            let dl_id: i64 = sqlx::query_scalar(
+                "INSERT INTO downloads (target_path, target_size, state, bytes_downloaded, bytes_verified)
+                 VALUES (?1, 100, ?2, 0, 0) RETURNING id",
+            )
+            .bind(format!("/tmp/file-{idx}.bin"))
+            .bind(state)
+            .fetch_one(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO download_sources (download_id, info_hash, file_index, file_offset_in_torrent)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(dl_id)
+            .bind(&hash[..])
+            .bind(idx as i32)
+            .bind((idx as i64) * 100)
+            .execute(&pool)
+            .await?;
+        }
+        pool.close().await;
+
+        assert_eq!(db.count_torrent_downloading_files(&hash).await?, 2);
+        Ok(())
     }
 }

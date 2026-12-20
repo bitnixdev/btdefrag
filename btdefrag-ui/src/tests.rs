@@ -1,19 +1,21 @@
 use std::sync::Arc;
 
 use btdefrag_web_types::{
-    ActionOutcome, ContributingFileDetail, DashboardSnapshot, DashboardStats,
+    ActionOutcome, ContributingFileDetail, DashboardSnapshot, DashboardStats, DownloadSummary,
     DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
     TorrentDetailSnapshot, TorrentSummary,
 };
-use rune::{HistoryAction, HistoryRequest, Runtime};
+use rune::{FileHandle, HistoryAction, HistoryRequest, Runtime};
 use serde_json::Value;
 
 use super::*;
 use crate::backend::{BackendError, FakeBackend, FakeRequest};
 use crate::domain::{
-    ActionKind, ByteSize, DashboardViewData, FileId, FileIndex, InfoHashHex, ProgressRatio,
-    TorrentDetailViewData, TorrentStatus, parse_http_error_message,
+    ActionKey, ActionKind, ByteSize, DashboardViewData, DownloadId, DownloadStatus, FileId,
+    FileIndex, InfoHashHex, ProgressRatio, TorrentDetailViewData, TorrentStatus, TransferFilter,
+    parse_http_error_message, upload_torrent_path,
 };
+use crate::state::AddComposer;
 
 fn sample_hash() -> &'static str {
     "0123456789abcdef0123456789abcdef01234567"
@@ -24,11 +26,21 @@ fn other_hash() -> &'static str {
 }
 
 fn sample_dashboard() -> Arc<DashboardViewData> {
+    sample_dashboard_with_downloads(Vec::new())
+}
+
+fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<DashboardViewData> {
+    let active_downloads = downloads
+        .iter()
+        .filter(|d| DownloadStatus::parse(&d.state).is_active())
+        .count() as u64;
     DashboardViewData::from_wire(DashboardSnapshot {
         stats: DashboardStats {
             managed_files: 2,
             tracked_torrents: 2,
             seeding_torrents: 1,
+            active_downloads,
+            paused_files: 1,
         },
         torrents: vec![
             TorrentSummary {
@@ -46,7 +58,7 @@ fn sample_dashboard() -> Arc<DashboardViewData> {
                 info_hash: other_hash().to_owned(),
                 name: "docs-pack".to_owned(),
                 state: "registered".to_owned(),
-                have_pieces: 0,
+                have_pieces: 2,
                 total_pieces: 4,
                 uploaded: 0,
                 peer_count: 0,
@@ -58,20 +70,38 @@ fn sample_dashboard() -> Arc<DashboardViewData> {
             ManagedFileSummary {
                 id: 7,
                 size: 2048,
+                paused: false,
                 paths: vec!["/srv/media/linux.iso".to_owned()],
                 torrents: vec![FileTorrentRef {
                     info_hash: sample_hash().to_owned(),
                     name: "linux-iso".to_owned(),
+                    state: "seeding".to_owned(),
                 }],
             },
             ManagedFileSummary {
                 id: 8,
                 size: 512,
+                paused: true,
                 paths: Vec::new(),
                 torrents: Vec::new(),
             },
         ],
+        downloads,
     })
+}
+
+fn sample_download(id: i64, state: &str) -> DownloadSummary {
+    DownloadSummary {
+        download_id: id,
+        target_path: "/srv/downloads/ubuntu.iso".to_owned(),
+        target_size: 4096,
+        state: state.to_owned(),
+        bytes_downloaded: 2048,
+        bytes_verified: 1024,
+        progress_pct: 25.0,
+        source_count: 2,
+        peers_connected: 4,
+    }
 }
 
 fn empty_dashboard() -> Arc<DashboardViewData> {
@@ -80,9 +110,12 @@ fn empty_dashboard() -> Arc<DashboardViewData> {
             managed_files: 0,
             tracked_torrents: 0,
             seeding_torrents: 0,
+            active_downloads: 0,
+            paused_files: 0,
         },
         torrents: Vec::new(),
         files: Vec::new(),
+        downloads: Vec::new(),
     })
 }
 
@@ -105,16 +138,20 @@ fn sample_torrent(downloading: bool) -> Arc<TorrentDetailViewData> {
             size: 10240,
             have_pieces: 10,
             total_pieces: 10,
+            paused: false,
             disk_paths: vec!["/srv/media/linux.iso".to_owned()],
         }],
         downloading_files: if downloading {
             vec![DownloadingFileDetail {
+                download_id: 42,
                 file_index: 1,
                 path_in_torrent: "iso/sha256.txt".to_owned(),
                 size: 1000,
+                state: "downloading".to_owned(),
                 bytes_downloaded: 750,
                 bytes_verified: 500,
                 total_size: 1000,
+                peers_connected: 3,
             }]
         } else {
             Vec::new()
@@ -200,6 +237,14 @@ fn domain_formatting_and_route_parsing() {
     assert_eq!(TorrentStatus::parse("stopped").label(), "stopped");
     assert_eq!(TorrentStatus::parse("mystery").label(), "unknown");
 
+    assert_eq!(DownloadStatus::parse("pending").label(), "pending");
+    assert!(DownloadStatus::parse("pending").is_active());
+    assert!(DownloadStatus::parse("downloading").is_active());
+    assert!(!DownloadStatus::parse("complete").is_active());
+    assert!(!DownloadStatus::parse("failed").is_active());
+    assert!(!DownloadStatus::parse("cancelled").is_active());
+    assert_eq!(DownloadStatus::parse("weird"), DownloadStatus::Unknown);
+
     assert_eq!(Route::parse("http://localhost:3000/"), Route::Dashboard);
     assert_eq!(Route::parse("/?tab=files#top"), Route::Dashboard);
     assert_eq!(
@@ -214,7 +259,25 @@ fn domain_formatting_and_route_parsing() {
         Route::NotFound("/unknown/path".to_owned())
     );
     assert_eq!(InfoHashHex::parse("bad"), None);
-    assert!(InfoHashHex::parse(sample_hash()).is_some());
+    let hash = InfoHashHex::parse(sample_hash()).unwrap();
+    assert_eq!(
+        hash.start_path(),
+        format!("/api/torrents/{}/start", sample_hash())
+    );
+    assert_eq!(
+        hash.stop_path(),
+        format!("/api/torrents/{}/stop", sample_hash())
+    );
+    assert_eq!(FileId::new(7).pause_path(), "/api/files/7/pause");
+    assert_eq!(FileId::new(7).resume_path(), "/api/files/7/resume");
+    assert_eq!(DownloadId::new(9).cancel_path(), "/api/downloads/9/cancel");
+    assert_eq!(upload_torrent_path(None), "/api/torrents/upload");
+    assert_eq!(upload_torrent_path(Some("   ")), "/api/torrents/upload");
+    assert_eq!(
+        upload_torrent_path(Some("/srv/data dir")),
+        "/api/torrents/upload?data_directory=%2Fsrv%2Fdata%20dir"
+    );
+
     assert_eq!(
         parse_http_error_message(404, r#"{"ok":false,"message":"torrent not found"}"#),
         "torrent not found"
@@ -230,23 +293,23 @@ fn domain_formatting_and_route_parsing() {
     assert_eq!(FileId::new(7).detach_path(), "/api/files/7/detach");
     assert_eq!(FileId::new(7).unregister_path(), "/api/files/7");
     assert_eq!(
-        FileId::new(7).torrent_detach_path(&InfoHashHex::new(sample_hash())),
+        FileId::new(7).torrent_detach_path(&hash),
         format!("/api/torrents/{}/files/7/detach", sample_hash())
     );
     assert_eq!(
-        FileIndex::new(2).download_path(&InfoHashHex::new(sample_hash())),
+        FileIndex::new(2).download_path(&hash),
         format!("/api/torrents/{}/files/2/download", sample_hash())
     );
 }
 
 #[test]
 fn dashboard_desktop_narrow_and_empty_states() {
-    // Desktop layout with populated rows.
+    // Desktop layout with populated rows + active download.
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(
         &fake,
         Route::Dashboard,
-        (1280.0, 800.0),
+        (1280.0, 1200.0),
         Some("http://localhost:3000/"),
     );
     assert_eq!(
@@ -257,25 +320,49 @@ fn dashboard_desktop_narrow_and_empty_states() {
         }]
     );
 
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(
+        fake.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![sample_download(
+            9,
+            "downloading"
+        ),])))
+    );
     let _ = rt.frame(0.032);
     let tree = a11y_value(&rt);
     let dump = tree.to_string();
     for expected in [
         "btdefrag",
+        "+ Add Magnet",
+        "+ Upload .torrent",
+        "All (5)",
+        "Seeding (2)",
+        "Downloading (2)",
+        "Paused (1)",
+        "Stopped (1)",
         "managed files",
+        "1 paused",
         "tracked torrents",
         "seeding",
+        "active downloads",
+        "Downloads (1)",
+        "ubuntu.iso",
+        "25.0% — 1.0 KiB / 4.0 KiB",
         "linux-iso",
         "100/100",
         "5.0 MiB",
         "1 file + 1 downloading",
         "docs-pack",
         "registered",
-        "0/4",
+        "2/4",
         "/srv/media/linux.iso",
         "2.0 KiB",
         "512 B",
+        "Active",
+        "Paused",
+        "Pause",
+        "Resume",
+        "Stop seeding",
+        "Start seeding",
+        "Cancel",
         "Detach",
         "Unregister",
     ] {
@@ -304,7 +391,7 @@ fn dashboard_desktop_narrow_and_empty_states() {
 
     // Narrow layout (<760px) renders compact card lists.
     let fake_narrow = FakeBackend::new();
-    let mut rt_narrow = boot_runtime(&fake_narrow, Route::Dashboard, (640.0, 900.0), None);
+    let mut rt_narrow = boot_runtime(&fake_narrow, Route::Dashboard, (640.0, 1200.0), None);
     assert!(fake_narrow.reply_next_dashboard(Ok(sample_dashboard())));
     let _ = rt_narrow.frame(0.032);
     let narrow_dump = rt_narrow.accessibility_json().to_string();
@@ -325,10 +412,199 @@ fn dashboard_desktop_narrow_and_empty_states() {
 }
 
 #[test]
-fn torrent_detail_renders_info_cards_trackers_files_and_progressbar() {
+fn dashboard_filters_and_search_narrow_visible_items() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 1200.0), None);
+    assert!(
+        fake.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![sample_download(
+            9,
+            "downloading"
+        ),])))
+    );
+    let _ = rt.frame(0.032);
+
+    rt.click(TransferFilter::Paused.key());
+    let _ = rt.frame(0.048);
+    let paused_dump = rt.accessibility_json().to_string();
+    assert!(paused_dump.contains("No torrents match current filter"));
+    assert!(paused_dump.contains("Resume"));
+    assert!(!paused_dump.contains("/srv/media/linux.iso"));
+
+    rt.click(TransferFilter::Downloading.key());
+    let _ = rt.frame(0.056);
+    let downloading_dump = rt.accessibility_json().to_string();
+    assert!(downloading_dump.contains("ubuntu.iso"));
+    assert!(downloading_dump.contains("linux-iso"));
+    assert!(!downloading_dump.contains("docs-pack"));
+    assert!(!downloading_dump.contains("/srv/media/linux.iso"));
+
+    rt.click(TransferFilter::Stopped.key());
+    let _ = rt.frame(0.060);
+    let stopped_dump = rt.accessibility_json().to_string();
+    assert!(stopped_dump.contains("docs-pack"));
+    assert!(!stopped_dump.contains("linux-iso"));
+    assert!(!stopped_dump.contains("ubuntu.iso"));
+
+    rt.click(TransferFilter::Seeding.key());
+    let _ = rt.frame(0.064);
+    let seeding_dump = rt.accessibility_json().to_string();
+    assert!(seeding_dump.contains("linux-iso"));
+    assert!(!seeding_dump.contains("docs-pack"));
+
+    rt.click(TransferFilter::All.key());
+    let _ = rt.frame(0.080);
+    assert!(rt.accessibility_json().to_string().contains("docs-pack"));
+
+    // Search query narrows torrents, downloads, and managed files case-insensitively.
+    rt.update(|s, _tx| {
+        s.search_edit_mut().text = "DOCS".to_owned();
+    });
+    let _ = rt.frame(0.096);
+    let search_dump = rt.accessibility_json().to_string();
+    assert!(search_dump.contains("docs-pack"));
+    assert!(!search_dump.contains("linux-iso"));
+    assert!(!search_dump.contains("ubuntu.iso"));
+    assert!(!search_dump.contains("/srv/media/linux.iso"));
+
+    rt.update(|s, _tx| {
+        s.search_edit_mut().text = "ubuntu".to_owned();
+    });
+    let _ = rt.frame(0.112);
+    let dl_search_dump = rt.accessibility_json().to_string();
+    assert!(dl_search_dump.contains("ubuntu.iso"));
+    assert!(!dl_search_dump.contains("docs-pack"));
+    assert!(!dl_search_dump.contains("linux-iso"));
+    clear_event_subscription();
+}
+
+#[test]
+fn magnet_and_upload_composers_submit_and_navigate() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(
+        &fake,
+        Route::Dashboard,
+        (1280.0, 1200.0),
+        Some("http://localhost:3000/"),
+    );
+    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let _ = rt.frame(0.032);
+
+    // Open magnet composer; submit is disabled until URI entered.
+    rt.click("open-magnet-composer");
+    let _ = rt.frame(0.048);
+    let tree = a11y_value(&rt);
+    let submit_btn = find_nodes_by_role(&tree, "button")
+        .into_iter()
+        .find(|n| node_text(n) == "Add Magnet")
+        .expect("expected Add Magnet submit button");
+    assert!(is_disabled(submit_btn));
+
+    // Populate URI via Runtime::update so Rune marks the view dirty and enables submit.
+    rt.update(|s, _tx| {
+        s.magnet_uri_edit_mut().unwrap().text =
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_owned();
+        s.magnet_output_dir_edit_mut().unwrap().text = "  /srv/dl  ".to_owned();
+    });
+    let _ = rt.frame(0.064);
+    rt.click("submit-magnet");
+    let _ = rt.frame(0.080);
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::AddMagnet { uri, output_directory },
+            ..
+        }) if uri.starts_with("magnet:?xt=") && output_directory.as_deref() == Some("/srv/dl")
+    ));
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "Magnet added".to_owned(),
+    })));
+    let _ = rt.frame(0.096);
+    assert!(matches!(rt.state.composer(), AddComposer::Closed));
+    assert!(rt.accessibility_json().to_string().contains("Magnet added"));
+    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let _ = rt.frame(0.112);
+
+    // Open upload composer; drop rejected file then valid .torrent file.
+    rt.click("open-upload-composer");
+    let _ = rt.frame(0.128);
+    let tree = a11y_value(&rt);
+    let upload_btn = find_nodes_by_role(&tree, "button")
+        .into_iter()
+        .find(|n| node_text(n) == "Upload & Inspect")
+        .expect("expected Upload & Inspect button");
+    assert!(is_disabled(upload_btn));
+
+    let bad_file = FileHandle::from_bytes("notes.txt", b"hello".to_vec());
+    rt.update(|s, _tx| {
+        s.on_torrent_files_rejected(&[bad_file]);
+    });
+    let _ = rt.frame(0.144);
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("Unsupported file")
+    );
+
+    // File picker delegates to backend.
+    rt.click("choose-torrent-file");
+    let _ = rt.frame(0.152);
+    assert_eq!(fake.pick_request_count(), 1);
+    assert!(fake.reply_next_pick(Ok(("picked.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    let _ = rt.frame(0.160);
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("picked.torrent")
+    );
+
+    // In-memory drop replaces selected file immediately on native.
+    let torrent_file = FileHandle::from_bytes("demo.torrent", b"d4:name4:demoee".to_vec());
+    rt.update(|s, _tx| {
+        s.on_torrent_files_dropped(&[torrent_file]);
+    });
+    let _ = rt.frame(0.168);
+    assert!(rt.accessibility_json().to_string().contains("demo.torrent"));
+
+    rt.click("submit-upload");
+    let _ = rt.frame(0.184);
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::UploadTorrent { filename, bytes, .. },
+            ..
+        }) if filename == "demo.torrent" && bytes == b"d4:name4:demoee"
+    ));
+
+    let uploaded_hash = InfoHashHex::new(sample_hash());
+    assert!(fake.reply_next_upload(
+        Ok(ActionOutcome {
+            ok: true,
+            message: "Uploaded demo.torrent".to_owned(),
+        }),
+        Some(uploaded_hash.clone()),
+    ));
+    let _ = rt.frame(0.200);
+    assert!(matches!(rt.state.composer(), AddComposer::Closed));
+    assert_eq!(rt.state.route(), &Route::TorrentDetail(uploaded_hash));
+    let upload_tree = a11y_value(&rt);
+    assert!(!find_nodes_by_role(&upload_tree, "status").is_empty());
+    assert!(upload_tree.to_string().contains("Uploaded demo.torrent"));
+    assert_eq!(
+        rt.take_history_requests(),
+        vec![HistoryRequest {
+            url: format!("http://localhost:3000/torrents/{}", sample_hash()),
+            action: HistoryAction::Push,
+        }]
+    );
+    clear_event_subscription();
+}
+
+#[test]
+fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
     let fake = FakeBackend::new();
     let route = Route::TorrentDetail(InfoHashHex::new(sample_hash()));
-    let mut rt = boot_runtime(&fake, route, (1280.0, 800.0), None);
+    let mut rt = boot_runtime(&fake, route, (1280.0, 1200.0), None);
     assert!(fake.reply_next_torrent(Ok(sample_torrent(true))));
     let _ = rt.frame(0.032);
 
@@ -337,6 +613,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_progressbar() {
     for expected in [
         "linux-iso",
         sample_hash(),
+        "Stop seeding",
         "State",
         "Pieces",
         "10/20",
@@ -352,9 +629,12 @@ fn torrent_detail_renders_info_cards_trackers_files_and_progressbar() {
         "https://tracker.example/announce",
         "iso/linux.iso",
         "/srv/media/linux.iso",
+        "Pause",
         "Downloading",
+        "downloading",
         "iso/sha256.txt",
         "50.0% — 500 B / 1000 B",
+        "Cancel",
         "Available Files",
         "iso/README.txt",
         "Download",
@@ -378,7 +658,178 @@ fn torrent_detail_renders_info_cards_trackers_files_and_progressbar() {
         Some("50.0% — 500 B / 1000 B")
     );
 
-    // Verify back link exists.
+    // Click Stop torrent, Pause tracked file, and Cancel download — verify pending disabled states.
+    let stop_key = format!("stop-torrent-{}", sample_hash());
+    rt.click(&stop_key);
+    let _ = rt.frame(0.048);
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::StopTorrent(h),
+            ..
+        }) if h.full() == sample_hash()
+    ));
+    let tree = a11y_value(&rt);
+    let stopping_btn = find_nodes_by_role(&tree, "button")
+        .into_iter()
+        .find(|n| node_text(n).contains("Stopping"))
+        .expect("expected Stopping button");
+    assert!(is_disabled(stopping_btn));
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "stopped".to_owned(),
+    })));
+    let _ = rt.frame(0.052);
+    assert!(fake.reply_next_torrent(Ok(sample_torrent(true))));
+    let _ = rt.frame(0.056);
+
+    rt.click("pause-torrent-file-7");
+    let _ = rt.frame(0.064);
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::PauseFile(id),
+            ..
+        }) if *id == FileId::new(7)
+    ));
+    let tree = a11y_value(&rt);
+    let pausing_btn = find_nodes_by_role(&tree, "button")
+        .into_iter()
+        .find(|n| node_text(n).contains("Pausing"))
+        .expect("expected Pausing button");
+    assert!(is_disabled(pausing_btn));
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "paused".to_owned(),
+    })));
+    let _ = rt.frame(0.068);
+    assert!(fake.reply_next_torrent(Ok(sample_torrent(true))));
+    let _ = rt.frame(0.072);
+
+    rt.click("cancel-torrent-download-42");
+    let _ = rt.frame(0.080);
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::CancelDownload(id),
+            ..
+        }) if *id == DownloadId::new(42)
+    ));
+    let tree = a11y_value(&rt);
+    let cancelling_btn = find_nodes_by_role(&tree, "button")
+        .into_iter()
+        .find(|n| node_text(n).contains("Cancelling"))
+        .expect("expected Cancelling button");
+    assert!(is_disabled(cancelling_btn));
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "cancelled".to_owned(),
+    })));
+    let _ = rt.frame(0.084);
+    assert!(fake.reply_next_torrent(Ok(sample_torrent(true))));
+    let _ = rt.frame(0.088);
+
+    // Stopped torrent + paused file expose Start and Resume with disabled pending states.
+    let stopped_torrent = TorrentDetailViewData::from_wire(TorrentDetailSnapshot {
+        info_hash: sample_hash().to_owned(),
+        name: "linux-iso".to_owned(),
+        state: "stopped".to_owned(),
+        have_pieces: 10,
+        total_pieces: 20,
+        uploaded: 4096,
+        peer_count: 0,
+        piece_length: 1024,
+        total_size: 20480,
+        trackers: vec!["https://tracker.example/announce".to_owned()],
+        tracked_files: vec![ContributingFileDetail {
+            file_id: 7,
+            file_index: 0,
+            path_in_torrent: "iso/linux.iso".to_owned(),
+            size: 10240,
+            have_pieces: 10,
+            total_pieces: 10,
+            paused: true,
+            disk_paths: vec!["/srv/media/linux.iso".to_owned()],
+        }],
+        downloading_files: Vec::new(),
+        inactive_files: Vec::new(),
+    });
+    fake.emit_data_changed();
+    let _ = rt.frame(0.092);
+    assert!(fake.reply_next_torrent(Ok(stopped_torrent)));
+    let _ = rt.frame(0.096);
+
+    rt.click(&format!("start-torrent-{}", sample_hash()));
+    let _ = rt.frame(0.100);
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::StartTorrent(h),
+            ..
+        }) if h.full() == sample_hash()
+    ));
+    let tree = a11y_value(&rt);
+    let starting_btn = find_nodes_by_role(&tree, "button")
+        .into_iter()
+        .find(|n| node_text(n).contains("Starting"))
+        .expect("expected Starting button");
+    assert!(is_disabled(starting_btn));
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "started".to_owned(),
+    })));
+    let _ = rt.frame(0.104);
+    assert!(fake.reply_next_torrent(Ok(TorrentDetailViewData::from_wire(
+        TorrentDetailSnapshot {
+            info_hash: sample_hash().to_owned(),
+            name: "linux-iso".to_owned(),
+            state: "stopped".to_owned(),
+            have_pieces: 10,
+            total_pieces: 20,
+            uploaded: 4096,
+            peer_count: 0,
+            piece_length: 1024,
+            total_size: 20480,
+            trackers: vec!["https://tracker.example/announce".to_owned()],
+            tracked_files: vec![ContributingFileDetail {
+                file_id: 7,
+                file_index: 0,
+                path_in_torrent: "iso/linux.iso".to_owned(),
+                size: 10240,
+                have_pieces: 10,
+                total_pieces: 10,
+                paused: true,
+                disk_paths: vec!["/srv/media/linux.iso".to_owned()],
+            }],
+            downloading_files: Vec::new(),
+            inactive_files: Vec::new(),
+        }
+    ))));
+    let _ = rt.frame(0.108);
+
+    rt.click("resume-torrent-file-7");
+    let _ = rt.frame(0.112);
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::ResumeFile(id),
+            ..
+        }) if *id == FileId::new(7)
+    ));
+    let tree = a11y_value(&rt);
+    let resuming_btn = find_nodes_by_role(&tree, "button")
+        .into_iter()
+        .find(|n| node_text(n).contains("Resuming"))
+        .expect("expected Resuming button");
+    assert!(is_disabled(resuming_btn));
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "resumed".to_owned(),
+    })));
+    let _ = rt.frame(0.116);
+    assert!(fake.reply_next_torrent(Ok(sample_torrent(false))));
+    let _ = rt.frame(0.120);
+
     let links = find_nodes_by_role(&tree, "link");
     assert!(
         links.iter().any(|n| node_text(n).contains("Dashboard")),
@@ -393,7 +844,7 @@ fn url_navigation_and_back_forward_history() {
     let mut rt = boot_runtime(
         &fake,
         Route::Dashboard,
-        (1280.0, 800.0),
+        (1280.0, 1200.0),
         Some("http://localhost:3000/"),
     );
     assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
@@ -649,7 +1100,7 @@ fn refresh_coalescer_drops_stale_epoch_and_coalesces_events() {
 }
 
 #[test]
-fn bounded_download_poll_runs_only_while_downloading() {
+fn bounded_download_poll_runs_only_while_downloading_on_detail_and_dashboard() {
     let fake = FakeBackend::new();
     let detail_route = Route::TorrentDetail(InfoHashHex::new(sample_hash()));
     let mut rt = boot_runtime(&fake, detail_route, (1280.0, 800.0), None);
@@ -667,6 +1118,31 @@ fn bounded_download_poll_runs_only_while_downloading() {
     assert_eq!(fake.pending_count(), 0);
     let _ = rt.frame(7.0);
     assert_eq!(fake.pending_count(), 1);
+    clear_event_subscription();
+
+    // Dashboard polls strictly while at least one download is active.
+    let fake_dash = FakeBackend::new();
+    let mut rt_dash = boot_runtime(&fake_dash, Route::Dashboard, (1280.0, 800.0), None);
+    assert!(
+        fake_dash.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![sample_download(
+            9, "complete"
+        ),])))
+    );
+    let _ = rt_dash.frame(0.032);
+    let _ = rt_dash.frame(5.0);
+    assert_eq!(fake_dash.pending_count(), 0);
+
+    fake_dash.emit_data_changed();
+    let _ = rt_dash.frame(5.016);
+    assert!(
+        fake_dash.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![sample_download(
+            9, "pending"
+        ),])))
+    );
+    let _ = rt_dash.frame(5.1);
+    assert_eq!(fake_dash.pending_count(), 0);
+    let _ = rt_dash.frame(7.0);
+    assert_eq!(fake_dash.pending_count(), 1);
     clear_event_subscription();
 }
 
@@ -693,4 +1169,544 @@ fn action_deduplication_rejects_concurrent_duplicate() {
     assert!(state.trigger_action(ActionKind::DetachFile(FileId::new(7))));
     assert!(!state.trigger_action(ActionKind::DetachFile(FileId::new(7))));
     assert_eq!(fake.pending_count(), 1);
+}
+
+fn hex_hash(ch: char) -> String {
+    std::iter::repeat_n(ch, 40).collect()
+}
+
+fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
+    let h_seed = hex_hash('1');
+    let h_dl = hex_hash('2');
+    let h_stop = hex_hash('3');
+    let h_reg = hex_hash('4');
+    let h_verify = hex_hash('5');
+
+    let mk_torrent = |hash: &str, name: &str, state: &str, downloading_files: u64| TorrentSummary {
+        info_hash: hash.to_owned(),
+        name: name.to_owned(),
+        state: state.to_owned(),
+        have_pieces: 5,
+        total_pieces: 10,
+        uploaded: 0,
+        peer_count: 1,
+        contributing_files: 1,
+        downloading_files,
+    };
+    let mk_ref = |hash: &str, name: &str, state: &str| FileTorrentRef {
+        info_hash: hash.to_owned(),
+        name: name.to_owned(),
+        state: state.to_owned(),
+    };
+    let mk_dl = |id: i64, name: &str, state: &str| DownloadSummary {
+        download_id: id,
+        target_path: format!("/srv/downloads/{name}"),
+        target_size: 1000,
+        state: state.to_owned(),
+        bytes_downloaded: 500,
+        bytes_verified: 250,
+        progress_pct: 25.0,
+        source_count: 1,
+        peers_connected: 1,
+    };
+    let mk_file =
+        |id: i64, name: &str, paused: bool, torrents: Vec<FileTorrentRef>| ManagedFileSummary {
+            id,
+            size: 512,
+            paused,
+            paths: vec![format!("/srv/files/{name}")],
+            torrents,
+        };
+
+    DashboardViewData::from_wire(DashboardSnapshot {
+        stats: DashboardStats {
+            managed_files: 6,
+            tracked_torrents: 5,
+            seeding_torrents: 2,
+            active_downloads: 2,
+            paused_files: 1,
+        },
+        torrents: vec![
+            mk_torrent(&h_seed, "tor-seed", "seeding", 0),
+            mk_torrent(&h_dl, "tor-dl", "seeding", 1),
+            mk_torrent(&h_stop, "tor-stop", "stopped", 0),
+            mk_torrent(&h_reg, "tor-reg", "registered", 0),
+            mk_torrent(&h_verify, "tor-verify", "verifying", 0),
+        ],
+        downloads: vec![
+            mk_dl(1, "dl-pend.iso", "pending"),
+            mk_dl(2, "dl-run.iso", "downloading"),
+            mk_dl(3, "dl-done.iso", "complete"),
+            mk_dl(4, "dl-fail.iso", "failed"),
+            mk_dl(5, "dl-cncl.iso", "cancelled"),
+        ],
+        files: vec![
+            mk_file(
+                10,
+                "f-seed.bin",
+                false,
+                vec![mk_ref(&h_seed, "tor-seed", "seeding")],
+            ),
+            mk_file(
+                11,
+                "f-stop.bin",
+                false,
+                vec![mk_ref(&h_stop, "tor-stop", "stopped")],
+            ),
+            mk_file(
+                12,
+                "f-mix.bin",
+                false,
+                vec![
+                    mk_ref(&h_stop, "tor-stop", "stopped"),
+                    mk_ref(&h_seed, "tor-seed", "seeding"),
+                ],
+            ),
+            mk_file(
+                13,
+                "f-verify.bin",
+                false,
+                vec![mk_ref(&h_verify, "tor-verify", "verifying")],
+            ),
+            mk_file(14, "f-none.bin", false, Vec::new()),
+            mk_file(
+                15,
+                "f-pause.bin",
+                true,
+                vec![mk_ref(&h_seed, "tor-seed", "seeding")],
+            ),
+        ],
+    })
+}
+
+#[test]
+fn filter_chip_counts_match_rendered_rows_across_mixed_states() {
+    let data = mixed_filter_dashboard();
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 2400.0), None);
+    assert!(fake.reply_next_dashboard(Ok(data.clone())));
+    let _ = rt.frame(0.032);
+
+    let torrent_names = ["tor-seed", "tor-dl", "tor-stop", "tor-reg", "tor-verify"];
+    let download_names = [
+        "dl-pend.iso",
+        "dl-run.iso",
+        "dl-done.iso",
+        "dl-fail.iso",
+        "dl-cncl.iso",
+    ];
+    let file_paths = [
+        "/srv/files/f-seed.bin",
+        "/srv/files/f-stop.bin",
+        "/srv/files/f-mix.bin",
+        "/srv/files/f-verify.bin",
+        "/srv/files/f-none.bin",
+        "/srv/files/f-pause.bin",
+    ];
+
+    let expectations = [
+        (TransferFilter::All, 16, 5, 5, 6),
+        (TransferFilter::Seeding, 4, 2, 0, 2),
+        (TransferFilter::Downloading, 3, 1, 2, 0),
+        (TransferFilter::Paused, 1, 0, 0, 1),
+        (TransferFilter::Stopped, 6, 2, 2, 2),
+    ];
+
+    for (filter, total, exp_torrents, exp_downloads, exp_files) in expectations {
+        assert_eq!(data.filter_count(filter), total, "filter_count {filter:?}");
+        rt.click(filter.key());
+        let _ = rt.frame(0.05);
+        let tree = a11y_value(&rt);
+        let dump = tree.to_string();
+
+        // Chip label matches expected total.
+        let chip_label = format!("{} ({total})", filter.label());
+        assert!(
+            find_nodes_by_role(&tree, "button")
+                .iter()
+                .any(|n| node_text(n) == chip_label),
+            "missing chip label {chip_label:?} in {dump}"
+        );
+
+        // Downloads section heading matches rendered download rows.
+        let dl_heading = format!("Downloads ({exp_downloads})");
+        assert!(
+            dump.contains(&dl_heading),
+            "missing heading {dl_heading:?} for {filter:?}"
+        );
+
+        let rendered_torrents: Vec<&str> = {
+            let links = find_nodes_by_role(&tree, "link");
+            torrent_names
+                .into_iter()
+                .filter(|name| links.iter().any(|n| node_text(n) == *name))
+                .collect()
+        };
+        let rendered_downloads: Vec<&str> = {
+            let bars = find_nodes_by_role(&tree, "progress-indicator");
+            download_names
+                .into_iter()
+                .filter(|name| bars.iter().any(|n| node_text(n).contains(name)))
+                .collect()
+        };
+        let rendered_files: Vec<&str> = file_paths
+            .into_iter()
+            .filter(|path| dump.contains(path))
+            .collect();
+
+        assert_eq!(
+            rendered_torrents.len(),
+            exp_torrents,
+            "torrents for {filter:?}: {rendered_torrents:?}"
+        );
+        assert_eq!(
+            rendered_downloads.len(),
+            exp_downloads,
+            "downloads for {filter:?}: {rendered_downloads:?}"
+        );
+        assert_eq!(
+            rendered_files.len(),
+            exp_files,
+            "files for {filter:?}: {rendered_files:?}"
+        );
+        assert_eq!(
+            rendered_torrents.len() + rendered_downloads.len() + rendered_files.len(),
+            data.filter_count(filter),
+            "rendered total != filter_count for {filter:?}"
+        );
+
+        if filter == TransferFilter::Seeding {
+            assert!(rendered_files.contains(&"/srv/files/f-seed.bin"));
+            assert!(rendered_files.contains(&"/srv/files/f-mix.bin"));
+            assert!(!rendered_files.contains(&"/srv/files/f-stop.bin"));
+            assert!(!rendered_files.contains(&"/srv/files/f-verify.bin"));
+            assert!(!rendered_files.contains(&"/srv/files/f-pause.bin"));
+        }
+        if filter == TransferFilter::Downloading {
+            assert_eq!(rendered_downloads, vec!["dl-pend.iso", "dl-run.iso"]);
+            assert!(!rendered_downloads.contains(&"dl-done.iso"));
+        }
+        if filter == TransferFilter::Stopped {
+            assert_eq!(rendered_torrents, vec!["tor-stop", "tor-reg"]);
+            assert_eq!(rendered_downloads, vec!["dl-fail.iso", "dl-cncl.iso"]);
+            assert_eq!(
+                rendered_files,
+                vec!["/srv/files/f-stop.bin", "/srv/files/f-none.bin"]
+            );
+        }
+    }
+    clear_event_subscription();
+}
+
+#[test]
+fn late_magnet_reply_does_not_close_switched_upload_composer() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(
+        &fake,
+        Route::Dashboard,
+        (1280.0, 1200.0),
+        Some("http://localhost:3000/"),
+    );
+    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let _ = rt.frame(0.032);
+
+    rt.click("open-magnet-composer");
+    let _ = rt.frame(0.040);
+    rt.update(|s, _tx| {
+        s.magnet_uri_edit_mut().unwrap().text =
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_owned();
+    });
+    let _ = rt.frame(0.048);
+    rt.click("submit-magnet");
+    let _ = rt.frame(0.056);
+
+    // Switch to Upload and select a file while magnet request is still in flight.
+    rt.click("open-upload-composer");
+    let _ = rt.frame(0.064);
+    rt.click("choose-torrent-file");
+    let _ = rt.frame(0.072);
+    assert!(fake.reply_next_pick(Ok(("keep-me.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    let _ = rt.frame(0.080);
+
+    // Late magnet success arrives -> toast & refresh run, Upload composer stays intact!
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "Magnet added late".to_owned(),
+    })));
+    let _ = rt.frame(0.088);
+
+    assert!(
+        matches!(
+            rt.state.composer(),
+            AddComposer::Upload {
+                file_name: Some(name),
+                ..
+            } if name == "keep-me.torrent"
+        ),
+        "expected Upload composer to remain open with keep-me.torrent intact"
+    );
+    let dump = rt.accessibility_json().to_string();
+    assert!(dump.contains("Magnet added late"));
+    assert!(dump.contains("keep-me.torrent"));
+    assert!(!rt.state.is_action_pending(&ActionKey::new("add-magnet")));
+    assert_eq!(
+        fake.pending_count(),
+        1,
+        "magnet success should refresh dashboard"
+    );
+    clear_event_subscription();
+}
+
+#[test]
+fn late_upload_reply_after_close_or_navigation_does_not_force_navigate() {
+    // Subcase A: closed composer on Dashboard.
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(
+        &fake,
+        Route::Dashboard,
+        (1280.0, 1200.0),
+        Some("http://localhost:3000/"),
+    );
+    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let _ = rt.frame(0.032);
+
+    rt.click("open-upload-composer");
+    let _ = rt.frame(0.040);
+    let torrent_file = FileHandle::from_bytes("late.torrent", b"d4:name4:lateee".to_vec());
+    rt.update(|s, _tx| {
+        s.on_torrent_files_dropped(&[torrent_file]);
+    });
+    let _ = rt.frame(0.048);
+    rt.click("submit-upload");
+    let _ = rt.frame(0.056);
+
+    rt.click("cancel-composer");
+    let _ = rt.frame(0.064);
+    assert!(matches!(rt.state.composer(), AddComposer::Closed));
+
+    assert!(fake.reply_next_upload(
+        Ok(ActionOutcome {
+            ok: true,
+            message: "Uploaded late.torrent".to_owned(),
+        }),
+        Some(InfoHashHex::new(sample_hash())),
+    ));
+    let _ = rt.frame(0.072);
+
+    assert_eq!(rt.state.route(), &Route::Dashboard);
+    assert!(rt.take_history_requests().is_empty());
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("Uploaded late.torrent")
+    );
+    assert!(
+        !rt.state
+            .is_action_pending(&ActionKey::new("upload-torrent"))
+    );
+    assert_eq!(
+        fake.pending_count(),
+        1,
+        "late upload success should refresh dashboard"
+    );
+    clear_event_subscription();
+
+    // Subcase B: navigated to another torrent detail while composer stayed open.
+    let fake2 = FakeBackend::new();
+    let mut rt2 = boot_runtime(
+        &fake2,
+        Route::Dashboard,
+        (1280.0, 1200.0),
+        Some("http://localhost:3000/"),
+    );
+    assert!(fake2.reply_next_dashboard(Ok(sample_dashboard())));
+    let _ = rt2.frame(0.032);
+
+    rt2.click("open-upload-composer");
+    let _ = rt2.frame(0.040);
+    let torrent_file2 = FileHandle::from_bytes("nav.torrent", b"d4:name3:navee".to_vec());
+    rt2.update(|s, _tx| {
+        s.on_torrent_files_dropped(&[torrent_file2]);
+    });
+    let _ = rt2.frame(0.048);
+    rt2.click("submit-upload");
+    let _ = rt2.frame(0.056);
+
+    let other_route = Route::TorrentDetail(InfoHashHex::new(other_hash()));
+    assert!(rt2.notify_url_change(&format!("http://localhost:3000/torrents/{}", other_hash())));
+    let _ = rt2.frame(0.064);
+    assert!(fake2.reply_next_torrent(Ok(sample_torrent(false))));
+    let _ = rt2.frame(0.072);
+    assert_eq!(rt2.state.route(), &other_route);
+
+    assert!(fake2.reply_next_upload(
+        Ok(ActionOutcome {
+            ok: true,
+            message: "Uploaded nav.torrent".to_owned(),
+        }),
+        Some(InfoHashHex::new(sample_hash())),
+    ));
+    let _ = rt2.frame(0.080);
+
+    assert_eq!(rt2.state.route(), &other_route);
+    assert!(rt2.take_history_requests().is_empty());
+    assert!(
+        rt2.accessibility_json()
+            .to_string()
+            .contains("Uploaded nav.torrent")
+    );
+    assert_eq!(
+        fake2.pending_count(),
+        1,
+        "late upload success should refresh active route"
+    );
+    clear_event_subscription();
+}
+
+#[test]
+fn late_file_pick_does_not_reopen_or_overwrite_composer() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 1200.0), None);
+    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let _ = rt.frame(0.032);
+
+    // 1. Start file pick -> close composer -> late Ok reply must NOT reopen Upload.
+    rt.click("open-upload-composer");
+    let _ = rt.frame(0.040);
+    rt.click("choose-torrent-file");
+    let _ = rt.frame(0.048);
+    rt.click("cancel-composer");
+    let _ = rt.frame(0.056);
+    assert!(fake.reply_next_pick(Ok(("stale.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    let _ = rt.frame(0.064);
+    assert!(matches!(rt.state.composer(), AddComposer::Closed));
+    assert!(
+        !rt.accessibility_json()
+            .to_string()
+            .contains("stale.torrent")
+    );
+
+    // 2. Start file pick -> switch to Magnet -> late Ok reply must NOT reopen Upload.
+    rt.click("open-upload-composer");
+    let _ = rt.frame(0.072);
+    rt.click("choose-torrent-file");
+    let _ = rt.frame(0.080);
+    rt.click("open-magnet-composer");
+    let _ = rt.frame(0.088);
+    assert!(fake.reply_next_pick(Ok(("stale2.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    let _ = rt.frame(0.096);
+    assert!(matches!(rt.state.composer(), AddComposer::Magnet { .. }));
+    assert!(
+        !rt.accessibility_json()
+            .to_string()
+            .contains("stale2.torrent")
+    );
+
+    // 3. Start file pick -> close -> reopen fresh Upload -> late Ok reply must NOT populate fresh draft.
+    rt.click("open-upload-composer");
+    let _ = rt.frame(0.104);
+    rt.click("choose-torrent-file");
+    let _ = rt.frame(0.112);
+    rt.click("cancel-composer");
+    let _ = rt.frame(0.120);
+    rt.click("open-upload-composer");
+    let _ = rt.frame(0.128);
+    assert!(fake.reply_next_pick(Ok(("stale3.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    let _ = rt.frame(0.136);
+    assert!(matches!(
+        rt.state.composer(),
+        AddComposer::Upload {
+            file_name: None,
+            file_bytes: None,
+            ..
+        }
+    ));
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("No file selected")
+    );
+
+    // 4. Start file pick -> close -> late Err reply must NOT show stale toast.
+    rt.click("choose-torrent-file");
+    let _ = rt.frame(0.144);
+    rt.click("cancel-composer");
+    let _ = rt.frame(0.152);
+    assert!(fake.reply_next_pick(Err("stale read failed".to_owned())));
+    let _ = rt.frame(0.160);
+    assert!(matches!(rt.state.composer(), AddComposer::Closed));
+    assert!(rt.state.toast().is_none());
+    clear_event_subscription();
+}
+
+#[test]
+fn late_submission_reply_does_not_discard_edits_in_same_composer() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 1200.0), None);
+    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let _ = rt.frame(0.016);
+
+    // 1. Submit magnet A, edit URI to magnet B in the same composer, then deliver A's success.
+    rt.click("open-magnet-composer");
+    let _ = rt.frame(0.024);
+    rt.update(|s, _| {
+        s.magnet_uri_edit_mut().unwrap().text =
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+    });
+    let _ = rt.frame(0.032);
+    rt.click("submit-magnet");
+    let _ = rt.frame(0.040);
+
+    rt.update(|s, _| {
+        s.magnet_uri_edit_mut().unwrap().text =
+            "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+    });
+    let _ = rt.frame(0.048);
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "Added magnet A".to_owned(),
+    })));
+    let _ = rt.frame(0.056);
+
+    assert!(
+        matches!(rt.state.composer(), AddComposer::Magnet { uri, .. } if uri.text.contains("bbbb")),
+        "late magnet A reply must not close edited magnet B composer"
+    );
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("Added magnet A")
+    );
+
+    // 2. Submit upload with dir A, edit data_dir to dir B in the same composer, then deliver A's success.
+    rt.click("open-upload-composer");
+    let _ = rt.frame(0.064);
+    rt.update(|s, _| {
+        s.set_upload_file("demo.torrent".to_owned(), b"d4:infod1:xe".to_vec());
+        s.upload_data_dir_edit_mut().unwrap().text = "/data/a".to_owned();
+    });
+    let _ = rt.frame(0.072);
+    rt.click("submit-upload");
+    let _ = rt.frame(0.080);
+
+    rt.update(|s, _| {
+        s.upload_data_dir_edit_mut().unwrap().text = "/data/b".to_owned();
+    });
+    let _ = rt.frame(0.088);
+    assert!(fake.reply_next_upload(
+        Ok(ActionOutcome {
+            ok: true,
+            message: "Uploaded A".to_owned(),
+        }),
+        Some(InfoHashHex::new(sample_hash())),
+    ));
+    let _ = rt.frame(0.096);
+
+    assert!(
+        matches!(rt.state.composer(), AddComposer::Upload { data_dir, .. } if data_dir.text == "/data/b"),
+        "late upload A reply must not close edited upload B composer"
+    );
+    assert_eq!(rt.state.route(), &Route::Dashboard);
+    assert!(rt.take_history_requests().is_empty());
+    clear_event_subscription();
 }

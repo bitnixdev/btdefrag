@@ -1,6 +1,7 @@
 use rune::{Cx, El, GridTrack, col, el, row, text};
 use rune_kit_core::{
-    Button, ButtonSkin, ButtonVariant, CalloutVariant, ControlSize, Kit, Progress,
+    Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, CalloutVariant, ControlSize, Kit,
+    Progress,
 };
 
 use crate::domain::{
@@ -10,11 +11,12 @@ use crate::state::{LoadState, UiState};
 use crate::views::{
     ACCENT_BLUE, BG_BLUE_PILL, BG_DANGER_BTN, BG_SUBTLE, BG_WARN_BTN, DETAIL_TITLE_STYLE,
     PROGRESS_BLUE, SECTION_STYLE, TEXT_BODY, TEXT_DANGER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_WARN, View, back_dashboard_link, card_box, detail_pair, loading_card, section_heading,
-    state_badge, status_callout,
+    TEXT_WARN, View, back_dashboard_link, cancel_download_button, card_box, detail_pair,
+    download_badge, loading_card, pause_resume_button, section_heading, state_badge,
+    status_callout, torrent_transfer_button,
 };
 
-/// Torrent detail page showing metadata, trackers, tracked/downloading/available files.
+/// Torrent detail page showing metadata, transfer controls, trackers, tracked/downloading/available files.
 pub struct TorrentDetailView;
 
 impl TorrentDetailView {
@@ -63,11 +65,11 @@ impl View for TorrentDetailView {
                 .key("torrent-ready")
                 .w_full()
                 .gap(24.0)
-                .child(header(kit, data))
+                .child(header(kit, state, data))
                 .child(info_grid(kit, data, narrow))
                 .child(trackers_card(kit, data))
                 .child(tracked_files_section(kit, state, data))
-                .child(downloading_files_section(kit, data))
+                .child(downloading_files_section(kit, state, data))
                 .child(inactive_files_section(kit, state, data)),
         };
 
@@ -80,10 +82,11 @@ impl View for TorrentDetailView {
     }
 }
 
-fn header(kit: &Kit, data: &TorrentDetailViewData) -> El {
-    col()
-        .key("torrent-header")
-        .w_full()
+fn header(kit: &Kit, state: &UiState, data: &TorrentDetailViewData) -> El {
+    let title_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .gap(4.0)
         .child(
             text(data.name.clone())
@@ -98,7 +101,26 @@ fn header(kit: &Kit, data: &TorrentDetailViewData) -> El {
                 .color(TEXT_FAINT)
                 .wrap()
                 .w_full(),
-        )
+        );
+
+    let mut header_row = row()
+        .key("torrent-header")
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(title_col);
+
+    if let Some(btn) = torrent_transfer_button(
+        kit,
+        state,
+        &data.info_hash,
+        data.can_stop(),
+        data.can_start(),
+        ControlSize::Regular,
+    ) {
+        header_row = header_row.child(btn);
+    }
+    header_row
 }
 
 fn info_grid(kit: &Kit, data: &TorrentDetailViewData, narrow: bool) -> El {
@@ -223,6 +245,8 @@ fn tracked_file_card(
             }))
     };
 
+    let pause_btn = pause_resume_button(kit, state, cf.file_id, cf.paused, "torrent-file");
+
     let detach_action = ActionKind::DetachTorrentFile {
         hash: torrent.info_hash.clone(),
         file_id: cf.file_id,
@@ -273,10 +297,22 @@ fn tracked_file_card(
     .build(kit)
     .key(format!("unregister-torrent-file-{file_id}"));
 
+    let header_badge = cf.paused.then(|| {
+        Badge::new("Paused")
+            .variant(BadgeVariant::Warning)
+            .non_live()
+            .build(kit)
+    });
+
     card_box(16.0)
         .key(format!("tracked-file-{}", cf.file_id))
         .gap(10.0)
-        .child(file_header(kit, &cf.path_in_torrent, cf.file_index))
+        .child(file_header(
+            kit,
+            &cf.path_in_torrent,
+            cf.file_index,
+            header_badge,
+        ))
         .child(
             row()
                 .w_full()
@@ -297,10 +333,17 @@ fn tracked_file_card(
                 .child(text("Disk path").font(kit.ty.text_small).color(TEXT_FAINT))
                 .child(disk_paths),
         )
-        .child(row().gap(8.0).child(detach_btn).child(unregister_btn))
+        .child(
+            row()
+                .gap(8.0)
+                .flex_wrap()
+                .child(pause_btn)
+                .child(detach_btn)
+                .child(unregister_btn),
+        )
 }
 
-fn downloading_files_section(kit: &Kit, data: &TorrentDetailViewData) -> El {
+fn downloading_files_section(kit: &Kit, state: &UiState, data: &TorrentDetailViewData) -> El {
     let heading = section_heading("Downloading", SECTION_STYLE);
     let mut section = col()
         .key("downloading-files-section")
@@ -311,13 +354,13 @@ fn downloading_files_section(kit: &Kit, data: &TorrentDetailViewData) -> El {
         section = section.children(
             data.downloading_files
                 .iter()
-                .map(|df| downloading_file_card(kit, data.peer_count, df)),
+                .map(|df| downloading_file_card(kit, state, df)),
         );
     }
     section
 }
 
-fn downloading_file_card(kit: &Kit, peer_count: i64, df: &DownloadingFileItem) -> El {
+fn downloading_file_card(kit: &Kit, state: &UiState, df: &DownloadingFileItem) -> El {
     let summary = df.progress.summary();
     let bar = Progress::new(Some(df.progress.fraction()))
         .height(8.0)
@@ -328,10 +371,23 @@ fn downloading_file_card(kit: &Kit, peer_count: i64, df: &DownloadingFileItem) -
         .label(format!("Download progress for {}", df.path_in_torrent))
         .key(format!("download-progress-{}", df.file_index));
 
+    let cancel_btn = cancel_download_button(
+        kit,
+        state,
+        df.download_id,
+        df.status.is_active(),
+        "torrent-download",
+    );
+
     card_box(16.0)
         .key(format!("downloading-file-{}", df.file_index))
         .gap(10.0)
-        .child(file_header(kit, &df.path_in_torrent, df.file_index))
+        .child(file_header(
+            kit,
+            &df.path_in_torrent,
+            df.file_index,
+            Some(download_badge(kit, df.status)),
+        ))
         .child(
             row()
                 .w_full()
@@ -344,7 +400,7 @@ fn downloading_file_card(kit: &Kit, peer_count: i64, df: &DownloadingFileItem) -
                     df.bytes_downloaded.to_string(),
                 ))
                 .child(detail_pair(kit, "Verified", df.bytes_verified.to_string()))
-                .child(detail_pair(kit, "Peers", peer_count.to_string())),
+                .child(detail_pair(kit, "Peers", df.peers_connected.to_string())),
         )
         .child(
             col()
@@ -353,6 +409,7 @@ fn downloading_file_card(kit: &Kit, peer_count: i64, df: &DownloadingFileItem) -
                 .child(bar)
                 .child(text(summary).font(kit.ty.text_small).color(TEXT_MUTED)),
         )
+        .child(row().child(cancel_btn))
 }
 
 fn inactive_files_section(kit: &Kit, state: &UiState, data: &TorrentDetailViewData) -> El {
@@ -410,28 +467,27 @@ fn inactive_file_card(
     card_box(16.0)
         .key(format!("inactive-file-{}", f.file_index))
         .gap(10.0)
-        .child(file_header(kit, &f.path_in_torrent, f.file_index))
+        .child(file_header(kit, &f.path_in_torrent, f.file_index, None))
         .child(detail_pair(kit, "Size", f.size.to_string()))
         .child(row().child(download_btn))
 }
 
-fn file_header(kit: &Kit, path: &str, index: crate::domain::FileIndex) -> El {
-    row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(
-            text(path.to_owned())
-                .font(kit.ty.body_medium)
-                .color(TEXT_PRIMARY)
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(format!("#{index}"))
-                .font(kit.ty.text_small.mono())
-                .color(TEXT_FAINT),
-        )
+fn file_header(kit: &Kit, path: &str, index: crate::domain::FileIndex, badge: Option<El>) -> El {
+    let mut header = row().w_full().gap(8.0).items_center().child(
+        text(path.to_owned())
+            .font(kit.ty.body_medium)
+            .color(TEXT_PRIMARY)
+            .wrap()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
+    if let Some(badge_el) = badge {
+        header = header.child(badge_el);
+    }
+    header.child(
+        text(format!("#{index}"))
+            .font(kit.ty.text_small.mono())
+            .color(TEXT_FAINT),
+    )
 }

@@ -90,6 +90,22 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
 
+            Command::StartTorrent { info_hash, reply } => {
+                let result = self.catalog.start_torrent(&info_hash).await;
+                if result.is_ok()
+                    || matches!(
+                        result
+                            .as_ref()
+                            .err()
+                            .and_then(|e| e.downcast_ref::<crate::swarm::catalog::CatalogError>()),
+                        Some(crate::swarm::catalog::CatalogError::Conflict(_))
+                    )
+                {
+                    self.emit_event();
+                }
+                let _ = reply.send(result);
+            }
+
             Command::StopTorrent { info_hash, reply } => {
                 let result = self.catalog.stop_torrent(&info_hash).await;
                 if result.is_ok() {
@@ -167,5 +183,71 @@ impl SeedingLoop {
                 self.emit_event();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    use crate::bep::bep_0052::metainfo::TorrentVersion;
+    use crate::swarm::inbound::SwarmRoutes;
+    use crate::tracker::TrackerClient;
+
+    #[tokio::test]
+    async fn start_torrent_conflict_emits_data_changed_event() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = crate::db::own::OwnDb::connect(&dir.path().join("loop.db"))
+            .await
+            .unwrap();
+        let hash = [0x44u8; 20];
+        db.upsert_torrent(
+            &hash,
+            "zero-pieces",
+            16_384,
+            100,
+            &[],
+            &[0; 20],
+            0,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await
+        .unwrap();
+        db.update_torrent_state(&hash, crate::db::own::TorrentState::Stopped)
+            .await
+            .unwrap();
+
+        let catalog = SeedCatalog::new(
+            db,
+            SwarmRoutes::default(),
+            [0x11; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (_tx, rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(8);
+        let mut actor = SeedingLoop::new(catalog, rx, event_tx);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        actor
+            .handle_command(Command::StartTorrent {
+                info_hash: hash,
+                reply: reply_tx,
+            })
+            .await;
+
+        let err = reply_rx.await.unwrap().unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::swarm::catalog::CatalogError>(),
+            Some(crate::swarm::catalog::CatalogError::Conflict(_))
+        ));
+        assert!(
+            matches!(event_rx.try_recv(), Ok(StateEvent::DataChanged)),
+            "expected DataChanged event after StartTorrent conflict"
+        );
     }
 }

@@ -5,6 +5,7 @@ pub struct DashboardSnapshot {
     pub stats: DashboardStats,
     pub torrents: Vec<TorrentSummary>,
     pub files: Vec<ManagedFileSummary>,
+    pub downloads: Vec<DownloadSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -12,6 +13,21 @@ pub struct DashboardStats {
     pub managed_files: u64,
     pub tracked_torrents: u64,
     pub seeding_torrents: u64,
+    pub active_downloads: u64,
+    pub paused_files: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DownloadSummary {
+    pub download_id: i64,
+    pub target_path: String,
+    pub target_size: i64,
+    pub state: String,
+    pub bytes_downloaded: i64,
+    pub bytes_verified: i64,
+    pub progress_pct: f64,
+    pub source_count: i32,
+    pub peers_connected: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +47,7 @@ pub struct TorrentSummary {
 pub struct ManagedFileSummary {
     pub id: i64,
     pub size: i64,
+    pub paused: bool,
     pub paths: Vec<String>,
     pub torrents: Vec<FileTorrentRef>,
 }
@@ -39,6 +56,7 @@ pub struct ManagedFileSummary {
 pub struct FileTorrentRef {
     pub info_hash: String,
     pub name: String,
+    pub state: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,17 +84,21 @@ pub struct ContributingFileDetail {
     pub size: i64,
     pub have_pieces: u64,
     pub total_pieces: u64,
+    pub paused: bool,
     pub disk_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DownloadingFileDetail {
+    pub download_id: i64,
     pub file_index: i32,
     pub path_in_torrent: String,
     pub size: i64,
+    pub state: String,
     pub bytes_downloaded: i64,
     pub bytes_verified: i64,
     pub total_size: i64,
+    pub peers_connected: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,4 +112,28 @@ pub struct InactiveFileDetail {
 pub struct ActionOutcome {
     pub ok: bool,
     pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddMagnetRequest {
+    pub uri: String,
+    pub output_directory: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddMagnetOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub download_ids: Vec<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UploadTorrentOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub info_hash: Option<String>,
+    pub name: Option<String>,
+    pub state: Option<String>,
+    pub pieces_have: Option<u32>,
+    pub pieces_total: Option<u32>,
 }

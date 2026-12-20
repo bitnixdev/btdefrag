@@ -13,7 +13,7 @@ use std::sync::Arc;
 use rune::{App, AppSpec, Cx, El, Tx};
 use rune_kit_core::Kit;
 
-use crate::backend::{Backend, BackendSink, EventSink, EventSubscription};
+use crate::backend::{Backend, BackendSink, EventSink, EventSubscription, FilePickSink};
 use crate::domain::Route;
 use crate::state::UiState;
 use crate::views::{DashboardView, NotFoundView, PageShell, TorrentDetailView, View, WithToast};
@@ -61,11 +61,15 @@ pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -
     let app = App::new_with(spec, move || UiState::new(initial_route, backend));
     let handle = app.handle();
     let reply_handle = handle.clone();
+    let file_handle = handle.clone();
     let ready_handle = handle.clone();
     let event_handle = handle;
 
     let reply_sink: BackendSink = Arc::new(move |reply| {
         reply_handle.update_if(move |state, tx| state.apply_reply(reply, tx));
+    });
+    let file_sink: FilePickSink = Arc::new(move |expected_gen, result| {
+        file_handle.update_if(move |state, _tx| state.apply_picked_file(expected_gen, result));
     });
     let event_sink: EventSink = Arc::new(move || {
         event_handle.update_if(|state, _tx| state.on_data_changed());
@@ -76,9 +80,11 @@ pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -
     })
     .on_ready(move |_| {
         let sink = reply_sink.clone();
+        let file_sink = file_sink.clone();
         let events = event_sink.clone();
         ready_handle.update(move |state, tx| {
             state.attach_sink(sink);
+            state.attach_file_sink(file_sink);
             let sub = state.subscribe_events(events);
             store_event_subscription(sub);
             #[cfg(target_arch = "wasm32")]

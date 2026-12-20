@@ -475,9 +475,9 @@ impl OwnDb {
             }
         }
         let (verified_path, inode, device) = verified.ok_or_else(|| {
-            anyhow::anyhow!(
+            crate::swarm::catalog::CatalogError::conflict(format!(
                 "managed file at {disk_path} is missing or modified on disk; rescan before resuming"
-            )
+            ))
         })?;
 
         let memberships = sqlx::query_as::<_, (Vec<u8>, i32)>(

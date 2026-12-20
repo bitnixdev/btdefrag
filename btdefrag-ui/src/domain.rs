@@ -2,8 +2,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use btdefrag_web_types::{
-    ActionOutcome, ContributingFileDetail, DashboardSnapshot, DownloadingFileDetail,
-    FileTorrentRef, InactiveFileDetail, ManagedFileSummary, TorrentDetailSnapshot, TorrentSummary,
+    ActionOutcome, ContributingFileDetail, DashboardSnapshot, DownloadSummary,
+    DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
+    TorrentDetailSnapshot, TorrentSummary,
 };
 use rune_kit_core::BadgeVariant;
 
@@ -24,6 +25,14 @@ impl FileId {
         format!("/api/files/{}", self.0)
     }
 
+    pub fn pause_path(&self) -> String {
+        format!("/api/files/{}/pause", self.0)
+    }
+
+    pub fn resume_path(&self) -> String {
+        format!("/api/files/{}/resume", self.0)
+    }
+
     pub fn torrent_detach_path(&self, hash: &InfoHashHex) -> String {
         format!("/api/torrents/{}/files/{}/detach", hash.full(), self.0)
     }
@@ -36,12 +45,44 @@ impl FileId {
         ActionKey::new(format!("unregister:{}", self.0))
     }
 
+    pub fn pause_key(&self) -> ActionKey {
+        ActionKey::new(format!("pause:{}", self.0))
+    }
+
+    pub fn resume_key(&self) -> ActionKey {
+        ActionKey::new(format!("resume:{}", self.0))
+    }
+
     pub fn torrent_detach_key(&self, hash: &InfoHashHex) -> ActionKey {
         ActionKey::new(format!("tdetach:{}:{}", hash.full(), self.0))
     }
 }
 
 impl fmt::Display for FileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Unique identifier for an active or historical download row in btdefrag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DownloadId(i64);
+
+impl DownloadId {
+    pub fn new(id: i64) -> Self {
+        Self(id)
+    }
+
+    pub fn cancel_path(&self) -> String {
+        format!("/api/downloads/{}/cancel", self.0)
+    }
+
+    pub fn cancel_key(&self) -> ActionKey {
+        ActionKey::new(format!("cancel:{}", self.0))
+    }
+}
+
+impl fmt::Display for DownloadId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
@@ -104,6 +145,22 @@ impl InfoHashHex {
     pub fn api_path(&self) -> String {
         format!("/api/torrents/{}", self.0)
     }
+
+    pub fn start_path(&self) -> String {
+        format!("/api/torrents/{}/start", self.0)
+    }
+
+    pub fn stop_path(&self) -> String {
+        format!("/api/torrents/{}/stop", self.0)
+    }
+
+    pub fn start_key(&self) -> ActionKey {
+        ActionKey::new(format!("start:{}", self.0))
+    }
+
+    pub fn stop_key(&self) -> ActionKey {
+        ActionKey::new(format!("stop:{}", self.0))
+    }
 }
 
 impl fmt::Display for InfoHashHex {
@@ -154,6 +211,22 @@ pub struct PieceRatio {
 impl PieceRatio {
     pub fn new(have: u64, total: u64) -> Self {
         Self { have, total }
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.have > 0
+    }
+
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.have as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+
+    pub fn percent_text(&self) -> String {
+        format!("{:.0}%", self.fraction() as f64 * 100.0)
     }
 }
 
@@ -239,6 +312,136 @@ impl TorrentStatus {
     }
 }
 
+/// Closed set of daemon download lifecycle states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Pending,
+    Downloading,
+    Complete,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+impl DownloadStatus {
+    pub fn parse(raw: &str) -> Self {
+        match raw.to_ascii_lowercase().as_str() {
+            "pending" => Self::Pending,
+            "downloading" => Self::Downloading,
+            "complete" | "completed" => Self::Complete,
+            "failed" => Self::Failed,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Downloading => "downloading",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn tone(self) -> BadgeVariant {
+        match self {
+            Self::Pending => BadgeVariant::Neutral,
+            Self::Downloading => BadgeVariant::Accent,
+            Self::Complete => BadgeVariant::Success,
+            Self::Failed => BadgeVariant::Danger,
+            Self::Cancelled => BadgeVariant::Warning,
+            Self::Unknown => BadgeVariant::Neutral,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Pending | Self::Downloading)
+    }
+}
+
+/// qBittorrent-style transfer filter chips on the dashboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransferFilter {
+    #[default]
+    All,
+    Seeding,
+    Downloading,
+    Paused,
+    Stopped,
+}
+
+impl TransferFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Seeding,
+        Self::Downloading,
+        Self::Paused,
+        Self::Stopped,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Seeding => "Seeding",
+            Self::Downloading => "Downloading",
+            Self::Paused => "Paused",
+            Self::Stopped => "Stopped",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "filter-all",
+            Self::Seeding => "filter-seeding",
+            Self::Downloading => "filter-downloading",
+            Self::Paused => "filter-paused",
+            Self::Stopped => "filter-stopped",
+        }
+    }
+
+    pub fn matches_torrent(self, t: &TorrentSummaryItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Seeding => t.status == TorrentStatus::Seeding,
+            Self::Downloading => t.downloading_files > 0,
+            Self::Paused => false,
+            Self::Stopped => matches!(t.status, TorrentStatus::Stopped | TorrentStatus::Registered),
+        }
+    }
+
+    pub fn matches_download(self, d: &DownloadItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Downloading => d.status.is_active(),
+            Self::Seeding | Self::Paused => false,
+            Self::Stopped => matches!(d.status, DownloadStatus::Cancelled | DownloadStatus::Failed),
+        }
+    }
+
+    pub fn matches_file(self, f: &ManagedFileItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Paused => f.paused,
+            Self::Seeding => {
+                !f.paused
+                    && f.torrents
+                        .iter()
+                        .any(|t| t.status == TorrentStatus::Seeding)
+            }
+            Self::Downloading => false,
+            Self::Stopped => {
+                !f.paused
+                    && f.torrents.iter().all(|t| {
+                        matches!(t.status, TorrentStatus::Stopped | TorrentStatus::Registered)
+                    })
+            }
+        }
+    }
+}
+
 /// Client-side SPA route derived from `Cx::current_url()` or navigation actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -294,6 +497,50 @@ fn extract_path(raw_url: &str) -> &str {
     }
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .to_ascii_lowercase()
+        .contains(&needle.to_ascii_lowercase())
+}
+
+/// Percent-encodes a query parameter value using RFC 3986 unreserved bytes.
+pub fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(hex_upper(byte >> 4));
+            out.push(hex_upper(byte & 0x0f));
+        }
+    }
+    out
+}
+
+fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => (b'0' + nibble) as char,
+        10..=15 => (b'A' + (nibble - 10)) as char,
+        _ => '0',
+    }
+}
+
+/// Builds the upload endpoint path with an optional percent-encoded `data_directory` query param.
+pub fn upload_torrent_path(data_directory: Option<&str>) -> String {
+    match data_directory.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => format!(
+            "/api/torrents/upload?data_directory={}",
+            encode_query_component(dir)
+        ),
+        None => "/api/torrents/upload".to_owned(),
+    }
+}
+
 /// Deduplication key for an in-flight mutation button.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ActionKey(String);
@@ -323,6 +570,20 @@ pub enum ActionKind {
         hash: InfoHashHex,
         file_index: FileIndex,
     },
+    AddMagnet {
+        uri: String,
+        output_directory: Option<String>,
+    },
+    UploadTorrent {
+        filename: String,
+        bytes: Vec<u8>,
+        data_directory: Option<String>,
+    },
+    StartTorrent(InfoHashHex),
+    StopTorrent(InfoHashHex),
+    PauseFile(FileId),
+    ResumeFile(FileId),
+    CancelDownload(DownloadId),
 }
 
 impl ActionKind {
@@ -332,6 +593,13 @@ impl ActionKind {
             Self::UnregisterFile(id) => id.unregister_key(),
             Self::DetachTorrentFile { hash, file_id } => file_id.torrent_detach_key(hash),
             Self::DownloadFile { hash, file_index } => file_index.download_key(hash),
+            Self::AddMagnet { .. } => ActionKey::new("add-magnet"),
+            Self::UploadTorrent { .. } => ActionKey::new("upload-torrent"),
+            Self::StartTorrent(hash) => hash.start_key(),
+            Self::StopTorrent(hash) => hash.stop_key(),
+            Self::PauseFile(id) => id.pause_key(),
+            Self::ResumeFile(id) => id.resume_key(),
+            Self::CancelDownload(id) => id.cancel_key(),
         }
     }
 
@@ -343,6 +611,15 @@ impl ActionKind {
                 ("POST", file_id.torrent_detach_path(hash))
             }
             Self::DownloadFile { hash, file_index } => ("POST", file_index.download_path(hash)),
+            Self::AddMagnet { .. } => ("POST", "/api/torrents/magnet".to_owned()),
+            Self::UploadTorrent { data_directory, .. } => {
+                ("POST", upload_torrent_path(data_directory.as_deref()))
+            }
+            Self::StartTorrent(hash) => ("POST", hash.start_path()),
+            Self::StopTorrent(hash) => ("POST", hash.stop_path()),
+            Self::PauseFile(id) => ("POST", id.pause_path()),
+            Self::ResumeFile(id) => ("POST", id.resume_path()),
+            Self::CancelDownload(id) => ("POST", id.cancel_path()),
         }
     }
 }
@@ -397,23 +674,108 @@ pub struct DashboardStatsData {
     managed_files: u64,
     tracked_torrents: u64,
     seeding_torrents: u64,
+    active_downloads: u64,
+    paused_files: u64,
 }
 
 impl DashboardStatsData {
-    pub fn new(managed_files: u64, tracked_torrents: u64, seeding_torrents: u64) -> Self {
+    pub fn new(
+        managed_files: u64,
+        tracked_torrents: u64,
+        seeding_torrents: u64,
+        active_downloads: u64,
+        paused_files: u64,
+    ) -> Self {
         Self {
             managed_files,
             tracked_torrents,
             seeding_torrents,
+            active_downloads,
+            paused_files,
         }
     }
 
-    pub fn cards(&self) -> [(String, &'static str); 3] {
+    pub fn paused_note(&self) -> Option<String> {
+        (self.paused_files > 0).then(|| format!("{} paused", self.paused_files))
+    }
+
+    pub fn cards(&self) -> [(String, &'static str, Option<String>); 4] {
         [
-            (self.managed_files.to_string(), "managed files"),
-            (self.tracked_torrents.to_string(), "tracked torrents"),
-            (self.seeding_torrents.to_string(), "seeding"),
+            (
+                self.managed_files.to_string(),
+                "managed files",
+                self.paused_note(),
+            ),
+            (self.tracked_torrents.to_string(), "tracked torrents", None),
+            (self.seeding_torrents.to_string(), "seeding", None),
+            (self.active_downloads.to_string(), "active downloads", None),
         ]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadItem {
+    pub download_id: DownloadId,
+    pub target_path: String,
+    pub status: DownloadStatus,
+    pub progress_pct: f64,
+    pub bytes_verified: ByteSize,
+    pub bytes_total: ByteSize,
+    pub source_count: i32,
+    pub peers_connected: u32,
+}
+
+impl Eq for DownloadItem {}
+
+impl DownloadItem {
+    pub fn display_name(&self) -> &str {
+        self.target_path
+            .rsplit(['/', '\\'])
+            .find(|seg| !seg.is_empty())
+            .unwrap_or(&self.target_path)
+    }
+
+    pub fn progress_fraction(&self) -> f32 {
+        (self.progress_pct / 100.0).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn progress_text(&self) -> String {
+        format!("{:.1}%", self.progress_pct.clamp(0.0, 100.0))
+    }
+
+    pub fn progress_summary(&self) -> String {
+        format!(
+            "{} — {} / {}",
+            self.progress_text(),
+            self.bytes_verified,
+            self.bytes_total
+        )
+    }
+
+    pub fn matches_query(&self, query: &str) -> bool {
+        contains_ignore_ascii_case(&self.target_path, query)
+            || contains_ignore_ascii_case(self.status.label(), query)
+            || contains_ignore_ascii_case(&self.download_id.to_string(), query)
+    }
+}
+
+impl From<DownloadSummary> for DownloadItem {
+    fn from(wire: DownloadSummary) -> Self {
+        let computed_pct = if wire.progress_pct > 0.0 || wire.target_size <= 0 {
+            wire.progress_pct
+        } else {
+            (wire.bytes_verified as f64 / wire.target_size as f64) * 100.0
+        };
+        Self {
+            download_id: DownloadId::new(wire.download_id),
+            target_path: wire.target_path,
+            status: DownloadStatus::parse(&wire.state),
+            progress_pct: computed_pct.clamp(0.0, 100.0),
+            bytes_verified: ByteSize::new(wire.bytes_verified),
+            bytes_total: ByteSize::new(wire.target_size),
+            source_count: wire.source_count,
+            peers_connected: wire.peers_connected,
+        }
     }
 }
 
@@ -444,6 +806,23 @@ impl TorrentSummaryItem {
             ),
         }
     }
+
+    pub fn can_stop(&self) -> bool {
+        self.status == TorrentStatus::Seeding
+    }
+
+    pub fn can_start(&self) -> bool {
+        matches!(
+            self.status,
+            TorrentStatus::Stopped | TorrentStatus::Registered
+        ) && self.pieces.has_any()
+    }
+
+    pub fn matches_query(&self, query: &str) -> bool {
+        contains_ignore_ascii_case(&self.name, query)
+            || contains_ignore_ascii_case(self.info_hash.full(), query)
+            || contains_ignore_ascii_case(self.status.label(), query)
+    }
 }
 
 impl From<TorrentSummary> for TorrentSummaryItem {
@@ -465,6 +844,7 @@ impl From<TorrentSummary> for TorrentSummaryItem {
 pub struct TorrentRefItem {
     pub info_hash: InfoHashHex,
     pub name: String,
+    pub status: TorrentStatus,
 }
 
 impl TorrentRefItem {
@@ -478,6 +858,7 @@ impl From<FileTorrentRef> for TorrentRefItem {
         Self {
             info_hash: InfoHashHex::new(wire.info_hash),
             name: wire.name,
+            status: TorrentStatus::parse(&wire.state),
         }
     }
 }
@@ -486,8 +867,23 @@ impl From<FileTorrentRef> for TorrentRefItem {
 pub struct ManagedFileItem {
     pub id: FileId,
     pub size: ByteSize,
+    pub paused: bool,
     pub paths: Vec<String>,
     pub torrents: Vec<TorrentRefItem>,
+}
+
+impl ManagedFileItem {
+    pub fn matches_query(&self, query: &str) -> bool {
+        contains_ignore_ascii_case(&self.id.to_string(), query)
+            || self
+                .paths
+                .iter()
+                .any(|p| contains_ignore_ascii_case(p, query))
+            || self.torrents.iter().any(|t| {
+                contains_ignore_ascii_case(&t.name, query)
+                    || contains_ignore_ascii_case(t.info_hash.full(), query)
+            })
+    }
 }
 
 impl From<ManagedFileSummary> for ManagedFileItem {
@@ -495,6 +891,7 @@ impl From<ManagedFileSummary> for ManagedFileItem {
         Self {
             id: FileId::new(wire.id),
             size: ByteSize::new(wire.size),
+            paused: wire.paused,
             paths: wire.paths,
             torrents: wire
                 .torrents
@@ -510,6 +907,7 @@ pub struct DashboardViewData {
     pub stats: DashboardStatsData,
     pub torrents: Vec<TorrentSummaryItem>,
     pub files: Vec<ManagedFileItem>,
+    pub downloads: Vec<DownloadItem>,
 }
 
 impl DashboardViewData {
@@ -519,6 +917,8 @@ impl DashboardViewData {
                 wire.stats.managed_files,
                 wire.stats.tracked_torrents,
                 wire.stats.seeding_torrents,
+                wire.stats.active_downloads,
+                wire.stats.paused_files,
             ),
             torrents: wire
                 .torrents
@@ -526,7 +926,25 @@ impl DashboardViewData {
                 .map(TorrentSummaryItem::from)
                 .collect(),
             files: wire.files.into_iter().map(ManagedFileItem::from).collect(),
+            downloads: wire.downloads.into_iter().map(DownloadItem::from).collect(),
         })
+    }
+
+    pub fn has_active_downloads(&self) -> bool {
+        self.downloads.iter().any(|d| d.status.is_active())
+    }
+
+    pub fn filter_count(&self, filter: TransferFilter) -> usize {
+        self.torrents
+            .iter()
+            .filter(|t| filter.matches_torrent(t))
+            .count()
+            + self
+                .downloads
+                .iter()
+                .filter(|d| filter.matches_download(d))
+                .count()
+            + self.files.iter().filter(|f| filter.matches_file(f)).count()
     }
 }
 
@@ -537,6 +955,7 @@ pub struct ContributingFileItem {
     pub path_in_torrent: String,
     pub size: ByteSize,
     pub pieces: PieceRatio,
+    pub paused: bool,
     pub disk_paths: Vec<String>,
 }
 
@@ -548,6 +967,7 @@ impl From<ContributingFileDetail> for ContributingFileItem {
             path_in_torrent: wire.path_in_torrent,
             size: ByteSize::new(wire.size),
             pieces: PieceRatio::new(wire.have_pieces, wire.total_pieces),
+            paused: wire.paused,
             disk_paths: wire.disk_paths,
         }
     }
@@ -555,23 +975,29 @@ impl From<ContributingFileDetail> for ContributingFileItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadingFileItem {
+    pub download_id: DownloadId,
     pub file_index: FileIndex,
     pub path_in_torrent: String,
     pub size: ByteSize,
+    pub status: DownloadStatus,
     pub bytes_downloaded: ByteSize,
     pub bytes_verified: ByteSize,
     pub progress: ProgressRatio,
+    pub peers_connected: u32,
 }
 
 impl From<DownloadingFileDetail> for DownloadingFileItem {
     fn from(wire: DownloadingFileDetail) -> Self {
         Self {
+            download_id: DownloadId::new(wire.download_id),
             file_index: FileIndex::new(wire.file_index),
             path_in_torrent: wire.path_in_torrent,
             size: ByteSize::new(wire.size),
+            status: DownloadStatus::parse(&wire.state),
             bytes_downloaded: ByteSize::new(wire.bytes_downloaded),
             bytes_verified: ByteSize::new(wire.bytes_verified),
             progress: ProgressRatio::new(wire.bytes_verified, wire.total_size),
+            peers_connected: wire.peers_connected,
         }
     }
 }
@@ -640,6 +1066,17 @@ impl TorrentDetailViewData {
     }
 
     pub fn has_active_downloads(&self) -> bool {
-        !self.downloading_files.is_empty()
+        self.downloading_files.iter().any(|d| d.status.is_active())
+    }
+
+    pub fn can_stop(&self) -> bool {
+        self.status == TorrentStatus::Seeding
+    }
+
+    pub fn can_start(&self) -> bool {
+        matches!(
+            self.status,
+            TorrentStatus::Stopped | TorrentStatus::Registered
+        ) && self.pieces.has_any()
     }
 }

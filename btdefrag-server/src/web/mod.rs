@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post};
 use tokio::sync::mpsc;
 
@@ -14,6 +15,8 @@ use crate::swarm::commands::Command;
 use crate::swarm::downloads::Downloads;
 
 use self::events::EventTx;
+
+const MAX_TORRENT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -29,10 +32,20 @@ pub fn routes(state: AppState) -> Router {
         .route("/", get(assets::index))
         .route("/torrents/{hash}", get(assets::index))
         .route("/api/dashboard", get(api::dashboard))
+        .route("/api/torrents/magnet", post(api::add_magnet))
+        .route(
+            "/api/torrents/upload",
+            post(api::upload_torrent).layer(DefaultBodyLimit::max(MAX_TORRENT_UPLOAD_BYTES)),
+        )
         .route("/api/torrents/{hash}", get(api::torrent_detail))
+        .route("/api/torrents/{hash}/start", post(api::start_torrent))
+        .route("/api/torrents/{hash}/stop", post(api::stop_torrent))
         .route("/api/events", get(api::events))
         .route("/api/files/{id}/detach", post(api::detach_paths))
+        .route("/api/files/{id}/pause", post(api::pause_file))
+        .route("/api/files/{id}/resume", post(api::resume_file))
         .route("/api/files/{id}", delete(api::unregister_file))
+        .route("/api/downloads/{id}/cancel", post(api::cancel_download))
         .route(
             "/api/torrents/{hash}/files/{id}/detach",
             post(api::detach_file_from_torrent),

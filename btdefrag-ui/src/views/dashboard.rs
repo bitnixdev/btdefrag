@@ -1,21 +1,24 @@
 use rune::{Cx, El, Tx, col, el, row, text};
 use rune_kit_core::{
     Button, ButtonSkin, ButtonVariant, CalloutVariant, ControlSize, Divider, Kit, Link,
-    LinkUnderline,
+    LinkUnderline, Progress, TextInput,
 };
 
 use crate::domain::{
-    ActionKind, DashboardViewData, ManagedFileItem, TorrentRefItem, TorrentSummaryItem,
+    ActionKey, ActionKind, ByteSize, DashboardViewData, DownloadItem, ManagedFileItem,
+    TorrentRefItem, TorrentSummaryItem, TransferFilter,
 };
-use crate::state::{LoadState, UiState};
+use crate::state::{AddComposer, LoadState, UiState};
 use crate::views::{
-    ACCENT_BLUE, BG_BLUE_PILL, BG_CARD, BG_DANGER_BTN, BG_WARN_BTN, BORDER_ROW, BORDER_SUBTLE,
+    ACCENT_BLUE, BG_BLUE_PILL, BG_CARD, BG_DANGER_BTN, BG_DROPZONE, BG_DROPZONE_HOVER, BG_SUBTLE,
+    BG_SUCCESS_BTN, BG_WARN_BTN, BORDER_BLUE_ACCENT, BORDER_ROW, BORDER_SUBTLE, PROGRESS_BLUE,
     SECTION_STYLE, STAT_VALUE_STYLE, TEXT_BODY, TEXT_DANGER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_WARN, TITLE_STYLE, View, card_box, empty_card, loading_card, section_heading, state_badge,
-    status_callout,
+    TEXT_SUCCESS, TEXT_WARN, TITLE_STYLE, View, cancel_download_button, card_box, detail_pair,
+    download_badge, empty_card, file_status_badge, loading_card, pause_resume_button,
+    section_heading, state_badge, status_callout, torrent_transfer_button,
 };
 
-/// Dashboard page displaying daemon summary stats, tracked torrents, and managed files.
+/// Dashboard page displaying daemon summary stats, transfer controls, downloads, torrents, and managed files.
 pub struct DashboardView;
 
 impl DashboardView {
@@ -43,6 +46,18 @@ impl View for DashboardView {
                     .font(kit.ty.body)
                     .color(TEXT_FAINT),
             );
+
+        let ready_data = state.dashboard().ready().map(|d| d.as_ref());
+        let mut content = col()
+            .key("dashboard-view")
+            .w_full()
+            .gap(20.0)
+            .child(header)
+            .child(toolbar(kit, state, ready_data, narrow));
+
+        if let Some(composer_card) = composer_section(kit, state) {
+            content = content.child(composer_card);
+        }
 
         let body = match state.dashboard() {
             LoadState::Idle | LoadState::Loading => col()
@@ -75,28 +90,325 @@ impl View for DashboardView {
                 msg,
                 "dashboard-error",
             )),
-            LoadState::Ready(data) => col()
-                .key("dashboard-ready")
-                .w_full()
-                .gap(28.0)
-                .child(stats_row(kit, data, narrow))
-                .child(torrents_section(kit, data, narrow))
-                .child(files_section(kit, state, data, narrow)),
+            LoadState::Ready(data) => {
+                let mut sections = col()
+                    .key("dashboard-ready")
+                    .w_full()
+                    .gap(28.0)
+                    .child(stats_row(kit, data, narrow));
+                if !data.downloads.is_empty() || state.filter() == TransferFilter::Downloading {
+                    sections = sections.child(downloads_section(kit, state, data, narrow));
+                }
+                sections
+                    .child(torrents_section(kit, state, data, narrow))
+                    .child(files_section(kit, state, data, narrow))
+            }
         };
 
-        col()
-            .key("dashboard-view")
+        content.child(body)
+    }
+}
+
+fn toolbar(kit: &Kit, state: &UiState, data: Option<&DashboardViewData>, narrow: bool) -> El {
+    let add_magnet_skin = ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+        .fill(BG_BLUE_PILL)
+        .ink(ACCENT_BLUE)
+        .icon(ACCENT_BLUE);
+    let add_upload_skin = ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+        .fill(BG_SUBTLE)
+        .ink(TEXT_PRIMARY)
+        .icon(TEXT_PRIMARY);
+
+    let add_buttons = row()
+        .key("composer-triggers")
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            Button::new("+ Add Magnet")
+                .control_size(ControlSize::Small)
+                .skin(add_magnet_skin)
+                .on_press(|s: &mut UiState| {
+                    s.open_magnet_composer();
+                })
+                .build(kit)
+                .key("open-magnet-composer"),
+        )
+        .child(
+            Button::new("+ Upload .torrent")
+                .control_size(ControlSize::Small)
+                .skin(add_upload_skin)
+                .on_press(|s: &mut UiState| {
+                    s.open_upload_composer();
+                })
+                .build(kit)
+                .key("open-upload-composer"),
+        );
+
+    let active_filter = state.filter();
+    let chips = row()
+        .key("filter-chips")
+        .gap(6.0)
+        .flex_wrap()
+        .items_center()
+        .children(TransferFilter::ALL.into_iter().map(|filter| {
+            let selected = filter == active_filter;
+            let count = data.map(|d| d.filter_count(filter)).unwrap_or(0);
+            let label = format!("{} ({count})", filter.label());
+            let skin = if selected {
+                ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+                    .fill(BG_BLUE_PILL)
+                    .ink(ACCENT_BLUE)
+                    .icon(ACCENT_BLUE)
+            } else {
+                ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+                    .fill(BG_CARD)
+                    .ink(TEXT_MUTED)
+                    .icon(TEXT_MUTED)
+            };
+            Button::new(label)
+                .control_size(ControlSize::Small)
+                .skin(skin)
+                .on_press(move |s: &mut UiState| {
+                    s.set_filter(filter);
+                })
+                .build(kit)
+                .key(filter.key())
+        }));
+
+    let search = TextInput::new(state.search_edit())
+        .label("Filter torrents and files")
+        .placeholder("Filter torrents & files\u{2026}")
+        .width(if narrow { None } else { Some(240.0) })
+        .on_edit(|s: &mut UiState| s.search_edit_mut())
+        .build(kit)
+        .key("search-filter");
+
+    let top_row = if narrow {
+        col().w_full().gap(10.0).child(add_buttons).child(search)
+    } else {
+        row()
             .w_full()
-            .gap(24.0)
-            .child(header)
-            .child(body)
+            .gap(12.0)
+            .items_center()
+            .justify_between()
+            .child(add_buttons)
+            .child(search)
+    };
+
+    card_box(12.0)
+        .key("dashboard-toolbar")
+        .gap(10.0)
+        .child(top_row)
+        .child(chips)
+}
+
+fn composer_section(kit: &Kit, state: &UiState) -> Option<El> {
+    match state.composer() {
+        AddComposer::Closed => None,
+        AddComposer::Magnet { uri, output_dir } => {
+            let pending = state.is_action_pending(&ActionKey::new("add-magnet"));
+            let can_submit = !uri.text.trim().is_empty() && !pending;
+            let submit_skin = ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+                .fill(BG_SUCCESS_BTN)
+                .ink(TEXT_SUCCESS)
+                .icon(TEXT_SUCCESS);
+
+            let uri_input = TextInput::new(uri)
+                .label("Magnet URI")
+                .placeholder("magnet:?xt=urn:btih:...")
+                .width(None)
+                .on_edit_opt(|s: &mut UiState| s.magnet_uri_edit_mut())
+                .on_submit(|s: &mut UiState, _tx: &mut Tx| {
+                    s.submit_magnet();
+                })
+                .build(kit)
+                .key("magnet-uri-input");
+
+            let out_input = TextInput::new(output_dir)
+                .label("Output directory")
+                .placeholder("Output directory (optional)")
+                .width(None)
+                .on_edit_opt(|s: &mut UiState| s.magnet_output_dir_edit_mut())
+                .on_submit(|s: &mut UiState, _tx: &mut Tx| {
+                    s.submit_magnet();
+                })
+                .build(kit)
+                .key("magnet-output-dir-input");
+
+            let submit_btn = Button::new(if pending {
+                "Adding\u{2026}"
+            } else {
+                "Add Magnet"
+            })
+            .control_size(ControlSize::Small)
+            .skin(submit_skin)
+            .disabled(!can_submit)
+            .on_press(|s: &mut UiState| {
+                s.submit_magnet();
+            })
+            .build(kit)
+            .key("submit-magnet");
+
+            let cancel_btn = Button::new("Cancel")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut UiState| {
+                    s.close_composer();
+                })
+                .build(kit)
+                .key("cancel-composer");
+
+            Some(
+                card_box(16.0)
+                    .key("magnet-composer")
+                    .gap(12.0)
+                    .child(
+                        text("Add Magnet Link")
+                            .font(SECTION_STYLE)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .child(uri_input)
+                    .child(out_input)
+                    .child(row().gap(8.0).child(submit_btn).child(cancel_btn)),
+            )
+        }
+        AddComposer::Upload {
+            data_dir,
+            file_name,
+            file_bytes,
+            drag_hover,
+        } => {
+            let pending = state.is_action_pending(&ActionKey::new("upload-torrent"));
+            let has_file = file_name.is_some() && file_bytes.is_some();
+            let can_submit = has_file && !pending;
+            let submit_skin = ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+                .fill(BG_SUCCESS_BTN)
+                .ink(TEXT_SUCCESS)
+                .icon(TEXT_SUCCESS);
+
+            let selection_label = match (file_name, file_bytes) {
+                (Some(name), Some(bytes)) => {
+                    format!("{name} ({})", ByteSize::new(bytes.len() as i64))
+                }
+                (Some(name), None) => name.clone(),
+                _ => "No file selected".to_owned(),
+            };
+
+            let choose_btn = Button::new("Choose .torrent file\u{2026}")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut UiState| {
+                    s.open_file_picker();
+                })
+                .build(kit)
+                .key("choose-torrent-file");
+
+            let dropzone = col()
+                .key("upload-dropzone")
+                .w_full()
+                .padding(18.0)
+                .gap(8.0)
+                .items_center()
+                .radius(8.0)
+                .fill(if *drag_hover {
+                    BG_DROPZONE_HOVER
+                } else {
+                    BG_DROPZONE
+                })
+                .border(
+                    1.0,
+                    if *drag_hover {
+                        BORDER_BLUE_ACCENT
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                )
+                .accepts_extensions(&["torrent"])
+                .on_drop_hover(|s: &mut UiState, over, _tx| {
+                    s.set_upload_drag_hover(over);
+                })
+                .on_drop_file_handles(|s: &mut UiState, files, _tx| {
+                    s.on_torrent_files_dropped(files);
+                })
+                .on_drop_rejected_file_handles(|s: &mut UiState, files, _tx| {
+                    s.on_torrent_files_rejected(files);
+                })
+                .child(
+                    text(if *drag_hover {
+                        "Release to attach .torrent file"
+                    } else {
+                        "Drop a .torrent file here or browse"
+                    })
+                    .font(kit.ty.body_medium)
+                    .color(if *drag_hover { ACCENT_BLUE } else { TEXT_BODY }),
+                )
+                .child(
+                    text(selection_label)
+                        .font(kit.ty.text_small.mono())
+                        .color(if has_file { TEXT_SUCCESS } else { TEXT_FAINT }),
+                )
+                .child(choose_btn);
+
+            let dir_input = TextInput::new(data_dir)
+                .label("Data directory")
+                .placeholder("Data directory (optional)")
+                .width(None)
+                .on_edit_opt(|s: &mut UiState| s.upload_data_dir_edit_mut())
+                .on_submit(|s: &mut UiState, _tx: &mut Tx| {
+                    s.submit_upload();
+                })
+                .build(kit)
+                .key("upload-data-dir-input");
+
+            let submit_btn = Button::new(if pending {
+                "Uploading\u{2026}"
+            } else {
+                "Upload & Inspect"
+            })
+            .control_size(ControlSize::Small)
+            .skin(submit_skin)
+            .disabled(!can_submit)
+            .on_press(|s: &mut UiState| {
+                s.submit_upload();
+            })
+            .build(kit)
+            .key("submit-upload");
+
+            let cancel_btn = Button::new("Cancel")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut UiState| {
+                    s.close_composer();
+                })
+                .build(kit)
+                .key("cancel-composer");
+
+            Some(
+                card_box(16.0)
+                    .key("upload-composer")
+                    .gap(12.0)
+                    .child(
+                        text("Upload .torrent")
+                            .font(SECTION_STYLE)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .child(dropzone)
+                    .child(dir_input)
+                    .child(row().gap(8.0).child(submit_btn).child(cancel_btn)),
+            )
+        }
     }
 }
 
 fn stats_placeholder(kit: &Kit, narrow: bool) -> El {
-    let cards = ["managed files", "tracked torrents", "seeding"]
-        .into_iter()
-        .map(|label| stat_card(kit, "\u{2014}".to_owned(), label));
+    let cards = [
+        "managed files",
+        "tracked torrents",
+        "seeding",
+        "active downloads",
+    ]
+    .into_iter()
+    .map(|label| stat_card(kit, "\u{2014}".to_owned(), label, None));
     let container = if narrow {
         col().w_full().gap(12.0)
     } else {
@@ -115,30 +427,139 @@ fn stats_row(kit: &Kit, data: &DashboardViewData, narrow: bool) -> El {
         data.stats
             .cards()
             .into_iter()
-            .map(|(value, label)| stat_card(kit, value, label)),
+            .map(|(value, label, note)| stat_card(kit, value, label, note)),
     )
 }
 
-fn stat_card(kit: &Kit, value: String, label: &'static str) -> El {
-    card_box(16.0)
+fn stat_card(kit: &Kit, value: String, label: &'static str, note: Option<String>) -> El {
+    let mut card = card_box(16.0)
         .grow(1.0)
         .shrink()
         .gap(4.0)
         .child(text(value).font(STAT_VALUE_STYLE).color(TEXT_PRIMARY))
-        .child(text(label).font(kit.ty.text_small).color(TEXT_MUTED))
+        .child(text(label).font(kit.ty.text_small).color(TEXT_MUTED));
+    if let Some(note_text) = note {
+        card = card.child(text(note_text).font(kit.ty.text_small).color(TEXT_WARN));
+    }
+    card
 }
 
-fn torrents_section(kit: &Kit, data: &DashboardViewData, narrow: bool) -> El {
-    let heading = section_heading("Torrents", SECTION_STYLE);
-    let content = if data.torrents.is_empty() {
-        empty_card(kit, "No torrents tracked", "torrents-empty")
+fn downloads_section(kit: &Kit, state: &UiState, data: &DashboardViewData, narrow: bool) -> El {
+    let filter = state.filter();
+    let query = state.search_query();
+    let visible: Vec<&DownloadItem> = data
+        .downloads
+        .iter()
+        .filter(|d| filter.matches_download(d) && d.matches_query(query))
+        .collect();
+
+    let heading = section_heading(format!("Downloads ({})", visible.len()), SECTION_STYLE);
+    let content = if visible.is_empty() {
+        empty_card(
+            kit,
+            if data.downloads.is_empty() {
+                "No downloads"
+            } else {
+                "No downloads match current filter"
+            },
+            "downloads-empty",
+        )
     } else if narrow {
         col()
-            .key("torrents-list")
+            .key("downloads-list")
             .w_full()
             .gap(12.0)
-            .children(data.torrents.iter().map(|t| torrent_compact_card(kit, t)))
+            .children(visible.into_iter().map(|d| download_card(kit, state, d)))
     } else {
+        col()
+            .key("downloads-list")
+            .w_full()
+            .gap(10.0)
+            .children(visible.into_iter().map(|d| download_card(kit, state, d)))
+    };
+
+    col()
+        .key("downloads-section")
+        .w_full()
+        .gap(12.0)
+        .child(heading)
+        .child(content)
+}
+
+fn download_card(kit: &Kit, state: &UiState, d: &DownloadItem) -> El {
+    let summary = d.progress_summary();
+    let bar = Progress::new(Some(d.progress_fraction()))
+        .height(8.0)
+        .color(PROGRESS_BLUE)
+        .track_color(BG_SUBTLE)
+        .value_text(summary.clone())
+        .build(kit)
+        .label(format!("Download progress for {}", d.display_name()))
+        .key(format!("download-bar-{}", d.download_id));
+
+    let cancel_btn =
+        cancel_download_button(kit, state, d.download_id, d.status.is_active(), "download");
+
+    card_box(14.0)
+        .key(format!("download-row-{}", d.download_id))
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(d.display_name().to_owned())
+                        .font(kit.ty.body_medium)
+                        .color(TEXT_PRIMARY)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(download_badge(kit, d.status))
+                .child(cancel_btn),
+        )
+        .child(bar)
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .flex_wrap()
+                .child(text(summary).font(kit.ty.text_small).color(TEXT_MUTED))
+                .child(detail_pair(kit, "Sources", d.source_count.to_string()))
+                .child(detail_pair(kit, "Peers", d.peers_connected.to_string())),
+        )
+}
+
+fn torrents_section(kit: &Kit, state: &UiState, data: &DashboardViewData, narrow: bool) -> El {
+    let filter = state.filter();
+    let query = state.search_query();
+    let visible: Vec<&TorrentSummaryItem> = data
+        .torrents
+        .iter()
+        .filter(|t| filter.matches_torrent(t) && t.matches_query(query))
+        .collect();
+
+    let heading = section_heading("Torrents", SECTION_STYLE);
+    let content = if visible.is_empty() {
+        empty_card(
+            kit,
+            if data.torrents.is_empty() {
+                "No torrents tracked"
+            } else {
+                "No torrents match current filter"
+            },
+            "torrents-empty",
+        )
+    } else if narrow {
+        col().key("torrents-list").w_full().gap(12.0).children(
+            visible
+                .into_iter()
+                .map(|t| torrent_compact_card(kit, state, t)),
+        )
+    } else {
+        let len = visible.len();
         col()
             .key("torrents-table")
             .w_full()
@@ -148,10 +569,10 @@ fn torrents_section(kit: &Kit, data: &DashboardViewData, narrow: bool) -> El {
             .child(torrent_table_header(kit))
             .child(Divider::horizontal().build(kit))
             .children(
-                data.torrents
-                    .iter()
+                visible
+                    .into_iter()
                     .enumerate()
-                    .map(|(i, t)| torrent_table_row(kit, t, i + 1 < data.torrents.len())),
+                    .map(|(i, t)| torrent_table_row(kit, state, t, i + 1 < len)),
             )
     };
 
@@ -177,15 +598,17 @@ fn torrent_table_header(kit: &Kit) -> El {
         .py(12.0)
         .gap(12.0)
         .items_center()
-        .child(th("Name", 3.0))
-        .child(th("State", 1.1))
-        .child(th("Pieces", 1.0))
-        .child(th("Uploaded", 1.0))
-        .child(th("Peers", 0.7))
-        .child(th("Files", 1.6))
+        .child(th("Name", 2.5))
+        .child(th("State", 1.0))
+        .child(th("Progress", 1.4))
+        .child(th("Pieces", 0.9))
+        .child(th("Uploaded", 0.9))
+        .child(th("Peers", 0.6))
+        .child(th("Files", 1.4))
+        .child(th("Actions", 0.9))
 }
 
-fn torrent_table_row(kit: &Kit, t: &TorrentSummaryItem, show_border: bool) -> El {
+fn torrent_table_row(kit: &Kit, state: &UiState, t: &TorrentSummaryItem, show_border: bool) -> El {
     let (files_text, files_empty) = t.files_summary();
     let hash = t.info_hash.clone();
     let name_link = Link::new(t.name.clone())
@@ -198,6 +621,33 @@ fn torrent_table_row(kit: &Kit, t: &TorrentSummaryItem, show_border: bool) -> El
         .build(kit)
         .key(format!("torrent-link-{}", t.info_hash.full()));
 
+    let pct_text = t.pieces.percent_text();
+    let progress_cell = col()
+        .w_full()
+        .gap(3.0)
+        .child(
+            Progress::new(Some(t.pieces.fraction()))
+                .height(6.0)
+                .color(PROGRESS_BLUE)
+                .track_color(BG_SUBTLE)
+                .value_text(pct_text.clone())
+                .build(kit)
+                .label(format!("Progress for {}", t.name)),
+        )
+        .child(text(pct_text).font(kit.ty.text_small).color(TEXT_MUTED));
+
+    let action_cell = match torrent_transfer_button(
+        kit,
+        state,
+        &t.info_hash,
+        t.can_stop(),
+        t.can_start(),
+        ControlSize::Small,
+    ) {
+        Some(btn) => btn,
+        None => text("\u{2014}").font(kit.ty.text_small).color(TEXT_FAINT),
+    };
+
     let mut r = row()
         .key(format!("torrent-row-{}", t.info_hash.full()))
         .w_full()
@@ -205,49 +655,51 @@ fn torrent_table_row(kit: &Kit, t: &TorrentSummaryItem, show_border: bool) -> El
         .py(12.0)
         .gap(12.0)
         .items_center()
-        .child(el().grow(3.0).shrink().min_w(0.0).child(name_link))
+        .child(el().grow(2.5).shrink().min_w(0.0).child(name_link))
         .child(
-            el().grow(1.1)
+            el().grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .child(state_badge(kit, t.status)),
         )
+        .child(el().grow(1.4).shrink().min_w(0.0).child(progress_cell))
         .child(
-            el().grow(1.0).shrink().min_w(0.0).child(
+            el().grow(0.9).shrink().min_w(0.0).child(
                 text(t.pieces.to_string())
                     .font(kit.ty.text_small)
                     .color(TEXT_BODY),
             ),
         )
         .child(
-            el().grow(1.0).shrink().min_w(0.0).child(
+            el().grow(0.9).shrink().min_w(0.0).child(
                 text(t.uploaded.to_string())
                     .font(kit.ty.text_small)
                     .color(TEXT_BODY),
             ),
         )
         .child(
-            el().grow(0.7).shrink().min_w(0.0).child(
+            el().grow(0.6).shrink().min_w(0.0).child(
                 text(t.peer_count.to_string())
                     .font(kit.ty.text_small)
                     .color(TEXT_BODY),
             ),
         )
         .child(
-            el().grow(1.6).shrink().min_w(0.0).child(
+            el().grow(1.4).shrink().min_w(0.0).child(
                 text(files_text)
                     .font(kit.ty.text_small)
                     .color(if files_empty { TEXT_FAINT } else { TEXT_BODY })
                     .truncate(),
             ),
-        );
+        )
+        .child(el().grow(0.9).shrink().min_w(0.0).child(action_cell));
     if show_border {
         r = r.border_sides([0.0, 0.0, 1.0, 0.0], BORDER_ROW);
     }
     r
 }
 
-fn torrent_compact_card(kit: &Kit, t: &TorrentSummaryItem) -> El {
+fn torrent_compact_card(kit: &Kit, state: &UiState, t: &TorrentSummaryItem) -> El {
     let (files_text, files_empty) = t.files_summary();
     let hash = t.info_hash.clone();
     let name_link = Link::new(t.name.clone())
@@ -260,7 +712,8 @@ fn torrent_compact_card(kit: &Kit, t: &TorrentSummaryItem) -> El {
         .build(kit)
         .key(format!("torrent-link-{}", t.info_hash.full()));
 
-    card_box(14.0)
+    let pct_text = t.pieces.percent_text();
+    let mut card = card_box(14.0)
         .key(format!("torrent-row-{}", t.info_hash.full()))
         .gap(8.0)
         .child(
@@ -270,6 +723,15 @@ fn torrent_compact_card(kit: &Kit, t: &TorrentSummaryItem) -> El {
                 .items_center()
                 .child(el().grow(1.0).shrink().min_w(0.0).child(name_link))
                 .child(state_badge(kit, t.status)),
+        )
+        .child(
+            Progress::new(Some(t.pieces.fraction()))
+                .height(6.0)
+                .color(PROGRESS_BLUE)
+                .track_color(BG_SUBTLE)
+                .value_text(pct_text.clone())
+                .build(kit)
+                .label(format!("Progress for {}", t.name)),
         )
         .child(
             row()
@@ -296,20 +758,48 @@ fn torrent_compact_card(kit: &Kit, t: &TorrentSummaryItem) -> El {
                         .font(kit.ty.text_small)
                         .color(if files_empty { TEXT_FAINT } else { TEXT_BODY }),
                 ),
-        )
+        );
+    if let Some(btn) = torrent_transfer_button(
+        kit,
+        state,
+        &t.info_hash,
+        t.can_stop(),
+        t.can_start(),
+        ControlSize::Small,
+    ) {
+        card = card.child(row().child(btn));
+    }
+    card
 }
 
 fn files_section(kit: &Kit, state: &UiState, data: &DashboardViewData, narrow: bool) -> El {
+    let filter = state.filter();
+    let query = state.search_query();
+    let visible: Vec<&ManagedFileItem> = data
+        .files
+        .iter()
+        .filter(|f| filter.matches_file(f) && f.matches_query(query))
+        .collect();
+
     let heading = section_heading("Managed Files", SECTION_STYLE);
-    let content = if data.files.is_empty() {
-        empty_card(kit, "No managed files", "files-empty")
+    let content = if visible.is_empty() {
+        empty_card(
+            kit,
+            if data.files.is_empty() {
+                "No managed files"
+            } else {
+                "No files match current filter"
+            },
+            "files-empty",
+        )
     } else if narrow {
-        col()
-            .key("files-list")
-            .w_full()
-            .gap(12.0)
-            .children(data.files.iter().map(|f| file_compact_card(kit, state, f)))
+        col().key("files-list").w_full().gap(12.0).children(
+            visible
+                .into_iter()
+                .map(|f| file_compact_card(kit, state, f)),
+        )
     } else {
+        let len = visible.len();
         col()
             .key("files-table")
             .w_full()
@@ -319,10 +809,10 @@ fn files_section(kit: &Kit, state: &UiState, data: &DashboardViewData, narrow: b
             .child(files_table_header(kit))
             .child(Divider::horizontal().build(kit))
             .children(
-                data.files
-                    .iter()
+                visible
+                    .into_iter()
                     .enumerate()
-                    .map(|(i, f)| file_table_row(kit, state, f, i + 1 < data.files.len())),
+                    .map(|(i, f)| file_table_row(kit, state, f, i + 1 < len)),
             )
     };
 
@@ -349,10 +839,11 @@ fn files_table_header(kit: &Kit) -> El {
         .gap(12.0)
         .items_center()
         .child(th("ID", 0.5))
-        .child(th("Size", 0.9))
-        .child(th("Paths", 2.8))
-        .child(th("Torrents", 1.8))
-        .child(th("Actions", 1.8))
+        .child(th("Size", 0.8))
+        .child(th("Status", 0.8))
+        .child(th("Paths", 2.4))
+        .child(th("Torrents", 1.5))
+        .child(th("Actions", 2.2))
 }
 
 fn file_table_row(kit: &Kit, state: &UiState, f: &ManagedFileItem, show_border: bool) -> El {
@@ -375,15 +866,21 @@ fn file_table_row(kit: &Kit, state: &UiState, f: &ManagedFileItem, show_border: 
             ),
         )
         .child(
-            el().grow(0.9).shrink().min_w(0.0).child(
+            el().grow(0.8).shrink().min_w(0.0).child(
                 text(f.size.to_string())
                     .font(kit.ty.text_small)
                     .color(TEXT_BODY),
             ),
         )
-        .child(el().grow(2.8).shrink().min_w(0.0).child(paths_el))
-        .child(el().grow(1.8).shrink().min_w(0.0).child(torrents_el))
-        .child(el().grow(1.8).shrink().min_w(0.0).child(actions_el));
+        .child(
+            el().grow(0.8)
+                .shrink()
+                .min_w(0.0)
+                .child(file_status_badge(kit, f.paused)),
+        )
+        .child(el().grow(2.4).shrink().min_w(0.0).child(paths_el))
+        .child(el().grow(1.5).shrink().min_w(0.0).child(torrents_el))
+        .child(el().grow(2.2).shrink().min_w(0.0).child(actions_el));
     if show_border {
         r = r.border_sides([0.0, 0.0, 1.0, 0.0], BORDER_ROW);
     }
@@ -408,7 +905,8 @@ fn file_compact_card(kit: &Kit, state: &UiState, f: &ManagedFileItem) -> El {
                     text(f.size.to_string())
                         .font(kit.ty.text_small)
                         .color(TEXT_MUTED),
-                ),
+                )
+                .child(file_status_badge(kit, f.paused)),
         )
         .child(file_paths_list(kit, &f.paths))
         .child(torrent_pills(kit, f.id, &f.torrents))
@@ -463,6 +961,8 @@ fn torrent_pills(kit: &Kit, file_id: crate::domain::FileId, torrents: &[TorrentR
 }
 
 fn file_action_buttons(kit: &Kit, state: &UiState, f: &ManagedFileItem) -> El {
+    let pause_btn = pause_resume_button(kit, state, f.id, f.paused, "file");
+
     let detach_action = ActionKind::DetachFile(f.id);
     let detach_pending = state.is_action_pending(&detach_action.key());
     let detach_skin = ButtonSkin::for_variant(kit, ButtonVariant::Warning)
@@ -509,6 +1009,7 @@ fn file_action_buttons(kit: &Kit, state: &UiState, f: &ManagedFileItem) -> El {
     row()
         .gap(6.0)
         .flex_wrap()
+        .child(pause_btn)
         .child(detach_btn)
         .child(unregister_btn)
 }

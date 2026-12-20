@@ -52,6 +52,10 @@ pub enum Command {
         paths: Vec<String>,
         reply: oneshot::Sender<Result<DetachResult>>,
     },
+    StartTorrent {
+        info_hash: [u8; 20],
+        reply: oneshot::Sender<Result<()>>,
+    },
     StopTorrent {
         info_hash: [u8; 20],
         reply: oneshot::Sender<Result<()>>,

@@ -1,7 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use btdefrag_web_types::{ActionOutcome, DashboardSnapshot, TorrentDetailSnapshot};
+use btdefrag_web_types::{
+    ActionOutcome, AddMagnetOutcome, AddMagnetRequest, DashboardSnapshot, TorrentDetailSnapshot,
+    UploadTorrentOutcome,
+};
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -66,6 +69,21 @@ impl Drop for TestServer {
     }
 }
 
+async fn post_json<T: serde::Serialize>(
+    server: &TestServer,
+    path: &str,
+    body: &T,
+) -> reqwest::Response {
+    server
+        .client
+        .post(server.url(path))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(body).unwrap())
+        .send()
+        .await
+        .unwrap()
+}
+
 async fn read_json<T: DeserializeOwned>(resp: reqwest::Response) -> T {
     let bytes = resp.bytes().await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
@@ -101,8 +119,11 @@ async fn dashboard_empty_and_populated() {
     assert_eq!(empty.stats.managed_files, 0);
     assert_eq!(empty.stats.tracked_torrents, 0);
     assert_eq!(empty.stats.seeding_torrents, 0);
+    assert_eq!(empty.stats.active_downloads, 0);
+    assert_eq!(empty.stats.paused_files, 0);
     assert!(empty.torrents.is_empty());
     assert!(empty.files.is_empty());
+    assert!(empty.downloads.is_empty());
 
     let hash = [0x11u8; 20];
     let hex_hash = hex::encode(hash);
@@ -149,6 +170,8 @@ async fn dashboard_empty_and_populated() {
     assert_eq!(populated.stats.managed_files, 1);
     assert_eq!(populated.stats.tracked_torrents, 1);
     assert_eq!(populated.stats.seeding_torrents, 1);
+    assert_eq!(populated.stats.active_downloads, 0);
+    assert_eq!(populated.stats.paused_files, 0);
     assert_eq!(populated.torrents.len(), 1);
     assert_eq!(populated.torrents[0].info_hash, hex_hash);
     assert_eq!(populated.torrents[0].have_pieces, 1);
@@ -157,8 +180,11 @@ async fn dashboard_empty_and_populated() {
     assert_eq!(populated.files.len(), 1);
     assert_eq!(populated.files[0].id, mf);
     assert_eq!(populated.files[0].size, 1234);
+    assert!(!populated.files[0].paused);
     assert_eq!(populated.files[0].paths, vec!["/data/alpha.bin"]);
     assert_eq!(populated.files[0].torrents[0].info_hash, hex_hash);
+    assert_eq!(populated.files[0].torrents[0].state, "seeding");
+    assert!(populated.downloads.is_empty());
 }
 
 #[tokio::test]
@@ -754,4 +780,750 @@ async fn asset_serving_ui_dir_unbundled_and_security() {
         .await
         .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn dashboard_and_detail_report_paused_files_and_downloads() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("state.db");
+    let db = OwnDb::connect(&db_path).await.unwrap();
+
+    let hash = [0x51u8; 20];
+    let hex_hash = hex::encode(hash);
+    db.upsert_torrent(
+        &hash,
+        "beta",
+        16384,
+        100,
+        &[],
+        &[0u8; 20],
+        6881,
+        None,
+        None,
+        TorrentVersion::V1Only,
+    )
+    .await
+    .unwrap();
+    db.insert_torrent_files(
+        &hash,
+        &[
+            TorrentFile {
+                file_index: 0,
+                path: "paused.bin".to_string(),
+                size: 50,
+                disk_path: "/data/paused.bin".to_string(),
+                is_padding: false,
+            },
+            TorrentFile {
+                file_index: 1,
+                path: "incoming.bin".to_string(),
+                size: 50,
+                disk_path: String::new(),
+                is_padding: false,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let mf = db.upsert_managed_file(&[0x52; 32], 50).await.unwrap();
+    db.upsert_file_location(mf, "/data/paused.bin", 1, 1)
+        .await
+        .unwrap();
+    db.insert_torrent_membership(mf, &hash, 0, "paused.bin")
+        .await
+        .unwrap();
+
+    // Mark file paused and insert a downloading row + source row.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE managed_files SET paused = 1 WHERE id = ?1")
+        .bind(mf)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dl_id: i64 = sqlx::query_scalar(
+        "INSERT INTO downloads (target_path, target_size, state, bytes_downloaded, bytes_verified)
+         VALUES ('/tmp/incoming.bin', 50, 'downloading', 20, 10) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO download_sources (download_id, info_hash, file_index, file_offset_in_torrent)
+         VALUES (?1, ?2, 1, 50)",
+    )
+    .bind(dl_id)
+    .bind(&hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let downloads = Arc::new(Mutex::new(Downloads::new(
+        db.clone(),
+        Arc::new(TrackerClient::new()),
+        Default::default(),
+        [0; 20],
+        std::num::NonZeroU16::new(6881),
+    )));
+    let (events, _) = broadcast::channel(4);
+    let server = TestServer::start(AppState {
+        db,
+        events,
+        command_tx: None,
+        downloads: Some(downloads),
+        ui_dir: None,
+    })
+    .await;
+
+    let dash: DashboardSnapshot = read_json(
+        server
+            .client
+            .get(server.url("/api/dashboard"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dash.stats.paused_files, 1);
+    assert_eq!(dash.stats.active_downloads, 1);
+    assert!(dash.files[0].paused);
+    assert_eq!(dash.downloads.len(), 1);
+    assert_eq!(dash.downloads[0].download_id, dl_id);
+    assert_eq!(dash.downloads[0].state, "downloading");
+    assert_eq!(dash.downloads[0].bytes_downloaded, 20);
+    assert_eq!(dash.downloads[0].bytes_verified, 10);
+    assert_eq!(dash.downloads[0].peers_connected, 0);
+
+    let detail: TorrentDetailSnapshot = read_json(
+        server
+            .client
+            .get(server.url(&format!("/api/torrents/{hex_hash}")))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(detail.tracked_files.len(), 1);
+    assert!(detail.tracked_files[0].paused);
+    assert_eq!(detail.downloading_files.len(), 1);
+    assert_eq!(detail.downloading_files[0].download_id, dl_id);
+    assert_eq!(detail.downloading_files[0].state, "downloading");
+    assert_eq!(detail.downloading_files[0].peers_connected, 0);
+}
+
+#[tokio::test]
+async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
+    use sha1::{Digest, Sha1};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("ctrl.db");
+    let db = OwnDb::connect(&db_path).await.unwrap();
+    let hash = [0x61u8; 20];
+    let hex_hash = hex::encode(hash);
+    let mf = db.upsert_managed_file(&[0x62; 32], 12).await.unwrap();
+    db.upsert_file_location(mf, "/data/share.bin", 1, 1)
+        .await
+        .unwrap();
+    let mf_no_paths = db.upsert_managed_file(&[0x63; 32], 12).await.unwrap();
+
+    // Unavailable services -> 503 across new mutation endpoints.
+    let unavail = TestServer::start(base_state(db.clone(), None).await).await;
+    let r = post_json(
+        &unavail,
+        "/api/torrents/magnet",
+        &AddMagnetRequest {
+            uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+            output_directory: None,
+        },
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!read_json::<AddMagnetOutcome>(r).await.ok);
+
+    let r = unavail
+        .client
+        .post(unavail.url("/api/torrents/upload"))
+        .body(vec![1u8, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!read_json::<UploadTorrentOutcome>(r).await.ok);
+
+    for path in [
+        format!("/api/torrents/{hex_hash}/start"),
+        format!("/api/torrents/{hex_hash}/stop"),
+        format!("/api/files/{mf}/pause"),
+        format!("/api/files/{mf}/resume"),
+        "/api/downloads/1/cancel".to_string(),
+    ] {
+        let r = unavail
+            .client
+            .post(unavail.url(&path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert!(!read_json::<ActionOutcome>(r).await.ok);
+    }
+
+    // Wire command_tx + downloads to verify validation, error mapping, and dispatch.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(16);
+    let downloads = Arc::new(Mutex::new(Downloads::new(
+        db.clone(),
+        Arc::new(TrackerClient::new()),
+        Default::default(),
+        [0; 20],
+        std::num::NonZeroU16::new(6881),
+    )));
+    let (events, _) = broadcast::channel(16);
+    let mut events_rx = events.subscribe();
+    let server = TestServer::start(AppState {
+        db: db.clone(),
+        events,
+        command_tx: Some(cmd_tx),
+        downloads: Some(downloads),
+        ui_dir: None,
+    })
+    .await;
+
+    let piece_hash: [u8; 20] = Sha1::digest(b"hello world!").into();
+    let info = [
+        b"d6:lengthi12e4:name9:hello.bin12:piece lengthi16384e6:pieces20:".as_slice(),
+        &piece_hash,
+        b"e",
+    ]
+    .concat();
+    let expected_ih = hex::encode(Sha1::digest(&info));
+    let torrent_bytes = [b"d4:info".as_slice(), &info, b"e"].concat();
+    let expected_ih_for_task = expected_ih.clone();
+
+    let responder = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                Command::AddTorrent {
+                    torrent_path,
+                    data_directory,
+                    progress_tx,
+                    reply,
+                } => {
+                    assert!(std::path::Path::new(&torrent_path).is_file());
+                    assert_eq!(data_directory.as_deref(), Some("/custom/data"));
+                    let _ = progress_tx.try_send(Default::default());
+                    let _ = reply.send(Ok(crate::swarm::catalog::AddTorrentResult {
+                        info_hash: expected_ih_for_task.clone(),
+                        name: "hello.bin".to_string(),
+                        pieces_total: 1,
+                        pieces_have: 0,
+                        state: "registered".to_string(),
+                    }));
+                }
+                Command::StartTorrent { info_hash, reply } => {
+                    assert_eq!(info_hash, hash);
+                    let _ = reply.send(Ok(()));
+                }
+                Command::StopTorrent { info_hash, reply } => {
+                    assert_eq!(info_hash, hash);
+                    let _ = reply.send(Ok(()));
+                }
+                Command::StopFile { disk_path, reply } => {
+                    assert_eq!(disk_path, "/data/share.bin");
+                    let _ = reply.send(Ok(vec![hex_hash.clone()]));
+                }
+                Command::ResumeFile { disk_path, reply } => {
+                    assert_eq!(disk_path, "/data/share.bin");
+                    let _ = reply.send(Ok(vec![hex_hash.clone()]));
+                }
+                _ => panic!("unexpected command"),
+            }
+        }
+    });
+
+    // POST /api/torrents/magnet validation errors -> 400
+    for uri in ["", "   ", "http://example.com/file.torrent"] {
+        let r = post_json(
+            &server,
+            "/api/torrents/magnet",
+            &AddMagnetRequest {
+                uri: uri.to_string(),
+                output_directory: None,
+            },
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "uri={uri:?}");
+        assert!(!read_json::<AddMagnetOutcome>(r).await.ok);
+    }
+    let r = post_json(
+        &server,
+        "/api/torrents/magnet",
+        &AddMagnetRequest {
+            uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+            output_directory: None,
+        },
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let body: AddMagnetOutcome = read_json(r).await;
+    assert!(body.message.contains("download directory"));
+
+    // POST /api/torrents/upload: empty -> 400, garbage -> 400, valid bencode -> 200
+    let r = server
+        .client
+        .post(server.url("/api/torrents/upload"))
+        .body(Vec::<u8>::new())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(!read_json::<UploadTorrentOutcome>(r).await.ok);
+
+    let r = server
+        .client
+        .post(server.url("/api/torrents/upload"))
+        .body(b"not a torrent".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(!read_json::<UploadTorrentOutcome>(r).await.ok);
+
+    let r = server
+        .client
+        .post(server.url("/api/torrents/upload?data_directory=/custom/data"))
+        .body(torrent_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let up: UploadTorrentOutcome = read_json(r).await;
+    assert!(up.ok);
+    assert_eq!(up.info_hash.as_deref(), Some(expected_ih.as_str()));
+    assert_eq!(up.name.as_deref(), Some("hello.bin"));
+    assert_eq!(up.state.as_deref(), Some("registered"));
+    assert_eq!(up.pieces_have, Some(0));
+    assert_eq!(up.pieces_total, Some(1));
+    assert!(events_rx.try_recv().is_ok());
+
+    // Start/Stop torrent: bad hash -> 400, valid -> 200
+    for suffix in ["start", "stop"] {
+        let r = server
+            .client
+            .post(server.url(&format!("/api/torrents/bad/{suffix}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        let r = server
+            .client
+            .post(server.url(&format!("/api/torrents/{}/{suffix}", hex::encode(hash))))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(read_json::<ActionOutcome>(r).await.ok);
+        assert!(events_rx.try_recv().is_ok());
+    }
+
+    // Pause/Resume file: missing -> 404, no paths -> 400, valid -> 200
+    for suffix in ["pause", "resume"] {
+        let r = server
+            .client
+            .post(server.url(&format!("/api/files/999999/{suffix}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = server
+            .client
+            .post(server.url(&format!("/api/files/{mf_no_paths}/{suffix}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        let r = server
+            .client
+            .post(server.url(&format!("/api/files/{mf}/{suffix}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(read_json::<ActionOutcome>(r).await.ok);
+        assert!(events_rx.try_recv().is_ok());
+    }
+
+    // Cancel download: missing -> 404, pending (resumable) row -> 200
+    let r = server
+        .client
+        .post(server.url("/api/downloads/999999/cancel"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", db_path.display()))
+        .await
+        .unwrap();
+    let dl_id: i64 = sqlx::query_scalar(
+        "INSERT INTO downloads (target_path, target_size, state, bytes_downloaded, bytes_verified)
+         VALUES ('/tmp/cancel-me.bin', 100, 'pending', 0, 0) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let r = server
+        .client
+        .post(server.url(&format!("/api/downloads/{dl_id}/cancel")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(read_json::<ActionOutcome>(r).await.ok);
+    assert!(events_rx.try_recv().is_ok());
+
+    drop(server);
+    responder.await.unwrap();
+}
+
+#[tokio::test]
+async fn upload_torrent_closed_command_receiver_returns_503_without_hanging() {
+    use sha1::{Digest, Sha1};
+
+    let db = OwnDb::connect_in_memory().await.unwrap();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(1);
+    drop(cmd_rx);
+    let (events, _) = broadcast::channel(4);
+    let server = TestServer::start(AppState {
+        db,
+        events,
+        command_tx: Some(cmd_tx),
+        downloads: None,
+        ui_dir: None,
+    })
+    .await;
+
+    let piece_hash: [u8; 20] = Sha1::digest(b"hello world!").into();
+    let info = [
+        b"d6:lengthi12e4:name9:hello.bin12:piece lengthi16384e6:pieces20:".as_slice(),
+        &piece_hash,
+        b"e",
+    ]
+    .concat();
+    let torrent_bytes = [b"d4:info".as_slice(), &info, b"e"].concat();
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        server
+            .client
+            .post(server.url("/api/torrents/upload"))
+            .body(torrent_bytes)
+            .send(),
+    )
+    .await
+    .expect("upload_torrent hung with closed command receiver")
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: UploadTorrentOutcome = read_json(resp).await;
+    assert!(!body.ok);
+}
+
+#[tokio::test]
+async fn transfer_control_maps_catalog_errors_to_http_statuses() {
+    use crate::swarm::catalog::CatalogError;
+    use sha1::{Digest, Sha1};
+
+    let db = OwnDb::connect_in_memory().await.unwrap();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(8);
+    let (events, _) = broadcast::channel(4);
+    let server = TestServer::start(AppState {
+        db,
+        events,
+        command_tx: Some(cmd_tx),
+        downloads: None,
+        ui_dir: None,
+    })
+    .await;
+
+    let missing_hash = [0x10u8; 20];
+    let conflict_hash = [0x20u8; 20];
+    let internal_hash = [0x30u8; 20];
+
+    let responder = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                Command::StartTorrent { info_hash, reply } => {
+                    let err = if info_hash == missing_hash {
+                        CatalogError::not_found("torrent not found").into()
+                    } else if info_hash == conflict_hash {
+                        CatalogError::conflict("torrent already actively seeding").into()
+                    } else {
+                        anyhow::anyhow!("boom")
+                    };
+                    let _ = reply.send(Err(err));
+                }
+                Command::StopTorrent { info_hash, reply } => {
+                    let err = if info_hash == missing_hash {
+                        CatalogError::not_found("torrent not found").into()
+                    } else if info_hash == conflict_hash {
+                        CatalogError::conflict("torrent not actively seeding").into()
+                    } else {
+                        anyhow::anyhow!("boom")
+                    };
+                    let _ = reply.send(Err(err));
+                }
+                Command::AddTorrent { reply, .. } => {
+                    let _ =
+                        reply.send(Err(CatalogError::conflict("torrent already seeding").into()));
+                }
+                _ => panic!("unexpected command"),
+            }
+        }
+    });
+
+    for action in ["start", "stop"] {
+        let r = server
+            .client
+            .post(server.url(&format!(
+                "/api/torrents/{}/{action}",
+                hex::encode(missing_hash)
+            )))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{action} missing");
+
+        let r = server
+            .client
+            .post(server.url(&format!(
+                "/api/torrents/{}/{action}",
+                hex::encode(conflict_hash)
+            )))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{action} conflict");
+
+        let r = server
+            .client
+            .post(server.url(&format!(
+                "/api/torrents/{}/{action}",
+                hex::encode(internal_hash)
+            )))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{action} internal"
+        );
+    }
+
+    let piece_hash: [u8; 20] = Sha1::digest(b"hello world!").into();
+    let info = [
+        b"d6:lengthi12e4:name9:hello.bin12:piece lengthi16384e6:pieces20:".as_slice(),
+        &piece_hash,
+        b"e",
+    ]
+    .concat();
+    let torrent_bytes = [b"d4:info".as_slice(), &info, b"e"].concat();
+    let r = server
+        .client
+        .post(server.url("/api/torrents/upload"))
+        .body(torrent_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    let up: UploadTorrentOutcome = read_json(r).await;
+    assert!(!up.ok);
+
+    drop(server);
+    responder.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_download_restores_file_to_inactive_while_live_download_excludes_it() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("cancel-inactive.db");
+    let db = OwnDb::connect(&db_path).await.unwrap();
+    let hash = [0x81u8; 20];
+    let hex_hash = hex::encode(hash);
+    db.upsert_torrent(
+        &hash,
+        "requeue-test",
+        16_384,
+        200,
+        &[],
+        &[0; 20],
+        0,
+        None,
+        None,
+        crate::bep::bep_0052::metainfo::TorrentVersion::V1Only,
+    )
+    .await
+    .unwrap();
+    db.insert_torrent_files(
+        &hash,
+        &[
+            TorrentFile {
+                file_index: 0,
+                path: "cancel-me.bin".into(),
+                size: 100,
+                disk_path: String::new(),
+                is_padding: false,
+            },
+            TorrentFile {
+                file_index: 1,
+                path: "still-live.bin".into(),
+                size: 100,
+                disk_path: String::new(),
+                is_padding: false,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", db_path.display()))
+        .await
+        .unwrap();
+    let dl_cancelled: i64 = sqlx::query_scalar(
+        "INSERT INTO downloads (target_path, target_size, state, bytes_downloaded, bytes_verified)
+         VALUES ('/tmp/cancel-me.bin', 100, 'cancelled', 0, 0) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO download_sources (download_id, info_hash, file_index, file_offset_in_torrent)
+         VALUES (?1, ?2, 0, 0)",
+    )
+    .bind(dl_cancelled)
+    .bind(&hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let dl_live: i64 = sqlx::query_scalar(
+        "INSERT INTO downloads (target_path, target_size, state, bytes_downloaded, bytes_verified)
+         VALUES ('/tmp/still-live.bin', 100, 'downloading', 10, 0) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO download_sources (download_id, info_hash, file_index, file_offset_in_torrent)
+         VALUES (?1, ?2, 1, 100)",
+    )
+    .bind(dl_live)
+    .bind(&hash[..])
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let server = TestServer::start(base_state(db, None).await).await;
+    let detail: TorrentDetailSnapshot = read_json(
+        server
+            .client
+            .get(server.url(&format!("/api/torrents/{hex_hash}")))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(detail.inactive_files.len(), 1);
+    assert_eq!(detail.inactive_files[0].file_index, 0);
+    assert_eq!(detail.inactive_files[0].path_in_torrent, "cancel-me.bin");
+    assert_eq!(detail.downloading_files.len(), 1);
+    assert_eq!(detail.downloading_files[0].file_index, 1);
+}
+
+#[tokio::test]
+async fn resume_modified_managed_file_returns_conflict() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let file_path = dir.path().join("tracked.bin");
+    std::fs::write(&file_path, b"original bytes").unwrap();
+    let canonical = tokio::fs::canonicalize(&file_path).await.unwrap();
+    let meta = std::fs::metadata(&canonical).unwrap();
+    let digest: [u8; 32] = Sha256::digest(b"original bytes").into();
+
+    let db = OwnDb::connect(&dir.path().join("resume-conflict.db"))
+        .await
+        .unwrap();
+    let file_id = db
+        .upsert_managed_file(&digest, meta.len() as i64)
+        .await
+        .unwrap();
+    db.upsert_file_location(
+        file_id,
+        canonical.to_string_lossy().as_ref(),
+        meta.ino() as i64,
+        meta.dev() as i64,
+    )
+    .await
+    .unwrap();
+
+    // Pause, then modify disk bytes before resuming.
+    let catalog = crate::swarm::catalog::SeedCatalog::new(
+        db.clone(),
+        crate::swarm::inbound::SwarmRoutes::default(),
+        [0x77; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (events, _) = broadcast::channel(8);
+    let actor = tokio::spawn(
+        crate::swarm::command_loop::SeedingLoop::new(catalog, cmd_rx, events.clone()).run(),
+    );
+
+    let server = TestServer::start(AppState {
+        db,
+        events,
+        command_tx: Some(cmd_tx),
+        downloads: None,
+        ui_dir: None,
+    })
+    .await;
+
+    let pause_resp = server
+        .client
+        .post(server.url(&format!("/api/files/{file_id}/pause")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), StatusCode::OK);
+
+    std::fs::write(&canonical, b"tampered bytes").unwrap();
+
+    let resume_resp = server
+        .client
+        .post(server.url(&format!("/api/files/{file_id}/resume")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), StatusCode::CONFLICT);
+    let outcome: ActionOutcome = read_json(resume_resp).await;
+    assert!(!outcome.ok);
+    assert!(outcome.message.contains("missing or modified"));
+
+    drop(server);
+    actor.await.unwrap();
 }

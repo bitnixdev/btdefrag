@@ -1,22 +1,27 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::Write;
 use std::path::Path as FsPath;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use btdefrag_web_types::{
-    ActionOutcome, ContributingFileDetail, DashboardSnapshot, DashboardStats,
-    DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
-    TorrentDetailSnapshot, TorrentSummary,
+    ActionOutcome, AddMagnetOutcome, AddMagnetRequest, ContributingFileDetail, DashboardSnapshot,
+    DashboardStats, DownloadSummary, DownloadingFileDetail, FileTorrentRef, InactiveFileDetail,
+    ManagedFileSummary, TorrentDetailSnapshot, TorrentSummary, UploadTorrentOutcome,
 };
 use bytes::Bytes;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
+use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::swarm::catalog::CatalogError;
 use crate::swarm::commands::{Command, FileRef};
+use crate::torrent::Metainfo;
 use crate::web::AppState;
 
 use super::events::StateEvent;
@@ -69,6 +74,13 @@ impl ApiError {
         }
     }
 
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
     fn unavailable(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -102,11 +114,65 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn catalog_api_error(err: anyhow::Error) -> ApiError {
+    match err.downcast_ref::<CatalogError>() {
+        Some(CatalogError::NotFound(message)) => ApiError::not_found(message.clone()),
+        Some(CatalogError::Conflict(message)) => ApiError::conflict(message.clone()),
+        None => ApiError::internal(format!("{err:#}")),
+    }
+}
+
+fn catalog_upload_error(err: anyhow::Error) -> (StatusCode, Json<UploadTorrentOutcome>) {
+    let status = match err.downcast_ref::<CatalogError>() {
+        Some(CatalogError::NotFound(_)) => StatusCode::NOT_FOUND,
+        Some(CatalogError::Conflict(_)) => StatusCode::CONFLICT,
+        None => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    upload_error(status, format!("{err:#}"))
+}
+
 fn ok_outcome(message: impl Into<String>) -> Json<ActionOutcome> {
     Json(ActionOutcome {
         ok: true,
         message: message.into(),
     })
+}
+
+fn magnet_error(
+    status: StatusCode,
+    message: impl Into<String>,
+) -> (StatusCode, Json<AddMagnetOutcome>) {
+    (
+        status,
+        Json(AddMagnetOutcome {
+            ok: false,
+            message: message.into(),
+            download_ids: Vec::new(),
+        }),
+    )
+}
+
+fn upload_error(
+    status: StatusCode,
+    message: impl Into<String>,
+) -> (StatusCode, Json<UploadTorrentOutcome>) {
+    (
+        status,
+        Json(UploadTorrentOutcome {
+            ok: false,
+            message: message.into(),
+            info_hash: None,
+            name: None,
+            state: None,
+            pieces_have: None,
+            pieces_total: None,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+pub(super) struct UploadQuery {
+    data_directory: Option<String>,
 }
 
 fn require_command_tx(state: &AppState) -> Result<mpsc::Sender<Command>, ApiError> {
@@ -158,7 +224,15 @@ pub(super) async fn dashboard(
 
     let managed_files = db.list_managed_files().await.map_err(ApiError::db)?;
     let mut files = Vec::with_capacity(managed_files.len());
+    let mut paused_files = 0u64;
     for (file, locations) in managed_files {
+        let paused = db
+            .is_managed_file_paused(file.id)
+            .await
+            .map_err(ApiError::db)?;
+        if paused {
+            paused_files += 1;
+        }
         let torrent_info = db
             .get_file_torrent_info(file.id)
             .await
@@ -166,25 +240,49 @@ pub(super) async fn dashboard(
         files.push(ManagedFileSummary {
             id: file.id,
             size: file.size,
+            paused,
             paths: locations.into_iter().map(|l| l.path).collect(),
             torrents: torrent_info
                 .into_iter()
                 .map(|ti| FileTorrentRef {
                     info_hash: hex::encode(&ti.info_hash),
                     name: ti.torrent_name,
+                    state: ti.state.as_str().to_string(),
                 })
                 .collect(),
         });
     }
+
+    let (downloads, active_downloads) =
+        match state.downloads.as_ref() {
+            Some(dl) => {
+                let list =
+                    dl.lock().await.list_downloads().await.map_err(|e| {
+                        ApiError::internal(format!("failed to list downloads: {e:#}"))
+                    })?;
+                let active = list
+                    .iter()
+                    .filter(|d| d.is_pending() || d.is_downloading())
+                    .count() as u64;
+                (
+                    list.into_iter().map(DownloadSummary::from).collect(),
+                    active,
+                )
+            }
+            None => (Vec::new(), 0),
+        };
 
     Ok(Json(DashboardSnapshot {
         stats: DashboardStats {
             managed_files: managed_file_count,
             tracked_torrents: tracked_torrent_count,
             seeding_torrents: seeding_torrent_count,
+            active_downloads,
+            paused_files,
         },
         torrents,
         files,
+        downloads,
     }))
 }
 
@@ -255,6 +353,7 @@ pub(super) async fn torrent_detail(
             size: cf.size,
             have_pieces: u64::from(file_have),
             total_pieces: u64::from(file_total),
+            paused: cf.paused,
             disk_paths: cf.disk_paths,
         });
     }
@@ -263,15 +362,31 @@ pub(super) async fn torrent_detail(
         .get_torrent_downloading_files(info_hash.as_slice())
         .await
         .map_err(ApiError::db)?;
+    let live_peers: HashMap<i64, u32> = match state.downloads.as_ref() {
+        Some(dl) if !downloading_rows.is_empty() => dl
+            .lock()
+            .await
+            .list_downloads()
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to list downloads: {e:#}")))?
+            .into_iter()
+            .map(DownloadSummary::from)
+            .map(|d| (d.download_id, d.peers_connected))
+            .collect(),
+        _ => HashMap::new(),
+    };
     let downloading_files = downloading_rows
         .into_iter()
         .map(|f| DownloadingFileDetail {
+            download_id: f.download_id,
             file_index: f.file_index,
             path_in_torrent: f.path_in_torrent,
             size: f.size,
+            state: f.state.as_str().to_string(),
             bytes_downloaded: f.bytes_downloaded,
             bytes_verified: f.bytes_verified,
             total_size: f.total_size,
+            peers_connected: live_peers.get(&f.download_id).copied().unwrap_or(0),
         })
         .collect();
 
@@ -376,7 +491,7 @@ pub(super) async fn detach_paths(
                 r.files_detached
             )))
         }
-        Ok(Err(e)) => Err(ApiError::internal(format!("{e:#}"))),
+        Ok(Err(e)) => Err(catalog_api_error(e)),
         Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
     }
 }
@@ -407,7 +522,7 @@ pub(super) async fn detach_file_from_torrent(
                 r.files_detached
             )))
         }
-        Ok(Err(e)) => Err(ApiError::internal(format!("{e:#}"))),
+        Ok(Err(e)) => Err(catalog_api_error(e)),
         Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
     }
 }
@@ -435,7 +550,7 @@ pub(super) async fn unregister_file(
         Ok(Ok((false, label))) => Err(ApiError::not_found(format!(
             "no registered file for {label}"
         ))),
-        Ok(Err(e)) => Err(ApiError::internal(format!("{e:#}"))),
+        Ok(Err(e)) => Err(catalog_api_error(e)),
         Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
     }
 }
@@ -518,5 +633,315 @@ pub(super) async fn download_torrent_file(
             Ok(ok_outcome(format!("Download started: {filename}")))
         }
         Err(e) => Err(ApiError::internal(format!("download failed: {e:#}"))),
+    }
+}
+
+pub(super) async fn add_magnet(
+    State(state): State<AppState>,
+    Json(req): Json<AddMagnetRequest>,
+) -> Result<Json<AddMagnetOutcome>, (StatusCode, Json<AddMagnetOutcome>)> {
+    let uri = req.uri.trim();
+    if uri.is_empty() || !uri.starts_with("magnet:") {
+        return Err(magnet_error(
+            StatusCode::BAD_REQUEST,
+            "URI must be a non-empty magnet link starting with 'magnet:'",
+        ));
+    }
+
+    let dl_coord = state.downloads.clone().ok_or_else(|| {
+        magnet_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "download coordinator not available",
+        )
+    })?;
+
+    let output_dir = match req
+        .output_directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(dir) => dir.to_string(),
+        None => state
+            .db
+            .get_setting("default_download_dir")
+            .await
+            .map_err(|e| {
+                log::error!("web api database error: {e:#}");
+                magnet_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("database error: {e:#}"),
+                )
+            })?
+            .ok_or_else(|| {
+                magnet_error(
+                    StatusCode::BAD_REQUEST,
+                    "no download directory configured (set --default-download-dir)",
+                )
+            })?,
+    };
+
+    std::fs::create_dir_all(&output_dir).map_err(|e| {
+        magnet_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to create output directory: {e}"),
+        )
+    })?;
+
+    let sources = dl_coord.lock().await.sources();
+    let magnet = sources
+        .select(uri)
+        .await
+        .map_err(|e| magnet_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+    let mut coord = dl_coord.lock().await;
+    let download_ids = magnet
+        .start(&mut coord, FsPath::new(&output_dir))
+        .await
+        .map_err(|e| magnet_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    drop(coord);
+
+    let _ = state.events.send(StateEvent::DataChanged);
+    let count = download_ids.len();
+    Ok(Json(AddMagnetOutcome {
+        ok: true,
+        message: if count == 0 {
+            "magnet already selected".to_string()
+        } else {
+            format!("started {count} download(s)")
+        },
+        download_ids,
+    }))
+}
+
+pub(super) async fn upload_torrent(
+    State(state): State<AppState>,
+    Query(query): Query<UploadQuery>,
+    body: Bytes,
+) -> Result<Json<UploadTorrentOutcome>, (StatusCode, Json<UploadTorrentOutcome>)> {
+    if body.is_empty() {
+        return Err(upload_error(
+            StatusCode::BAD_REQUEST,
+            "torrent file body is empty",
+        ));
+    }
+
+    let command_tx = state
+        .command_tx
+        .clone()
+        .ok_or_else(|| upload_error(StatusCode::SERVICE_UNAVAILABLE, "seeding loop unavailable"))?;
+
+    Metainfo::parse(&body)
+        .map_err(|e| upload_error(StatusCode::BAD_REQUEST, format!("invalid torrent: {e:#}")))?;
+
+    let mut temp = tempfile::NamedTempFile::new().map_err(|e| {
+        upload_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to create temp file: {e}"),
+        )
+    })?;
+    temp.write_all(&body).map_err(|e| {
+        upload_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to write temp file: {e}"),
+        )
+    })?;
+    temp.flush().map_err(|e| {
+        upload_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to flush temp file: {e}"),
+        )
+    })?;
+    let torrent_path = temp.path().to_string_lossy().into_owned();
+    let data_directory = query
+        .data_directory
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (progress_tx, mut progress_rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while progress_rx.recv().await.is_some() {} });
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if let Err(send_err) = command_tx
+        .send(Command::AddTorrent {
+            torrent_path,
+            data_directory,
+            progress_tx,
+            reply: reply_tx,
+        })
+        .await
+    {
+        drop(send_err);
+        let _ = drain.await;
+        return Err(upload_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "seeding loop unavailable",
+        ));
+    }
+
+    let reply = reply_rx.await;
+    let _ = drain.await;
+    drop(temp);
+
+    match reply {
+        Ok(Ok(r)) => {
+            let _ = state.events.send(StateEvent::DataChanged);
+            Ok(Json(UploadTorrentOutcome {
+                ok: true,
+                message: format!("added {}", r.name),
+                info_hash: Some(r.info_hash),
+                name: Some(r.name),
+                state: Some(r.state),
+                pieces_have: Some(r.pieces_have),
+                pieces_total: Some(r.pieces_total),
+            }))
+        }
+        Ok(Err(e)) => Err(catalog_upload_error(e)),
+        Err(_) => Err(upload_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "seeding loop dropped reply",
+        )),
+    }
+}
+
+pub(super) async fn start_torrent(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let command_tx = require_command_tx(&state)?;
+    let info_hash = InfoHash::try_from(hash.as_str())?;
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    command_tx
+        .send(Command::StartTorrent {
+            info_hash: *info_hash.as_bytes(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ApiError::unavailable("seeding loop unavailable"))?;
+
+    match reply_rx.await {
+        Ok(Ok(())) => {
+            let _ = state.events.send(StateEvent::DataChanged);
+            Ok(ok_outcome(format!("started {hash}")))
+        }
+        Ok(Err(e)) => Err(catalog_api_error(e)),
+        Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
+    }
+}
+
+pub(super) async fn stop_torrent(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let command_tx = require_command_tx(&state)?;
+    let info_hash = InfoHash::try_from(hash.as_str())?;
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    command_tx
+        .send(Command::StopTorrent {
+            info_hash: *info_hash.as_bytes(),
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ApiError::unavailable("seeding loop unavailable"))?;
+
+    match reply_rx.await {
+        Ok(Ok(())) => {
+            let _ = state.events.send(StateEvent::DataChanged);
+            Ok(ok_outcome(format!("stopped {hash}")))
+        }
+        Ok(Err(e)) => Err(catalog_api_error(e)),
+        Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
+    }
+}
+
+pub(super) async fn pause_file(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let command_tx = require_command_tx(&state)?;
+    let disk_path = file_paths(&state, id)
+        .await?
+        .into_iter()
+        .next()
+        .expect("file_paths rejects empty lists");
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    command_tx
+        .send(Command::StopFile {
+            disk_path,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ApiError::unavailable("seeding loop unavailable"))?;
+
+    match reply_rx.await {
+        Ok(Ok(stopped)) => {
+            let _ = state.events.send(StateEvent::DataChanged);
+            let msg = if stopped.is_empty() {
+                format!("paused file {id}")
+            } else {
+                format!("paused file {id} (stopped {} torrent(s))", stopped.len())
+            };
+            Ok(ok_outcome(msg))
+        }
+        Ok(Err(e)) => Err(catalog_api_error(e)),
+        Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
+    }
+}
+
+pub(super) async fn resume_file(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let command_tx = require_command_tx(&state)?;
+    let disk_path = file_paths(&state, id)
+        .await?
+        .into_iter()
+        .next()
+        .expect("file_paths rejects empty lists");
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    command_tx
+        .send(Command::ResumeFile {
+            disk_path,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ApiError::unavailable("seeding loop unavailable"))?;
+
+    match reply_rx.await {
+        Ok(Ok(resumed)) => {
+            let _ = state.events.send(StateEvent::DataChanged);
+            let msg = if resumed.is_empty() {
+                format!("resumed file {id}")
+            } else {
+                format!("resumed file {id} (seeding {} torrent(s))", resumed.len())
+            };
+            Ok(ok_outcome(msg))
+        }
+        Ok(Err(e)) => Err(catalog_api_error(e)),
+        Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
+    }
+}
+
+pub(super) async fn cancel_download(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let dl_coord = state
+        .downloads
+        .clone()
+        .ok_or_else(|| ApiError::unavailable("download coordinator not available"))?;
+
+    let mut coord = dl_coord.lock().await;
+    match coord.cancel_download(id).await {
+        Ok(true) => {
+            drop(coord);
+            let _ = state.events.send(StateEvent::DataChanged);
+            Ok(ok_outcome(format!("cancelled download {id}")))
+        }
+        Ok(false) => Err(ApiError::not_found(format!("download {id} is not active"))),
+        Err(e) => Err(ApiError::internal(format!("cancel failed: {e:#}"))),
     }
 }

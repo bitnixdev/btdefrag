@@ -3,10 +3,13 @@ mod torrent_detail;
 
 use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit_core::{
-    Badge, Callout, CalloutVariant, Kit, Link, LinkVariant, Loader, Toast, ToastRegion, root,
+    Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, Callout, CalloutVariant, ControlSize,
+    Kit, Link, LinkVariant, Loader, Toast, ToastRegion, root,
 };
 
-use crate::domain::{ToastNotice, TorrentStatus};
+use crate::domain::{
+    ActionKind, DownloadId, DownloadStatus, FileId, InfoHashHex, ToastNotice, TorrentStatus,
+};
 use crate::state::UiState;
 
 pub use dashboard::DashboardView;
@@ -27,6 +30,11 @@ pub(crate) const TEXT_FAINT: Color = rgb(0x6b, 0x72, 0x80); // gray-500
 pub(crate) const ACCENT_BLUE: Color = rgb(0x93, 0xc5, 0xfd); // blue-300
 pub(crate) const PROGRESS_BLUE: Color = rgb(0x3b, 0x82, 0xf6); // blue-500
 pub(crate) const BG_BLUE_PILL: Color = rgba(0x1e, 0x3a, 0x8a, 0.50); // blue-900/50
+pub(crate) const BORDER_BLUE_ACCENT: Color = rgb(0x25, 0x63, 0xeb); // blue-600
+pub(crate) const BG_DROPZONE: Color = rgba(0x11, 0x18, 0x27, 0.85);
+pub(crate) const BG_DROPZONE_HOVER: Color = rgba(0x1e, 0x3a, 0x8a, 0.30);
+pub(crate) const BG_SUCCESS_BTN: Color = rgba(0x14, 0x53, 0x2d, 0.55); // green-900/55
+pub(crate) const TEXT_SUCCESS: Color = rgb(0x86, 0xef, 0xac); // green-300
 pub(crate) const BG_WARN_BTN: Color = rgba(0x71, 0x3f, 0x12, 0.50); // yellow-900/50
 pub(crate) const TEXT_WARN: Color = rgb(0xfd, 0xe0, 0x47); // yellow-300
 pub(crate) const BG_DANGER_BTN: Color = rgba(0x7f, 0x1d, 0x1d, 0.50); // red-900/50
@@ -230,8 +238,8 @@ pub(crate) fn card_box(padding: f32) -> El {
         .border(1.0, BORDER_SUBTLE)
 }
 
-pub(crate) fn section_heading(title: &'static str, style: TextStyle) -> El {
-    text(title).font(style).color(TEXT_PRIMARY)
+pub(crate) fn section_heading(title: impl Into<String>, style: TextStyle) -> El {
+    text(title.into()).font(style).color(TEXT_PRIMARY)
 }
 
 pub(crate) fn state_badge(kit: &Kit, status: TorrentStatus) -> El {
@@ -239,6 +247,157 @@ pub(crate) fn state_badge(kit: &Kit, status: TorrentStatus) -> El {
         .variant(status.badge_variant())
         .non_live()
         .build(kit)
+}
+
+pub(crate) fn download_badge(kit: &Kit, status: DownloadStatus) -> El {
+    Badge::new(status.label())
+        .variant(status.tone())
+        .non_live()
+        .build(kit)
+}
+
+pub(crate) fn file_status_badge(kit: &Kit, paused: bool) -> El {
+    if paused {
+        Badge::new("Paused")
+            .variant(BadgeVariant::Warning)
+            .non_live()
+            .build(kit)
+    } else {
+        Badge::new("Active")
+            .variant(BadgeVariant::Success)
+            .non_live()
+            .build(kit)
+    }
+}
+
+pub(crate) fn torrent_transfer_button(
+    kit: &Kit,
+    state: &UiState,
+    hash: &InfoHashHex,
+    can_stop: bool,
+    can_start: bool,
+    size: ControlSize,
+) -> Option<El> {
+    if can_stop {
+        let action = ActionKind::StopTorrent(hash.clone());
+        let pending = state.is_action_pending(&action.key());
+        let skin = ButtonSkin::for_variant(kit, ButtonVariant::Warning)
+            .fill(BG_WARN_BTN)
+            .ink(TEXT_WARN)
+            .icon(TEXT_WARN);
+        let h = hash.clone();
+        Some(
+            Button::new(if pending {
+                "Stopping\u{2026}"
+            } else {
+                "Stop seeding"
+            })
+            .control_size(size)
+            .skin(skin)
+            .disabled(pending)
+            .on_press(move |s: &mut UiState| {
+                s.stop_torrent(h.clone());
+            })
+            .build(kit)
+            .key(format!("stop-torrent-{}", hash.full())),
+        )
+    } else if can_start {
+        let action = ActionKind::StartTorrent(hash.clone());
+        let pending = state.is_action_pending(&action.key());
+        let skin = ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+            .fill(BG_SUCCESS_BTN)
+            .ink(TEXT_SUCCESS)
+            .icon(TEXT_SUCCESS);
+        let h = hash.clone();
+        Some(
+            Button::new(if pending {
+                "Starting\u{2026}"
+            } else {
+                "Start seeding"
+            })
+            .control_size(size)
+            .skin(skin)
+            .disabled(pending)
+            .on_press(move |s: &mut UiState| {
+                s.start_torrent(h.clone());
+            })
+            .build(kit)
+            .key(format!("start-torrent-{}", hash.full())),
+        )
+    } else {
+        None
+    }
+}
+
+pub(crate) fn pause_resume_button(
+    kit: &Kit,
+    state: &UiState,
+    file_id: FileId,
+    paused: bool,
+    key_prefix: &'static str,
+) -> El {
+    if paused {
+        let pending = state.is_action_pending(&ActionKind::ResumeFile(file_id).key());
+        let skin = ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+            .fill(BG_SUCCESS_BTN)
+            .ink(TEXT_SUCCESS)
+            .icon(TEXT_SUCCESS);
+        Button::new(if pending {
+            "Resuming\u{2026}"
+        } else {
+            "Resume"
+        })
+        .control_size(ControlSize::Small)
+        .skin(skin)
+        .disabled(pending)
+        .on_press(move |s: &mut UiState| {
+            s.resume_file(file_id);
+        })
+        .build(kit)
+        .key(format!("resume-{key_prefix}-{file_id}"))
+    } else {
+        let pending = state.is_action_pending(&ActionKind::PauseFile(file_id).key());
+        let skin = ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+            .fill(BG_SUBTLE)
+            .ink(TEXT_BODY)
+            .icon(TEXT_BODY);
+        Button::new(if pending { "Pausing\u{2026}" } else { "Pause" })
+            .control_size(ControlSize::Small)
+            .skin(skin)
+            .disabled(pending)
+            .on_press(move |s: &mut UiState| {
+                s.pause_file(file_id);
+            })
+            .build(kit)
+            .key(format!("pause-{key_prefix}-{file_id}"))
+    }
+}
+
+pub(crate) fn cancel_download_button(
+    kit: &Kit,
+    state: &UiState,
+    download_id: DownloadId,
+    is_active: bool,
+    key_prefix: &'static str,
+) -> El {
+    let pending = state.is_action_pending(&ActionKind::CancelDownload(download_id).key());
+    let skin = ButtonSkin::for_variant(kit, ButtonVariant::Danger)
+        .fill(BG_DANGER_BTN)
+        .ink(TEXT_DANGER)
+        .icon(TEXT_DANGER);
+    Button::new(if pending {
+        "Cancelling\u{2026}"
+    } else {
+        "Cancel"
+    })
+    .control_size(ControlSize::Small)
+    .skin(skin)
+    .disabled(pending || !is_active)
+    .on_press(move |s: &mut UiState| {
+        s.cancel_download(download_id);
+    })
+    .build(kit)
+    .key(format!("cancel-{key_prefix}-{download_id}"))
 }
 
 pub(crate) fn back_dashboard_link(kit: &Kit) -> El {
