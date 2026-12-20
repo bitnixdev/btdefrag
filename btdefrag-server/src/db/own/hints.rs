@@ -387,6 +387,10 @@ impl LocalTorrent {
 pub(crate) struct SeedCandidates(HashMap<(i64, String), Vec<PathBuf>>);
 
 impl SeedCandidates {
+    pub(crate) fn is_hinted(&self, candidate: &(i64, String)) -> bool {
+        self.0.contains_key(candidate)
+    }
+
     /// Order same-size candidates with hint-preferred entries first, preserving
     /// the store's prior order for ties.
     pub(crate) fn ordered<'a>(

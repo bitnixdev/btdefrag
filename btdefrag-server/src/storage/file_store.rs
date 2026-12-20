@@ -34,13 +34,12 @@ impl FileStore {
         Ok(result)
     }
 
-    /// Like `register_file`, and also returns any torrent `info_hash`es whose
-    /// bindings/pieces were invalidated because content at `path` (or a hardlink
-    /// sharing its inode) changed.
+    /// Like `register_file`, and also returns any paths (including hardlink
+    /// aliases sharing the modified inode) whose content identity changed.
     pub async fn register_file_tracking(
         &self,
         path: &Path,
-    ) -> Result<(RegisterResult, Vec<[u8; 20]>)> {
+    ) -> Result<(RegisterResult, Vec<String>)> {
         let path = tokio::fs::canonicalize(path)
             .await
             .with_context(|| format!("canonicalize failed: {}", path.display()))?;

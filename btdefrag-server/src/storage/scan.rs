@@ -30,7 +30,7 @@ pub struct ScanResult {
     pub files_skipped: u64,
     pub errors: Vec<String>,
     pub file_paths: Vec<String>,
-    pub invalidated_torrents: Vec<[u8; 20]>,
+    pub edited_paths: Vec<String>,
 }
 
 /// A directory scan that walks paths and registers files via FileStore.
@@ -91,7 +91,7 @@ impl DirectoryScan {
         let mut files_registered = 0u64;
         let mut files_skipped = 0u64;
         let mut errors = Vec::new();
-        let mut invalidated_torrents = Vec::new();
+        let mut edited_paths = Vec::new();
 
         let _ = progress_tx
             .send(ScanProgress::Registering {
@@ -108,13 +108,13 @@ impl DirectoryScan {
             }
 
             match self.file_store.register_file_tracking(path).await {
-                Ok((RegisterResult::Registered(_), invalidated)) => {
+                Ok((RegisterResult::Registered(_), edited)) => {
                     files_registered += 1;
-                    invalidated_torrents.extend(invalidated);
+                    edited_paths.extend(edited);
                 }
-                Ok((RegisterResult::AlreadyKnown(_), invalidated)) => {
+                Ok((RegisterResult::AlreadyKnown(_), edited)) => {
                     files_skipped += 1;
-                    invalidated_torrents.extend(invalidated);
+                    edited_paths.extend(edited);
                 }
                 Err(e) => {
                     errors.push(format!("{}: {}", path.display(), e));
@@ -148,7 +148,7 @@ impl DirectoryScan {
             files_skipped,
             errors,
             file_paths,
-            invalidated_torrents,
+            edited_paths,
         })
     }
 }

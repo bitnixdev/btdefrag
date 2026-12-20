@@ -181,9 +181,14 @@ impl SeedCatalog {
             .scan_directories(paths, include_dotfiles, progress_tx)
             .await?;
 
-        if !result.invalidated_torrents.is_empty() {
-            self.sync_invalidated_swarms(&result.invalidated_torrents)
-                .await;
+        if !result.edited_paths.is_empty() {
+            let topics = self
+                .db
+                .invalidate_edited_paths(&result.edited_paths)
+                .await?;
+            if !topics.is_empty() {
+                self.sync_invalidated_swarms(&topics).await;
+            }
         }
 
         let _ = progress_tx
@@ -749,7 +754,7 @@ impl SeedCatalog {
             let candidates = self.db.find_managed_files_by_size(f.size).await?;
             let ordered: Vec<&(i64, String)> = candidates.iter().collect();
             if let Some((file_id, disk_path)) = proof
-                .select_candidate(f.file_index, f.offset_in_torrent, f.size, &ordered)
+                .select_candidate(f.file_index, f.offset_in_torrent, f.size, &ordered, false)
                 .await?
             {
                 info!(
@@ -851,6 +856,15 @@ impl SeedCatalog {
             "attach scan: {} found, {} registered, {} skipped",
             scan_result.files_found, scan_result.files_registered, scan_result.files_skipped
         );
+        if !scan_result.edited_paths.is_empty() {
+            let topics = self
+                .db
+                .invalidate_edited_paths(&scan_result.edited_paths)
+                .await?;
+            if !topics.is_empty() {
+                self.sync_invalidated_swarms(&topics).await;
+            }
+        }
 
         // Stop the active swarm if running (we'll restart with updated bitfield)
         if self.active_swarms.contains_key(info_hash) {
@@ -888,7 +902,7 @@ impl SeedCatalog {
             let candidates = self.db.find_managed_files_by_size(f.size).await?;
             let ordered: Vec<&(i64, String)> = candidates.iter().collect();
             if let Some((file_id, disk_path)) = proof
-                .select_candidate(f.file_index, f.offset_in_torrent, f.size, &ordered)
+                .select_candidate(f.file_index, f.offset_in_torrent, f.size, &ordered, false)
                 .await?
             {
                 self.db
@@ -1127,11 +1141,30 @@ impl SeedCatalog {
 
             let candidates = self.db.find_managed_files_by_size(fm.size).await?;
             let ordered = hinted.ordered(&fm.path, &candidates);
+            let verified_match = proof
+                .select_candidate(fm.file_index, current_offset, fm.size, &ordered, false)
+                .await?;
+            let matched = match verified_match {
+                Some(found) => Some(found),
+                None => {
+                    let hinted_only: Vec<&(i64, String)> = ordered
+                        .iter()
+                        .copied()
+                        .filter(|c| hinted.is_hinted(c))
+                        .collect();
+                    proof
+                        .select_candidate(
+                            fm.file_index,
+                            current_offset,
+                            fm.size,
+                            &hinted_only,
+                            true,
+                        )
+                        .await?
+                }
+            };
 
-            let resolved_path = if let Some((file_id, disk_path)) = proof
-                .select_candidate(fm.file_index, current_offset, fm.size, &ordered)
-                .await?
-            {
+            let resolved_path = if let Some((file_id, disk_path)) = matched {
                 info!(
                     "resolved torrent file {:?} (size={}) → {} (file_id={})",
                     fm.path, fm.size, disk_path, file_id
@@ -1162,10 +1195,25 @@ impl SeedCatalog {
                         )
                     })
                     .await?;
-                    if outcome != crate::storage::resolve::MatchOutcome::Verified {
+                    let allow_fallback =
+                        if outcome == crate::storage::resolve::MatchOutcome::Mismatch {
+                            // Explicit BEP 30 data_directory paths may contain partial or
+                            // damaged files (size <= expected) that `verify_merkle` checks
+                            // piece-by-piece. Never accept oversized or non-regular files.
+                            matches!(meta.verification, Verification::Merkle(_))
+                                && tokio::fs::symlink_metadata(&fallback)
+                                    .await
+                                    .is_ok_and(|m| m.is_file() && m.len() as i64 <= fm.size)
+                        } else {
+                            // Allow both Verified and Unverifiable (e.g. small multi-file v1
+                            // entries sharing a boundary piece) from an explicit data_directory;
+                            // the full-torrent verification pass below authenticates every piece.
+                            true
+                        };
+                    if !allow_fallback {
                         warn!(
-                            "rejected data_directory fallback {:?} for {:?}: content verification did not verify ({:?})",
-                            fallback, fm.path, outcome
+                            "rejected data_directory fallback {:?} for {:?}: content verification failed",
+                            fallback, fm.path
                         );
                         String::new()
                     } else {

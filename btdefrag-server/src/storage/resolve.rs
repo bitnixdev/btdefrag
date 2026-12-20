@@ -336,13 +336,17 @@ impl CandidateProof {
     }
 
     /// Select the first candidate in `candidates` that cryptographically verifies.
-    /// Never silently binds an `Unverifiable` or `Mismatch` candidate.
+    /// Rejects any candidate that fails verification (`Mismatch`). When
+    /// `allow_unverifiable` is true (e.g. small multi-file v1 entries sharing a
+    /// boundary piece that will be verified by the full-torrent verification pass),
+    /// falls back to the first `Unverifiable` candidate.
     pub(crate) async fn select_candidate<'a>(
         self: &std::sync::Arc<Self>,
         file_index: i32,
         file_offset: i64,
         file_size: i64,
         candidates: &[&'a (i64, String)],
+        allow_unverifiable: bool,
     ) -> Result<Option<&'a (i64, String)>> {
         if candidates.is_empty() || self.is_synthetic(file_index) {
             return Ok(None);
@@ -350,14 +354,19 @@ impl CandidateProof {
         let paths: Vec<PathBuf> = candidates.iter().map(|(_, p)| PathBuf::from(p)).collect();
         let proof = std::sync::Arc::clone(self);
         let chosen = tokio::task::spawn_blocking(move || {
+            let mut first_unverifiable = None;
             for (idx, path) in paths.iter().enumerate() {
-                if proof.verify_path_sync(file_index, file_offset, file_size, path)
-                    == MatchOutcome::Verified
-                {
-                    return Some(idx);
+                match proof.verify_path_sync(file_index, file_offset, file_size, path) {
+                    MatchOutcome::Verified => return Some(idx),
+                    MatchOutcome::Mismatch => continue,
+                    MatchOutcome::Unverifiable => {
+                        if allow_unverifiable && first_unverifiable.is_none() {
+                            first_unverifiable = Some(idx);
+                        }
+                    }
                 }
             }
-            None
+            first_unverifiable
         })
         .await?;
         Ok(chosen.map(|idx| candidates[idx]))
@@ -447,7 +456,7 @@ mod tests {
             // Invariant: decoys alone must be rejected completely.
             let decoy_refs: Vec<&(i64, String)> = candidates.iter().collect();
             let rejected = proof
-                .select_candidate(0, prefix_len as i64, file_len as i64, &decoy_refs)
+                .select_candidate(0, prefix_len as i64, file_len as i64, &decoy_refs, false)
                 .await?;
             assert!(
                 rejected.is_none(),
@@ -461,7 +470,7 @@ mod tests {
             let all_refs: Vec<&(i64, String)> = candidates.iter().collect();
 
             let selected = proof
-                .select_candidate(0, prefix_len as i64, file_len as i64, &all_refs)
+                .select_candidate(0, prefix_len as i64, file_len as i64, &all_refs, false)
                 .await?;
             assert_eq!(
                 selected.map(|(id, _)| *id),
@@ -497,7 +506,7 @@ mod tests {
         let refs: Vec<&(i64, String)> = candidates.iter().collect();
         assert_eq!(
             proof
-                .select_candidate(0, 0, real.len() as i64, &refs)
+                .select_candidate(0, 0, real.len() as i64, &refs, false)
                 .await?
                 .map(|(id, _)| *id),
             Some(2)
@@ -535,7 +544,7 @@ mod tests {
         let m_refs: Vec<&(i64, String)> = m_candidates.iter().collect();
         assert_eq!(
             multi_proof
-                .select_candidate(0, 0, multi_real.len() as i64, &m_refs)
+                .select_candidate(0, 0, multi_real.len() as i64, &m_refs, false)
                 .await?
                 .map(|(id, _)| *id),
             Some(20)
@@ -572,7 +581,7 @@ mod tests {
         let short_refs: Vec<&(i64, String)> = short_cands.iter().collect();
         assert!(
             bad_hybrid
-                .select_candidate(0, 0, short_data.len() as i64, &short_refs)
+                .select_candidate(0, 0, short_data.len() as i64, &short_refs, false)
                 .await?
                 .is_none(),
             "padded hybrid with wrong v1 hash must be rejected"
@@ -588,7 +597,7 @@ mod tests {
         );
         assert_eq!(
             good_hybrid
-                .select_candidate(0, 0, short_data.len() as i64, &short_refs)
+                .select_candidate(0, 0, short_data.len() as i64, &short_refs, false)
                 .await?
                 .map(|(id, _)| *id),
             Some(1),
@@ -609,7 +618,7 @@ mod tests {
         let refs: Vec<&(i64, String)> = candidates.iter().collect();
         assert!(
             hybrid
-                .select_candidate(0, 0, data.len() as i64, &refs)
+                .select_candidate(0, 0, data.len() as i64, &refs, false)
                 .await?
                 .is_none()
         );
@@ -622,7 +631,7 @@ mod tests {
         let tiny_refs: Vec<&(i64, String)> = tiny_cands.iter().collect();
         assert!(
             unv_proof
-                .select_candidate(0, 0, 5, &tiny_refs)
+                .select_candidate(0, 0, 5, &tiny_refs, false)
                 .await?
                 .is_none()
         );
@@ -635,7 +644,7 @@ mod tests {
         let empty_refs: Vec<&(i64, String)> = empty_cands.iter().collect();
         assert!(
             synth_proof
-                .select_candidate(0, 0, 0, &empty_refs)
+                .select_candidate(0, 0, 0, &empty_refs, false)
                 .await?
                 .is_none()
         );

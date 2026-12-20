@@ -222,7 +222,7 @@ impl OwnDb {
             !paths.is_empty() && paths.iter().all(|p| !p.is_empty()),
             "detach requires a nonempty path"
         );
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let matching = sqlx::query_as::<_, (i64, String)>(
             "SELECT fl.file_id,fl.path FROM file_locations fl WHERE EXISTS (
                   SELECT 1 FROM json_each(?1) p
@@ -310,7 +310,7 @@ impl OwnDb {
         target: UnregisterTarget<'_>,
         mut prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
     ) -> Result<(bool, Detached<T>)> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let matching: Vec<(i64, String)> = match target {
             UnregisterTarget::Id(file_id) => {
                 let rows = sqlx::query_as::<_, (i64, String)>(

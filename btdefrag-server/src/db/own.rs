@@ -114,13 +114,13 @@ impl OwnDb {
         let pool = sqlx::pool::PoolOptions::<sqlx::Sqlite>::new()
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
+                    sqlx::query("PRAGMA busy_timeout = 5000")
+                        .execute(&mut *conn)
+                        .await?;
                     sqlx::query("PRAGMA journal_mode = WAL")
                         .execute(&mut *conn)
                         .await?;
                     sqlx::query("PRAGMA foreign_keys = ON")
-                        .execute(&mut *conn)
-                        .await?;
-                    sqlx::query("PRAGMA busy_timeout = 5000")
                         .execute(&mut *conn)
                         .await?;
                     Ok(())
@@ -221,10 +221,10 @@ impl OwnDb {
     }
 
     /// Insert or update a file location with its observed mtime in nanoseconds.
-    /// If the path (or any hardlink sharing its prior inode/device) previously
-    /// pointed to a different managed file, clear stale torrent bindings,
-    /// invalidate affected pieces, prune orphaned managed files, and return the
-    /// affected torrent info_hashes so live swarms can publish updated views.
+    /// If the path (or any hardlink sharing its prior inode/device) changed
+    /// content identity, update hardlink aliases, prune the old managed file if
+    /// orphaned, and return all edited paths so `SeedCatalog` can reroute or
+    /// invalidate affected torrent bindings and live swarms.
     pub async fn upsert_file_location_with_mtime(
         &self,
         file_id: i64,
@@ -232,7 +232,7 @@ impl OwnDb {
         inode: i64,
         device: i64,
         mtime_ns: Option<i64>,
-    ) -> Result<Vec<[u8; 20]>> {
+    ) -> Result<Vec<String>> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -265,13 +265,11 @@ impl OwnDb {
         .await
         .context("upsert_file_location failed")?;
 
-        let mut invalidated_topics: Vec<[u8; 20]> = Vec::new();
+        let mut edited_paths: Vec<String> = Vec::new();
         if let Some((old_id, old_inode, old_device)) = prior
             && old_id != file_id
         {
-            // Collect this path plus any hardlink aliases sharing the same
-            // modified inode+device (if the edit happened in-place on the same inode).
-            let mut edited_paths = vec![path.to_string()];
+            edited_paths.push(path.to_string());
             if old_inode == inode && old_device == device {
                 let aliases = sqlx::query_scalar::<_, String>(
                     "SELECT path FROM file_locations
@@ -303,104 +301,10 @@ impl OwnDb {
                 }
             }
 
-            // Clear any authoritative torrent_files bindings pointing to any edited path,
-            // drop their memberships, invalidate affected pieces, and downgrade torrents
-            // with zero remaining verified pieces.
-            let affected_hashes = sqlx::query_scalar::<_, Vec<u8>>(
-                "SELECT DISTINCT info_hash FROM torrent_files
-                 WHERE disk_path IN (SELECT value FROM json_each(?1))",
-            )
-            .bind(sqlx::types::Json(&edited_paths))
-            .fetch_all(&mut *tx)
-            .await
-            .context("find torrents referencing edited paths failed")?;
-
-            if !affected_hashes.is_empty() {
-                sqlx::query(
-                    "DELETE FROM torrent_memberships
-                     WHERE (info_hash, file_index) IN (
-                         SELECT info_hash, file_index FROM torrent_files
-                         WHERE disk_path IN (SELECT value FROM json_each(?1))
-                     )",
-                )
-                .bind(sqlx::types::Json(&edited_paths))
-                .execute(&mut *tx)
-                .await
-                .context("delete stale memberships for edited paths failed")?;
-
-                sqlx::query(
-                    "UPDATE torrent_files SET disk_path = ''
-                     WHERE disk_path IN (SELECT value FROM json_each(?1))",
-                )
-                .bind(sqlx::types::Json(&edited_paths))
-                .execute(&mut *tx)
-                .await
-                .context("clear stale disk_path for edited paths failed")?;
-
-                for hash in &affected_hashes {
-                    let Ok(hash_arr): Result<[u8; 20], _> = hash.as_slice().try_into() else {
-                        continue;
-                    };
-                    let Some((piece_length, meta_version)) = sqlx::query_as::<_, (i64, i32)>(
-                        "SELECT piece_length, meta_version FROM torrents WHERE info_hash = ?1",
-                    )
-                    .bind(hash.as_slice())
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    else {
-                        continue;
-                    };
-                    if piece_length <= 0 {
-                        continue;
-                    }
-                    let layout = Self::resolved_layout(
-                        &mut tx,
-                        &hash_arr,
-                        TorrentVersion::from_db_int(meta_version),
-                        piece_length,
-                    )
-                    .await?;
-                    for file in layout.files.iter() {
-                        if file.is_padding || file.size == 0 {
-                            continue;
-                        }
-                        if !file.disk_path.as_os_str().is_empty() {
-                            continue;
-                        }
-                        let first = file.offset_in_torrent / piece_length;
-                        let last = (file.offset_in_torrent + file.size - 1) / piece_length;
-                        sqlx::query(
-                            "UPDATE torrent_pieces SET have = 0
-                             WHERE info_hash = ?1 AND have = 1 AND piece_index BETWEEN ?2 AND ?3",
-                        )
-                        .bind(hash.as_slice())
-                        .bind(first)
-                        .bind(last)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    let remaining_have = sqlx::query_scalar::<_, i64>(
-                        "SELECT COUNT(*) FROM torrent_pieces WHERE info_hash = ?1 AND have = 1",
-                    )
-                    .bind(hash.as_slice())
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    if remaining_have == 0 {
-                        sqlx::query(
-                            "UPDATE torrents SET state = 'registered'
-                             WHERE info_hash = ?1 AND state = 'seeding'",
-                        )
-                        .bind(hash.as_slice())
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    invalidated_topics.push(hash_arr);
-                }
-            }
-
             sqlx::query(
                 "DELETE FROM managed_files WHERE id = ?1
-                 AND NOT EXISTS (SELECT 1 FROM file_locations WHERE file_id = ?1)",
+                 AND NOT EXISTS (SELECT 1 FROM file_locations WHERE file_id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM torrent_memberships WHERE file_id = ?1)",
             )
             .bind(old_id)
             .execute(&mut *tx)
@@ -409,7 +313,184 @@ impl OwnDb {
         }
 
         tx.commit().await.context("commit upsert_file_location")?;
-        Ok(invalidated_topics)
+        Ok(edited_paths)
+    }
+
+    /// Reroute or clear torrent bindings whose `disk_path` is in `edited_paths`
+    /// (paths whose content changed during a scan), invalidating affected pieces
+    /// and downgrading empty torrents atomically. Returns affected torrent hashes.
+    pub(crate) async fn invalidate_edited_paths(
+        &self,
+        edited_paths: &[String],
+    ) -> Result<Vec<[u8; 20]>> {
+        if edited_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .context("begin invalidate_edited_paths tx")?;
+        let affected_entries = sqlx::query_as::<_, (Vec<u8>, i32)>(
+            "SELECT info_hash, file_index FROM torrent_files
+             WHERE disk_path IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(sqlx::types::Json(edited_paths))
+        .fetch_all(&mut *tx)
+        .await
+        .context("find torrent entries referencing edited paths failed")?;
+
+        let mut affected_hashes: Vec<[u8; 20]> = Vec::new();
+        let mut orphaned_file_ids: Vec<i64> = Vec::new();
+        for (hash, file_index) in affected_entries {
+            let Ok(hash_arr): Result<[u8; 20], _> = hash.as_slice().try_into() else {
+                continue;
+            };
+            // Check if a verified alternate location exists via an unambiguous membership.
+            let alt_candidates = sqlx::query_as::<_, (String, i64, i64, i64, Vec<u8>)>(
+                "SELECT fl.path, mf.size, fl.inode, fl.device, mf.content_sha256
+                 FROM file_locations fl
+                 JOIN managed_files mf ON mf.id = fl.file_id
+                 WHERE fl.file_id = (
+                     SELECT MIN(file_id) FROM torrent_memberships
+                     WHERE info_hash = ?1 AND file_index = ?2 HAVING COUNT(*) = 1
+                 )
+                 AND fl.path NOT IN (SELECT value FROM json_each(?3))
+                 ORDER BY fl.verified_at DESC, fl.id ASC",
+            )
+            .bind(hash.as_slice())
+            .bind(file_index)
+            .bind(sqlx::types::Json(edited_paths))
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let mut replacement = None;
+            for (alt_path, alt_size, alt_inode, alt_device, alt_digest) in alt_candidates {
+                let registered = detach::RegisteredFile {
+                    path: &alt_path,
+                    size: alt_size,
+                    inode: alt_inode,
+                    device: alt_device,
+                };
+                if registered.matches(&alt_digest).await? {
+                    replacement = Some(alt_path);
+                    break;
+                }
+            }
+
+            if let Some(alt_path) = replacement {
+                sqlx::query(
+                    "UPDATE torrent_files SET disk_path = ?3
+                     WHERE info_hash = ?1 AND file_index = ?2",
+                )
+                .bind(hash.as_slice())
+                .bind(file_index)
+                .bind(alt_path)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                let member_ids = sqlx::query_scalar::<_, i64>(
+                    "SELECT file_id FROM torrent_memberships
+                     WHERE info_hash = ?1 AND file_index = ?2",
+                )
+                .bind(hash.as_slice())
+                .bind(file_index)
+                .fetch_all(&mut *tx)
+                .await?;
+                orphaned_file_ids.extend(member_ids);
+                sqlx::query(
+                    "DELETE FROM torrent_memberships
+                     WHERE info_hash = ?1 AND file_index = ?2",
+                )
+                .bind(hash.as_slice())
+                .bind(file_index)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE torrent_files SET disk_path = ''
+                     WHERE info_hash = ?1 AND file_index = ?2",
+                )
+                .bind(hash.as_slice())
+                .bind(file_index)
+                .execute(&mut *tx)
+                .await?;
+            }
+            if !affected_hashes.contains(&hash_arr) {
+                affected_hashes.push(hash_arr);
+            }
+        }
+
+        for &hash_arr in &affected_hashes {
+            let Some((piece_length, meta_version)) = sqlx::query_as::<_, (i64, i32)>(
+                "SELECT piece_length, meta_version FROM torrents WHERE info_hash = ?1",
+            )
+            .bind(hash_arr.as_slice())
+            .fetch_optional(&mut *tx)
+            .await?
+            else {
+                continue;
+            };
+            if piece_length <= 0 {
+                continue;
+            }
+            let layout = Self::resolved_layout(
+                &mut tx,
+                &hash_arr,
+                TorrentVersion::from_db_int(meta_version),
+                piece_length,
+            )
+            .await?;
+            for file in layout.files.iter() {
+                if file.is_padding || file.size == 0 || !file.disk_path.as_os_str().is_empty() {
+                    continue;
+                }
+                let first = file.offset_in_torrent / piece_length;
+                let last = (file.offset_in_torrent + file.size - 1) / piece_length;
+                sqlx::query(
+                    "UPDATE torrent_pieces SET have = 0
+                     WHERE info_hash = ?1 AND have = 1 AND piece_index BETWEEN ?2 AND ?3",
+                )
+                .bind(hash_arr.as_slice())
+                .bind(first)
+                .bind(last)
+                .execute(&mut *tx)
+                .await?;
+            }
+            let remaining_have = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM torrent_pieces WHERE info_hash = ?1 AND have = 1",
+            )
+            .bind(hash_arr.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+            if remaining_have == 0 {
+                sqlx::query(
+                    "UPDATE torrents SET state = 'registered'
+                     WHERE info_hash = ?1 AND state = 'seeding'",
+                )
+                .bind(hash_arr.as_slice())
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        orphaned_file_ids.sort_unstable();
+        orphaned_file_ids.dedup();
+        for old_id in orphaned_file_ids {
+            sqlx::query(
+                "DELETE FROM managed_files WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM file_locations WHERE file_id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM torrent_memberships WHERE file_id = ?1)",
+            )
+            .bind(old_id)
+            .execute(&mut *tx)
+            .await
+            .context("prune orphaned managed_file after edited-path invalidation")?;
+        }
+
+        tx.commit()
+            .await
+            .context("commit invalidate_edited_paths")?;
+        Ok(affected_hashes)
     }
 
     /// Find a managed file id whose stored location matches inode, device, size, and mtime.
