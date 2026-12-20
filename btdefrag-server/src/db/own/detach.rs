@@ -221,6 +221,16 @@ pub(crate) struct ResumePlan {
     pub(crate) torrents: BTreeMap<Topic, Vec<i32>>,
 }
 
+/// Pre-verified piece availability update for one torrent during `resume_file`.
+pub(crate) struct ResumeTorrentUpdate {
+    pub(crate) info_hash: Topic,
+    pub(crate) snapshot_paths: Vec<(i32, String)>,
+    /// Piece indices checked during this resume (`None` for full-torrent BEP 30 Merkle).
+    pub(crate) scoped_pieces: Option<Vec<i32>>,
+    pub(crate) verified_pieces: Vec<i32>,
+    pub(crate) merkle_leaves: Option<Vec<[u8; 20]>>,
+}
+
 impl OwnDb {
     #[cfg(test)]
     pub(crate) async fn abort_piece_invalidation(&self) -> Result<()> {
@@ -499,14 +509,15 @@ impl OwnDb {
     /// transaction: re-checks the verified location's stat metadata, verifies
     /// that no concurrent download changed sibling `torrent_files.disk_path`
     /// bindings since planning, clears `managed_files.paused`, restores
-    /// `torrent_files.disk_path`, replaces `torrent_pieces.have` with the
-    /// pre-verified indices, and downgrades 0-piece non-stopped torrents to
-    /// `registered`.
-    pub(crate) async fn commit_resume_file(
+    /// `torrent_files.disk_path`, merges scoped (or full Merkle) piece credit,
+    /// downgrades 0-piece non-stopped torrents to `registered`, and prepares
+    /// replacement views from the complete post-update bitfield before commit.
+    pub(crate) async fn commit_resume_file<T>(
         &self,
         plan: &ResumePlan,
-        verified_torrents: &[(Topic, Vec<(i32, String)>, Vec<i32>, Option<Vec<[u8; 20]>>)],
-    ) -> Result<()> {
+        updates: &[ResumeTorrentUpdate],
+        mut prepare: impl FnMut(TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
+    ) -> Result<BTreeMap<Topic, T>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let location = RegisteredFile {
             path: &plan.verified_path,
@@ -522,16 +533,16 @@ impl OwnDb {
 
         // Guard against concurrent downloads publishing a sibling file between
         // planning and commit so we never overwrite newly credited pieces.
-        for (hash, expected_paths, _, _) in verified_torrents {
+        for update in updates {
             let current_paths = sqlx::query_as::<_, (i32, String)>(
                 "SELECT file_index, COALESCE(disk_path, '') FROM torrent_files
                  WHERE info_hash = ?1 ORDER BY file_index",
             )
-            .bind(hash.as_slice())
+            .bind(update.info_hash.as_slice())
             .fetch_all(&mut *tx)
             .await?;
             ensure!(
-                current_paths == *expected_paths,
+                current_paths == update.snapshot_paths,
                 "concurrent torrent layout change during resume; retry"
             );
         }
@@ -555,8 +566,10 @@ impl OwnDb {
             }
         }
 
-        for (hash, _, indices, merkle_leaves) in verified_torrents {
-            if let Some(leaves) = merkle_leaves {
+        let mut prepared = BTreeMap::new();
+        for update in updates {
+            let hash = &update.info_hash;
+            if let Some(ref leaves) = update.merkle_leaves {
                 sqlx::query("DELETE FROM torrent_pieces WHERE info_hash = ?1")
                     .bind(hash.as_slice())
                     .execute(&mut *tx)
@@ -567,11 +580,25 @@ impl OwnDb {
                     .execute(&mut *tx)
                     .await?;
             }
-            sqlx::query("UPDATE torrent_pieces SET have = 0 WHERE info_hash = ?1 AND have = 1")
-                .bind(hash.as_slice())
-                .execute(&mut *tx)
-                .await?;
-            for &piece_idx in indices {
+            if let Some(ref scope) = update.scoped_pieces {
+                if !scope.is_empty() {
+                    sqlx::query(
+                        "UPDATE torrent_pieces SET have = 0
+                         WHERE info_hash = ?1 AND have = 1
+                           AND piece_index IN (SELECT value FROM json_each(?2))",
+                    )
+                    .bind(hash.as_slice())
+                    .bind(Json(scope))
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            } else {
+                sqlx::query("UPDATE torrent_pieces SET have = 0 WHERE info_hash = ?1 AND have = 1")
+                    .bind(hash.as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            for &piece_idx in &update.verified_pieces {
                 sqlx::query(
                     "UPDATE torrent_pieces SET have = 1
                      WHERE info_hash = ?1 AND piece_index = ?2",
@@ -581,7 +608,22 @@ impl OwnDb {
                 .execute(&mut *tx)
                 .await?;
             }
-            if indices.is_empty() {
+
+            let (length, version, mut state) = sqlx::query_as::<_, (i64, i32, TorrentState)>(
+                "SELECT piece_length, meta_version, state FROM torrents WHERE info_hash = ?1",
+            )
+            .bind(hash.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+            ensure!(length > 0, "invalid piece length");
+            let indices = sqlx::query_scalar::<_, i32>(
+                "SELECT piece_index FROM torrent_pieces
+                 WHERE info_hash = ?1 AND have = 1 ORDER BY piece_index",
+            )
+            .bind(hash.as_slice())
+            .fetch_all(&mut *tx)
+            .await?;
+            if indices.is_empty() && state != TorrentState::Stopped {
                 sqlx::query(
                     "UPDATE torrents SET state = 'registered'
                      WHERE info_hash = ?1 AND state != 'stopped'",
@@ -589,11 +631,16 @@ impl OwnDb {
                 .bind(hash.as_slice())
                 .execute(&mut *tx)
                 .await?;
+                state = TorrentState::Registered;
             }
+            let layout =
+                Self::resolved_layout(&mut tx, hash, TorrentVersion::from_db_int(version), length)
+                    .await?;
+            prepared.insert(*hash, prepare(layout, indices, state)?);
         }
 
         tx.commit().await.context("commit resume managed file")?;
-        Ok(())
+        Ok(prepared)
     }
 
     /// Atomically unregister a managed file by ID or exact path in one

@@ -233,6 +233,11 @@ impl ActiveSwarm {
     }
 
     #[cfg(test)]
+    pub(in crate::swarm) fn current_view(&self) -> Arc<SeedView> {
+        self.contents.borrow().clone()
+    }
+
+    #[cfg(test)]
     pub(in crate::swarm) async fn admit(&self, peer: IncomingPeer) -> Result<()> {
         self.incoming_tx.send(peer).await?;
         Ok(())

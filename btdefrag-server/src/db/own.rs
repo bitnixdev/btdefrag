@@ -1,5 +1,5 @@
 mod detach;
-pub(crate) use detach::UnregisterTarget;
+pub(crate) use detach::{ResumeTorrentUpdate, UnregisterTarget};
 pub(crate) mod hints;
 mod state;
 pub use state::{DownloadState, TorrentState};
@@ -301,6 +301,8 @@ impl OwnDb {
                 }
             }
 
+            // Preserve paused=1 rows across automatic orphan pruning so pause
+            // persists by content until explicit `remove-file` or `unregister --id`.
             sqlx::query(
                 "DELETE FROM managed_files WHERE id = ?1
                  AND paused = 0
@@ -478,6 +480,8 @@ impl OwnDb {
         orphaned_file_ids.sort_unstable();
         orphaned_file_ids.dedup();
         for old_id in orphaned_file_ids {
+            // Preserve paused=1 rows across automatic orphan pruning so pause
+            // persists by content until explicit `remove-file` or `unregister --id`.
             sqlx::query(
                 "DELETE FROM managed_files WHERE id = ?1
                  AND paused = 0
@@ -964,6 +968,67 @@ impl OwnDb {
             .await
             .context("is_managed_file_paused failed")?;
         Ok(paused.unwrap_or(0) != 0)
+    }
+
+    /// Count how many of the given managed file IDs are paused, in one query.
+    pub async fn count_paused_files(&self, file_ids: &[i64]) -> Result<u64> {
+        if file_ids.is_empty() {
+            return Ok(0);
+        }
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM managed_files
+             WHERE paused != 0 AND id IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(sqlx::types::Json(file_ids))
+        .fetch_one(&self.pool)
+        .await
+        .context("count_paused_files failed")?;
+        Ok(count as u64)
+    }
+
+    /// Cheap stat check for a registered `file_locations.path` belonging to
+    /// `(info_hash, file_index)`: returns `true` only when the path is still a
+    /// regular file whose `(size, inode, device, mtime_ns)` match the recorded
+    /// registration AND whose `file_id` matches the unambiguous torrent membership.
+    pub async fn location_stat_matches(
+        &self,
+        info_hash: &[u8; 20],
+        file_index: i32,
+        path: &str,
+    ) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let row = sqlx::query_as::<_, (i64, i64, i64, Option<i64>)>(
+            "SELECT mf.size, fl.inode, fl.device, fl.mtime_ns
+             FROM file_locations fl
+             JOIN managed_files mf ON mf.id = fl.file_id
+             WHERE fl.path = ?1
+               AND fl.file_id = (
+                   SELECT MIN(file_id) FROM torrent_memberships
+                   WHERE info_hash = ?2 AND file_index = ?3
+                   HAVING COUNT(*) = 1
+               )",
+        )
+        .bind(path)
+        .bind(info_hash.as_slice())
+        .bind(file_index)
+        .fetch_optional(&self.pool)
+        .await
+        .context("location_stat_matches failed")?;
+        let Some((size, inode, device, Some(recorded_mtime_ns))) = row else {
+            return Ok(false);
+        };
+        let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+            return Ok(false);
+        };
+        let current_mtime_ns = meta
+            .mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec());
+        Ok(meta.is_file()
+            && meta.len() == size as u64
+            && meta.ino() == inode as u64
+            && meta.dev() == device as u64
+            && current_mtime_ns == recorded_mtime_ns)
     }
 
     /// Find managed files by size, returning (file_id, disk_path) pairs.

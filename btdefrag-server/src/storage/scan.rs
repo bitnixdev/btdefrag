@@ -90,6 +90,7 @@ impl DirectoryScan {
         let file_paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let mut files_registered = 0u64;
         let mut files_skipped = 0u64;
+        let mut seen_file_ids = std::collections::HashSet::new();
         let mut errors = Vec::new();
         let mut edited_paths = Vec::new();
 
@@ -108,13 +109,15 @@ impl DirectoryScan {
             }
 
             match self.file_store.register_file_tracking(path).await {
-                Ok((RegisterResult::Registered(_), edited)) => {
+                Ok((RegisterResult::Registered(file_id), edited)) => {
                     files_registered += 1;
                     edited_paths.extend(edited);
+                    seen_file_ids.insert(file_id);
                 }
-                Ok((RegisterResult::AlreadyKnown(_), edited)) => {
+                Ok((RegisterResult::AlreadyKnown(file_id), edited)) => {
                     files_skipped += 1;
                     edited_paths.extend(edited);
+                    seen_file_ids.insert(file_id);
                 }
                 Err(e) => {
                     errors.push(format!("{}: {}", path.display(), e));
@@ -131,6 +134,20 @@ impl DirectoryScan {
                         current: path.clone(),
                     })
                     .await;
+            }
+        }
+
+        let ids: Vec<i64> = seen_file_ids.into_iter().collect();
+        match self.file_store.count_paused(&ids).await {
+            Ok(paused_matches) if paused_matches > 0 => {
+                info!(
+                    "scan matched {} paused file(s); sharing remains paused until resume-file",
+                    paused_matches
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::debug!("scan: failed to count paused matches: {e}");
             }
         }
 

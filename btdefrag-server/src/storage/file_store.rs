@@ -92,6 +92,11 @@ impl FileStore {
         Ok((RegisterResult::Registered(file_id), invalidated))
     }
 
+    /// Count how many of the given managed file IDs are paused from sharing.
+    pub async fn count_paused(&self, file_ids: &[i64]) -> Result<u64> {
+        self.db.count_paused_files(file_ids).await
+    }
+
     /// Check if a path is already registered with matching size and mtime.
     pub async fn is_registered(&self, path: &Path) -> Result<bool> {
         let meta = tokio::fs::metadata(path).await?;
