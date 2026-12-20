@@ -122,18 +122,52 @@ impl SeedCatalog {
         self.file_store.register_file(path).await
     }
 
-    pub async fn unregister(&self, file: FileRef) -> Result<(bool, String)> {
-        match file {
-            FileRef::Id(file_id) => {
-                let ok = self.db.unregister_file_by_id(file_id).await?;
-                Ok((ok, format!("file_id={file_id}")))
-            }
+    pub async fn unregister(&mut self, file: FileRef) -> Result<(bool, String)> {
+        let (label, target_path, target_id) = match file {
+            FileRef::Id(file_id) => (format!("file_id={file_id}"), None, Some(file_id)),
             FileRef::Path(path) => {
-                let path = path.to_string_lossy().into_owned();
-                let ok = self.db.unregister_file_by_path(&path).await?;
-                Ok((ok, path))
+                let path_str = path.to_string_lossy().into_owned();
+                (path_str.clone(), Some(path_str), None)
+            }
+        };
+        let target = match (&target_path, target_id) {
+            (_, Some(id)) => crate::db::own::UnregisterTarget::Id(id),
+            (Some(path), None) => crate::db::own::UnregisterTarget::ExactPath(path.as_str()),
+            (None, None) => unreachable!(),
+        };
+        let (existed, changes) = self
+            .db
+            .unregister_and_prepare(target, |files_detached, layout, indices, state| {
+                let pieces_total = layout.total_pieces;
+                let available = Bitfield::from_indices(pieces_total, &indices);
+                let pieces_have = available.count_ones();
+                let view = Arc::new(SeedView::measured(layout, available)?);
+                Ok((
+                    view,
+                    DetachResult {
+                        files_detached,
+                        pieces_have,
+                        pieces_total,
+                        state: state.to_string(),
+                    },
+                ))
+            })
+            .await?;
+        let mut closed = Vec::new();
+        for (hash, (view, result)) in changes.torrents {
+            if let Some(swarm) = self.active_swarms.get(&hash) {
+                swarm.publish(view);
+            }
+            if result.pieces_have == 0
+                && let Some(swarm) = self.active_swarms.remove(&hash)
+            {
+                closed.push(swarm.cancel());
             }
         }
+        for route in closed {
+            self.routes.unregister(&route).await;
+        }
+        Ok((existed, label))
     }
 
     /// Scan paths into the file store, then reconcile memberships.
@@ -1496,56 +1530,34 @@ impl SeedCatalog {
         Ok(())
     }
 
-    /// Stop seeding all torrents that contain a file at the given disk path.
-    /// Returns the list of info_hashes that were stopped.
+    /// Stop sharing a file at the given disk path without disrupting sibling
+    /// files in multi-file torrents. Detaches the path (rerouting to an
+    /// alternate verified location if one exists, otherwise revoking only that
+    /// file's pieces via BEP 54 and stopping swarms that hit zero pieces).
+    /// Returns the hex info_hashes of torrents whose seeding swarms stopped.
     pub async fn stop_file(&mut self, disk_path: &str) -> Result<Vec<String>> {
         let info_hashes = self.db.find_torrents_by_disk_path(disk_path).await?;
         if info_hashes.is_empty() {
             bail!("no torrents found containing file: {disk_path}");
         }
-
+        self.detach_all(&[disk_path.to_owned()]).await?;
         let mut stopped = Vec::new();
         for ih_bytes in &info_hashes {
-            let ih: [u8; 20] = ih_bytes
-                .clone()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
-            match self.stop_torrent(&ih).await {
-                Ok(()) => stopped.push(hex::encode(&ih)),
-                Err(e) => warn!("failed to stop {}: {e}", hex::encode(&ih)),
+            if let Ok(ih) = <[u8; 20]>::try_from(ih_bytes.as_slice())
+                && !self.active_swarms.contains_key(&ih)
+            {
+                stopped.push(hex::encode(ih));
             }
         }
-
         Ok(stopped)
     }
 
-    /// Remove all torrents containing a file — stops active swarms, deletes from DB.
-    /// Returns the list of info_hashes that were removed.
+    /// Remove a file from the catalog by disk path: detaches it cleanly across
+    /// all torrents (revoking its pieces and stopping any torrent left with
+    /// zero pieces, while keeping multi-file torrents alive for sibling files).
+    /// Returns the hex info_hashes of affected torrents.
     pub async fn remove_file(&mut self, disk_path: &str) -> Result<Vec<String>> {
-        let info_hashes = self.db.find_torrents_by_disk_path(disk_path).await?;
-        if info_hashes.is_empty() {
-            bail!("no torrents found containing file: {disk_path}");
-        }
-
-        let mut removed = Vec::new();
-        for ih_bytes in &info_hashes {
-            let ih: [u8; 20] = ih_bytes
-                .clone()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid info_hash length"))?;
-
-            // Stop if actively seeding (ignore error if already stopped)
-            if self.active_swarms.contains_key(&ih) {
-                let _ = self.stop_torrent(&ih).await;
-            }
-
-            // Delete from DB (CASCADE removes torrent_files, torrent_pieces)
-            self.db.delete_torrent(&ih).await?;
-            info!("removed torrent {}", hex::encode(&ih));
-            removed.push(hex::encode(&ih));
-        }
-
-        Ok(removed)
+        self.stop_file(disk_path).await
     }
 
     /// Fill a partial file from a seeding torrent's verified source.
@@ -2233,6 +2245,10 @@ mod tests {
             a.len() as u64
         );
         coord.db.reset_pieces_have(&hash).await?;
+        coord
+            .db
+            .update_torrent_state(&hash, TorrentState::Registered)
+            .await?;
         coord.check_inactive_torrents().await?;
         assert_eq!(coord.db.get_have_piece_indices(&hash).await?, [0, 1]);
         coord.stop_torrent(&hash).await?;
@@ -2891,6 +2907,159 @@ mod tests {
             .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
             .await?;
         assert!(layout.files[0].disk_path.as_os_str().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_centric_unregister_stop_file_and_stopped_torrent_invariants() -> Result<()> {
+        use serde_bencode::value::Value;
+        use std::collections::HashMap;
+
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+        let piece_length = 16_384i64;
+
+        let data_a = vec![0x11u8; piece_length as usize];
+        let data_b = vec![0x22u8; piece_length as usize];
+        let path_a1 = tmp.path().join("a1.bin");
+        let path_a2 = tmp.path().join("a2.bin");
+        let path_b = tmp.path().join("b.bin");
+        std::fs::write(&path_a1, &data_a)?;
+        std::fs::write(&path_a2, &data_a)?;
+        std::fs::write(&path_b, &data_b)?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [3u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let id_a = match catalog.register_file(&path_a1).await? {
+            RegisterResult::Registered(id) | RegisterResult::AlreadyKnown(id) => id,
+        };
+        catalog.register_file(&path_a2).await?;
+        catalog.register_file(&path_b).await?;
+
+        // Build a 2-file v1 torrent: [a.bin (piece 0), b.bin (piece 1)].
+        let mut pieces = Vec::new();
+        pieces.extend_from_slice(&sha1_hash(&data_a));
+        pieces.extend_from_slice(&sha1_hash(&data_b));
+        let files = vec![
+            Value::Dict(HashMap::from([
+                (b"length".to_vec(), Value::Int(piece_length)),
+                (
+                    b"path".to_vec(),
+                    Value::List(vec![Value::Bytes(b"a.bin".to_vec())]),
+                ),
+            ])),
+            Value::Dict(HashMap::from([
+                (b"length".to_vec(), Value::Int(piece_length)),
+                (
+                    b"path".to_vec(),
+                    Value::List(vec![Value::Bytes(b"b.bin".to_vec())]),
+                ),
+            ])),
+        ];
+        let info = HashMap::from([
+            (b"name".to_vec(), Value::Bytes(b"bundle".to_vec())),
+            (b"piece length".to_vec(), Value::Int(piece_length)),
+            (b"files".to_vec(), Value::List(files)),
+            (b"pieces".to_vec(), Value::Bytes(pieces)),
+        ]);
+        let torrent_path = tmp.path().join("bundle.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([(
+                b"info".to_vec(),
+                Value::Dict(info),
+            )])))?,
+        )?;
+
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(torrent_path.to_string_lossy().as_ref(), None, tx)
+            .await?;
+        let info_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        assert_eq!(added.pieces_have, 2);
+        assert!(catalog.active_swarms.contains_key(&info_hash));
+
+        // 1. Unregistering one location of a.bin when a second verified location exists
+        // must reroute disk_path and keep both pieces seeding!
+        let layout_before = db
+            .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
+            .await?;
+        let bound_a = layout_before.files[0].disk_path.clone();
+        let (ok, _) = catalog.unregister(FileRef::Path(bound_a.clone())).await?;
+        assert!(ok, "unregistering a rerouted location must report true");
+        assert_eq!(db.count_have_pieces(&info_hash).await?.0, 2);
+        let layout_rerouted = db
+            .get_torrent_layout(&info_hash, TorrentVersion::V1Only, piece_length)
+            .await?;
+        assert_ne!(layout_rerouted.files[0].disk_path, bound_a);
+        assert!(!layout_rerouted.files[0].disk_path.as_os_str().is_empty());
+
+        // 2. Unregistering by file_id removes the remaining location of a.bin,
+        // invalidates ONLY piece 0, keeps piece 1 & live swarm alive for b.bin!
+        let (ok, _) = catalog.unregister(FileRef::Id(id_a)).await?;
+        assert!(ok);
+        assert_eq!(db.count_have_pieces(&info_hash).await?.0, 1);
+        assert!(catalog.active_swarms.contains_key(&info_hash));
+        assert!(db.file_location_paths_for_id(id_a).await?.is_empty());
+
+        // 3. stop_file on b.bin detaches the last file, invalidates piece 1,
+        // downgrades state to registered, and cancels the live swarm cleanly
+        // without deleting the torrent row.
+        let canonical_b = tokio::fs::canonicalize(&path_b).await?;
+        let affected = catalog.stop_file(&canonical_b.to_string_lossy()).await?;
+        assert_eq!(affected, vec![hex::encode(info_hash)]);
+        assert_eq!(db.count_have_pieces(&info_hash).await?.0, 0);
+        assert!(!catalog.active_swarms.contains_key(&info_hash));
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Registered
+        );
+
+        // 4. Stopped torrents must NOT be restarted by check_inactive_torrents,
+        // even after detaching their last location, rescanning, and resuming seeding!
+        catalog.register_file(&path_b).await?;
+        catalog
+            .attach_paths(&info_hash, &[path_b.to_string_lossy().into_owned()])
+            .await?;
+        assert!(catalog.active_swarms.contains_key(&info_hash));
+        catalog.stop_torrent(&info_hash).await?;
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Stopped
+        );
+        // Unregister the last location while stopped -> state MUST remain Stopped.
+        let (ok, _) = catalog
+            .unregister(FileRef::Path(canonical_b.clone()))
+            .await?;
+        assert!(ok);
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Stopped,
+            "detaching last piece must preserve Stopped state"
+        );
+        // Rescan & resume_seeding -> stopped torrent must stay stopped.
+        let (scan_tx, _scan_rx) = mpsc::channel(16);
+        catalog
+            .scan(
+                &[tmp.path().to_string_lossy().into_owned()],
+                false,
+                &scan_tx,
+            )
+            .await?;
+        catalog.resume_seeding().await?;
+        assert!(
+            !catalog.active_swarms.contains_key(&info_hash),
+            "stopped torrent must not be restarted by scan or resume_seeding"
+        );
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Stopped
+        );
         Ok(())
     }
 }

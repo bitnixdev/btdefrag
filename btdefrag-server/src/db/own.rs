@@ -1,4 +1,5 @@
 mod detach;
+pub(crate) use detach::UnregisterTarget;
 pub(crate) mod hints;
 mod state;
 pub use state::{DownloadState, TorrentState};
@@ -582,84 +583,37 @@ impl OwnDb {
         Ok(results)
     }
 
-    /// Unregister a file by path: remove the location, and if no locations remain,
-    /// remove the managed_file and memberships too. Returns true if something was removed.
+    /// Unregister a file by path atomically using the full detach lifecycle.
+    /// Returns true if a location was removed.
     pub async fn unregister_file_by_path(&self, path: &str) -> Result<bool> {
-        let loc = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT id, file_id FROM file_locations WHERE path = ?1",
-        )
-        .bind(path)
-        .fetch_optional(&self.pool)
-        .await
-        .context("find location by path failed")?;
-
-        let Some((loc_id, file_id)) = loc else {
-            return Ok(false);
-        };
-
-        sqlx::query("DELETE FROM file_locations WHERE id = ?1")
-            .bind(loc_id)
-            .execute(&self.pool)
-            .await
-            .context("delete file_location failed")?;
-
-        let remaining =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM file_locations WHERE file_id = ?1")
-                .bind(file_id)
-                .fetch_one(&self.pool)
-                .await
-                .context("count remaining locations failed")?;
-
-        if remaining == 0 {
-            sqlx::query("DELETE FROM torrent_memberships WHERE file_id = ?1")
-                .bind(file_id)
-                .execute(&self.pool)
-                .await
-                .context("delete memberships failed")?;
-
-            sqlx::query("DELETE FROM managed_files WHERE id = ?1")
-                .bind(file_id)
-                .execute(&self.pool)
-                .await
-                .context("delete managed_file failed")?;
-        }
-
-        Ok(true)
+        let (existed, _) = self
+            .unregister_and_prepare(
+                detach::UnregisterTarget::ExactPath(path),
+                |lost, _, _, _| Ok(lost),
+            )
+            .await?;
+        Ok(existed)
     }
 
-    /// Unregister a managed file by id: remove all locations, memberships, and the file itself.
+    /// Unregister a managed file by id atomically using the full detach lifecycle.
     /// Returns true if the file existed.
     pub async fn unregister_file_by_id(&self, file_id: i64) -> Result<bool> {
-        let exists =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM managed_files WHERE id = ?1")
-                .bind(file_id)
-                .fetch_one(&self.pool)
-                .await
-                .context("check file exists failed")?;
+        let (existed, _) = self
+            .unregister_and_prepare(detach::UnregisterTarget::Id(file_id), |lost, _, _, _| {
+                Ok(lost)
+            })
+            .await?;
+        Ok(existed)
+    }
 
-        if exists == 0 {
-            return Ok(false);
-        }
-
-        sqlx::query("DELETE FROM file_locations WHERE file_id = ?1")
+    /// Return all registered disk paths for a managed file id.
+    #[cfg(test)]
+    pub async fn file_location_paths_for_id(&self, file_id: i64) -> Result<Vec<String>> {
+        sqlx::query_scalar::<_, String>("SELECT path FROM file_locations WHERE file_id = ?1")
             .bind(file_id)
-            .execute(&self.pool)
+            .fetch_all(&self.pool)
             .await
-            .context("delete file_locations failed")?;
-
-        sqlx::query("DELETE FROM torrent_memberships WHERE file_id = ?1")
-            .bind(file_id)
-            .execute(&self.pool)
-            .await
-            .context("delete memberships failed")?;
-
-        sqlx::query("DELETE FROM managed_files WHERE id = ?1")
-            .bind(file_id)
-            .execute(&self.pool)
-            .await
-            .context("delete managed_file failed")?;
-
-        Ok(true)
+            .context("list file_locations for file_id failed")
     }
 
     /// Create memberships for torrent_files that have a disk_path matching a file_location.
@@ -1210,7 +1164,7 @@ impl OwnDb {
     pub async fn get_inactive_torrents(&self) -> Result<Vec<TorrentRow>> {
         let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
             "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
-             FROM torrents WHERE state NOT IN ('seeding', 'verifying')
+             FROM torrents WHERE state NOT IN ('seeding', 'verifying', 'stopped')
                AND info_hash NOT IN (
                    SELECT ds.info_hash FROM download_sources ds
                    JOIN downloads d ON d.id = ds.download_id

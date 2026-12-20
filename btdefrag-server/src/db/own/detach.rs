@@ -182,6 +182,12 @@ impl Copies {
     }
 }
 
+/// Target for atomic file unregistration inside a single transaction.
+pub(crate) enum UnregisterTarget<'a> {
+    Id(i64),
+    ExactPath(&'a str),
+}
+
 impl OwnDb {
     #[cfg(test)]
     pub(crate) async fn abort_piece_invalidation(&self) -> Result<()> {
@@ -277,11 +283,14 @@ impl OwnDb {
             let indices=sqlx::query_scalar::<_,i32>(
                 "SELECT piece_index FROM torrent_pieces WHERE info_hash=?1 AND have=1 ORDER BY piece_index")
                 .bind(hash.as_slice()).fetch_all(&mut *tx).await?;
-            if indices.is_empty() {
-                sqlx::query("UPDATE torrents SET state='registered' WHERE info_hash=?1")
-                    .bind(hash.as_slice())
-                    .execute(&mut *tx)
-                    .await?;
+            if indices.is_empty() && state != TorrentState::Stopped {
+                sqlx::query(
+                    "UPDATE torrents SET state='registered'
+                     WHERE info_hash=?1 AND state != 'stopped'",
+                )
+                .bind(hash.as_slice())
+                .execute(&mut *tx)
+                .await?;
                 state = TorrentState::Registered;
             }
             torrents.insert(hash, prepare(lost, layout, indices, state)?);
@@ -291,6 +300,136 @@ impl OwnDb {
             torrents,
             unassigned: change.unassigned,
         })
+    }
+
+    /// Atomically unregister a managed file by ID or exact path in one
+    /// transaction, building replacement `SeedView` projections before commit.
+    /// Returns `(existed, Detached<T>)`.
+    pub(crate) async fn unregister_and_prepare<T>(
+        &self,
+        target: UnregisterTarget<'_>,
+        mut prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
+    ) -> Result<(bool, Detached<T>)> {
+        let mut tx = self.pool.begin().await?;
+        let matching: Vec<(i64, String)> = match target {
+            UnregisterTarget::Id(file_id) => {
+                let rows = sqlx::query_as::<_, (i64, String)>(
+                    "SELECT file_id, path FROM file_locations WHERE file_id = ?1",
+                )
+                .bind(file_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                if rows.is_empty() {
+                    let deleted = sqlx::query("DELETE FROM managed_files WHERE id = ?1")
+                        .bind(file_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await.context("delete orphaned managed_file")?;
+                    return Ok((
+                        deleted.rows_affected() > 0,
+                        Detached {
+                            torrents: BTreeMap::new(),
+                            unassigned: 0,
+                        },
+                    ));
+                }
+                rows
+            }
+            UnregisterTarget::ExactPath(path) => {
+                if path.is_empty() {
+                    return Ok((
+                        false,
+                        Detached {
+                            torrents: BTreeMap::new(),
+                            unassigned: 0,
+                        },
+                    ));
+                }
+                let rows = sqlx::query_as::<_, (i64, String)>(
+                    "SELECT file_id, path FROM file_locations WHERE path = ?1",
+                )
+                .bind(path)
+                .fetch_all(&mut *tx)
+                .await?;
+                if rows.is_empty() {
+                    return Ok((
+                        false,
+                        Detached {
+                            torrents: BTreeMap::new(),
+                            unassigned: 0,
+                        },
+                    ));
+                }
+                rows
+            }
+        };
+
+        let removed_paths: Vec<String> = matching.iter().map(|(_, p)| p.clone()).collect();
+        let mut copies: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        for (file_id, path) in matching {
+            copies.entry(file_id).or_default().push(path);
+        }
+        let mut change = Detached::default();
+        for (file_id, removed) in copies {
+            Copies { file_id, removed }
+                .detach(&mut tx, None, &removed_paths, &mut change)
+                .await?;
+        }
+
+        let mut torrents = BTreeMap::new();
+        for (hash, lost) in change.torrents {
+            let (length, version, mut state) = sqlx::query_as::<_, (i64, i32, TorrentState)>(
+                "SELECT piece_length,meta_version,state FROM torrents WHERE info_hash=?1",
+            )
+            .bind(hash.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+            ensure!(length > 0, "invalid piece length");
+            let layout =
+                Self::resolved_layout(&mut tx, &hash, TorrentVersion::from_db_int(version), length)
+                    .await?;
+            for file in layout.files.iter() {
+                if file.is_padding || file.size == 0 {
+                    continue;
+                }
+                if !file.disk_path.as_os_str().is_empty()
+                    && tokio::fs::symlink_metadata(&file.disk_path)
+                        .await
+                        .is_ok_and(|s| s.is_file())
+                {
+                    continue;
+                }
+                let first = file.offset_in_torrent / length;
+                let last = (file.offset_in_torrent + file.size - 1) / length;
+                sqlx::query("UPDATE torrent_pieces SET have=0 WHERE info_hash=?1 AND have=1 AND piece_index BETWEEN ?2 AND ?3")
+                    .bind(hash.as_slice()).bind(first).bind(last).execute(&mut *tx).await?;
+            }
+            let indices = sqlx::query_scalar::<_, i32>(
+                "SELECT piece_index FROM torrent_pieces WHERE info_hash=?1 AND have=1 ORDER BY piece_index",
+            )
+            .bind(hash.as_slice())
+            .fetch_all(&mut *tx)
+            .await?;
+            if indices.is_empty() && state != TorrentState::Stopped {
+                sqlx::query(
+                    "UPDATE torrents SET state='registered'
+                     WHERE info_hash=?1 AND state != 'stopped'",
+                )
+                .bind(hash.as_slice())
+                .execute(&mut *tx)
+                .await?;
+                state = TorrentState::Registered;
+            }
+            torrents.insert(hash, prepare(lost, layout, indices, state)?);
+        }
+        tx.commit().await.context("unregister file locations")?;
+        Ok((
+            true,
+            Detached {
+                torrents,
+                unassigned: change.unassigned,
+            },
+        ))
     }
 }
 
