@@ -35,10 +35,13 @@ service BtDefrag {
   // Stop seeding a torrent
   rpc StopTorrent(StopTorrentRequest) returns (StopTorrentResponse);
 
-  // Stop seeding all torrents containing a file
+  // Pause sharing a managed file across all torrents without forgetting it
   rpc StopFile(StopFileRequest) returns (StopFileResponse);
 
-  // Remove a file — stop seeding and delete all associated torrent data
+  // Resume sharing a previously paused managed file
+  rpc ResumeFile(ResumeFileRequest) returns (ResumeFileResponse);
+
+  // Detach and forget a managed file from the catalog without deleting surviving torrents
   rpc RemoveFile(RemoveFileRequest) returns (RemoveFileResponse);
 
   // List torrent feed entries or explicitly subscribe to downloads.
@@ -286,6 +289,17 @@ message StopFileResponse {
   string error = 2;
 }
 
+// ResumeFile
+
+message ResumeFileRequest {
+  string file_path = 1;
+}
+
+message ResumeFileResponse {
+  repeated string resumed_info_hashes = 1;
+  string error = 2;
+}
+
 // RemoveFile
 
 message RemoveFileRequest {
@@ -293,6 +307,8 @@ message RemoveFileRequest {
 }
 
 message RemoveFileResponse {
+  // Hex info hashes of torrents whose seeding swarms stopped as a result.
+  // Surviving torrents with remaining pieces stay active and are not deleted.
   repeated string removed_info_hashes = 1;
   string error = 2;
 }

@@ -91,7 +91,7 @@ impl OwnDb {
                     fl.inode,fl.device
              FROM torrent_files tf
              LEFT JOIN torrent_memberships tm USING(info_hash,file_index)
-             LEFT JOIN managed_files mf ON mf.id=tm.file_id AND mf.size=tf.size
+             LEFT JOIN managed_files mf ON mf.id=tm.file_id AND mf.size=tf.size AND mf.paused=0
              LEFT JOIN file_locations fl ON fl.file_id=mf.id
              WHERE tf.info_hash=?1
              ORDER BY tf.file_index,(fl.path=tf.disk_path) DESC,fl.verified_at DESC,fl.id ASC",

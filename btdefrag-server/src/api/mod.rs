@@ -751,6 +751,41 @@ impl BtDefrag for BtDefragRpc {
         }
     }
 
+    async fn resume_file(
+        &self,
+        request: Request<ResumeFileRequest>,
+    ) -> Result<Response<ResumeFileResponse>, Status> {
+        let command_tx = get_command_tx(&self.state).await?;
+
+        let req = request.into_inner();
+        if req.file_path.is_empty() {
+            return Err(Status::invalid_argument("file_path required"));
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        command_tx
+            .send(Command::ResumeFile {
+                disk_path: req.file_path,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Status::internal("seeding loop unavailable"))?;
+
+        match reply_rx
+            .await
+            .map_err(|_| Status::internal("seeding loop dropped reply"))?
+        {
+            Ok(resumed) => Ok(Response::new(ResumeFileResponse {
+                resumed_info_hashes: resumed,
+                error: String::new(),
+            })),
+            Err(e) => Ok(Response::new(ResumeFileResponse {
+                resumed_info_hashes: vec![],
+                error: format!("{e:#}"),
+            })),
+        }
+    }
+
     async fn remove_file(
         &self,
         request: Request<RemoveFileRequest>,

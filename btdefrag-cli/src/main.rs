@@ -139,13 +139,19 @@ enum Commands {
         info_hash: String,
     },
 
-    /// Stop seeding all torrents containing a file
+    /// Pause sharing a managed file across all torrents until resumed
     StopFile {
-        /// Absolute path to the file
+        /// Path to the file
         file_path: String,
     },
 
-    /// Remove a file — stop seeding and delete all torrent tracking data
+    /// Resume sharing a previously paused managed file
+    ResumeFile {
+        /// Path to the file
+        file_path: String,
+    },
+
+    /// Detach and forget a managed file from the catalog (keeps surviving torrents)
     RemoveFile {
         /// Path to the file
         file_path: String,
@@ -767,6 +773,24 @@ async fn main() -> Result<()> {
             println!("{} torrent(s) stopped", r.stopped_info_hashes.len());
         }
 
+        Commands::ResumeFile { file_path } => {
+            let file_path = std::fs::canonicalize(&file_path)
+                .with_context(|| format!("failed to resolve file path: {file_path}"))?
+                .to_string_lossy()
+                .into_owned();
+            let response = client
+                .resume_file(ResumeFileRequest { file_path })
+                .await
+                .context("resume file failed")?;
+            let r = response.into_inner();
+
+            ensure!(r.error.is_empty(), "{}", r.error);
+            for ih in &r.resumed_info_hashes {
+                println!("Resumed: {}", ih);
+            }
+            println!("{} torrent(s) resumed", r.resumed_info_hashes.len());
+        }
+
         Commands::RemoveFile { file_path } => {
             let file_path = std::fs::canonicalize(&file_path)
                 .with_context(|| format!("failed to resolve file path: {file_path}"))?
@@ -780,9 +804,9 @@ async fn main() -> Result<()> {
 
             ensure!(r.error.is_empty(), "{}", r.error);
             for ih in &r.removed_info_hashes {
-                println!("Removed: {}", ih);
+                println!("Stopped: {}", ih);
             }
-            println!("{} torrent(s) removed", r.removed_info_hashes.len());
+            println!("{} torrent(s) stopped", r.removed_info_hashes.len());
         }
 
         Commands::Attach { info_hash, paths } => {

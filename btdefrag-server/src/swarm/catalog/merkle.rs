@@ -6,12 +6,12 @@ use anyhow::Result;
 use sha1::{Digest, Sha1};
 
 impl SeedCatalog {
-    pub(super) async fn verify_merkle(
+    pub(super) async fn compute_merkle_pieces(
         &self,
         layout: &TorrentLayout,
         info: Option<&[u8]>,
         length: i64,
-    ) -> Result<u32> {
+    ) -> Result<(Vec<u32>, Option<Vec<[u8; 20]>>)> {
         let tree = self.db.merkle_tree(layout, info, length).await?;
         let mut leaves = Vec::with_capacity(layout.total_pieces as usize);
         let mut have = Vec::new();
@@ -37,6 +37,16 @@ impl SeedCatalog {
         } else {
             None
         };
+        Ok((have, complete))
+    }
+
+    pub(super) async fn verify_merkle(
+        &self,
+        layout: &TorrentLayout,
+        info: Option<&[u8]>,
+        length: i64,
+    ) -> Result<u32> {
+        let (have, complete) = self.compute_merkle_pieces(layout, info, length).await?;
         self.db
             .record_merkle(&layout.info_hash, complete.as_deref(), &have)
             .await?;

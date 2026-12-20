@@ -79,6 +79,7 @@ impl Copies {
              JOIN managed_files mf ON mf.id=fl.file_id
              WHERE fl.file_id=(SELECT MIN(file_id) FROM torrent_memberships
                       WHERE info_hash=?1 AND file_index=?2 HAVING COUNT(*)=1)
+             AND mf.paused=0
              AND NOT EXISTS (SELECT 1 FROM json_each(?3) p
                   WHERE fl.path=p.value OR instr(fl.path,p.value || '/')=1)
              ORDER BY fl.verified_at DESC, fl.id ASC",
@@ -151,6 +152,27 @@ impl Copies {
             }
             change.unassigned += u32::try_from(self.removed.len())?;
         } else {
+            let keep_paused_membership = if scope.is_none() {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM managed_files mf
+                     WHERE mf.id = ?1 AND mf.paused != 0
+                       AND EXISTS (
+                           SELECT 1 FROM file_locations fl
+                           WHERE fl.file_id = mf.id
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM json_each(?2) p
+                                 WHERE fl.path = p.value OR instr(fl.path, p.value || '/') = 1
+                             )
+                       )",
+                )
+                .bind(self.file_id)
+                .bind(Json(paths))
+                .fetch_optional(&mut *db)
+                .await?
+                .is_some()
+            } else {
+                false
+            };
             for (hash, index) in affected {
                 let next = self.replacement(db, &hash, index, paths).await?;
                 sqlx::query(
@@ -162,7 +184,7 @@ impl Copies {
                 .bind(next.as_deref().unwrap_or_default())
                 .execute(&mut *db)
                 .await?;
-                if next.is_none() {
+                if next.is_none() && !keep_paused_membership {
                     sqlx::query(
                         "DELETE FROM torrent_memberships
                          WHERE info_hash=?1 AND file_index=?2",
@@ -172,7 +194,7 @@ impl Copies {
                     .execute(&mut *db)
                     .await?;
                 }
-                change.record(hash, next.is_none())?;
+                change.record(hash, next.is_none() && !keep_paused_membership)?;
             }
         }
         if other.is_empty() {
@@ -186,6 +208,17 @@ impl Copies {
 pub(crate) enum UnregisterTarget<'a> {
     Id(i64),
     ExactPath(&'a str),
+}
+
+/// Read-only verification plan produced before acquiring a SQLite write lock
+/// to resume a paused managed file.
+pub(crate) struct ResumePlan {
+    pub(crate) file_id: i64,
+    pub(crate) verified_path: String,
+    pub(crate) size: i64,
+    pub(crate) inode: i64,
+    pub(crate) device: i64,
+    pub(crate) torrents: BTreeMap<Topic, Vec<i32>>,
 }
 
 impl OwnDb {
@@ -216,7 +249,7 @@ impl OwnDb {
         &self,
         scope: Option<&Topic>,
         paths: &[String],
-        mut prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
+        prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
     ) -> Result<Detached<T>> {
         ensure!(
             !paths.is_empty() && paths.iter().all(|p| !p.is_empty()),
@@ -250,8 +283,22 @@ impl OwnDb {
             scope.is_none() || !change.torrents.is_empty(),
             "no matching locations used by this torrent"
         );
+        let torrents =
+            Self::invalidate_and_prepare_torrents(&mut tx, change.torrents, prepare).await?;
+        tx.commit().await.context("detach file locations")?;
+        Ok(Detached {
+            torrents,
+            unassigned: change.unassigned,
+        })
+    }
+
+    async fn invalidate_and_prepare_torrents<T>(
+        tx: &mut sqlx::SqliteConnection,
+        affected: BTreeMap<Topic, u32>,
+        mut prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
+    ) -> Result<BTreeMap<Topic, T>> {
         let mut torrents = BTreeMap::new();
-        for (hash, lost) in change.torrents {
+        for (hash, lost) in affected {
             let (length, version, mut state) = sqlx::query_as::<_, (i64, i32, TorrentState)>(
                 "SELECT piece_length,meta_version,state FROM torrents WHERE info_hash=?1",
             )
@@ -259,9 +306,13 @@ impl OwnDb {
             .fetch_one(&mut *tx)
             .await?;
             ensure!(length > 0, "invalid piece length");
-            let layout =
-                Self::resolved_layout(&mut tx, &hash, TorrentVersion::from_db_int(version), length)
-                    .await?;
+            let layout = Self::resolved_layout(
+                &mut *tx,
+                &hash,
+                TorrentVersion::from_db_int(version),
+                length,
+            )
+            .await?;
             // A file's lost pieces are contiguous, even for large files. Two
             // bounds avoid building a SQL parameter for every missing piece.
             for file in layout.files.iter() {
@@ -280,9 +331,12 @@ impl OwnDb {
                 sqlx::query("UPDATE torrent_pieces SET have=0 WHERE info_hash=?1 AND have=1 AND piece_index BETWEEN ?2 AND ?3")
                     .bind(hash.as_slice()).bind(first).bind(last).execute(&mut *tx).await?;
             }
-            let indices=sqlx::query_scalar::<_,i32>(
-                "SELECT piece_index FROM torrent_pieces WHERE info_hash=?1 AND have=1 ORDER BY piece_index")
-                .bind(hash.as_slice()).fetch_all(&mut *tx).await?;
+            let indices = sqlx::query_scalar::<_, i32>(
+                "SELECT piece_index FROM torrent_pieces WHERE info_hash=?1 AND have=1 ORDER BY piece_index",
+            )
+            .bind(hash.as_slice())
+            .fetch_all(&mut *tx)
+            .await?;
             if indices.is_empty() && state != TorrentState::Stopped {
                 sqlx::query(
                     "UPDATE torrents SET state='registered'
@@ -295,11 +349,251 @@ impl OwnDb {
             }
             torrents.insert(hash, prepare(lost, layout, indices, state)?);
         }
-        tx.commit().await.context("detach file locations")?;
+        Ok(torrents)
+    }
+
+    /// Pause sharing for the managed file at `disk_path` (content-level across
+    /// all of its locations) without deleting `file_locations` or
+    /// `torrent_memberships`. Clears `torrent_files.disk_path`, invalidates
+    /// affected pieces, and builds replacement views inside one transaction.
+    pub(crate) async fn pause_file_and_prepare<T>(
+        &self,
+        disk_path: &str,
+        prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
+    ) -> Result<Detached<T>> {
+        ensure!(!disk_path.is_empty(), "pause requires a nonempty path");
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let file_id =
+            sqlx::query_scalar::<_, i64>("SELECT file_id FROM file_locations WHERE path = ?1")
+                .bind(disk_path)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no managed file found at path: {disk_path}"))?;
+
+        sqlx::query("UPDATE managed_files SET paused = 1 WHERE id = ?1")
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let references = sqlx::query_as::<_, (Vec<u8>, i32)>(
+            "SELECT info_hash, file_index FROM torrent_memberships WHERE file_id = ?1
+             UNION
+             SELECT info_hash, file_index FROM torrent_files
+             WHERE disk_path IN (SELECT path FROM file_locations WHERE file_id = ?1)",
+        )
+        .bind(file_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut change = Detached::default();
+        for (hash, index) in references {
+            // Ensure UNION-only torrent_files references have a membership row
+            // (only when the slot has no membership yet) so resume_file restores
+            // the exact same set without creating duplicate memberships.
+            sqlx::query(
+                "INSERT INTO torrent_memberships (file_id, info_hash, file_index, path_in_torrent)
+                 SELECT ?1, info_hash, file_index, path FROM torrent_files
+                 WHERE info_hash = ?2 AND file_index = ?3
+                   AND NOT EXISTS (
+                       SELECT 1 FROM torrent_memberships
+                       WHERE info_hash = ?2 AND file_index = ?3
+                   )
+                 ON CONFLICT (file_id, info_hash, file_index) DO NOTHING",
+            )
+            .bind(file_id)
+            .bind(&hash)
+            .bind(index)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE torrent_files SET disk_path = ''
+                 WHERE info_hash = ?1 AND file_index = ?2",
+            )
+            .bind(&hash)
+            .bind(index)
+            .execute(&mut *tx)
+            .await?;
+            change.record(hash, true)?;
+        }
+
+        let torrents =
+            Self::invalidate_and_prepare_torrents(&mut tx, change.torrents, prepare).await?;
+        tx.commit().await.context("pause managed file")?;
         Ok(Detached {
             torrents,
-            unassigned: change.unassigned,
+            unassigned: 0,
         })
+    }
+
+    /// Read-only preparation for resuming a paused managed file: locates the
+    /// file and hashes candidate locations on disk WITHOUT holding a SQLite
+    /// write lock, returning the verified location and affected memberships.
+    pub(crate) async fn plan_resume_file(&self, disk_path: &str) -> Result<ResumePlan> {
+        ensure!(!disk_path.is_empty(), "resume requires a nonempty path");
+        let (file_id, size, digest) = sqlx::query_as::<_, (i64, i64, Vec<u8>)>(
+            "SELECT mf.id, mf.size, mf.content_sha256
+             FROM file_locations fl
+             JOIN managed_files mf ON mf.id = fl.file_id
+             WHERE fl.path = ?1",
+        )
+        .bind(disk_path)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no managed file found at path: {disk_path}"))?;
+
+        let candidates = sqlx::query_as::<_, (String, i64, i64)>(
+            "SELECT path, inode, device FROM file_locations
+             WHERE file_id = ?1
+             ORDER BY CASE WHEN path = ?2 THEN 0 ELSE 1 END, verified_at DESC, id ASC",
+        )
+        .bind(file_id)
+        .bind(disk_path)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut verified = None;
+        for (path, inode, device) in candidates {
+            let location = RegisteredFile {
+                path: &path,
+                size,
+                inode,
+                device,
+            };
+            if location.matches(&digest).await? {
+                verified = Some((path, inode, device));
+                break;
+            }
+        }
+        let (verified_path, inode, device) = verified.ok_or_else(|| {
+            anyhow::anyhow!(
+                "managed file at {disk_path} is missing or modified on disk; rescan before resuming"
+            )
+        })?;
+
+        let memberships = sqlx::query_as::<_, (Vec<u8>, i32)>(
+            "SELECT info_hash, file_index FROM torrent_memberships WHERE file_id = ?1",
+        )
+        .bind(file_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut by_torrent: BTreeMap<Topic, Vec<i32>> = BTreeMap::new();
+        for (hash_raw, index) in memberships {
+            let hash: Topic = hash_raw
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("stored torrent identity has wrong length"))?;
+            by_torrent.entry(hash).or_default().push(index);
+        }
+
+        Ok(ResumePlan {
+            file_id,
+            verified_path,
+            size,
+            inode,
+            device,
+            torrents: by_torrent,
+        })
+    }
+
+    /// Atomically commit a planned resume inside one `BEGIN IMMEDIATE`
+    /// transaction: re-checks the verified location's stat metadata, verifies
+    /// that no concurrent download changed sibling `torrent_files.disk_path`
+    /// bindings since planning, clears `managed_files.paused`, restores
+    /// `torrent_files.disk_path`, replaces `torrent_pieces.have` with the
+    /// pre-verified indices, and downgrades 0-piece non-stopped torrents to
+    /// `registered`.
+    pub(crate) async fn commit_resume_file(
+        &self,
+        plan: &ResumePlan,
+        verified_torrents: &[(Topic, Vec<(i32, String)>, Vec<i32>, Option<Vec<[u8; 20]>>)],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let location = RegisteredFile {
+            path: &plan.verified_path,
+            size: plan.size,
+            inode: plan.inode,
+            device: plan.device,
+        };
+        ensure!(
+            location.present().await,
+            "managed file at {} changed on disk during resume; retry",
+            plan.verified_path
+        );
+
+        // Guard against concurrent downloads publishing a sibling file between
+        // planning and commit so we never overwrite newly credited pieces.
+        for (hash, expected_paths, _, _) in verified_torrents {
+            let current_paths = sqlx::query_as::<_, (i32, String)>(
+                "SELECT file_index, COALESCE(disk_path, '') FROM torrent_files
+                 WHERE info_hash = ?1 ORDER BY file_index",
+            )
+            .bind(hash.as_slice())
+            .fetch_all(&mut *tx)
+            .await?;
+            ensure!(
+                current_paths == *expected_paths,
+                "concurrent torrent layout change during resume; retry"
+            );
+        }
+
+        sqlx::query("UPDATE managed_files SET paused = 0 WHERE id = ?1")
+            .bind(plan.file_id)
+            .execute(&mut *tx)
+            .await?;
+
+        for (hash, file_indices) in &plan.torrents {
+            for &index in file_indices {
+                sqlx::query(
+                    "UPDATE torrent_files SET disk_path = ?3
+                     WHERE info_hash = ?1 AND file_index = ?2 AND COALESCE(disk_path, '') = ''",
+                )
+                .bind(hash.as_slice())
+                .bind(index)
+                .bind(&plan.verified_path)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        for (hash, _, indices, merkle_leaves) in verified_torrents {
+            if let Some(leaves) = merkle_leaves {
+                sqlx::query("DELETE FROM torrent_pieces WHERE info_hash = ?1")
+                    .bind(hash.as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                Self::insert_piece_batches(&mut tx, hash, leaves).await?;
+                sqlx::query("DELETE FROM torrent_merkle_proofs WHERE info_hash = ?1")
+                    .bind(hash.as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("UPDATE torrent_pieces SET have = 0 WHERE info_hash = ?1 AND have = 1")
+                .bind(hash.as_slice())
+                .execute(&mut *tx)
+                .await?;
+            for &piece_idx in indices {
+                sqlx::query(
+                    "UPDATE torrent_pieces SET have = 1
+                     WHERE info_hash = ?1 AND piece_index = ?2",
+                )
+                .bind(hash.as_slice())
+                .bind(piece_idx)
+                .execute(&mut *tx)
+                .await?;
+            }
+            if indices.is_empty() {
+                sqlx::query(
+                    "UPDATE torrents SET state = 'registered'
+                     WHERE info_hash = ?1 AND state != 'stopped'",
+                )
+                .bind(hash.as_slice())
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await.context("commit resume managed file")?;
+        Ok(())
     }
 
     /// Atomically unregister a managed file by ID or exact path in one
@@ -308,7 +602,7 @@ impl OwnDb {
     pub(crate) async fn unregister_and_prepare<T>(
         &self,
         target: UnregisterTarget<'_>,
-        mut prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
+        prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
     ) -> Result<(bool, Detached<T>)> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let matching: Vec<(i64, String)> = match target {
@@ -376,52 +670,8 @@ impl OwnDb {
                 .await?;
         }
 
-        let mut torrents = BTreeMap::new();
-        for (hash, lost) in change.torrents {
-            let (length, version, mut state) = sqlx::query_as::<_, (i64, i32, TorrentState)>(
-                "SELECT piece_length,meta_version,state FROM torrents WHERE info_hash=?1",
-            )
-            .bind(hash.as_slice())
-            .fetch_one(&mut *tx)
-            .await?;
-            ensure!(length > 0, "invalid piece length");
-            let layout =
-                Self::resolved_layout(&mut tx, &hash, TorrentVersion::from_db_int(version), length)
-                    .await?;
-            for file in layout.files.iter() {
-                if file.is_padding || file.size == 0 {
-                    continue;
-                }
-                if !file.disk_path.as_os_str().is_empty()
-                    && tokio::fs::symlink_metadata(&file.disk_path)
-                        .await
-                        .is_ok_and(|s| s.is_file())
-                {
-                    continue;
-                }
-                let first = file.offset_in_torrent / length;
-                let last = (file.offset_in_torrent + file.size - 1) / length;
-                sqlx::query("UPDATE torrent_pieces SET have=0 WHERE info_hash=?1 AND have=1 AND piece_index BETWEEN ?2 AND ?3")
-                    .bind(hash.as_slice()).bind(first).bind(last).execute(&mut *tx).await?;
-            }
-            let indices = sqlx::query_scalar::<_, i32>(
-                "SELECT piece_index FROM torrent_pieces WHERE info_hash=?1 AND have=1 ORDER BY piece_index",
-            )
-            .bind(hash.as_slice())
-            .fetch_all(&mut *tx)
-            .await?;
-            if indices.is_empty() && state != TorrentState::Stopped {
-                sqlx::query(
-                    "UPDATE torrents SET state='registered'
-                     WHERE info_hash=?1 AND state != 'stopped'",
-                )
-                .bind(hash.as_slice())
-                .execute(&mut *tx)
-                .await?;
-                state = TorrentState::Registered;
-            }
-            torrents.insert(hash, prepare(lost, layout, indices, state)?);
-        }
+        let torrents =
+            Self::invalidate_and_prepare_torrents(&mut tx, change.torrents, prepare).await?;
         tx.commit().await.context("unregister file locations")?;
         Ok((
             true,

@@ -60,6 +60,10 @@ pub enum Command {
         disk_path: String,
         reply: oneshot::Sender<Result<Vec<String>>>,
     },
+    ResumeFile {
+        disk_path: String,
+        reply: oneshot::Sender<Result<Vec<String>>>,
+    },
     RemoveFile {
         disk_path: String,
         reply: oneshot::Sender<Result<Vec<String>>>,

@@ -106,6 +106,14 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
 
+            Command::ResumeFile { disk_path, reply } => {
+                let result = self.catalog.resume_file(&disk_path).await;
+                if result.is_ok() {
+                    self.emit_event();
+                }
+                let _ = reply.send(result);
+            }
+
             Command::RemoveFile { disk_path, reply } => {
                 let result = self.catalog.remove_file(&disk_path).await;
                 if result.is_ok() {

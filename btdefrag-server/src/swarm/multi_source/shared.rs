@@ -488,12 +488,14 @@ impl Window {
                         still_deferred.push_back(index);
                     }
                 }
-                // 3. Endgame fallback: only when non-overlapping pieces are exhausted
-                //    (cursor finished) and slots remain, fall back to overlapping pieces.
-                while picked.len() < needed {
-                    let Some(index) = still_deferred.pop_front() else {
-                        break;
-                    };
+                // 3. Endgame fallback: only when no non-overlapping work is
+                //    in flight (`self.active.is_empty()`) and none was picked,
+                //    take a single overlapping piece so this swarm never stalls
+                //    behind a slow peer while limiting duplicate bandwidth.
+                if self.active.is_empty()
+                    && picked.is_empty()
+                    && let Some(index) = still_deferred.pop_front()
+                {
                     picked.push(index);
                 }
                 self.deferred = still_deferred;
@@ -911,16 +913,39 @@ async fn window_fill_avoids_other_swarm_inflight_ranges_and_falls_back_in_endgam
     }
     assert_eq!(requested, vec![2, 3, 4, 5]);
 
-    // Endgame fallback: when all remaining unverified pieces overlap `avoid`,
-    // the window must still request them so a slow swarm never blocks completion.
-    window.active.clear();
+    // While non-overlapping work is still active, do NOT duplicate overlapping pieces.
     let mut file_endgame = OutputFile::temporary(&target, 24).await?;
     file_endgame.write(8, &[0u8; 16]).await?; // pieces 2..5 already verified
+    let (_hold_tx, hold_rx) = oneshot::channel();
+    window.active = vec![(0, hold_rx)];
+    window.remaining = (0..=5).chain(0..0);
+    window.deferred.clear();
     window.fill(&source, &file_endgame, &[0..4, 4..8]).await?;
-    let mut endgame = Vec::new();
+    assert!(
+        rx.try_recv().is_err(),
+        "must not schedule overlapping piece while another piece is active"
+    );
+
+    // True endgame fallback: when `active` is empty and multiple remaining pieces
+    // overlap `avoid` (both 0 and 1), schedule at most ONE overlapping piece at a time.
+    window.active.clear();
+    window.remaining = (0..=5).chain(0..0);
+    window.deferred.clear();
+    window.fill(&source, &file_endgame, &[0..4, 4..8]).await?;
+    let mut endgame_first = Vec::new();
     while let Ok(interest) = rx.try_recv() {
-        endgame.push(interest.index);
+        endgame_first.push(interest.index);
     }
-    assert_eq!(endgame, vec![0, 1]);
+    assert_eq!(endgame_first, vec![0]);
+
+    // After the first overlapping piece completes, the second remains eligible.
+    file_endgame.write(0, &[0u8; 4]).await?;
+    window.active.clear();
+    window.fill(&source, &file_endgame, &[0..4, 4..8]).await?;
+    let mut endgame_second = Vec::new();
+    while let Ok(interest) = rx.try_recv() {
+        endgame_second.push(interest.index);
+    }
+    assert_eq!(endgame_second, vec![1]);
     Ok(())
 }

@@ -303,6 +303,7 @@ impl OwnDb {
 
             sqlx::query(
                 "DELETE FROM managed_files WHERE id = ?1
+                 AND paused = 0
                  AND NOT EXISTS (SELECT 1 FROM file_locations WHERE file_id = ?1)
                  AND NOT EXISTS (SELECT 1 FROM torrent_memberships WHERE file_id = ?1)",
             )
@@ -355,6 +356,7 @@ impl OwnDb {
                      SELECT MIN(file_id) FROM torrent_memberships
                      WHERE info_hash = ?1 AND file_index = ?2 HAVING COUNT(*) = 1
                  )
+                 AND mf.paused = 0
                  AND fl.path NOT IN (SELECT value FROM json_each(?3))
                  ORDER BY fl.verified_at DESC, fl.id ASC",
             )
@@ -478,6 +480,7 @@ impl OwnDb {
         for old_id in orphaned_file_ids {
             sqlx::query(
                 "DELETE FROM managed_files WHERE id = ?1
+                 AND paused = 0
                  AND NOT EXISTS (SELECT 1 FROM file_locations WHERE file_id = ?1)
                  AND NOT EXISTS (SELECT 1 FROM torrent_memberships WHERE file_id = ?1)",
             )
@@ -707,7 +710,9 @@ impl OwnDb {
              SELECT DISTINCT fl.file_id, tf.info_hash, tf.file_index, tf.path
              FROM torrent_files tf
              JOIN file_locations fl ON fl.path = tf.disk_path
+             JOIN managed_files mf ON mf.id = fl.file_id
              WHERE tf.disk_path != ''
+               AND mf.paused = 0
                AND NOT EXISTS (SELECT 1 FROM torrent_memberships prior
                   WHERE prior.info_hash=tf.info_hash AND prior.file_index=tf.file_index)
                AND tf.info_hash NOT IN (
@@ -745,6 +750,7 @@ impl OwnDb {
              LEFT JOIN torrent_memberships tm
                  ON tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index
              WHERE tm.id IS NULL
+               AND mf.paused = 0
                AND COALESCE(tf.disk_path, '') = ''
                AND tf.is_padding = 0
                AND tf.info_hash NOT IN (
@@ -950,6 +956,16 @@ impl OwnDb {
         Ok(())
     }
 
+    /// Return whether a managed file is paused from sharing.
+    pub async fn is_managed_file_paused(&self, file_id: i64) -> Result<bool> {
+        let paused = sqlx::query_scalar::<_, i64>("SELECT paused FROM managed_files WHERE id = ?1")
+            .bind(file_id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("is_managed_file_paused failed")?;
+        Ok(paused.unwrap_or(0) != 0)
+    }
+
     /// Find managed files by size, returning (file_id, disk_path) pairs.
     /// Used for content-based file resolution when adding torrents.
     pub async fn find_managed_files_by_size(&self, size: i64) -> Result<Vec<(i64, String)>> {
@@ -958,6 +974,7 @@ impl OwnDb {
              FROM managed_files mf
              JOIN file_locations fl ON fl.file_id = mf.id
              WHERE mf.size = ?1
+               AND mf.paused = 0
              ORDER BY fl.verified_at DESC",
         )
         .bind(size)
@@ -1496,7 +1513,7 @@ impl OwnDb {
         path: &str,
         file_id: i64,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE download_sources SET output_path = ?, file_id = ?
              WHERE download_id = ? AND info_hash = ?",
@@ -1526,6 +1543,17 @@ impl OwnDb {
         .bind(info_hash)
         .execute(&mut *tx)
         .await?;
+
+        let paused = sqlx::query_scalar::<_, i64>("SELECT paused FROM managed_files WHERE id = ?1")
+            .bind(file_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0)
+            != 0;
+        if paused {
+            tx.commit().await?;
+            return Ok(());
+        }
 
         // Advertise only whole pieces backed by this file. V2 aligns every
         // file, so its last piece ends before the next file's alignment gap.
@@ -1970,11 +1998,12 @@ impl OwnDb {
             let disk_path = match stored_disk_path.filter(|p| !p.is_empty()) {
                 Some(p) => p,
                 None => {
-                    // Fallback: look up via live memberships
+                    // Fallback: look up via live unpaused memberships
                     let membership_path = sqlx::query_scalar::<_, String>(
                         "SELECT fl.path FROM torrent_memberships tm
-                         JOIN file_locations fl ON fl.file_id = tm.file_id
-                         WHERE tm.info_hash = ?1 AND tm.file_index = ?2
+                         JOIN managed_files mf ON mf.id = tm.file_id
+                         JOIN file_locations fl ON fl.file_id = mf.id
+                         WHERE tm.info_hash = ?1 AND tm.file_index = ?2 AND mf.paused = 0
                          LIMIT 1",
                     )
                     .bind(info_hash.as_slice())
