@@ -54,9 +54,9 @@ disk paths (file_locations) →many:1→ files (managed_files) ←many:many→ t
 
 ## Web UI Rules
 
-- **All HTML must be generated via `bluth::Element` derive structs.** Never write raw HTML strings, `format!("<div>...")`, or string-concatenated markup. Every UI element gets its own struct with `#[derive(Element)]`.
-- Use `#[attr(...)]` for HTML attributes (classes, ids, data attributes).
-- Use `#[element]` fields for child content.
+- The web UI is a **Rune WASM app** (`btdefrag-ui`) consuming shared JSON DTOs from `btdefrag-web-types` over HTTP + SSE.
+- `btdefrag-server` exposes JSON read endpoints (`GET /api/dashboard`, `GET /api/torrents/{hash}`), an invalidation SSE stream (`GET /api/events` emitting `event: data_changed`), and JSON mutation endpoints returning `ActionOutcome`.
+- UI assets are served from `--ui-dir` / `BTDEFRAG_UI_DIR` first, then embedded `BTDEFRAG_UI_DIST` assets built by `build.rs`, with a `503 Service Unavailable` stub when neither is present. All UI assets use `Cache-Control: no-cache` with `ETag` revalidation so JS glue and WASM stay in sync.
 - The web UI is file-centric — torrent info is secondary context. There are no torrent-level start/stop actions.
 
 ## Operation Contracts

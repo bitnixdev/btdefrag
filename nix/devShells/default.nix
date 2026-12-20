@@ -36,6 +36,8 @@ in {
         pkg-config
         postgresql
         udpt
+        lld
+        wasm-bindgen-cli
         (pkgs.callPackage ../packages/spock.nix {})
         (pkgs.writeShellApplication {
           name = "check-beps";
@@ -53,7 +55,7 @@ in {
     programs.supervisord.programs = {
       btdefrag = {
         autostart = false;
-        command = "./target/release/btdefrag-server";
+        command = "./target/release/btdefrag-server --ui-dir ./btdefrag-ui/dist";
         restart_when_binary_changed = true;
       };
       udpt = {

@@ -1,9 +1,8 @@
 mod api;
 mod assets;
 pub mod events;
-mod layout;
-mod pages;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -22,16 +21,16 @@ pub struct AppState {
     pub events: EventTx,
     pub command_tx: Option<mpsc::Sender<Command>>,
     pub downloads: Option<Arc<tokio::sync::Mutex<Downloads>>>,
+    pub ui_dir: Option<PathBuf>,
 }
 
 pub fn routes(state: AppState) -> Router {
     Router::new()
-        .route("/", get(pages::dashboard))
-        .route("/assets/{name}", get(assets::serve))
-        .route("/api/stats", get(api::stats))
-        .route("/api/torrents", get(api::torrents))
-        .route("/api/files", get(api::files))
-        .route("/torrents/{hash}", get(pages::torrent_detail))
+        .route("/", get(assets::index))
+        .route("/torrents/{hash}", get(assets::index))
+        .route("/api/dashboard", get(api::dashboard))
+        .route("/api/torrents/{hash}", get(api::torrent_detail))
+        .route("/api/events", get(api::events))
         .route("/api/files/{id}/detach", post(api::detach_paths))
         .route("/api/files/{id}", delete(api::unregister_file))
         .route(
@@ -42,5 +41,9 @@ pub fn routes(state: AppState) -> Router {
             "/api/torrents/{hash}/files/{index}/download",
             post(api::download_torrent_file),
         )
+        .fallback(assets::asset)
         .with_state(state)
 }
+
+#[cfg(test)]
+mod tests;

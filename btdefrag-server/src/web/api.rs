@@ -1,713 +1,522 @@
+use std::convert::Infallible;
+use std::path::Path as FsPath;
+
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bluth::Element;
-use bluth::datastar::{PatchElements, PatchMode};
+use btdefrag_web_types::{
+    ActionOutcome, ContributingFileDetail, DashboardSnapshot, DashboardStats,
+    DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
+    TorrentDetailSnapshot, TorrentSummary,
+};
 use bytes::Bytes;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
-use std::convert::Infallible;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::db::own::OwnDb;
 use crate::swarm::commands::{Command, FileRef};
 use crate::web::AppState;
 
-use super::pages::dashboard::{StatCard, StatLabel, StatValue, TdCell, TorrentRowEl, format_bytes};
+use super::events::StateEvent;
 
-// --- Action button elements ---
+const DATA_CHANGED_EVENT: &str = "event: data_changed\ndata: {}\n\n";
 
-#[derive(Element)]
-#[element("button")]
-#[attr(class = "px-2 py-1 text-xs rounded bg-yellow-900/50 text-yellow-300 hover:bg-yellow-800/50")]
-struct DetachButton {
-    #[attr("data-on:click")]
-    action: String,
-    #[element]
-    text: &'static str,
-}
+/// Validated 20-byte BitTorrent wire info hash decoded from hex.
+struct InfoHash([u8; 20]);
 
-#[derive(Element)]
-#[element("button")]
-#[attr(class = "px-2 py-1 text-xs rounded bg-red-900/50 text-red-300 hover:bg-red-800/50")]
-struct UnregisterButton {
-    #[attr("data-on:click")]
-    action: String,
-    #[element]
-    text: &'static str,
-}
+impl InfoHash {
+    fn as_bytes(&self) -> &[u8; 20] {
+        &self.0
+    }
 
-#[derive(Element)]
-#[element("div")]
-#[attr(class = "flex gap-1")]
-struct FileActions {
-    #[element]
-    detach: DetachButton,
-    #[element]
-    unregister: UnregisterButton,
-}
-
-// --- Torrent pill element ---
-
-#[derive(Element)]
-#[element("a")]
-#[attr(
-    class = "inline-block px-2 py-0.5 rounded text-xs font-mono bg-blue-900/50 text-blue-300 hover:bg-blue-800/50 mr-1 mb-1"
-)]
-struct TorrentPill {
-    #[attr]
-    href: String,
-    #[attr]
-    title: String,
-    #[element]
-    text: String,
-}
-
-#[derive(Element)]
-#[element("div")]
-#[attr(class = "flex flex-wrap")]
-struct TorrentPillList {
-    #[element]
-    pills: Vec<TorrentPill>,
-}
-
-// --- Torrent name link ---
-
-#[derive(Element)]
-#[element("a")]
-#[attr(class = "text-blue-300 hover:text-blue-200 hover:underline")]
-struct TorrentNameLink {
-    #[attr]
-    href: String,
-    #[element]
-    text: String,
-}
-
-// --- State badge element ---
-
-#[derive(Element)]
-#[element("span")]
-struct StateBadge {
-    #[attr]
-    class: String,
-    #[element]
-    text: &'static str,
-}
-
-fn state_badge(state: &str) -> StateBadge {
-    let (class, text) = match state {
-        "seeding" => (
-            "px-2 py-0.5 rounded text-xs font-medium bg-green-900/50 text-green-400",
-            "seeding",
-        ),
-        "registered" => (
-            "px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400",
-            "registered",
-        ),
-        "verifying" => (
-            "px-2 py-0.5 rounded text-xs font-medium bg-yellow-900/50 text-yellow-400",
-            "verifying",
-        ),
-        "stopped" => (
-            "px-2 py-0.5 rounded text-xs font-medium bg-red-900/50 text-red-400",
-            "stopped",
-        ),
-        _ => (
-            "px-2 py-0.5 rounded text-xs font-medium bg-gray-800 text-gray-400",
-            "unknown",
-        ),
-    };
-    StateBadge {
-        class: class.to_string(),
-        text,
+    fn as_slice(&self) -> &[u8] {
+        &self.0
     }
 }
 
-// --- Path display element ---
+impl TryFrom<&str> for InfoHash {
+    type Error = ApiError;
 
-#[derive(Element)]
-#[element("div")]
-#[attr(class = "truncate max-w-xs")]
-struct PathDiv {
-    #[attr]
-    title: String,
-    #[element]
-    text: String,
-}
-
-#[derive(Element)]
-#[element("span")]
-#[attr(class = "text-gray-500")]
-struct EmptyLabel {
-    #[element]
-    text: &'static str,
-}
-
-// --- Empty row elements ---
-
-#[derive(Element)]
-#[element("tr")]
-struct EmptyTorrentRow {
-    #[element]
-    cell: EmptyTd6,
-}
-
-#[derive(Element)]
-#[element("td")]
-#[attr(class = "px-4 py-8 text-center text-gray-500")]
-#[attr(colspan = "6")]
-struct EmptyTd6 {
-    #[element]
-    text: &'static str,
-}
-
-#[derive(Element)]
-#[element("tr")]
-struct EmptyFileRow {
-    #[element]
-    cell: EmptyTd5,
-}
-
-#[derive(Element)]
-#[element("td")]
-#[attr(class = "px-4 py-8 text-center text-gray-500")]
-#[attr(colspan = "5")]
-struct EmptyTd5 {
-    #[element]
-    text: &'static str,
-}
-
-// --- Toast element ---
-
-#[derive(Element)]
-#[element("div")]
-struct ToastMessage {
-    #[attr]
-    class: &'static str,
-    #[element]
-    text: String,
-}
-
-// --- SSE helpers ---
-
-fn sse_response(
-    stream: impl futures::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + 'static,
-) -> Response {
-    let body = StreamBody::new(stream);
-    let body = Body::new(body);
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(body)
-        .unwrap()
-}
-
-// --- Patch builders ---
-
-async fn build_stats_patch(db: &OwnDb) -> Frame<Bytes> {
-    let file_count = db.count_managed_files().await.unwrap_or(0);
-    let torrent_count = db.count_tracked_torrents().await.unwrap_or(0);
-    let seeding_count = db
-        .get_seeding_torrents()
-        .await
-        .map(|t| t.len())
-        .unwrap_or(0);
-
-    let html = vec![
-        StatCard {
-            value: StatValue {
-                text: file_count.to_string(),
-            },
-            label: StatLabel {
-                text: "managed files",
-            },
-        },
-        StatCard {
-            value: StatValue {
-                text: torrent_count.to_string(),
-            },
-            label: StatLabel {
-                text: "tracked torrents",
-            },
-        },
-        StatCard {
-            value: StatValue {
-                text: seeding_count.to_string(),
-            },
-            label: StatLabel { text: "seeding" },
-        },
-    ]
-    .iter()
-    .map(|c| c.to_string())
-    .collect::<String>();
-
-    let patch = PatchElements::new(vec![html])
-        .selector("#stats")
-        .mode(PatchMode::Inner);
-
-    Frame::data(Bytes::from(patch.to_string()))
-}
-
-async fn build_torrents_patch(db: &OwnDb) -> Frame<Bytes> {
-    let all_torrents = db.get_all_torrents().await.unwrap_or_default();
-
-    let html = if all_torrents.is_empty() {
-        EmptyTorrentRow {
-            cell: EmptyTd6 {
-                text: "No torrents tracked",
-            },
+    fn try_from(hex_str: &str) -> Result<Self, Self::Error> {
+        let mut arr = [0u8; 20];
+        if hex_str.len() != 40 || hex::decode_to_slice(hex_str, &mut arr).is_err() {
+            return Err(ApiError::bad_request("invalid info_hash"));
         }
-        .to_string()
-    } else {
-        let mut rows = String::new();
-        for torrent in &all_torrents {
-            let (have, total) = db
-                .count_have_pieces(&torrent.info_hash)
-                .await
-                .unwrap_or((0, 0));
-            let hex_hash = hex::encode(&torrent.info_hash);
-
-            let file_count = db
-                .count_torrent_contributing_files(&torrent.info_hash)
-                .await
-                .unwrap_or(0);
-            let downloading_count = db
-                .count_torrent_downloading_files(&torrent.info_hash)
-                .await
-                .unwrap_or(0);
-            let files_display = match (file_count, downloading_count) {
-                (0, 0) => EmptyLabel { text: "none" }.to_string(),
-                (0, dl) => format!("{} downloading", dl),
-                (f, 0) => format!("{} file{}", f, if f == 1 { "" } else { "s" }),
-                (f, dl) => format!(
-                    "{} file{} + {} downloading",
-                    f,
-                    if f == 1 { "" } else { "s" },
-                    dl
-                ),
-            };
-
-            let name_link = TorrentNameLink {
-                href: format!("/torrents/{hex_hash}"),
-                text: torrent.name.clone(),
-            };
-
-            let row = TorrentRowEl {
-                cells: vec![
-                    TdCell {
-                        content: name_link.to_string(),
-                    },
-                    TdCell {
-                        content: state_badge(torrent.state.as_str()).to_string(),
-                    },
-                    TdCell {
-                        content: format!("{}/{}", have, total),
-                    },
-                    TdCell {
-                        content: format_bytes(torrent.uploaded),
-                    },
-                    TdCell {
-                        content: torrent.peer_count.to_string(),
-                    },
-                    TdCell {
-                        content: files_display,
-                    },
-                ],
-            };
-            rows.push_str(&row.to_string());
-        }
-        rows
-    };
-
-    let patch = PatchElements::new(vec![html])
-        .selector("#torrents-body")
-        .mode(PatchMode::Inner);
-
-    Frame::data(Bytes::from(patch.to_string()))
+        Ok(Self(arr))
+    }
 }
 
-async fn build_files_patch(db: &OwnDb) -> Frame<Bytes> {
-    let managed_files = db.list_managed_files().await.unwrap_or_default();
-
-    let html = if managed_files.is_empty() {
-        EmptyFileRow {
-            cell: EmptyTd5 {
-                text: "No managed files",
-            },
-        }
-        .to_string()
-    } else {
-        let mut rows = String::new();
-        for (file, locations) in &managed_files {
-            let paths_display = if locations.is_empty() {
-                EmptyLabel { text: "none" }.to_string()
-            } else {
-                locations
-                    .iter()
-                    .map(|l| {
-                        PathDiv {
-                            title: l.path.clone(),
-                            text: l.path.clone(),
-                        }
-                        .to_string()
-                    })
-                    .collect::<String>()
-            };
-
-            let torrent_info = db.get_file_torrent_info(file.id).await.unwrap_or_default();
-            let torrent_display = if torrent_info.is_empty() {
-                EmptyLabel { text: "none" }.to_string()
-            } else {
-                let pills: Vec<TorrentPill> = torrent_info
-                    .iter()
-                    .map(|ti| {
-                        let hex_hash = hex::encode(&ti.info_hash);
-                        TorrentPill {
-                            href: format!("/torrents/{hex_hash}"),
-                            title: format!("{} ({})", ti.torrent_name, hex_hash),
-                            text: hex_hash[..8].to_string(),
-                        }
-                    })
-                    .collect();
-                TorrentPillList { pills }.to_string()
-            };
-
-            let file_actions = FileActions {
-                detach: DetachButton {
-                    action: format!("@post('/api/files/{}/detach')", file.id),
-                    text: "Detach",
-                },
-                unregister: UnregisterButton {
-                    action: format!("@delete('/api/files/{}')", file.id),
-                    text: "Unregister",
-                },
-            };
-
-            let row = TorrentRowEl {
-                cells: vec![
-                    TdCell {
-                        content: file.id.to_string(),
-                    },
-                    TdCell {
-                        content: format_bytes(file.size),
-                    },
-                    TdCell {
-                        content: paths_display,
-                    },
-                    TdCell {
-                        content: torrent_display,
-                    },
-                    TdCell {
-                        content: file_actions.to_string(),
-                    },
-                ],
-            };
-            rows.push_str(&row.to_string());
-        }
-        rows
-    };
-
-    let patch = PatchElements::new(vec![html])
-        .selector("#files-body")
-        .mode(PatchMode::Inner);
-
-    Frame::data(Bytes::from(patch.to_string()))
+/// Typed HTTP error serialized as `ActionOutcome { ok: false, message }`.
+pub(super) struct ApiError {
+    status: StatusCode,
+    message: String,
 }
 
-// --- SSE stream handlers ---
-
-pub async fn stats(State(state): State<AppState>) -> Response {
-    let db = state.db.clone();
-    let mut rx = state.events.subscribe();
-
-    let stream = async_stream::stream! {
-        yield Ok::<_, Infallible>(build_stats_patch(&db).await);
-
-        while rx.recv().await.is_ok() {
-            yield Ok::<_, Infallible>(build_stats_patch(&db).await);
+impl ApiError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
         }
-    };
+    }
 
-    sse_response(stream)
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+
+    fn db(err: anyhow::Error) -> Self {
+        log::error!("web api database error: {err:#}");
+        Self::internal(format!("database error: {err:#}"))
+    }
 }
 
-pub async fn torrents(State(state): State<AppState>) -> Response {
-    let db = state.db.clone();
-    let mut rx = state.events.subscribe();
-
-    let stream = async_stream::stream! {
-        yield Ok::<_, Infallible>(build_torrents_patch(&db).await);
-
-        while rx.recv().await.is_ok() {
-            yield Ok::<_, Infallible>(build_torrents_patch(&db).await);
-        }
-    };
-
-    sse_response(stream)
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(ActionOutcome {
+                ok: false,
+                message: self.message,
+            }),
+        )
+            .into_response()
+    }
 }
 
-pub async fn files(State(state): State<AppState>) -> Response {
-    let db = state.db.clone();
-    let mut rx = state.events.subscribe();
-
-    let stream = async_stream::stream! {
-        yield Ok::<_, Infallible>(build_files_patch(&db).await);
-
-        while rx.recv().await.is_ok() {
-            yield Ok::<_, Infallible>(build_files_patch(&db).await);
-        }
-    };
-
-    sse_response(stream)
+fn ok_outcome(message: impl Into<String>) -> Json<ActionOutcome> {
+    Json(ActionOutcome {
+        ok: true,
+        message: message.into(),
+    })
 }
 
-// --- Command helpers ---
-
-fn get_command_tx(state: &AppState) -> Result<mpsc::Sender<Command>, StatusCode> {
+fn require_command_tx(state: &AppState) -> Result<mpsc::Sender<Command>, ApiError> {
     state
         .command_tx
         .clone()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+        .ok_or_else(|| ApiError::unavailable("seeding loop unavailable"))
 }
 
-fn toast_response(message: &str, success: bool) -> Response {
-    let class = if success {
-        "border rounded-lg px-4 py-3 text-sm bg-green-900/80 text-green-200 border-green-700"
-    } else {
-        "border rounded-lg px-4 py-3 text-sm bg-red-900/80 text-red-200 border-red-700"
-    };
-    let html = ToastMessage {
-        class,
-        text: message.to_string(),
-    }
-    .to_string();
+// --- Read handlers ---
 
-    let patch = PatchElements::new(vec![html])
-        .selector("#toast")
-        .mode(PatchMode::Inner);
+pub(super) async fn dashboard(
+    State(state): State<AppState>,
+) -> Result<Json<DashboardSnapshot>, ApiError> {
+    let db = &state.db;
+
+    let managed_file_count = db.count_managed_files().await.map_err(ApiError::db)?;
+    let tracked_torrent_count = db.count_tracked_torrents().await.map_err(ApiError::db)?;
+    let seeding_torrent_count = db.get_seeding_torrents().await.map_err(ApiError::db)?.len() as u64;
+
+    let all_torrents = db.get_all_torrents().await.map_err(ApiError::db)?;
+    let mut torrents = Vec::with_capacity(all_torrents.len());
+    for torrent in all_torrents {
+        let (have, total) = db
+            .count_have_pieces(&torrent.info_hash)
+            .await
+            .map_err(ApiError::db)?;
+        let contributing_files = db
+            .count_torrent_contributing_files(&torrent.info_hash)
+            .await
+            .map_err(ApiError::db)?;
+        let downloading_files = db
+            .count_torrent_downloading_files(&torrent.info_hash)
+            .await
+            .map_err(ApiError::db)?;
+
+        torrents.push(TorrentSummary {
+            info_hash: hex::encode(&torrent.info_hash),
+            name: torrent.name,
+            state: torrent.state.as_str().to_string(),
+            have_pieces: u64::from(have),
+            total_pieces: u64::from(total),
+            uploaded: torrent.uploaded,
+            peer_count: i64::from(torrent.peer_count),
+            contributing_files,
+            downloading_files,
+        });
+    }
+
+    let managed_files = db.list_managed_files().await.map_err(ApiError::db)?;
+    let mut files = Vec::with_capacity(managed_files.len());
+    for (file, locations) in managed_files {
+        let torrent_info = db
+            .get_file_torrent_info(file.id)
+            .await
+            .map_err(ApiError::db)?;
+        files.push(ManagedFileSummary {
+            id: file.id,
+            size: file.size,
+            paths: locations.into_iter().map(|l| l.path).collect(),
+            torrents: torrent_info
+                .into_iter()
+                .map(|ti| FileTorrentRef {
+                    info_hash: hex::encode(&ti.info_hash),
+                    name: ti.torrent_name,
+                })
+                .collect(),
+        });
+    }
+
+    Ok(Json(DashboardSnapshot {
+        stats: DashboardStats {
+            managed_files: managed_file_count,
+            tracked_torrents: tracked_torrent_count,
+            seeding_torrents: seeding_torrent_count,
+        },
+        torrents,
+        files,
+    }))
+}
+
+pub(super) async fn torrent_detail(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<TorrentDetailSnapshot>, ApiError> {
+    let info_hash = InfoHash::try_from(hash.as_str())?;
+    let db = &state.db;
+
+    let torrent = db
+        .get_torrent_info(info_hash.as_slice())
+        .await
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::not_found("torrent not found"))?;
+
+    let (have, total) = db
+        .count_have_pieces(info_hash.as_slice())
+        .await
+        .map_err(ApiError::db)?;
+    let contributing = db
+        .get_torrent_contributing_files(info_hash.as_slice())
+        .await
+        .map_err(ApiError::db)?;
+    let file_sizes = db
+        .get_torrent_file_sizes(info_hash.as_slice())
+        .await
+        .map_err(ApiError::db)?;
+
+    let piece_length = torrent.piece_length;
+    let has_v2 = torrent.meta_version.has_v2();
+    let mut file_offsets: Vec<(i32, i64)> = Vec::with_capacity(file_sizes.len());
+    let mut offset = 0i64;
+    for (idx, size) in &file_sizes {
+        file_offsets.push((*idx, offset));
+        offset += size;
+        // V2: pad each non-empty file to piece-aligned boundary
+        if has_v2 && *size > 0 && piece_length > 0 {
+            offset = ((offset + piece_length - 1) / piece_length) * piece_length;
+        }
+    }
+
+    let mut tracked_files = Vec::with_capacity(contributing.len());
+    for cf in contributing {
+        let (file_have, file_total) = if piece_length > 0 {
+            let file_offset = file_offsets
+                .iter()
+                .find(|(idx, _)| *idx == cf.file_index)
+                .map(|(_, o)| *o)
+                .unwrap_or(0);
+            let first_piece = (file_offset / piece_length) as u32;
+            let last_piece = if cf.size > 0 {
+                ((file_offset + cf.size - 1) / piece_length) as u32
+            } else {
+                first_piece
+            };
+            db.count_have_pieces_range(info_hash.as_slice(), first_piece, last_piece)
+                .await
+                .map_err(ApiError::db)?
+        } else {
+            (0, 0)
+        };
+
+        tracked_files.push(ContributingFileDetail {
+            file_id: cf.file_id,
+            file_index: cf.file_index,
+            path_in_torrent: cf.path_in_torrent,
+            size: cf.size,
+            have_pieces: u64::from(file_have),
+            total_pieces: u64::from(file_total),
+            disk_paths: cf.disk_paths,
+        });
+    }
+
+    let downloading_rows = db
+        .get_torrent_downloading_files(info_hash.as_slice())
+        .await
+        .map_err(ApiError::db)?;
+    let downloading_files = downloading_rows
+        .into_iter()
+        .map(|f| DownloadingFileDetail {
+            file_index: f.file_index,
+            path_in_torrent: f.path_in_torrent,
+            size: f.size,
+            bytes_downloaded: f.bytes_downloaded,
+            bytes_verified: f.bytes_verified,
+            total_size: f.total_size,
+        })
+        .collect();
+
+    let inactive_rows = db
+        .get_torrent_inactive_files(info_hash.as_slice())
+        .await
+        .map_err(ApiError::db)?;
+    let inactive_files = inactive_rows
+        .into_iter()
+        .map(|f| InactiveFileDetail {
+            file_index: f.file_index,
+            path_in_torrent: f.path_in_torrent,
+            size: f.size,
+        })
+        .collect();
+
+    let trackers = torrent.tracker_url_tiers.into_iter().flatten().collect();
+
+    Ok(Json(TorrentDetailSnapshot {
+        info_hash: hex::encode(&torrent.info_hash),
+        name: torrent.name,
+        state: torrent.state.as_str().to_string(),
+        have_pieces: u64::from(have),
+        total_pieces: u64::from(total),
+        uploaded: torrent.uploaded,
+        peer_count: i64::from(torrent.peer_count),
+        piece_length,
+        total_size: torrent.total_size,
+        trackers,
+        tracked_files,
+        downloading_files,
+        inactive_files,
+    }))
+}
+
+// --- SSE invalidation stream ---
+
+pub(super) async fn events(State(state): State<AppState>) -> Response {
+    let mut rx = state.events.subscribe();
+
+    let stream = async_stream::stream! {
+        loop {
+            match rx.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    yield Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                        DATA_CHANGED_EVENT.as_bytes(),
+                    )));
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
 
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from(patch.to_string()))
-        .unwrap()
+        .body(Body::new(StreamBody::new(stream)))
+        .expect("static SSE response headers are valid")
 }
 
-// --- Action handlers ---
+// --- Mutation handlers ---
 
-pub async fn detach_paths(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    let command_tx = match get_command_tx(&state) {
-        Ok(tx) => tx,
-        Err(status) => return status.into_response(),
-    };
+async fn file_paths(state: &AppState, file_id: i64) -> Result<Vec<String>, ApiError> {
+    let managed_files = state.db.list_managed_files().await.map_err(ApiError::db)?;
+    let (_, locations) = managed_files
+        .into_iter()
+        .find(|(f, _)| f.id == file_id)
+        .ok_or_else(|| ApiError::not_found(format!("file {file_id} not found")))?;
 
-    let managed_files = state.db.list_managed_files().await.unwrap_or_default();
-    let paths: Vec<String> = managed_files
-        .iter()
-        .filter(|(f, _)| f.id == id)
-        .flat_map(|(_, locs)| locs.iter().map(|l| l.path.clone()))
-        .collect();
-
+    let paths: Vec<String> = locations.into_iter().map(|l| l.path).collect();
     if paths.is_empty() {
-        return toast_response(&format!("no paths found for file {id}"), false);
+        return Err(ApiError::bad_request(format!(
+            "no paths found for file {file_id}"
+        )));
     }
+    Ok(paths)
+}
+
+pub(super) async fn detach_paths(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let command_tx = require_command_tx(&state)?;
+    let paths = file_paths(&state, id).await?;
 
     let (reply_tx, reply_rx) = oneshot::channel();
-    if command_tx
+    command_tx
         .send(Command::DetachPaths {
             info_hash: None,
             paths,
             reply: reply_tx,
         })
         .await
-        .is_err()
-    {
-        return toast_response("seeding loop unavailable", false);
-    }
+        .map_err(|_| ApiError::unavailable("seeding loop unavailable"))?;
 
-    let events = state.events.clone();
     match reply_rx.await {
         Ok(Ok(r)) => {
-            let _ = events.send(super::events::StateEvent::DataChanged);
-            toast_response(
-                &format!("detached {} file(s) from torrents", r.files_detached),
-                true,
-            )
+            let _ = state.events.send(StateEvent::DataChanged);
+            Ok(ok_outcome(format!(
+                "detached {} file(s) from torrents",
+                r.files_detached
+            )))
         }
-        Ok(Err(e)) => toast_response(&format!("{e:#}"), false),
-        Err(_) => toast_response("seeding loop dropped reply", false),
+        Ok(Err(e)) => Err(ApiError::internal(format!("{e:#}"))),
+        Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
     }
 }
 
-pub async fn detach_file_from_torrent(
+pub(super) async fn detach_file_from_torrent(
     State(state): State<AppState>,
     Path((hash, file_id)): Path<(String, i64)>,
-) -> Response {
-    let command_tx = match get_command_tx(&state) {
-        Ok(tx) => tx,
-        Err(status) => return status.into_response(),
-    };
-
-    let info_hash_bytes = match hex::decode(&hash) {
-        Ok(b) if b.len() == 20 => {
-            let mut arr = [0u8; 20];
-            arr.copy_from_slice(&b);
-            arr
-        }
-        _ => return toast_response("invalid info_hash", false),
-    };
-
-    // Find disk paths for this managed file
-    let managed_files = state.db.list_managed_files().await.unwrap_or_default();
-    let paths: Vec<String> = managed_files
-        .iter()
-        .filter(|(f, _)| f.id == file_id)
-        .flat_map(|(_, locs)| locs.iter().map(|l| l.path.clone()))
-        .collect();
-
-    if paths.is_empty() {
-        return toast_response(&format!("no paths found for file {file_id}"), false);
-    }
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let command_tx = require_command_tx(&state)?;
+    let info_hash = InfoHash::try_from(hash.as_str())?;
+    let paths = file_paths(&state, file_id).await?;
 
     let (reply_tx, reply_rx) = oneshot::channel();
-    if command_tx
+    command_tx
         .send(Command::DetachPaths {
-            info_hash: Some(info_hash_bytes),
+            info_hash: Some(*info_hash.as_bytes()),
             paths,
             reply: reply_tx,
         })
         .await
-        .is_err()
-    {
-        return toast_response("seeding loop unavailable", false);
-    }
+        .map_err(|_| ApiError::unavailable("seeding loop unavailable"))?;
 
-    let events = state.events.clone();
     match reply_rx.await {
         Ok(Ok(r)) => {
-            let _ = events.send(super::events::StateEvent::DataChanged);
-            toast_response(
-                &format!("detached {} file(s) from torrent", r.files_detached),
-                true,
-            )
+            let _ = state.events.send(StateEvent::DataChanged);
+            Ok(ok_outcome(format!(
+                "detached {} file(s) from torrent",
+                r.files_detached
+            )))
         }
-        Ok(Err(e)) => toast_response(&format!("{e:#}"), false),
-        Err(_) => toast_response("seeding loop dropped reply", false),
+        Ok(Err(e)) => Err(ApiError::internal(format!("{e:#}"))),
+        Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
     }
 }
 
-pub async fn download_torrent_file(
+pub(super) async fn unregister_file(
     State(state): State<AppState>,
-    Path((hash, file_index)): Path<(String, i32)>,
-) -> Response {
-    let info_hash_bytes = match hex::decode(&hash) {
-        Ok(b) if b.len() == 20 => {
-            let mut arr = [0u8; 20];
-            arr.copy_from_slice(&b);
-            arr
-        }
-        _ => return toast_response("invalid info_hash", false),
-    };
-
-    let dl_coord = match &state.downloads {
-        Some(dc) => dc.clone(),
-        None => return toast_response("download coordinator not available", false),
-    };
-
-    let db = &state.db;
-
-    // Resolve download directory: torrent-specific, then default setting
-    let download_dir = match db
-        .get_torrent_download_dir(&info_hash_bytes)
-        .await
-        .unwrap_or(None)
-    {
-        Some(dir) => dir,
-        None => match db.get_setting("default_download_dir").await.unwrap_or(None) {
-            Some(dir) => dir,
-            None => {
-                return toast_response(
-                    "no download directory configured (set --default-download-dir)",
-                    false,
-                );
-            }
-        },
-    };
-
-    // Look up torrent name and file path
-    let torrent = match db.get_torrent_info(&info_hash_bytes).await {
-        Ok(Some(t)) => t,
-        _ => return toast_response("torrent not found", false),
-    };
-
-    let file_path = match db.get_torrent_file_path(&info_hash_bytes, file_index).await {
-        Ok(p) => p,
-        Err(_) => return toast_response("file not found in torrent", false),
-    };
-
-    // Compute target path: download_dir / torrent_name / path_in_torrent
-    let target_path = std::path::Path::new(&download_dir)
-        .join(&torrent.name)
-        .join(&file_path);
-
-    // Create parent directories
-    if let Some(parent) = target_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            return toast_response(&format!("failed to create directory: {e}"), false);
-        }
-    }
-
-    let target_str = target_path.to_string_lossy().to_string();
-    let filename = std::path::Path::new(&file_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| file_path.clone());
-
-    // Start the download
-    let mut coord = dl_coord.lock().await;
-    match coord
-        .start_download_from_db(&info_hash_bytes, file_index, &target_str)
-        .await
-    {
-        Ok(_download_id) => {
-            drop(coord);
-            let _ = state.events.send(super::events::StateEvent::DataChanged);
-            toast_response(&format!("Download started: {filename}"), true)
-        }
-        Err(e) => toast_response(&format!("download failed: {e:#}"), false),
-    }
-}
-
-pub async fn unregister_file(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    let command_tx = match get_command_tx(&state) {
-        Ok(tx) => tx,
-        Err(status) => return status.into_response(),
-    };
+    Path(id): Path<i64>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let command_tx = require_command_tx(&state)?;
 
     let (reply_tx, reply_rx) = oneshot::channel();
-    if command_tx
+    command_tx
         .send(Command::UnregisterFile {
             file: FileRef::Id(id),
             reply: reply_tx,
         })
         .await
-        .is_err()
-    {
-        return toast_response("seeding loop unavailable", false);
-    }
+        .map_err(|_| ApiError::unavailable("seeding loop unavailable"))?;
 
-    let events = state.events.clone();
     match reply_rx.await {
         Ok(Ok((true, label))) => {
-            let _ = events.send(super::events::StateEvent::DataChanged);
-            toast_response(&format!("unregistered {label}"), true)
+            let _ = state.events.send(StateEvent::DataChanged);
+            Ok(ok_outcome(format!("unregistered {label}")))
         }
-        Ok(Ok((false, label))) => toast_response(&format!("no registered file for {label}"), false),
-        Ok(Err(e)) => toast_response(&format!("{e:#}"), false),
-        Err(_) => toast_response("seeding loop dropped reply", false),
+        Ok(Ok((false, label))) => Err(ApiError::not_found(format!(
+            "no registered file for {label}"
+        ))),
+        Ok(Err(e)) => Err(ApiError::internal(format!("{e:#}"))),
+        Err(_) => Err(ApiError::unavailable("seeding loop dropped reply")),
+    }
+}
+
+pub(super) async fn download_torrent_file(
+    State(state): State<AppState>,
+    Path((hash, file_index)): Path<(String, i32)>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let info_hash = InfoHash::try_from(hash.as_str())?;
+    let dl_coord = state
+        .downloads
+        .clone()
+        .ok_or_else(|| ApiError::unavailable("download coordinator not available"))?;
+
+    let db = &state.db;
+
+    let torrent = db
+        .get_torrent_info(info_hash.as_slice())
+        .await
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::not_found("torrent not found"))?;
+
+    let file_path = match db
+        .get_torrent_file_path(info_hash.as_slice(), file_index)
+        .await
+    {
+        Ok(p) => p,
+        Err(e)
+            if matches!(
+                e.downcast_ref::<sqlx::Error>(),
+                Some(sqlx::Error::RowNotFound)
+            ) =>
+        {
+            return Err(ApiError::not_found("file not found in torrent"));
+        }
+        Err(e) => return Err(ApiError::db(e)),
+    };
+
+    // Resolve download directory: torrent-specific, then default setting.
+    let download_dir = match db
+        .get_torrent_download_dir(info_hash.as_slice())
+        .await
+        .map_err(ApiError::db)?
+    {
+        Some(dir) => dir,
+        None => db
+            .get_setting("default_download_dir")
+            .await
+            .map_err(ApiError::db)?
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "no download directory configured (set --default-download-dir)",
+                )
+            })?,
+    };
+
+    let target_path = FsPath::new(&download_dir)
+        .join(&torrent.name)
+        .join(&file_path);
+
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ApiError::internal(format!("failed to create directory: {e}")))?;
+    }
+
+    let target_str = target_path.to_string_lossy().to_string();
+    let filename = FsPath::new(&file_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_path.clone());
+
+    let mut coord = dl_coord.lock().await;
+    match coord
+        .start_download_from_db(info_hash.as_bytes(), file_index, &target_str)
+        .await
+    {
+        Ok(_download_id) => {
+            drop(coord);
+            let _ = state.events.send(StateEvent::DataChanged);
+            Ok(ok_outcome(format!("Download started: {filename}")))
+        }
+        Err(e) => Err(ApiError::internal(format!("download failed: {e:#}"))),
     }
 }

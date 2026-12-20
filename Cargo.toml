@@ -1,5 +1,5 @@
 [workspace]
-members = ["btdefrag-server", "btdefrag-cli", "btdefrag-proto"]
+members = ["btdefrag-server", "btdefrag-cli", "btdefrag-proto", "btdefrag-web-types", "btdefrag-ui"]
 resolver = "3"
 
 [workspace.package]

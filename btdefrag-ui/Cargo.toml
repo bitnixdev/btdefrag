@@ -1,0 +1,48 @@
+[package]
+name = "btdefrag-ui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+btdefrag-web-types = { path = "../btdefrag-web-types" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "848d8363d83deb81a276be375e70da88650f9851", default-features = false, features = [
+    "a11y-tree",
+    "cpu-boot",
+    "css-grid",
+    "embedded-fonts",
+    "full-runtime",
+    "icons",
+    "json",
+    "partial-damage",
+    "retained-paint",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "uber-shaders",
+    "virtual-list",
+    "web-browser",
+    "wgsl-compiler",
+] }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "848d8363d83deb81a276be375e70da88650f9851", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "848d8363d83deb81a276be375e70da88650f9851", default-features = false, features = ["headless"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Headers",
+    "RequestInit",
+    "Response",
+    "EventSource",
+    "MessageEvent",
+    "Event",
+] }

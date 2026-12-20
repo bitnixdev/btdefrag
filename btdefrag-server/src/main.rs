@@ -124,6 +124,10 @@ struct Args {
     #[arg(long, default_value = "[::1]:3000", env = "BTDEFRAG_WEB_LISTEN")]
     web_listen: String,
 
+    /// Directory containing built web UI assets (overrides embedded bundle)
+    #[arg(long, env = "BTDEFRAG_UI_DIR")]
+    ui_dir: Option<PathBuf>,
+
     /// Default download directory for new file downloads
     #[arg(long, env = "BTDEFRAG_DOWNLOAD_DIR")]
     default_download_dir: Option<String>,
@@ -487,6 +491,7 @@ async fn main() -> Result<()> {
                 events: event_tx.clone(),
                 command_tx: command_tx.clone(),
                 downloads: downloads.clone(),
+                ui_dir: args.ui_dir.clone(),
             };
             let web_app = web::routes(web_state);
             let web_addr: std::net::SocketAddr = args

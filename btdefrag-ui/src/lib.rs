@@ -1,0 +1,117 @@
+#![forbid(unsafe_code)]
+
+pub mod backend;
+pub mod domain;
+#[cfg(target_arch = "wasm32")]
+mod http_backend;
+pub mod state;
+pub mod views;
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use rune::{App, AppSpec, Cx, El, Tx};
+use rune_kit_core::Kit;
+
+use crate::backend::{Backend, BackendSink, EventSink, EventSubscription};
+use crate::domain::Route;
+use crate::state::UiState;
+use crate::views::{DashboardView, NotFoundView, PageShell, TorrentDetailView, View, WithToast};
+
+thread_local! {
+    /// Holds the active SSE `EventSubscription` separately from immutable `Arc` snapshots
+    /// and `UiState` so non-`Send` browser closures drop cleanly on window close.
+    static EVENT_SUBSCRIPTION: RefCell<Option<Box<dyn EventSubscription>>> = const { RefCell::new(None) };
+}
+
+fn store_event_subscription(sub: Option<Box<dyn EventSubscription>>) {
+    EVENT_SUBSCRIPTION.with(|slot| {
+        *slot.borrow_mut() = sub;
+    });
+}
+
+fn clear_event_subscription() {
+    EVENT_SUBSCRIPTION.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+pub fn build_app() -> App<UiState> {
+    #[cfg(target_arch = "wasm32")]
+    let backend: Arc<dyn Backend> = Arc::new(http_backend::HttpBackend::new());
+    #[cfg(not(target_arch = "wasm32"))]
+    let backend: Arc<dyn Backend> = Arc::new(backend::IdleBackend);
+
+    let initial_route = initial_route();
+    build_app_with_backend(backend, initial_route)
+}
+
+fn initial_route() -> Route {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(url) = rune::web::current_url() {
+        return Route::parse(&url);
+    }
+    Route::Dashboard
+}
+
+pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -> App<UiState> {
+    let mut spec = AppSpec::without_init("btdefrag", (1280.0, 800.0), view);
+    spec.poll = Some(|state: &mut UiState, now: f64, tx: &mut Tx| state.poll(now, tx));
+
+    let app = App::new_with(spec, move || UiState::new(initial_route, backend));
+    let handle = app.handle();
+    let reply_handle = handle.clone();
+    let ready_handle = handle.clone();
+    let event_handle = handle;
+
+    let reply_sink: BackendSink = Arc::new(move |reply| {
+        reply_handle.update_if(move |state, tx| state.apply_reply(reply, tx));
+    });
+    let event_sink: EventSink = Arc::new(move || {
+        event_handle.update_if(|state, _tx| state.on_data_changed());
+    });
+
+    app.on_url_change(|state: &mut UiState, url: &str, tx: &mut Tx| {
+        state.on_url_change(url, tx);
+    })
+    .on_ready(move |_| {
+        let sink = reply_sink.clone();
+        let events = event_sink.clone();
+        ready_handle.update(move |state, tx| {
+            state.attach_sink(sink);
+            let sub = state.subscribe_events(events);
+            store_event_subscription(sub);
+            #[cfg(target_arch = "wasm32")]
+            let initial_url = rune::web::current_url();
+            #[cfg(not(target_arch = "wasm32"))]
+            let initial_url: Option<String> = None;
+            state.start_initial_load(initial_url.as_deref(), tx);
+        });
+    })
+    .on_close(|_state: &mut UiState, _tx: &mut Tx| {
+        clear_event_subscription();
+    })
+}
+
+fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
+    let kit = Kit::neutral(true);
+    match state.route() {
+        Route::Dashboard => {
+            WithToast::new(PageShell::new(DashboardView::new())).element(state, cx, &kit)
+        }
+        Route::TorrentDetail(_) => {
+            WithToast::new(PageShell::new(TorrentDetailView::new())).element(state, cx, &kit)
+        }
+        Route::NotFound(path) => {
+            WithToast::new(PageShell::new(NotFoundView::new(path.clone()))).element(state, cx, &kit)
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
+pub fn start() {
+    build_app().run();
+}
+
+#[cfg(test)]
+mod tests;

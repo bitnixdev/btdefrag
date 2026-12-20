@@ -1,152 +1,104 @@
-use minifier::css::minify;
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug)]
-enum AssetSource {
-    Url(String),
-    Bytes(Vec<u8>),
-}
-
-#[derive(Debug)]
-struct File {
-    name: String,
-    source: AssetSource,
-    ext: String,
-}
-
-const DATASTAR_URL: &str =
-    "https://cdn.jsdelivr.net/gh/starfederation/datastar@v1.0.0-RC.8/bundles/datastar.js";
+const REQUIRED_ASSETS: &[&str] = &["index.html", "app.js", "app_bg.wasm"];
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/web/");
-    println!("cargo:rerun-if-env-changed=DATASTAR_JS");
+    println!("cargo:rerun-if-env-changed=BTDEFRAG_UI_DIST");
 
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
     let assets_dir = Path::new(&out_dir).join("assets");
-    fs::create_dir_all(&assets_dir).expect("Failed to create assets directory");
+    fs::create_dir_all(&assets_dir).expect("failed to create OUT_DIR/assets directory");
 
-    // Collect all Rust source files from web module
-    let source_files = collect_rust_files("src/web");
+    let generated = match std::env::var_os("BTDEFRAG_UI_DIST") {
+        Some(raw) => {
+            let dist = PathBuf::from(raw);
+            if !dist.is_dir() {
+                panic!(
+                    "BTDEFRAG_UI_DIST={} does not exist or is not a directory",
+                    dist.display()
+                );
+            }
+            let dist = fs::canonicalize(&dist)
+                .unwrap_or_else(|e| panic!("failed to canonicalize {}: {e}", dist.display()));
+            for required in REQUIRED_ASSETS {
+                let path = dist.join(required);
+                if !path.is_file() {
+                    panic!(
+                        "BTDEFRAG_UI_DIST={} is missing required file '{required}'",
+                        dist.display()
+                    );
+                }
+            }
 
-    // Read the content of all source files
-    let source_contents: Vec<String> = source_files
-        .iter()
-        .filter_map(|path| fs::read_to_string(path).ok())
-        .collect();
+            let mut files = Vec::new();
+            collect_files(&dist, &dist, &mut files);
+            files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // Generate CSS from all source files
-    let css = encre_css::generate(
-        source_contents.iter().map(|s| s.as_str()),
-        &encre_css::Config::default(),
-    );
-
-    let minified_css = minify(&css).expect("minification failed").to_string();
-
-    let css_file = File {
-        name: "styles".to_string(),
-        source: AssetSource::Bytes(minified_css.as_bytes().to_vec()),
-        ext: "css".to_string(),
+            let mut entries = String::new();
+            for (rel_path, abs_path) in files {
+                let bytes = fs::read(&abs_path)
+                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs_path.display()));
+                let etag = fnv1a_etag(&bytes);
+                let abs_str = abs_path
+                    .to_str()
+                    .unwrap_or_else(|| panic!("non-UTF-8 asset path: {}", abs_path.display()));
+                entries.push_str(&format!(
+                    "    EmbeddedAsset {{\n        path: {rel_path:?},\n        bytes: include_bytes!({abs_str:?}),\n        etag: {etag:?},\n    }},\n"
+                ));
+            }
+            format!(
+                "pub struct EmbeddedAsset {{\n    pub path: &'static str,\n    pub bytes: &'static [u8],\n    pub etag: &'static str,\n}}\n\npub const EMBEDDED_ASSETS: &[EmbeddedAsset] = &[\n{entries}];\n"
+            )
+        }
+        None => {
+            "pub struct EmbeddedAsset {\n    pub path: &'static str,\n    pub bytes: &'static [u8],\n    pub etag: &'static str,\n}\n\npub const EMBEDDED_ASSETS: &[EmbeddedAsset] = &[];\n"
+                .to_string()
+        }
     };
 
-    println!(
-        "cargo:warning=Scanned {} source files for CSS classes",
-        source_files.len()
-    );
-
-    let mut files = vec![File {
-        name: "datastar".to_string(),
-        source: match std::env::var_os("DATASTAR_JS") {
-            Some(path) => {
-                let path = Path::new(&path);
-                println!("cargo:rerun-if-changed={}", path.display());
-                AssetSource::Bytes(fs::read(path).expect("Failed to read DATASTAR_JS"))
-            }
-            None => AssetSource::Url(DATASTAR_URL.to_string()),
-        },
-        ext: "js".to_string(),
-    }];
-    files.push(css_file);
-
-    let mut asset_paths = Vec::new();
-
-    for file in &files {
-        let content = match &file.source {
-            AssetSource::Url(url) => download(url),
-            AssetSource::Bytes(bytes) => bytes.clone(),
-        };
-        let hash = calculate_hash(&content);
-        let hash_short = format!("{:x}", hash % 0x1000000);
-        let filename = format!("{}.{}", file.name, file.ext);
-        let url_filename = format!("{}.{}.{}", file.name, hash_short, file.ext);
-        let path = assets_dir.join(&filename);
-
-        fs::write(&path, &content).expect("Failed to write asset file");
-        let action = match &file.source {
-            AssetSource::Url(_) => "Downloaded and saved asset",
-            AssetSource::Bytes(_) => "Generated asset",
-        };
-        println!("cargo:warning={} {}", action, filename);
-
-        asset_paths.push((file.name.clone(), filename, url_filename, hash_short));
-    }
-
-    // Generate generated.rs with constants for asset content
-    let assets_content = asset_paths
-        .into_iter()
-        .map(|(name, filename, url_filename, hash_short)| {
-            format!(
-                "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/assets/{}\"));\npub const {}_URL: &str = \"/assets/{}\";\npub const {}_ETAG: &str = \"{}\";",
-                name.to_uppercase(),
-                filename,
-                name.to_uppercase(),
-                url_filename,
-                name.to_uppercase(),
-                hash_short
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let assets_file_path = assets_dir.join("generated.rs");
-    fs::write(&assets_file_path, assets_content).expect("Failed to write generated.rs");
+    fs::write(assets_dir.join("generated.rs"), generated).expect("failed to write generated.rs");
 }
 
-fn calculate_hash(content: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
-    hasher.finish()
-}
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read directory {}: {e}", dir.display()))
+        .map(|entry| entry.unwrap_or_else(|e| panic!("failed to read dir entry: {e}")))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
 
-fn collect_rust_files(dir: &str) -> Vec<String> {
-    let mut rust_files = Vec::new();
-
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-
-            if path.is_dir() {
-                if let Some(path_str) = path.to_str() {
-                    rust_files.extend(collect_rust_files(path_str));
-                }
-            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                if let Some(path_str) = path.to_str() {
-                    rust_files.push(path_str.to_string());
-                    println!("cargo:rerun-if-changed={}", path_str);
-                }
-            }
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .unwrap_or_else(|e| panic!("failed to stat {}: {e}", path.display()));
+        if file_type.is_dir() {
+            collect_files(root, &path, out);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+            let rel = path
+                .strip_prefix(root)
+                .expect("asset must be under BTDEFRAG_UI_DIST");
+            let rel_posix = rel
+                .components()
+                .map(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .unwrap_or_else(|| panic!("non-UTF-8 asset path: {}", path.display()))
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_posix, path));
         }
     }
-
-    rust_files
 }
 
-fn download(url: &str) -> Vec<u8> {
-    reqwest::blocking::get(url)
-        .expect("Failed to download")
-        .bytes()
-        .expect("Failed to get bytes")
-        .to_vec()
+fn fnv1a_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("\"{hash:016x}\"")
 }

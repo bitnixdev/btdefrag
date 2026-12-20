@@ -1,0 +1,267 @@
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use btdefrag_web_types::ActionOutcome;
+
+use crate::domain::{ActionKey, ActionKind, DashboardViewData, InfoHashHex, TorrentDetailViewData};
+
+/// Typed transport and HTTP error states surfaced explicitly in the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackendError {
+    InvalidInput(String),
+    NotFound(String),
+    Unavailable(String),
+    Http { status: u16, message: String },
+    Network(String),
+    Decode(String),
+}
+
+impl BackendError {
+    pub fn from_status(status: u16, message: String) -> Self {
+        match status {
+            400 => Self::InvalidInput(message),
+            404 => Self::NotFound(message),
+            503 => Self::Unavailable(message),
+            _ => Self::Http { status, message },
+        }
+    }
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => f.write_str(msg),
+            Self::NotFound(msg) => f.write_str(msg),
+            Self::Unavailable(msg) => f.write_str(msg),
+            Self::Http { message, .. } => f.write_str(message),
+            Self::Network(msg) => write!(f, "network error: {msg}"),
+            Self::Decode(msg) => write!(f, "invalid response: {msg}"),
+        }
+    }
+}
+
+/// Async result delivered back to `UiState` via `BackendSink`.
+#[derive(Clone, Debug)]
+pub enum BackendReply {
+    Dashboard {
+        epoch: u64,
+        initial: bool,
+        result: Result<Arc<DashboardViewData>, BackendError>,
+    },
+    Torrent {
+        epoch: u64,
+        initial: bool,
+        result: Result<Arc<TorrentDetailViewData>, BackendError>,
+    },
+    Action {
+        key: ActionKey,
+        action_id: u64,
+        result: Result<ActionOutcome, BackendError>,
+    },
+}
+
+pub type BackendSink = Arc<dyn Fn(BackendReply) + Send + Sync + 'static>;
+pub type EventSink = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Owns a live SSE subscription separately from immutable `Arc` snapshots.
+/// Dropping closes the underlying stream and releases event listeners.
+pub trait EventSubscription: 'static {}
+
+/// Abstraction over daemon HTTP/SSE endpoints so native tests run against `FakeBackend`.
+pub trait Backend: Send + Sync + 'static {
+    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink);
+    fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink);
+    fn execute_action(&self, action: ActionKind, action_id: u64, reply: BackendSink);
+    fn subscribe_events(&self, _sink: EventSink) -> Option<Box<dyn EventSubscription>> {
+        None
+    }
+}
+
+/// No-op backend used by default on native headless builds without a scripted fake.
+#[derive(Default)]
+pub struct IdleBackend;
+
+impl Backend for IdleBackend {
+    fn fetch_dashboard(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
+    fn fetch_torrent(&self, _hash: InfoHashHex, _epoch: u64, _initial: bool, _reply: BackendSink) {}
+    fn execute_action(&self, _action: ActionKind, _action_id: u64, _reply: BackendSink) {}
+}
+
+/// Recorded request captured by `FakeBackend` for deterministic tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FakeRequest {
+    Dashboard {
+        epoch: u64,
+        initial: bool,
+    },
+    Torrent {
+        hash: InfoHashHex,
+        epoch: u64,
+        initial: bool,
+    },
+    Action {
+        action: ActionKind,
+        action_id: u64,
+    },
+}
+
+struct PendingRequest {
+    request: FakeRequest,
+    reply: BackendSink,
+}
+
+#[derive(Default)]
+struct FakeInner {
+    pending: Vec<PendingRequest>,
+    history: Vec<FakeRequest>,
+    event_sinks: Vec<EventSink>,
+}
+
+/// Hand-written fake backend implementing `Backend` for native unit & headless tests.
+#[derive(Clone, Default)]
+pub struct FakeBackend {
+    inner: Arc<Mutex<FakeInner>>,
+}
+
+impl FakeBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn history(&self) -> Vec<FakeRequest> {
+        self.inner.lock().unwrap().history.clone()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.inner.lock().unwrap().pending.len()
+    }
+
+    pub fn emit_data_changed(&self) {
+        let sinks = self.inner.lock().unwrap().event_sinks.clone();
+        for sink in sinks {
+            sink();
+        }
+    }
+
+    pub fn reply_next_dashboard(
+        &self,
+        result: Result<Arc<DashboardViewData>, BackendError>,
+    ) -> bool {
+        let found = {
+            let mut inner = self.inner.lock().unwrap();
+            let pos = inner
+                .pending
+                .iter()
+                .position(|p| matches!(p.request, FakeRequest::Dashboard { .. }));
+            pos.map(|idx| inner.pending.remove(idx))
+        };
+        let Some(PendingRequest { request, reply }) = found else {
+            return false;
+        };
+        if let FakeRequest::Dashboard { epoch, initial } = request {
+            reply(BackendReply::Dashboard {
+                epoch,
+                initial,
+                result,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reply_next_torrent(
+        &self,
+        result: Result<Arc<TorrentDetailViewData>, BackendError>,
+    ) -> bool {
+        let found = {
+            let mut inner = self.inner.lock().unwrap();
+            let pos = inner
+                .pending
+                .iter()
+                .position(|p| matches!(p.request, FakeRequest::Torrent { .. }));
+            pos.map(|idx| inner.pending.remove(idx))
+        };
+        let Some(PendingRequest { request, reply }) = found else {
+            return false;
+        };
+        if let FakeRequest::Torrent { epoch, initial, .. } = request {
+            reply(BackendReply::Torrent {
+                epoch,
+                initial,
+                result,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reply_next_action(&self, result: Result<ActionOutcome, BackendError>) -> bool {
+        let found = {
+            let mut inner = self.inner.lock().unwrap();
+            let pos = inner
+                .pending
+                .iter()
+                .position(|p| matches!(p.request, FakeRequest::Action { .. }));
+            pos.map(|idx| inner.pending.remove(idx))
+        };
+        let Some(PendingRequest { request, reply }) = found else {
+            return false;
+        };
+        if let FakeRequest::Action { action, action_id } = request {
+            reply(BackendReply::Action {
+                key: action.key(),
+                action_id,
+                result,
+            });
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct FakeSubscription;
+impl EventSubscription for FakeSubscription {}
+
+impl Backend for FakeBackend {
+    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink) {
+        let req = FakeRequest::Dashboard { epoch, initial };
+        let mut inner = self.inner.lock().unwrap();
+        inner.history.push(req.clone());
+        inner.pending.push(PendingRequest {
+            request: req,
+            reply,
+        });
+    }
+
+    fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink) {
+        let req = FakeRequest::Torrent {
+            hash,
+            epoch,
+            initial,
+        };
+        let mut inner = self.inner.lock().unwrap();
+        inner.history.push(req.clone());
+        inner.pending.push(PendingRequest {
+            request: req,
+            reply,
+        });
+    }
+
+    fn execute_action(&self, action: ActionKind, action_id: u64, reply: BackendSink) {
+        let req = FakeRequest::Action { action, action_id };
+        let mut inner = self.inner.lock().unwrap();
+        inner.history.push(req.clone());
+        inner.pending.push(PendingRequest {
+            request: req,
+            reply,
+        });
+    }
+
+    fn subscribe_events(&self, sink: EventSink) -> Option<Box<dyn EventSubscription>> {
+        self.inner.lock().unwrap().event_sinks.push(sink);
+        Some(Box::new(FakeSubscription))
+    }
+}

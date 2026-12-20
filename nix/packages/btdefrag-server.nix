@@ -2,7 +2,6 @@
   lib,
   callPackage,
   rustPlatform,
-  fetchurl,
   pkg-config,
   protobuf,
   openssl,
@@ -21,12 +20,16 @@ in
         ../../btdefrag-cli
         ../../btdefrag-proto
         ../../btdefrag-server
+        ../../btdefrag-ui
+        ../../btdefrag-web-types
         ../../spec
       ];
     };
     cargoLock = {
       lockFile = ../../Cargo.lock;
-      outputHashes."bluth-0.1.6" = "sha256-Jm2Xt0fm4cZpsWmtZezsq/sXDx3QOVfentUXpuKQYPI=";
+      outputHashes = {
+        "rune-0.0.1" = "sha256-WAzNvmfT4lcsCc64fz0vBz+uW5U+b8tvmvD8dzb6HB8=";
+      };
     };
     cargoBuildFlags = ["-p" "btdefrag-server"];
     cargoTestFlags = ["-p" "btdefrag-server"];
@@ -36,8 +39,5 @@ in
     postCheck = beps.after;
     nativeBuildInputs = [pkg-config protobuf];
     buildInputs = [openssl sqlite];
-    env.DATASTAR_JS = fetchurl {
-      url = "https://cdn.jsdelivr.net/gh/starfederation/datastar@v1.0.0-RC.8/bundles/datastar.js";
-      hash = "sha256-x/adLyjKDV9Nyay99c9ZC7QR0CeFx0+GiZxhHYHGrc0=";
-    };
+    env.BTDEFRAG_UI_DIST = callPackage ./btdefrag-ui.nix {};
   }
