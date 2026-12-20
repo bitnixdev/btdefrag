@@ -15,5 +15,6 @@
       inherit inputs;
       sources.devShells = ./nix/devShells;
       sources.packages = ./nix/packages;
+      modules.nixos = [(import ./nix/btdefrag.nix inputs.self)];
     };
 }
