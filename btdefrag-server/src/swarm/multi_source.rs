@@ -102,6 +102,7 @@ pub struct MultiSourceDownload {
     sources: Vec<Arc<DownloadSource>>,
     transfer: Transfer,
     bytes_downloaded: i64,
+    seeding_tx: Option<tokio::sync::mpsc::Sender<crate::swarm::commands::Command>>,
 }
 
 /// A magnet may select thousands of files. Compute the wire offsets,
@@ -394,7 +395,20 @@ impl MultiSourceDownload {
             web,
             transfer,
             bytes_downloaded: 0,
+            seeding_tx: None,
         }
+    }
+
+    pub(super) fn peer_counters(&self) -> Vec<Arc<std::sync::atomic::AtomicUsize>> {
+        self.transfer.peer_counters()
+    }
+
+    pub(super) fn with_seeding(
+        mut self,
+        seeding_tx: Option<tokio::sync::mpsc::Sender<crate::swarm::commands::Command>>,
+    ) -> Self {
+        self.seeding_tx = seeding_tx;
+        self
     }
 
     pub(super) fn joined(
@@ -441,7 +455,12 @@ impl MultiSourceDownload {
             self.web.fill(&self.sources, &outputs.files);
             tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => return self.cancelled().await,
+                _ = self.cancel.cancelled() => {
+                    for output in &mut outputs.files {
+                        output.discard().await;
+                    }
+                    return self.cancelled().await;
+                }
                 _ = progress_timer.tick() => self.record_progress(&outputs.files).await?,
                 response = self.web.receive() => {
                     let (origin, batch) = response?;
@@ -462,6 +481,10 @@ impl MultiSourceDownload {
     }
 
     async fn cancelled(&self) -> Result<DownloadOutcome> {
+        for source in &self.sources {
+            OutputFile::remove_staging(&self.target_path, self.download_id, &source.info_hash)
+                .await;
+        }
         self.db
             .update_download_state(self.download_id, DownloadState::Cancelled)
             .await?;
@@ -576,9 +599,28 @@ impl MultiSourceDownload {
                     continue;
                 }
             }
-            outputs
-                .files
-                .push(OutputFile::temporary(&self.target_path, size).await?);
+            let (mut output, resumed) =
+                OutputFile::staged(&self.target_path, self.download_id, &source.info_hash, size)
+                    .await?;
+            if resumed && size > 0 {
+                for index in source.piece_map().pieces() {
+                    let (range, piece_offset) = source.piece_map().file_slice(index);
+                    if piece_offset != 0
+                        || (range.end - range.start)
+                            != u64::from(source.piece_map().piece_size(index))
+                    {
+                        continue;
+                    }
+                    let data = output.read_unverified(range.clone()).await?;
+                    if source.authenticate(index, &data)? {
+                        output.mark_verified(range)?;
+                    }
+                }
+                if output.bytes_verified > 0 {
+                    self.transfer.verified(i, output.bytes_verified);
+                }
+            }
+            outputs.files.push(output);
         }
         self.recover_local(&rows, &mut outputs).await?;
         for i in 0..outputs.files.len() {
@@ -613,6 +655,7 @@ impl MultiSourceDownload {
             let (path, file_id) = if i != 0
                 && let Some(existing) = existing
             {
+                output.discard().await;
                 existing.clone()
             } else {
                 let mut path = self.target_path.clone();
@@ -630,7 +673,7 @@ impl MultiSourceDownload {
                         output.publish(&path, &digest).await?;
                     } else {
                         match tokio::fs::hard_link(prior, &path).await {
-                            Ok(()) => (),
+                            Ok(()) => output.discard().await,
                             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                                 output.publish(&path, &digest).await?
                             }
@@ -650,7 +693,13 @@ impl MultiSourceDownload {
                     .upsert_managed_file(&digest, self.target_size)
                     .await?;
                 self.db
-                    .upsert_file_location(file_id, &path, meta.ino() as i64, meta.dev() as i64)
+                    .upsert_file_location_with_mtime(
+                        file_id,
+                        &path,
+                        meta.ino() as i64,
+                        meta.dev() as i64,
+                        Some(crate::storage::file_store::metadata_mtime_ns(&meta)),
+                    )
                     .await?;
                 outputs.versions.insert(digest, (path.clone(), file_id));
                 (path, file_id)
@@ -661,6 +710,13 @@ impl MultiSourceDownload {
             self.transfer.published(i, output.bytes_verified);
             outputs.file_ids[i] = Some(file_id);
             published = true;
+            if let Some(ref tx) = self.seeding_tx {
+                let _ = tx
+                    .send(crate::swarm::commands::Command::SeedPublished {
+                        info_hashes: vec![source.info_hash],
+                    })
+                    .await;
+            }
             info!("download {} published {}", self.download_id, path);
         }
         let complete = outputs.file_ids.iter().all(Option::is_some);
@@ -859,6 +915,53 @@ mod tests {
         assert_eq!(files[1].read(0..8).await?, b"abcdefgh");
         cancel.cancel();
         assert_eq!(std::fs::read(path)?, b"abcdefgh");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_outputs_resumes_only_cryptographically_valid_staged_pieces() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("resumed.bin");
+        let full = b"aaaabbbbcccc";
+        let hash = [0x44u8; 20];
+        let source = DownloadSource {
+            info_hash: hash,
+            total_size: full.len() as i64,
+            payload_size: full.len() as u64,
+            file_offset: 0,
+            size: full.len() as i64,
+            map: PieceMap::new(4, full.len() as i64, 0, full.len() as i64),
+            web: None,
+            tracker_url_tiers: Arc::default(),
+            proof: PieceProof::V1(
+                full.chunks(4)
+                    .map(|chunk| Sha1::digest(chunk).into())
+                    .collect(),
+            ),
+            identity: SwarmIdentity::new(hash, Discovery::Public),
+        };
+
+        // Pre-populate persistent staging file with piece 0 valid, piece 1 CORRUPT, piece 2 valid.
+        let part_path = OutputFile::staging_path(&target, 42, &hash).unwrap();
+        std::fs::write(&part_path, b"aaaaXXXXcccc")?;
+
+        let db = OwnDb::connect_in_memory().await?;
+        let cancel = CancellationToken::new();
+        let mut download = MultiSourceDownload::joined(
+            42,
+            target.clone(),
+            full.len() as i64,
+            db.clone(),
+            cancel.clone(),
+            vec![source],
+            &mut pool(db.clone()),
+        );
+        let outputs = download.open_outputs().await?;
+        assert_eq!(outputs.files[0].bytes_verified, 8);
+        assert!(outputs.files[0].covers(0..4));
+        assert!(!outputs.files[0].covers(4..8));
+        assert!(outputs.files[0].covers(8..12));
+        cancel.cancel();
         Ok(())
     }
 }

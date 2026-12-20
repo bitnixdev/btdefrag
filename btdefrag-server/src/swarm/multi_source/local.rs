@@ -74,6 +74,7 @@ impl Reuse<'_> {
             if let Some(mut linked) = file.linked(path, self.source.size).await
                 && self.verifies(&mut linked).await?
             {
+                out.discard().await;
                 *out = linked;
                 return Ok(());
             }

@@ -159,6 +159,9 @@ impl OwnDb {
                     sqlx::query("PRAGMA foreign_keys = ON")
                         .execute(&mut *conn)
                         .await?;
+                    sqlx::query("PRAGMA busy_timeout = 5000")
+                        .execute(&mut *conn)
+                        .await?;
                     Ok(())
                 })
             })
@@ -232,7 +235,7 @@ impl OwnDb {
     ) -> Result<Vec<[u8; 20]>> {
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .context("begin upsert_file_location tx")?;
         let prior = sqlx::query_as::<_, (i64, i64, i64)>(

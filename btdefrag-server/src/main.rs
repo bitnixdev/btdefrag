@@ -427,16 +427,18 @@ async fn main() -> Result<()> {
 
     // Set up download coordinator if database is available
     let downloads = if let Some(ref db) = own_db {
-        let dl_coord = Downloads::new(
+        let mut dl_coord = Downloads::new(
             db.clone(),
             tracker_client.clone(),
             routes.clone(),
             peer_id,
             listen_port,
-        );
-        let dl_coord = Arc::new(tokio::sync::Mutex::new(
-            dl_coord.with_webseeds(args.webseeds),
-        ));
+        )
+        .with_webseeds(args.webseeds);
+        if let Some(ref tx) = command_tx {
+            dl_coord = dl_coord.with_seeding(tx.clone());
+        }
+        let dl_coord = Arc::new(tokio::sync::Mutex::new(dl_coord));
 
         // Resume any in-progress downloads from previous session
         {

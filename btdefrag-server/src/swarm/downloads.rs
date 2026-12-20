@@ -32,6 +32,7 @@ use stored::Resumption;
 struct ActiveDownload {
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<bool>,
+    peers: Vec<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 pub struct Downloads {
@@ -42,6 +43,7 @@ pub struct Downloads {
     routes: SwarmRoutes,
     active_downloads: HashMap<i64, ActiveDownload>,
     swarms: SwarmPool,
+    seeding_tx: Option<tokio::sync::mpsc::Sender<crate::swarm::commands::Command>>,
 }
 
 /// Info about a download for listing.
@@ -453,7 +455,16 @@ impl Downloads {
             listen_port,
             routes,
             active_downloads: HashMap::new(),
+            seeding_tx: None,
         }
+    }
+
+    pub fn with_seeding(
+        mut self,
+        seeding_tx: tokio::sync::mpsc::Sender<crate::swarm::commands::Command>,
+    ) -> Self {
+        self.seeding_tx = Some(seeding_tx);
+        self
     }
 
     pub fn with_webseeds(self, enabled: bool) -> Self {
@@ -558,15 +569,18 @@ impl Downloads {
 
     fn launch(&mut self, id: i64, path: &str, size: i64, sources: Vec<DownloadSource>) {
         let cancel = CancellationToken::new();
+        let target_path = PathBuf::from(path);
         let download = MultiSourceDownload::joined(
             id,
-            PathBuf::from(path),
+            target_path.clone(),
             size,
             self.db.clone(),
             cancel.clone(),
             sources,
             &mut self.swarms,
-        );
+        )
+        .with_seeding(self.seeding_tx.clone());
+        let peers = download.peer_counters();
         let db = self.db.clone();
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
@@ -574,14 +588,32 @@ impl Downloads {
             stop.cancel();
             if let Err(ref error) = result {
                 log::error!("download {id} failed: {error:#}");
+                if let Ok(rows) = db.get_download_sources(id).await {
+                    for source in rows {
+                        if let Ok(hash) = <[u8; 20]>::try_from(source.info_hash.as_slice()) {
+                            crate::storage::output::OutputFile::remove_staging(
+                                &target_path,
+                                id,
+                                &hash,
+                            )
+                            .await;
+                        }
+                    }
+                }
                 if let Err(e) = db.update_download_state(id, DownloadState::Failed).await {
                     log::error!("download {id}: {e:#}");
                 }
             }
             matches!(result, Ok(DownloadOutcome::Cancelled))
         });
-        self.active_downloads
-            .insert(id, ActiveDownload { cancel, task });
+        self.active_downloads.insert(
+            id,
+            ActiveDownload {
+                cancel,
+                task,
+                peers,
+            },
+        );
         info!("started download {id} -> {path}");
     }
 
@@ -601,6 +633,19 @@ impl Downloads {
                     output_paths.push(path.clone());
                 }
             }
+            let peers_connected = self
+                .active_downloads
+                .get(&row.id)
+                .filter(|active| !active.task.is_finished())
+                .map(|active| {
+                    let count: usize = active
+                        .peers
+                        .iter()
+                        .map(|p| p.load(std::sync::atomic::Ordering::Relaxed))
+                        .sum();
+                    u32::try_from(count).unwrap_or(u32::MAX)
+                })
+                .unwrap_or(0);
             result.push(DownloadStatus {
                 output_paths,
                 download_id: row.id,
@@ -613,14 +658,14 @@ impl Downloads {
                 bytes_downloaded: row.bytes_downloaded,
                 bytes_verified: row.bytes_verified,
                 source_count: sources.len() as i32,
-                peers_connected: None,
+                peers_connected: Some(peers_connected),
             });
         }
 
         Ok(result)
     }
 
-    /// Cancel an active download.
+    /// Cancel an active download and clean up any persisted staging files.
     pub async fn cancel_download(&mut self, download_id: i64) -> Result<bool> {
         if let Some(active) = self.active_downloads.remove(&download_id)
             && !active.task.is_finished()
@@ -628,7 +673,28 @@ impl Downloads {
             active.cancel.cancel();
             return Ok(active.task.await?);
         }
-        self.db.cancel_resumable_download(download_id).await
+        let cancelled = self.db.cancel_resumable_download(download_id).await?;
+        if cancelled
+            && let Some(row) = self
+                .db
+                .get_active_downloads()
+                .await?
+                .into_iter()
+                .find(|r| r.id == download_id)
+        {
+            let sources = self.db.get_download_sources(download_id).await?;
+            for source in sources {
+                if let Ok(hash) = <[u8; 20]>::try_from(source.info_hash.as_slice()) {
+                    crate::storage::output::OutputFile::remove_staging(
+                        std::path::Path::new(&row.target_path),
+                        download_id,
+                        &hash,
+                    )
+                    .await;
+                }
+            }
+        }
+        Ok(cancelled)
     }
 }
 

@@ -80,6 +80,9 @@ pub enum Command {
         source_file_index: i32,
         reply: oneshot::Sender<Result<FillFileResult>>,
     },
+    /// Promote or refresh seeding swarms for torrents whose downloaded files
+    /// were just published.
+    SeedPublished { info_hashes: Vec<[u8; 20]> },
 }
 
 #[cfg(test)]

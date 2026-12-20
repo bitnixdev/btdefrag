@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     io::{ErrorKind, SeekFrom},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::{NamedTempFile, TempPath};
 use tokio::{
@@ -18,11 +18,17 @@ enum VersionDigest {
     Verified([u8; 32]),
 }
 
+enum Staging {
+    None,
+    Temporary(TempPath),
+    Persistent(PathBuf),
+}
+
 /// One version of the target file. Ranges are disjoint, non-adjacent
 /// half-open file offsets. Only successfully written bytes count as verified.
 pub struct OutputFile {
     file: File,
-    temporary: Option<TempPath>,
+    staging: Staging,
     digest: VersionDigest,
     size: u64,
     ranges: BTreeMap<u64, u64>,
@@ -42,7 +48,7 @@ impl OutputFile {
             .truncate(false)
             .open(path)
             .await?;
-        Self::allocate(file, size, None).await
+        Self::allocate(file, size, Staging::None).await
     }
 
     /// Stage a version on the destination filesystem. Cancellation drops the
@@ -56,14 +62,106 @@ impl OutputFile {
         let (file, path) = tokio::task::spawn_blocking(move || NamedTempFile::new_in(parent))
             .await??
             .into_parts();
-        Self::allocate(File::from_std(file), size, Some(path)).await
+        Self::allocate(File::from_std(file), size, Staging::Temporary(path)).await
     }
 
-    async fn allocate(file: File, size: u64, temporary: Option<TempPath>) -> Result<Self> {
+    /// Deterministic staging path for a resumable partial download.
+    pub fn staging_path(target: &Path, download_id: i64, info_hash: &[u8; 20]) -> Option<PathBuf> {
+        let parent = target.parent()?;
+        Some(parent.join(format!(
+            ".btdefrag-part-{download_id}-{}",
+            hex::encode(info_hash)
+        )))
+    }
+
+    /// Open or create a persistent staging file that survives restarts so
+    /// previously verified pieces can be cryptographically re-verified and
+    /// resumed. Returns `(output, resumed_existing)`.
+    pub async fn staged(
+        target: &Path,
+        download_id: i64,
+        info_hash: &[u8; 20],
+        size: u64,
+    ) -> Result<(Self, bool)> {
+        let part_path = Self::staging_path(target, download_id, info_hash)
+            .context("missing target directory")?;
+        if let Some(parent) = part_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let existing_meta = match tokio::fs::symlink_metadata(&part_path).await {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(ref meta) = existing_meta {
+            use std::os::unix::fs::MetadataExt;
+            if meta.is_file() && meta.len() == size && meta.nlink() == 1 {
+                let file = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&part_path)
+                    .await?;
+                let stat = file.metadata().await?;
+                ensure!(
+                    stat.is_file()
+                        && stat.ino() == meta.ino()
+                        && stat.dev() == meta.dev()
+                        && stat.len() == size
+                        && stat.nlink() == 1,
+                    "staging file changed or is multiply linked: {}",
+                    part_path.display()
+                );
+                let output = Self {
+                    file,
+                    staging: Staging::Persistent(part_path),
+                    digest: VersionDigest::Unknown,
+                    size,
+                    ranges: BTreeMap::new(),
+                    bytes_verified: 0,
+                };
+                return Ok((output, true));
+            }
+            ensure!(
+                meta.is_file(),
+                "staging path is not a regular file: {}",
+                part_path.display()
+            );
+            let _ = tokio::fs::remove_file(&part_path).await;
+        }
+        // O_CREAT | O_EXCL (`create_new(true)`) atomically refuses symlinks.
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+            .await?;
+        let output = Self::allocate(file, size, Staging::Persistent(part_path)).await?;
+        Ok((output, false))
+    }
+
+    /// Remove a persistent staging file (used when cancelling a download).
+    pub async fn remove_staging(target: &Path, download_id: i64, info_hash: &[u8; 20]) {
+        if let Some(part_path) = Self::staging_path(target, download_id, info_hash) {
+            let _ = tokio::fs::remove_file(part_path).await;
+        }
+    }
+
+    /// Explicitly discard a staged file (e.g. on cancellation).
+    pub async fn discard(&mut self) {
+        match std::mem::replace(&mut self.staging, Staging::None) {
+            Staging::Persistent(path) => {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            Staging::Temporary(temp) => drop(temp),
+            Staging::None => {}
+        }
+    }
+
+    async fn allocate(file: File, size: u64, staging: Staging) -> Result<Self> {
         file.set_len(size).await?;
         Ok(Self {
             file,
-            temporary,
+            staging,
             digest: VersionDigest::Unknown,
             size,
             ranges: BTreeMap::new(),
@@ -98,7 +196,7 @@ impl OutputFile {
             .await?
             .context("missing local copy")?;
         Ok(Self {
-            temporary: Some(staged),
+            staging: Staging::Temporary(staged),
             digest: VersionDigest::Linked(digest),
             ..copy
         })
@@ -119,7 +217,7 @@ impl OutputFile {
         );
         Ok(Some(Self {
             file,
-            temporary: None,
+            staging: Staging::None,
             digest: VersionDigest::Verified(digest),
             size,
             ranges: BTreeMap::from([(0, size)]),
@@ -161,6 +259,52 @@ impl OutputFile {
         Ok(bytes)
     }
 
+    /// Read raw bytes from a resumed staging file for cryptographic verification
+    /// before marking the range verified.
+    pub(crate) async fn read_unverified(&mut self, range: Range<u64>) -> Result<Vec<u8>> {
+        ensure!(
+            !range.is_empty() && range.end <= self.size,
+            "invalid target range"
+        );
+        let mut bytes = vec![0; usize::try_from(range.end - range.start)?];
+        self.file.seek(SeekFrom::Start(range.start)).await?;
+        self.file.read_exact(&mut bytes).await?;
+        Ok(bytes)
+    }
+
+    /// Record a byte range already on disk as cryptographically verified.
+    pub(crate) fn mark_verified(&mut self, range: Range<u64>) -> Result<()> {
+        ensure!(
+            !range.is_empty() && range.end <= self.size,
+            "invalid target range"
+        );
+        let offset = range.start;
+        let end = range.end;
+        let start = self
+            .ranges
+            .range(..=offset)
+            .next_back()
+            .filter(|&(_, &right)| right >= offset)
+            .map_or(offset, |(&left, _)| left);
+        let mut merged_end = end;
+        let mut added = end - offset;
+        for (&left, &right) in self.ranges.range(start..=end) {
+            let overlap = left.max(offset);
+            let len = right.min(end).saturating_sub(overlap);
+            merged_end = merged_end.max(right);
+            added -= len;
+        }
+        if added == 0 {
+            return Ok(());
+        }
+        while let Some((&key, _)) = self.ranges.range(start..=end).next() {
+            self.ranges.remove(&key);
+        }
+        self.ranges.insert(start, merged_end);
+        self.bytes_verified += added;
+        Ok(())
+    }
+
     pub async fn digest(&mut self) -> Result<[u8; 32]> {
         ensure!(self.bytes_verified == self.size, "incomplete target file");
         if let VersionDigest::Verified(hash) = self.digest {
@@ -194,33 +338,88 @@ impl OutputFile {
         }
     }
 
-    /// Publish a complete temporary version without replacing another file.
+    /// Publish a complete staged version without replacing another file.
     /// A restart may encounter the same version already published.
     pub async fn publish(&mut self, path: &Path, sha256: &[u8]) -> Result<()> {
         ensure!(self.digest().await? == sha256, "incorrect version digest");
-        let temp = self.temporary.take().context("no temporary version")?;
-        let destination = path.to_owned();
-        let result =
-            tokio::task::spawn_blocking(move || temp.persist_noclobber(destination)).await?;
-        if let Err(err) = result {
-            self.temporary = Some(err.path);
-            if err.error.kind() != ErrorKind::AlreadyExists {
-                return Err(err.error.into());
+        match std::mem::replace(&mut self.staging, Staging::None) {
+            Staging::Temporary(temp) => {
+                let destination = path.to_owned();
+                let result =
+                    tokio::task::spawn_blocking(move || temp.persist_noclobber(destination))
+                        .await?;
+                if let Err(err) = result {
+                    self.staging = Staging::Temporary(err.path);
+                    if err.error.kind() != ErrorKind::AlreadyExists {
+                        return Err(err.error.into());
+                    }
+                    ensure!(
+                        tokio::fs::symlink_metadata(path).await?.is_file(),
+                        "expected a regular file at {}",
+                        path.display()
+                    );
+                    let mut existing = File::open(path).await?;
+                    ensure!(
+                        Self::hash_file(&mut existing, self.size).await? == sha256,
+                        "different content already exists at {}",
+                        path.display()
+                    );
+                    self.staging = Staging::None;
+                }
+                Ok(())
             }
-            ensure!(
-                tokio::fs::symlink_metadata(path).await?.is_file(),
-                "expected a regular file at {}",
-                path.display()
-            );
-            let mut existing = File::open(path).await?;
-            ensure!(
-                Self::hash_file(&mut existing, self.size).await? == sha256,
-                "different content already exists at {}",
-                path.display()
-            );
-            self.temporary = None;
+            Staging::Persistent(part_path) => {
+                use std::os::unix::fs::MetadataExt;
+                let open_meta = self.file.metadata().await?;
+                let expected_ino = open_meta.ino();
+                let expected_dev = open_meta.dev();
+                let path_meta = tokio::fs::symlink_metadata(&part_path).await?;
+                if !path_meta.is_file()
+                    || path_meta.ino() != expected_ino
+                    || path_meta.dev() != expected_dev
+                {
+                    self.staging = Staging::Persistent(part_path);
+                    anyhow::bail!("staging file identity changed before publication");
+                }
+                let src = part_path.clone();
+                let dst = path.to_owned();
+                let link_res =
+                    tokio::task::spawn_blocking(move || std::fs::hard_link(&src, &dst)).await?;
+                match link_res {
+                    Ok(()) => {
+                        let dst_meta = tokio::fs::symlink_metadata(path).await?;
+                        if dst_meta.ino() != expected_ino || dst_meta.dev() != expected_dev {
+                            let _ = tokio::fs::remove_file(path).await;
+                            self.staging = Staging::Persistent(part_path);
+                            anyhow::bail!("published destination inode mismatch");
+                        }
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        Ok(())
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                        if !tokio::fs::symlink_metadata(path)
+                            .await
+                            .is_ok_and(|m| m.is_file())
+                        {
+                            self.staging = Staging::Persistent(part_path);
+                            anyhow::bail!("expected a regular file at {}", path.display());
+                        }
+                        let mut existing = File::open(path).await?;
+                        if Self::hash_file(&mut existing, self.size).await? != sha256 {
+                            self.staging = Staging::Persistent(part_path);
+                            anyhow::bail!("different content already exists at {}", path.display());
+                        }
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.staging = Staging::Persistent(part_path);
+                        Err(err.into())
+                    }
+                }
+            }
+            Staging::None => anyhow::bail!("no staged version"),
         }
-        Ok(())
     }
 
     pub async fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
@@ -289,6 +488,53 @@ mod tests {
         assert!(!output.covers(0..13));
         drop(output);
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persistent_staging_survives_drop_publishes_and_cleans_up_on_discard() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("resumable.bin");
+        let hash = [0xABu8; 20];
+
+        // 1. Write partial data and drop (simulating server restart).
+        let (mut first, resumed) = OutputFile::staged(&target, 7, &hash, 12).await?;
+        assert!(!resumed);
+        first.write(0, b"head").await?;
+        drop(first);
+
+        // Staging file must survive drop and reopen as resumed.
+        let (mut second, resumed) = OutputFile::staged(&target, 7, &hash, 12).await?;
+        assert!(resumed);
+        assert_eq!(second.read_unverified(0..4).await?, b"head");
+        second.mark_verified(0..4)?;
+        assert_eq!(second.bytes_verified, 4);
+        assert!(second.covers(0..4));
+
+        // Complete and publish: staging file must be removed and target written.
+        second.write(4, b"bodytail").await?;
+        let digest = second.digest().await?;
+        second.publish(&target, &digest).await?;
+        assert_eq!(std::fs::read(&target)?, b"headbodytail");
+        assert!(
+            !OutputFile::staging_path(&target, 7, &hash)
+                .unwrap()
+                .exists(),
+            "staging file must be cleaned up after publish"
+        );
+
+        // 2. Discard on cancellation removes staging file without touching target.
+        let cancel_target = dir.path().join("cancelled.bin");
+        let (mut cancelled, _) = OutputFile::staged(&cancel_target, 8, &hash, 8).await?;
+        cancelled.write(0, b"part").await?;
+        cancelled.discard().await;
+        assert!(!cancel_target.exists());
+        assert!(
+            !OutputFile::staging_path(&cancel_target, 8, &hash)
+                .unwrap()
+                .exists(),
+            "staging file must be removed on discard"
+        );
         Ok(())
     }
 

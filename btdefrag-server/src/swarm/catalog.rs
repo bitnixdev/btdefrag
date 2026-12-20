@@ -427,6 +427,71 @@ impl SeedCatalog {
         }
     }
 
+    /// Promote or refresh seeding swarms for torrents that just gained verified
+    /// pieces from a completed download. Respects `TorrentState::Stopped`.
+    pub async fn seed_published(&mut self, info_hashes: &[[u8; 20]]) {
+        let mut seen = std::collections::HashSet::new();
+        for &topic in info_hashes {
+            if !seen.insert(topic) {
+                continue;
+            }
+            let Ok(Some(row)) = self.db.get_torrent_info(&topic).await else {
+                continue;
+            };
+            if row.state == TorrentState::Stopped {
+                continue;
+            }
+            let Ok(indices) = self.db.get_have_piece_indices(&topic).await else {
+                continue;
+            };
+            if indices.is_empty() {
+                continue;
+            }
+            if let Some(swarm) = self.active_swarms.get(&topic) {
+                if row.meta_version == TorrentVersion::Merkle {
+                    // Rebuild Merkle seed so its live MerkleTorrent reloads newly persisted proofs.
+                    if let Some(old) = self.active_swarms.remove(&topic) {
+                        self.routes.unregister(&old.cancel()).await;
+                    }
+                    if let Err(e) = self.restore_swarm(row).await {
+                        warn!("failed to refresh Merkle seed {}: {e}", hex::encode(topic));
+                    }
+                } else if let Ok(layout) = self
+                    .db
+                    .get_torrent_layout(&topic, row.meta_version, row.piece_length)
+                    .await
+                {
+                    let available = Bitfield::from_indices(layout.total_pieces, &indices);
+                    if let Ok(view) = SeedView::measured(layout, available) {
+                        swarm.publish(Arc::new(view));
+                    }
+                }
+            } else {
+                let seeding_row = crate::db::own::TorrentRow {
+                    state: TorrentState::Seeding,
+                    ..row
+                };
+                match self.restore_swarm(seeding_row).await {
+                    Ok(()) => {
+                        if let Err(e) = self
+                            .db
+                            .update_torrent_state(&topic, TorrentState::Seeding)
+                            .await
+                        {
+                            warn!("failed to persist seeding state for published torrent: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "failed to start seeding published torrent {}: {e}",
+                            hex::encode(topic)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn candidate_proof_for_metainfo(meta: &Metainfo) -> Arc<CandidateProof> {
         let mut proof = match &meta.verification {
             Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
@@ -3059,6 +3124,30 @@ mod tests {
         assert_eq!(
             db.get_torrent_info(&info_hash).await?.unwrap().state,
             TorrentState::Stopped
+        );
+
+        // 5. seed_published respects Stopped, and promotes Registered once eligible.
+        catalog.seed_published(&[info_hash]).await;
+        assert!(
+            !catalog.active_swarms.contains_key(&info_hash),
+            "seed_published must not restart a Stopped torrent"
+        );
+        db.update_torrent_state(&info_hash, TorrentState::Registered)
+            .await?;
+        catalog
+            .attach_paths(&info_hash, &[path_b.to_string_lossy().into_owned()])
+            .await?;
+        catalog.stop_torrent(&info_hash).await?;
+        db.update_torrent_state(&info_hash, TorrentState::Registered)
+            .await?;
+        catalog.seed_published(&[info_hash]).await;
+        assert!(
+            catalog.active_swarms.contains_key(&info_hash),
+            "seed_published must promote a Registered torrent with verified pieces to seeding"
+        );
+        assert_eq!(
+            db.get_torrent_info(&info_hash).await?.unwrap().state,
+            TorrentState::Seeding
         );
         Ok(())
     }

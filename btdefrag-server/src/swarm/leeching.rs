@@ -297,6 +297,7 @@ impl DialQueue {
 
 pub struct LeechingSwarm {
     pub verified: VerifiedPieces,
+    pub(super) peer_count: Arc<std::sync::atomic::AtomicUsize>,
     info_hash: [u8; 20],
     peer_id: [u8; 20],
     trackers: TrackerSession,
@@ -369,6 +370,7 @@ impl LeechingSwarm {
             event_rx,
             piece_count,
             verified: VerifiedPieces::new(piece_count),
+            peer_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             peer_bitfields: HashMap::new(),
             swarm_event_tx,
             swarm_command_rx,
@@ -584,6 +586,8 @@ impl LeechingSwarm {
         for (_pid, handle) in self.peers.drain() {
             let _ = handle.cmd_tx.send(PeerCommand::Shutdown).await;
         }
+        self.peer_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn priority(&self) -> PeerPriority {
@@ -1302,9 +1306,12 @@ impl LeechingSwarm {
     }
 
     fn update_peer_count_in_db(&self) {
+        let count = self.peers.len();
+        self.peer_count
+            .store(count, std::sync::atomic::Ordering::Relaxed);
         let db = self.db.clone();
         let info_hash = self.info_hash;
-        let peer_count = self.peers.len() as i32;
+        let peer_count = count as i32;
         tokio::spawn(async move {
             let _ = db.update_peer_count(&info_hash, peer_count).await;
         });
@@ -1351,6 +1358,8 @@ impl LeechingSwarm {
                     })
                     .await;
             }
+            self.peer_count
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             let _ = self
                 .swarm_event_tx
                 .send(SwarmEvent::Offers(Bitfield::empty(self.piece_count)))

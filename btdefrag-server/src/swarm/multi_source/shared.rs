@@ -165,6 +165,7 @@ impl SwarmPool {
             merkle,
             web: self.web.as_ref().map(|access| Arc::new(access.for_swarm())),
             account: swarm.account.clone(),
+            peers: swarm.peer_count.clone(),
             offers,
             verified: verified.clone(),
             requests,
@@ -276,6 +277,7 @@ struct Session {
     merkle: Option<crate::bep::bep_0030::MerkleTorrent>,
     web: Option<Arc<crate::bep::bep_0019::WebAccess>>,
     account: Account,
+    peers: Arc<std::sync::atomic::AtomicUsize>,
     offers: watch::Receiver<Bitfield>,
     verified: VerifiedPieces,
     additions: tokio::sync::watch::Sender<Contacts>,
@@ -317,6 +319,13 @@ impl Transfer {
                     None => Arc::new(source),
                 }
             })
+            .collect()
+    }
+
+    pub(super) fn peer_counters(&self) -> Vec<Arc<std::sync::atomic::AtomicUsize>> {
+        self.sessions
+            .iter()
+            .map(|sub| sub.session.peers.clone())
             .collect()
     }
 

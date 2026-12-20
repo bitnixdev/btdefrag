@@ -153,6 +153,11 @@ impl SeedingLoop {
                 }
                 let _ = reply.send(result);
             }
+
+            Command::SeedPublished { info_hashes } => {
+                self.catalog.seed_published(&info_hashes).await;
+                self.emit_event();
+            }
         }
     }
 }
