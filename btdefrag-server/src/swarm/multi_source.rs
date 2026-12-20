@@ -447,10 +447,16 @@ impl MultiSourceDownload {
         let mut windows = self.transfer.windows(&self.sources);
         let mut progress_timer = interval(PROGRESS_INTERVAL);
         loop {
-            for ((window, source), file) in
-                windows.iter_mut().zip(&self.sources).zip(&outputs.files)
-            {
-                window.fill(source, file).await?;
+            for i in 0..windows.len() {
+                let avoid: Vec<std::ops::Range<u64>> = windows
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .flat_map(|(j, w)| w.active_ranges(&self.sources[j]))
+                    .collect();
+                windows[i]
+                    .fill(&self.sources[i], &outputs.files[i], &avoid)
+                    .await?;
             }
             self.web.fill(&self.sources, &outputs.files);
             tokio::select! {
@@ -558,15 +564,64 @@ impl MultiSourceDownload {
                     continue;
                 }
                 for piece in target.piece_map().intersecting(&changed) {
-                    let (range, _) = target.piece_map().file_slice(piece);
-                    if files[dest].covers(range.clone()) || !files[donor].covers(range.clone()) {
+                    let (range, piece_offset) = target.piece_map().file_slice(piece);
+                    if files[dest].covers(range.clone()) {
                         continue;
                     }
-                    let data = files[donor].read(range.clone()).await?;
-                    if !target.accepts_range(piece, &data, source, index)? {
+                    if files[donor].covers(range.clone()) {
+                        let data = files[donor].read(range.clone()).await?;
+                        if !target.accepts_range(piece, &data, source, index)? {
+                            continue;
+                        }
+                        files[dest].write(range.start, &data).await?;
+                        ready.push_back((dest, piece));
                         continue;
                     }
-                    files[dest].write(range.start, &data).await?;
+                    // Multi-donor assembly: when a target piece is self-verifiable
+                    // (entirely inside this file) and no single donor covers all of
+                    // `range`, assemble contiguous verified slices across all donors
+                    // and cryptographically authenticate against `target`.
+                    if piece_offset != 0
+                        || (range.end - range.start)
+                            != u64::from(target.piece_map().piece_size(piece))
+                    {
+                        continue;
+                    }
+                    let mut segments: Vec<(usize, std::ops::Range<u64>)> = Vec::new();
+                    let mut cursor = range.start;
+                    while cursor < range.end {
+                        // Prefer already-verified bytes in `dest`, then `donor`, then
+                        // whichever other donor extends furthest past `cursor`.
+                        let best = files[dest]
+                            .covering_end(cursor)
+                            .map(|end| (dest, end))
+                            .or_else(|| files[donor].covering_end(cursor).map(|end| (donor, end)))
+                            .or_else(|| {
+                                files
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(k, _)| k != dest && k != donor)
+                                    .filter_map(|(k, f)| f.covering_end(cursor).map(|end| (k, end)))
+                                    .max_by_key(|&(_, end)| end)
+                            });
+                        let Some((src_idx, cover_end)) = best else {
+                            break;
+                        };
+                        let seg_end = cover_end.min(range.end);
+                        segments.push((src_idx, cursor..seg_end));
+                        cursor = seg_end;
+                    }
+                    if cursor != range.end {
+                        continue;
+                    }
+                    let mut assembled = Vec::with_capacity((range.end - range.start) as usize);
+                    for (src_idx, seg) in segments {
+                        assembled.extend_from_slice(&files[src_idx].read(seg).await?);
+                    }
+                    if !target.authenticate(piece, &assembled)? {
+                        continue;
+                    }
+                    files[dest].write(range.start, &assembled).await?;
                     ready.push_back((dest, piece));
                 }
             }
@@ -962,6 +1017,199 @@ mod tests {
         assert!(!outputs.files[0].covers(4..8));
         assert!(outputs.files[0].covers(8..12));
         cancel.cancel();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn property_multi_donor_assembles_large_pieces_and_rejects_mismatch() -> Result<()> {
+        use rand::rngs::StdRng;
+        use rand::{RngCore, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(0xD040_BEEF_0001);
+        let dir = tempfile::tempdir()?;
+
+        // (file_len, donor_a_piece, donor_b_piece, target_c_piece)
+        let layouts: &[(usize, usize, usize, usize)] =
+            &[(16, 4, 4, 8), (24, 4, 6, 12), (32, 8, 8, 16)];
+
+        for (case_idx, &(file_len, piece_a, piece_b, piece_c)) in layouts.iter().enumerate() {
+            let mut full = vec![0u8; file_len];
+            rng.fill_bytes(&mut full);
+
+            let make_src = |id: u8, bytes: &[u8], piece_len: usize| DownloadSource {
+                info_hash: [id; 20],
+                total_size: bytes.len() as i64,
+                payload_size: bytes.len() as u64,
+                file_offset: 0,
+                size: bytes.len() as i64,
+                map: PieceMap::new(piece_len as i64, bytes.len() as i64, 0, bytes.len() as i64),
+                web: None,
+                tracker_url_tiers: Arc::default(),
+                proof: PieceProof::V1(
+                    bytes
+                        .chunks(piece_len)
+                        .map(|chunk| Sha1::digest(chunk).into())
+                        .collect(),
+                ),
+                identity: SwarmIdentity::new([id; 20], Discovery::Public),
+            };
+
+            let sources = vec![
+                make_src(1, &full, piece_a),
+                make_src(2, &full, piece_b),
+                make_src(3, &full, piece_c),
+            ];
+            let db = OwnDb::connect_in_memory().await?;
+            let cancel = CancellationToken::new();
+            let target = dir.path().join(format!("assembled_{case_idx}.bin"));
+            let mut download = MultiSourceDownload::joined(
+                case_idx as i64 + 1,
+                target.clone(),
+                file_len as i64,
+                db.clone(),
+                cancel.clone(),
+                sources,
+                &mut pool(db.clone()),
+            );
+            let mut files = vec![
+                OutputFile::temporary(&target, file_len as u64).await?,
+                OutputFile::temporary(&target, file_len as u64).await?,
+                OutputFile::temporary(&target, file_len as u64).await?,
+            ];
+
+            // Feed complementary non-complete subsets to Donor A and Donor B so
+            // neither donor alone ever covers a complete piece of Target C,
+            // including uneven overlapping piece grids (4 + 6 -> 12).
+            for (idx, chunk) in full.chunks(piece_a).enumerate() {
+                let start = idx * piece_a;
+                // Give Donor A every piece starting in the first half of each Target C piece.
+                if (start % piece_c) < (piece_c / 2) {
+                    download.feed(0, idx as u32, chunk, &mut files).await?;
+                }
+            }
+            assert_eq!(
+                files[2].bytes_verified, 0,
+                "case {case_idx}: target C must have 0 bytes before complementary donor arrives"
+            );
+            for (idx, chunk) in full.chunks(piece_b).enumerate() {
+                let end = ((idx + 1) * piece_b).min(file_len);
+                // Give Donor B every piece ending in the second half of each Target C piece.
+                if ((end - 1) % piece_c) >= (piece_c / 2) {
+                    download.feed(1, idx as u32, chunk, &mut files).await?;
+                }
+            }
+            assert_eq!(
+                files[2].bytes_verified, file_len as u64,
+                "case {case_idx}: target C must assemble 100% from donors A + B"
+            );
+            assert_eq!(files[2].read(0..file_len as u64).await?, full);
+            cancel.cancel();
+        }
+
+        // Mismatch test: Donor B has a different version -> Target C must reject assembly.
+        let full_v1 = b"AAAAAAAABBBBBBBB";
+        let full_v2 = b"AAAAAAAAXXXXXXXX";
+        let make_src = |id: u8, bytes: &[u8], piece_len: usize| DownloadSource {
+            info_hash: [id; 20],
+            total_size: bytes.len() as i64,
+            payload_size: bytes.len() as u64,
+            file_offset: 0,
+            size: bytes.len() as i64,
+            map: PieceMap::new(piece_len as i64, bytes.len() as i64, 0, bytes.len() as i64),
+            web: None,
+            tracker_url_tiers: Arc::default(),
+            proof: PieceProof::V1(
+                bytes
+                    .chunks(piece_len)
+                    .map(|chunk| Sha1::digest(chunk).into())
+                    .collect(),
+            ),
+            identity: SwarmIdentity::new([id; 20], Discovery::Public),
+        };
+        let db = OwnDb::connect_in_memory().await?;
+        let cancel = CancellationToken::new();
+        let target = dir.path().join("mismatch.bin");
+        let mut download = MultiSourceDownload::joined(
+            99,
+            target.clone(),
+            16,
+            db.clone(),
+            cancel.clone(),
+            vec![
+                make_src(10, full_v1, 8),
+                make_src(11, full_v2, 8),
+                make_src(12, full_v1, 16),
+            ],
+            &mut pool(db.clone()),
+        );
+        let mut files = vec![
+            OutputFile::temporary(&target, 16).await?,
+            OutputFile::temporary(&target, 16).await?,
+            OutputFile::temporary(&target, 16).await?,
+        ];
+        download.feed(0, 0, &full_v1[..8], &mut files).await?;
+        download.feed(1, 1, &full_v2[8..], &mut files).await?;
+        assert_eq!(
+            files[2].bytes_verified, 0,
+            "mismatched multi-donor bytes must be rejected by target C"
+        );
+        cancel.cancel();
+
+        // Truly complementary donors (neither can propagate to the other):
+        // Donor A = "AAAAXXXX", Donor B = "YYYYBBBB", Target C (V1 & V2) = "AAAABBBB".
+        let donor_a = b"AAAAXXXX";
+        let donor_b = b"YYYYBBBB";
+        let target_ab = b"AAAABBBB";
+        let v2_root = crate::bep::bep_0052::merkle::merkle_root(target_ab);
+        let v2_target = DownloadSource {
+            info_hash: [22; 20],
+            total_size: 8,
+            payload_size: 8,
+            file_offset: 0,
+            size: 8,
+            map: PieceMap::new(16_384, 8, 0, 8),
+            web: None,
+            tracker_url_tiers: Arc::default(),
+            proof: PieceProof::V2 {
+                count: 1,
+                file: MerkleVerification::from_layer(v2_root, 16_384, 8, None).unwrap(),
+            },
+            identity: SwarmIdentity::new([22; 20], Discovery::Public),
+        };
+        let db2 = OwnDb::connect_in_memory().await?;
+        let cancel2 = CancellationToken::new();
+        let target2 = dir.path().join("complementary.bin");
+        let mut dl2 = MultiSourceDownload::joined(
+            100,
+            target2.clone(),
+            8,
+            db2.clone(),
+            cancel2.clone(),
+            vec![
+                make_src(20, donor_a, 4),
+                make_src(21, donor_b, 4),
+                make_src(23, target_ab, 8),
+                v2_target,
+            ],
+            &mut pool(db2.clone()),
+        );
+        let mut files2 = vec![
+            OutputFile::temporary(&target2, 8).await?,
+            OutputFile::temporary(&target2, 8).await?,
+            OutputFile::temporary(&target2, 8).await?,
+            OutputFile::temporary(&target2, 8).await?,
+        ];
+        dl2.feed(0, 0, &donor_a[..4], &mut files2).await?;
+        dl2.feed(1, 1, &donor_b[4..], &mut files2).await?;
+        // Neither donor A nor donor B can cover the other's half!
+        assert_eq!(files2[0].bytes_verified, 4);
+        assert_eq!(files2[1].bytes_verified, 4);
+        // Yet BOTH the V1 target and the V2 target assemble 8/8 bytes from A + B!
+        assert_eq!(files2[2].bytes_verified, 8);
+        assert_eq!(files2[2].read(0..8).await?, target_ab);
+        assert_eq!(files2[3].bytes_verified, 8);
+        assert_eq!(files2[3].read(0..8).await?, target_ab);
+        cancel2.cancel();
         Ok(())
     }
 }

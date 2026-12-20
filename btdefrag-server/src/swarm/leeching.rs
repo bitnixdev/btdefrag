@@ -160,7 +160,7 @@ impl LeechingPeerHandle {
 pub struct VerifiedPieces(Arc<[AtomicBool]>);
 
 impl VerifiedPieces {
-    fn new(count: u32) -> Self {
+    pub(in crate::swarm) fn new(count: u32) -> Self {
         Self((0..count).map(|_| AtomicBool::new(false)).collect())
     }
     pub fn mark(&self, index: u32) {

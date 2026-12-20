@@ -381,6 +381,7 @@ impl Transfer {
                     verified: session.verified.clone(),
                     split,
                     remaining: (split..=last).chain(first..split),
+                    deferred: VecDeque::new(),
                     active: Vec::new(),
                 }
             })
@@ -409,21 +410,38 @@ pub(super) struct Window {
     split: u32,
     sender: mpsc::Sender<Interest>,
     remaining: std::iter::Chain<RangeInclusive<u32>, Range<u32>>,
+    deferred: VecDeque<u32>,
     active: Vec<(u32, oneshot::Receiver<Result<Piece>>)>,
 }
 
 impl Window {
+    pub(super) fn active_ranges(&self, source: &DownloadSource) -> Vec<Range<u64>> {
+        self.active
+            .iter()
+            .map(|(index, _)| source.map.file_slice(*index).0)
+            .filter(|range| !range.is_empty())
+            .collect()
+    }
+
     pub(super) async fn fill(
         &mut self,
         source: &Arc<DownloadSource>,
         file: &OutputFile,
+        avoid: &[Range<u64>],
     ) -> Result<()> {
         let missing = |index| !file.covers(source.map.file_slice(index).0);
+        let overlaps_avoid = |index: u32| {
+            let slice = source.map.file_slice(index).0;
+            avoid
+                .iter()
+                .any(|busy| slice.start < busy.end && busy.start < slice.end)
+        };
         let next = {
             let offers = self.offers.borrow_and_update();
             if offers.has_changed() {
                 let (first, last) = source.map.pieces().into_inner();
                 self.remaining = (self.split..=last).chain(first..self.split);
+                self.deferred.clear();
             }
             // Keep slow and partial pieces while a peer advertises them.
             // A verified boundary can also serve later files offline.
@@ -431,15 +449,56 @@ impl Window {
             self.active.retain(|(index, reply)| {
                 missing(*index) && (!reply.is_empty() || available(*index))
             });
-            self.remaining
-                .by_ref()
-                .filter(|&index| {
-                    available(index)
-                        && missing(index)
-                        && !self.active.iter().any(|(active, _)| *active == index)
-                })
-                .take(PIECES_PER_OUTPUT - self.active.len())
-                .collect::<Vec<_>>()
+            let needed = PIECES_PER_OUTPUT.saturating_sub(self.active.len());
+            if needed == 0 {
+                Vec::new()
+            } else {
+                let mut picked = Vec::with_capacity(needed);
+                let mut still_deferred = VecDeque::new();
+                // 1. Re-check previously deferred overlapping pieces that may now be free.
+                while let Some(index) = self.deferred.pop_front() {
+                    if !available(index)
+                        || !missing(index)
+                        || self.active.iter().any(|(active, _)| *active == index)
+                        || picked.contains(&index)
+                    {
+                        continue;
+                    }
+                    if picked.len() < needed && !overlaps_avoid(index) {
+                        picked.push(index);
+                    } else {
+                        still_deferred.push_back(index);
+                    }
+                }
+                // 2. Advance the O(1) amortized cursor without rescanning completed pieces.
+                while picked.len() < needed {
+                    let Some(index) = self.remaining.next() else {
+                        break;
+                    };
+                    if !available(index)
+                        || !missing(index)
+                        || self.active.iter().any(|(active, _)| *active == index)
+                        || picked.contains(&index)
+                    {
+                        continue;
+                    }
+                    if !overlaps_avoid(index) {
+                        picked.push(index);
+                    } else {
+                        still_deferred.push_back(index);
+                    }
+                }
+                // 3. Endgame fallback: only when non-overlapping pieces are exhausted
+                //    (cursor finished) and slots remain, fall back to overlapping pieces.
+                while picked.len() < needed {
+                    let Some(index) = still_deferred.pop_front() else {
+                        break;
+                    };
+                    picked.push(index);
+                }
+                self.deferred = still_deferred;
+                picked
+            }
         };
         for index in next {
             let (reply, rx) = oneshot::channel();
@@ -806,5 +865,62 @@ async fn busy_swarm_receives_new_public_contacts_once_in_join_order() -> Result<
         ]
     );
     assert!(receive.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn window_fill_avoids_other_swarm_inflight_ranges_and_falls_back_in_endgame() -> Result<()> {
+    use crate::bep::bep_0003::metainfo::FileEntry;
+    use crate::torrent::{Metainfo, Verification};
+
+    let meta = Metainfo {
+        local_hints: Default::default(),
+        web_seeds: Default::default(),
+        info_hash: [7; 20],
+        name: "file".into(),
+        piece_length: 4,
+        tracker_url_tiers: Vec::new(),
+        info_dict_bytes: b"de".to_vec(),
+        file_metas: vec![FileEntry::new(0, "file".into(), 24, Default::default())],
+        verification: Verification::V1(vec![[0; 20]; 6]),
+    };
+    let source = Arc::new(DownloadSource::select(&meta, 0)?);
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("file.bin");
+    let file = OutputFile::temporary(&target, 24).await?;
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let all_available = Bitfield::from_indices(6, &[0, 1, 2, 3, 4, 5]);
+    let (_offer_tx, offers) = watch::channel(all_available);
+    let mut window = Window {
+        offers,
+        verified: VerifiedPieces::new(6),
+        split: 0,
+        sender: tx,
+        remaining: (0..=5).chain(0..0),
+        deferred: VecDeque::new(),
+        active: Vec::new(),
+    };
+
+    // Another swarm is already downloading bytes [0..8) (pieces 0 and 1).
+    // Window should pick non-overlapping pieces [2, 3, 4, 5] first!
+    window.fill(&source, &file, &[0..4, 4..8]).await?;
+    let mut requested = Vec::new();
+    while let Ok(interest) = rx.try_recv() {
+        requested.push(interest.index);
+    }
+    assert_eq!(requested, vec![2, 3, 4, 5]);
+
+    // Endgame fallback: when all remaining unverified pieces overlap `avoid`,
+    // the window must still request them so a slow swarm never blocks completion.
+    window.active.clear();
+    let mut file_endgame = OutputFile::temporary(&target, 24).await?;
+    file_endgame.write(8, &[0u8; 16]).await?; // pieces 2..5 already verified
+    window.fill(&source, &file_endgame, &[0..4, 4..8]).await?;
+    let mut endgame = Vec::new();
+    while let Ok(interest) = rx.try_recv() {
+        endgame.push(interest.index);
+    }
+    assert_eq!(endgame, vec![0, 1]);
     Ok(())
 }

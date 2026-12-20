@@ -251,6 +251,14 @@ impl OutputFile {
                 .is_some_and(|(_, &end)| end >= range.end)
     }
 
+    /// If `offset` lies inside a verified range `[left, end)`, return `Some(end)`.
+    pub(crate) fn covering_end(&self, offset: u64) -> Option<u64> {
+        self.ranges
+            .range(..=offset)
+            .next_back()
+            .and_then(|(_, &end)| (end > offset).then_some(end))
+    }
+
     pub async fn read(&mut self, range: Range<u64>) -> Result<Vec<u8>> {
         ensure!(self.covers(range.clone()), "unverified target range");
         let mut bytes = vec![0; usize::try_from(range.end - range.start)?];
