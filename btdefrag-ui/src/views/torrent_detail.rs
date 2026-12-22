@@ -11,9 +11,9 @@ use crate::state::{LoadState, UiState};
 use crate::views::{
     ACCENT_BLUE, BG_BLUE_PILL, BG_DANGER_BTN, BG_SUBTLE, BG_WARN_BTN, DETAIL_TITLE_STYLE,
     PROGRESS_BLUE, SECTION_STYLE, TEXT_BODY, TEXT_DANGER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_WARN, View, back_dashboard_link, cancel_download_button, card_box, detail_pair,
-    download_badge, loading_card, pause_resume_button, section_heading, state_badge,
-    status_callout, torrent_transfer_button,
+    TEXT_WARN, View, back_dashboard_link, cancel_download_button, card_box, completeness_badge,
+    detail_pair, download_badge, loading_card, pause_resume_button, section_heading, state_badge,
+    status_callout, torrent_transfer_button, version_badge,
 };
 
 /// Torrent detail page showing metadata, transfer controls, trackers, tracked/downloading/available files.
@@ -83,18 +83,22 @@ impl View for TorrentDetailView {
 }
 
 fn header(kit: &Kit, state: &UiState, data: &TorrentDetailViewData) -> El {
+    let mut title_row = row().w_full().gap(8.0).items_center().flex_wrap().child(
+        text(data.name.clone())
+            .font(DETAIL_TITLE_STYLE)
+            .color(TEXT_PRIMARY)
+            .wrap(),
+    );
+    if let Some(vbadge) = version_badge(kit, data.meta_version) {
+        title_row = title_row.child(vbadge);
+    }
+
     let title_col = col()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .gap(4.0)
-        .child(
-            text(data.name.clone())
-                .font(DETAIL_TITLE_STYLE)
-                .color(TEXT_PRIMARY)
-                .wrap()
-                .w_full(),
-        )
+        .child(title_row)
         .child(
             text(data.info_hash.full().to_owned())
                 .font(kit.ty.text_small.mono())
@@ -297,12 +301,16 @@ fn tracked_file_card(
     .build(kit)
     .key(format!("unregister-torrent-file-{file_id}"));
 
-    let header_badge = cf.paused.then(|| {
-        Badge::new("Paused")
-            .variant(BadgeVariant::Warning)
-            .non_live()
-            .build(kit)
-    });
+    let header_badge = if cf.paused {
+        Some(
+            Badge::new("Paused")
+                .variant(BadgeVariant::Warning)
+                .non_live()
+                .build(kit),
+        )
+    } else {
+        completeness_badge(kit, cf.pieces, false)
+    };
 
     card_box(16.0)
         .key(format!("tracked-file-{}", cf.file_id))

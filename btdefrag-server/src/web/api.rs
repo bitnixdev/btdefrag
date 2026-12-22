@@ -5,15 +5,15 @@ use std::path::Path as FsPath;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use btdefrag_web_types::{
     ActionOutcome, AddMagnetOutcome, AddMagnetRequest, ContributingFileDetail, DashboardSnapshot,
     DashboardStats, DownloadSummary, DownloadingFileDetail, FileTorrentRef, InactiveFileDetail,
-    ManagedFileSummary, TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsOutcome,
-    TrackerListSettingsSnapshot, TrackerListSourceStatus, UpdateTrackerListSettingsRequest,
-    UploadTorrentOutcome,
+    ManagedFileSummary, ScanDirectoryRequest, TorrentDetailSnapshot, TorrentSummary,
+    TrackerListSettingsOutcome, TrackerListSettingsSnapshot, TrackerListSourceStatus,
+    UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
 };
 use bytes::Bytes;
 use http_body_util::StreamBody;
@@ -21,12 +21,14 @@ use hyper::body::Frame;
 use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::bep::bep_0052::metainfo::TorrentVersion;
 use crate::swarm::catalog::CatalogError;
 use crate::swarm::commands::{Command, FileRef};
 use crate::torrent::Metainfo;
 use crate::web::AppState;
 
 use super::events::StateEvent;
+use super::scan::ScanTracker;
 
 const DATA_CHANGED_EVENT: &str = "event: data_changed\ndata: {}\n\n";
 
@@ -184,14 +186,53 @@ fn require_command_tx(state: &AppState) -> Result<mpsc::Sender<Command>, ApiErro
         .ok_or_else(|| ApiError::unavailable("seeding loop unavailable"))
 }
 
+fn file_piece_bounds(
+    file_sizes: &[(i32, i64)],
+    target_index: i32,
+    piece_length: i64,
+    meta_version: TorrentVersion,
+) -> Option<(u32, u32)> {
+    if piece_length <= 0 {
+        return None;
+    }
+    let alignment = meta_version.implicit_alignment(piece_length);
+    let mut offset = 0i64;
+    for &(idx, size) in file_sizes {
+        if size > 0
+            && let Some(align) = alignment
+        {
+            offset = align.aligned_end(offset);
+        }
+        if idx == target_index {
+            if size <= 0 {
+                return None;
+            }
+            let first = u32::try_from(offset / piece_length).ok()?;
+            let last = u32::try_from((offset + size - 1) / piece_length).ok()?;
+            return Some((first, last));
+        }
+        offset = offset.saturating_add(size);
+    }
+    None
+}
+
 // --- Read handlers ---
 
 pub(super) async fn dashboard(
     State(state): State<AppState>,
+    Extension(scan_tracker): Extension<ScanTracker>,
 ) -> Result<Json<DashboardSnapshot>, ApiError> {
     let db = &state.db;
 
     let managed_file_count = db.count_managed_files().await.map_err(ApiError::db)?;
+    let matched_file_count = db
+        .count_matched_managed_files()
+        .await
+        .map_err(ApiError::db)?;
+    let paused_files = db
+        .count_paused_managed_files()
+        .await
+        .map_err(ApiError::db)?;
     let tracked_torrent_count = db.count_tracked_torrents().await.map_err(ApiError::db)?;
     let seeding_torrent_count = db.get_seeding_torrents().await.map_err(ApiError::db)?.len() as u64;
 
@@ -215,6 +256,7 @@ pub(super) async fn dashboard(
             info_hash: hex::encode(&torrent.info_hash),
             name: torrent.name,
             state: torrent.state.as_str().to_string(),
+            meta_version: torrent.meta_version.as_str().to_string(),
             have_pieces: u64::from(have),
             total_pieces: u64::from(total),
             uploaded: torrent.uploaded,
@@ -224,34 +266,59 @@ pub(super) async fn dashboard(
         });
     }
 
-    let managed_files = db.list_managed_files().await.map_err(ApiError::db)?;
-    let mut files = Vec::with_capacity(managed_files.len());
-    let mut paused_files = 0u64;
-    for (file, locations) in managed_files {
-        let paused = db
-            .is_managed_file_paused(file.id)
-            .await
-            .map_err(ApiError::db)?;
-        if paused {
-            paused_files += 1;
-        }
+    // Only return files that have at least one matching torrent (v1, v2, hybrid, or merkle).
+    let matched_files = db
+        .list_matched_managed_files()
+        .await
+        .map_err(ApiError::db)?;
+    let mut files = Vec::with_capacity(matched_files.len());
+    let mut file_sizes_cache: HashMap<Vec<u8>, Vec<(i32, i64)>> = HashMap::new();
+    for (file, paused, locations) in matched_files {
         let torrent_info = db
             .get_file_torrent_info(file.id)
             .await
             .map_err(ApiError::db)?;
+        let mut refs = Vec::with_capacity(torrent_info.len());
+        for ti in torrent_info {
+            let sizes = match file_sizes_cache.entry(ti.info_hash.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let rows = db
+                        .get_torrent_file_sizes(&ti.info_hash)
+                        .await
+                        .map_err(ApiError::db)?;
+                    e.insert(rows)
+                }
+            };
+            let (have_pieces, total_pieces) =
+                match file_piece_bounds(sizes, ti.file_index, ti.piece_length, ti.meta_version) {
+                    Some((first, last)) => {
+                        let (h, t) = db
+                            .count_have_pieces_range(&ti.info_hash, first, last)
+                            .await
+                            .map_err(ApiError::db)?;
+                        (u64::from(h), u64::from(t))
+                    }
+                    None => (0, 0),
+                };
+            refs.push(FileTorrentRef {
+                info_hash: hex::encode(&ti.info_hash),
+                name: ti.torrent_name,
+                state: ti.state.as_str().to_string(),
+                meta_version: ti.meta_version.as_str().to_string(),
+                file_index: ti.file_index,
+                path_in_torrent: ti.path_in_torrent,
+                torrent_file_size: ti.torrent_file_size,
+                have_pieces,
+                total_pieces,
+            });
+        }
         files.push(ManagedFileSummary {
             id: file.id,
             size: file.size,
             paused,
             paths: locations.into_iter().map(|l| l.path).collect(),
-            torrents: torrent_info
-                .into_iter()
-                .map(|ti| FileTorrentRef {
-                    info_hash: hex::encode(&ti.info_hash),
-                    name: ti.torrent_name,
-                    state: ti.state.as_str().to_string(),
-                })
-                .collect(),
+            torrents: refs,
         });
     }
 
@@ -277,6 +344,7 @@ pub(super) async fn dashboard(
     Ok(Json(DashboardSnapshot {
         stats: DashboardStats {
             managed_files: managed_file_count,
+            matched_files: matched_file_count,
             tracked_torrents: tracked_torrent_count,
             seeding_torrents: seeding_torrent_count,
             active_downloads,
@@ -285,6 +353,7 @@ pub(super) async fn dashboard(
         torrents,
         files,
         downloads,
+        scan: scan_tracker.snapshot(),
     }))
 }
 
@@ -315,44 +384,26 @@ pub(super) async fn torrent_detail(
         .map_err(ApiError::db)?;
 
     let piece_length = torrent.piece_length;
-    let has_v2 = torrent.meta_version.has_v2();
-    let mut file_offsets: Vec<(i32, i64)> = Vec::with_capacity(file_sizes.len());
-    let mut offset = 0i64;
-    for (idx, size) in &file_sizes {
-        file_offsets.push((*idx, offset));
-        offset += size;
-        // V2: pad each non-empty file to piece-aligned boundary
-        if has_v2 && *size > 0 && piece_length > 0 {
-            offset = ((offset + piece_length - 1) / piece_length) * piece_length;
-        }
-    }
-
     let mut tracked_files = Vec::with_capacity(contributing.len());
     for cf in contributing {
-        let (file_have, file_total) = if piece_length > 0 {
-            let file_offset = file_offsets
-                .iter()
-                .find(|(idx, _)| *idx == cf.file_index)
-                .map(|(_, o)| *o)
-                .unwrap_or(0);
-            let first_piece = (file_offset / piece_length) as u32;
-            let last_piece = if cf.size > 0 {
-                ((file_offset + cf.size - 1) / piece_length) as u32
-            } else {
-                first_piece
-            };
-            db.count_have_pieces_range(info_hash.as_slice(), first_piece, last_piece)
+        let (file_have, file_total) = match file_piece_bounds(
+            &file_sizes,
+            cf.file_index,
+            piece_length,
+            torrent.meta_version,
+        ) {
+            Some((first_piece, last_piece)) => db
+                .count_have_pieces_range(info_hash.as_slice(), first_piece, last_piece)
                 .await
-                .map_err(ApiError::db)?
-        } else {
-            (0, 0)
+                .map_err(ApiError::db)?,
+            None => (0, 0),
         };
 
         tracked_files.push(ContributingFileDetail {
             file_id: cf.file_id,
             file_index: cf.file_index,
             path_in_torrent: cf.path_in_torrent,
-            size: cf.size,
+            size: cf.torrent_file_size,
             have_pieces: u64::from(file_have),
             total_pieces: u64::from(file_total),
             paused: cf.paused,
@@ -411,6 +462,7 @@ pub(super) async fn torrent_detail(
         info_hash: hex::encode(&torrent.info_hash),
         name: torrent.name,
         state: torrent.state.as_str().to_string(),
+        meta_version: torrent.meta_version.as_str().to_string(),
         have_pieces: u64::from(have),
         total_pieces: u64::from(total),
         uploaded: torrent.uploaded,
@@ -1028,4 +1080,101 @@ pub(super) async fn refresh_tracker_lists(
         message: summarize_tracker_refresh("Refreshed tracker lists", &snap),
         settings: format_tracker_settings(&snap),
     }))
+}
+
+pub(super) async fn scan_directory(
+    State(state): State<AppState>,
+    Extension(scan_tracker): Extension<ScanTracker>,
+    Json(req): Json<ScanDirectoryRequest>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let raw_path = req.path.trim();
+    if raw_path.is_empty() {
+        return Err(ApiError::bad_request("directory path is required"));
+    }
+    let meta = tokio::fs::metadata(raw_path)
+        .await
+        .map_err(|_| ApiError::bad_request(format!("directory not found: {raw_path}")))?;
+    if !meta.is_dir() {
+        return Err(ApiError::bad_request(format!(
+            "path is not a directory: {raw_path}"
+        )));
+    }
+    let canonical = tokio::fs::canonicalize(raw_path)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("invalid directory path: {e}")))?;
+    let dir_str = canonical.to_string_lossy().into_owned();
+
+    let command_tx = require_command_tx(&state)?;
+    if let Err(active_path) = scan_tracker.try_start(dir_str.clone()) {
+        return Err(ApiError::conflict(format!(
+            "scan already in progress for {active_path}"
+        )));
+    }
+
+    let events = state.events.clone();
+    let _ = events.send(StateEvent::DataChanged);
+    let include_dotfiles = req.include_dotfiles;
+    let tracker = scan_tracker.clone();
+    let scan_path = dir_str.clone();
+
+    tokio::spawn(async move {
+        const PROGRESS_EVENT_MIN_INTERVAL: std::time::Duration =
+            std::time::Duration::from_millis(500);
+
+        let (progress_tx, mut progress_rx) =
+            mpsc::channel::<crate::storage::scan::ScanProgress>(64);
+        let progress_tracker = tracker.clone();
+        let progress_events = events.clone();
+        let fwd = tokio::spawn(async move {
+            let mut last_phase: Option<u8> = None;
+            let mut last_emit: Option<tokio::time::Instant> = None;
+            while let Some(progress) = progress_rx.recv().await {
+                let phase_id = match &progress {
+                    crate::storage::scan::ScanProgress::Walking => 0,
+                    crate::storage::scan::ScanProgress::Registering { .. } => 1,
+                    crate::storage::scan::ScanProgress::Reconciling { .. } => 2,
+                };
+                progress_tracker.record_progress(progress);
+                let now = tokio::time::Instant::now();
+                let phase_changed = last_phase != Some(phase_id);
+                let interval_elapsed = last_emit
+                    .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EVENT_MIN_INTERVAL);
+                if phase_changed || interval_elapsed {
+                    last_phase = Some(phase_id);
+                    last_emit = Some(now);
+                    let _ = progress_events.send(StateEvent::DataChanged);
+                }
+            }
+        });
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let result = match command_tx
+            .send(Command::Scan {
+                paths: vec![scan_path],
+                include_dotfiles,
+                progress_tx,
+                reply: reply_tx,
+            })
+            .await
+        {
+            Err(send_err) => {
+                // Explicitly drop SendError<Command> so progress_tx closes and `fwd` terminates.
+                drop(send_err);
+                Err(anyhow::anyhow!("seeding loop unavailable"))
+            }
+            Ok(()) => match reply_rx.await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow::anyhow!("seeding loop dropped reply")),
+            },
+        };
+
+        let _ = fwd.await;
+        match result {
+            Ok(scan_result) => tracker.finish_ok(scan_result),
+            Err(err) => tracker.finish_err(format!("{err:#}")),
+        }
+        let _ = events.send(StateEvent::DataChanged);
+    });
+
+    Ok(ok_outcome(format!("Scanning {dir_str}")))
 }

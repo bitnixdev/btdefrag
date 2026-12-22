@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 
 use btdefrag_web_types::{
-    ActionOutcome, AddMagnetOutcome, AddMagnetRequest, DashboardSnapshot, TorrentDetailSnapshot,
-    TrackerListSettingsOutcome, TrackerListSettingsSnapshot, UpdateTrackerListSettingsRequest,
-    UploadTorrentOutcome,
+    ActionOutcome, AddMagnetOutcome, AddMagnetRequest, DashboardSnapshot, ScanDirectoryRequest,
+    TorrentDetailSnapshot, TrackerListSettingsOutcome, TrackerListSettingsSnapshot,
+    UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
 };
 use js_sys::Uint8Array;
 use js_sys::futures::{JsFuture, spawn_local};
@@ -296,6 +296,35 @@ impl Backend for HttpBackend {
                         action_id,
                         result,
                         info_hash,
+                    });
+                });
+            }
+            ActionKind::ScanDirectory {
+                path,
+                include_dotfiles,
+            } => {
+                spawn_local(async move {
+                    let payload = ScanDirectoryRequest {
+                        path,
+                        include_dotfiles,
+                    };
+                    let result = match serde_json::to_string(&payload) {
+                        Ok(json) => {
+                            let body = JsValue::from_str(&json);
+                            request_json_with_body::<ActionOutcome>(
+                                method,
+                                &url,
+                                Some("application/json"),
+                                Some(&body),
+                            )
+                            .await
+                        }
+                        Err(err) => Err(BackendError::Decode(err.to_string())),
+                    };
+                    reply(BackendReply::Action {
+                        key,
+                        action_id,
+                        result,
                     });
                 });
             }

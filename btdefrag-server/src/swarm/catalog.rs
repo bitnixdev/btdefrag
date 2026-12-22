@@ -16,7 +16,9 @@ use crate::bep::{
 use crate::db::own::{OwnDb, TorrentState};
 use crate::storage::file_store::{FileStore, RegisterResult};
 use crate::storage::layout::{TorrentFile, TorrentLayout};
-use crate::storage::resolve::CandidateProof;
+use crate::storage::resolve::{
+    CandidateProof, IndexedTarget, MatchOutcome, PieceIndex, max_partial_candidate_size,
+};
 use crate::storage::scan::{DirectoryScan, ScanProgress, ScanResult};
 use crate::swarm::commands::FileRef;
 use crate::swarm::inbound::SwarmRoutes;
@@ -106,6 +108,10 @@ pub struct SeedCatalog {
     peer_id: [u8; 20],
     listen_port: Option<std::num::NonZeroU16>,
     active_swarms: HashMap<[u8; 20], ActiveSwarm>,
+    /// Content-addressed `file_id` -> `PieceIndex` target-set fingerprint that
+    /// deterministically produced zero hits, avoiding repeated disk hashing on
+    /// unchanged rescans.
+    scan_miss_cache: HashMap<i64, u64>,
 }
 
 impl SeedCatalog {
@@ -125,6 +131,7 @@ impl SeedCatalog {
             peer_id,
             listen_port,
             active_swarms: HashMap::new(),
+            scan_miss_cache: HashMap::new(),
             super_seed: false,
             http_seed: false,
         }
@@ -197,14 +204,16 @@ impl SeedCatalog {
         Ok((existed, label))
     }
 
-    /// Scan paths into the file store, then reconcile memberships.
+    /// Scan paths into the file store, then reconcile memberships (including
+    /// partial / swiss-cheese / truncated / renamed files via piece-hash matching)
+    /// and re-verify + refresh any affected torrents.
     pub async fn scan(
         &mut self,
         paths: &[String],
         include_dotfiles: bool,
         progress_tx: &mpsc::Sender<ScanProgress>,
     ) -> Result<ScanResult> {
-        let result = DirectoryScan::new(self.file_store.clone())
+        let mut result = DirectoryScan::new(self.file_store.clone())
             .scan_directories(paths, include_dotfiles, progress_tx)
             .await?;
 
@@ -226,13 +235,38 @@ impl SeedCatalog {
             })
             .await;
 
-        if let Err(e) = self.reconcile_memberships().await {
-            warn!("post-scan membership reconciliation failed: {e}");
+        let mut affected_topics = Vec::new();
+        match self.reconcile_scanned_files(&result.seen_files).await {
+            Ok((topics, match_errors)) => {
+                affected_topics.extend(topics);
+                result.errors.extend(match_errors);
+            }
+            Err(e) => {
+                warn!("post-scan hash-indexed matching failed: {e}");
+                result.errors.push(format!("matching failed: {e:#}"));
+            }
         }
-        if result.files_registered > 0
-            && let Err(e) = self.check_inactive_torrents().await
-        {
-            warn!("post-scan torrent check failed: {e}");
+
+        if let Err(e) = self.db.reconcile_memberships_by_disk_path().await {
+            warn!("post-scan disk-path membership reconciliation failed: {e}");
+            result
+                .errors
+                .push(format!("membership reconciliation failed: {e:#}"));
+        }
+
+        let mut refreshed = std::collections::HashSet::new();
+        for topic in affected_topics {
+            if refreshed.insert(topic)
+                && let Err(e) = self.refresh_verified_torrent(topic).await
+            {
+                warn!(
+                    "post-scan verification refresh failed for {}: {e}",
+                    hex::encode(topic)
+                );
+                result
+                    .errors
+                    .push(format!("refresh failed for {}: {e:#}", hex::encode(topic)));
+            }
         }
 
         Ok(result)
@@ -340,15 +374,20 @@ impl SeedCatalog {
         Ok(Some(SeedSource::restored(restored, layers)?))
     }
 
-    /// Older have bits may reflect SHA-1 alone, even when v2 roots were
-    /// persisted. Reconstruct the original file tree before advertising v2.
-    async fn resume_hybrid(
+    /// Authenticate stored hybrid metadata against `info_hash`, `info_hash_v2`,
+    /// `piece_length`, file layout, and `pieces_root` columns.
+    ///
+    /// Returns `Ok(None)` for legacy hybrid rows that have no v2 roots/digest
+    /// (which behave as v1-only) and `Ok(Some((layout, meta)))` when full hybrid
+    /// metadata is cryptographically consistent. Rejects tampered or mismatched
+    /// metadata with `CatalogError::Conflict`.
+    async fn validate_restored_hybrid(
         &self,
         hash: [u8; 20],
         info: Option<&[u8]>,
         full_hash: Option<&[u8]>,
         length: i64,
-    ) -> Result<Option<TorrentVersion>> {
+    ) -> Result<Option<(TorrentLayout, Metainfo)>> {
         let bytes = info.ok_or_else(|| CatalogError::conflict("missing hybrid info dictionary"))?;
         if let Some(expected_v2) = full_hash {
             use sha2::Digest as _;
@@ -359,14 +398,14 @@ impl SeedCatalog {
         }
         let records = self.db.get_torrent_files_with_pieces_root(&hash).await?;
         if full_hash.is_none() || !records.iter().any(|(_, _, root)| root.is_some()) {
-            return Ok(Some(TorrentVersion::V1Only));
+            return Ok(None);
         }
         let meta = Metainfo::restore(
             bytes,
             self.db.get_all_piece_layers(&hash).await?,
             Vec::new(),
         )?;
-        let Verification::Hybrid { hashes, v2 } = &meta.verification else {
+        let Verification::Hybrid { v2, .. } = &meta.verification else {
             return Err(CatalogError::conflict("expected hybrid metainfo").into());
         };
         let layout = self
@@ -392,6 +431,27 @@ impl SeedCatalog {
         {
             return Err(CatalogError::conflict("inconsistent restored hybrid metadata").into());
         }
+        Ok(Some((layout, meta)))
+    }
+
+    /// Older have bits may reflect SHA-1 alone, even when v2 roots were
+    /// persisted. Reconstruct the original file tree before advertising v2.
+    async fn resume_hybrid(
+        &self,
+        hash: [u8; 20],
+        info: Option<&[u8]>,
+        full_hash: Option<&[u8]>,
+        length: i64,
+    ) -> Result<Option<TorrentVersion>> {
+        let Some((layout, meta)) = self
+            .validate_restored_hybrid(hash, info, full_hash, length)
+            .await?
+        else {
+            return Ok(Some(TorrentVersion::V1Only));
+        };
+        let Verification::Hybrid { hashes, v2 } = &meta.verification else {
+            return Err(CatalogError::conflict("expected hybrid metainfo").into());
+        };
         let (progress, _) = mpsc::channel(1);
         let verified = self
             .verify_pieces_v2(
@@ -648,10 +708,1031 @@ impl SeedCatalog {
         Ok(Arc::new(proof))
     }
 
+    /// Match freshly-scanned `(file_id, canonical_path)` pairs against all unbound or
+    /// currently-incomplete torrent files using `PieceIndex`.
+    ///
+    /// Already DB-complete bindings are skipped without disk I/O unless a scanned
+    /// file matches the same `file_id` at a new location and the bound path is gone
+    /// (relocated complete file). Paused slots and zero-byte entries are never
+    /// auto-replaced. Per-torrent proof/validation/layout/binding errors are
+    /// recorded once per torrent so healthy torrents continue matching and refreshing.
+    async fn reconcile_scanned_files(
+        &mut self,
+        seen_files: &[(i64, String)],
+    ) -> Result<(Vec<[u8; 20]>, Vec<String>)> {
+        if seen_files.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let candidates = self.db.find_managed_files_for_scanned(seen_files).await?;
+        if candidates.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let matchable = self.db.list_matchable_torrent_files().await?;
+        if matchable.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let scanned_path_by_id: HashMap<i64, &str> = candidates
+            .iter()
+            .map(|c| (c.file_id, c.disk_path.as_str()))
+            .collect();
+
+        let mut changed_topics: Vec<[u8; 20]> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut proofs: HashMap<[u8; 20], Option<Arc<CandidateProof>>> = HashMap::new();
+        let mut total_sizes: HashMap<[u8; 20], i64> = HashMap::new();
+
+        for entry in &matchable {
+            if entry.bound_paused || entry.size <= 0 {
+                continue;
+            }
+            let Ok(hash_arr): Result<[u8; 20], _> = entry.info_hash.as_slice().try_into() else {
+                continue;
+            };
+            let db_complete = entry.current_disk_path.is_some()
+                && entry.bound_file_id.is_some()
+                && entry.bound_file_size == Some(entry.size)
+                && entry.total_pieces > 0
+                && entry.have_pieces >= entry.total_pieces;
+            if db_complete {
+                // Fast check: if the bound file_id was freshly scanned at a new path and
+                // the previously bound location is confirmed absent on disk, rebind it
+                // and remove the vanished location so Matched Files shows only live paths.
+                if let (Some(bound_id), Some(cur_path)) =
+                    (entry.bound_file_id, entry.current_disk_path.as_deref())
+                    && let Some(&new_path) = scanned_path_by_id.get(&bound_id)
+                    && cur_path != new_path
+                {
+                    match tokio::fs::try_exists(cur_path).await {
+                        Ok(false) => {
+                            match self
+                                .db
+                                .replace_torrent_file_binding(
+                                    &hash_arr,
+                                    entry.file_index,
+                                    bound_id,
+                                    new_path,
+                                    &entry.path_in_torrent,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    if let Err(e) = self
+                                        .db
+                                        .delete_file_location_by_path(bound_id, cur_path)
+                                        .await
+                                    {
+                                        errors.push(format!(
+                                            "{cur_path}: failed to prune vanished location: {e:#}"
+                                        ));
+                                    }
+                                    info!(
+                                        "rebound relocated complete file_id={} ({} → {}) for {}:{}",
+                                        bound_id,
+                                        cur_path,
+                                        new_path,
+                                        hex::encode(hash_arr),
+                                        entry.file_index
+                                    );
+                                    if !changed_topics.contains(&hash_arr) {
+                                        changed_topics.push(hash_arr);
+                                    }
+                                }
+                                Err(e) => {
+                                    errors.push(format!(
+                                        "{}: relocate binding failed for {}:{}: {e:#}",
+                                        new_path,
+                                        hex::encode(hash_arr),
+                                        entry.file_index
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(true) => {}
+                        Err(e) => {
+                            errors.push(format!(
+                                "{cur_path}: failed to verify relocated source path: {e}"
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+            if proofs.contains_key(&hash_arr) {
+                continue;
+            }
+            let total_size = match total_sizes.entry(hash_arr) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    match self.db.get_torrent_file_sizes(&hash_arr).await {
+                        Ok(rows) => {
+                            let sum: i64 = rows.iter().map(|(_, s)| *s).sum();
+                            *e.insert(sum)
+                        }
+                        Err(err) => {
+                            errors.push(format!(
+                                "torrent {}: failed to load file sizes: {err:#}",
+                                hex::encode(hash_arr)
+                            ));
+                            proofs.insert(hash_arr, None);
+                            continue;
+                        }
+                    }
+                }
+            };
+            let row = match self.db.get_torrent_info(&hash_arr).await {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    proofs.insert(hash_arr, None);
+                    continue;
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "torrent {}: failed to load metadata: {err:#}",
+                        hex::encode(hash_arr)
+                    ));
+                    proofs.insert(hash_arr, None);
+                    continue;
+                }
+            };
+            if entry.meta_version == TorrentVersion::Hybrid
+                && let Err(err) = self
+                    .validate_restored_hybrid(
+                        hash_arr,
+                        row.info_dict.as_deref(),
+                        row.info_hash_v2.as_deref(),
+                        row.piece_length,
+                    )
+                    .await
+            {
+                errors.push(format!(
+                    "torrent {}: hybrid identity validation failed: {err:#}",
+                    hex::encode(hash_arr)
+                ));
+                proofs.insert(hash_arr, None);
+                continue;
+            }
+            match self
+                .candidate_proof_for_stored(
+                    &hash_arr,
+                    entry.meta_version,
+                    entry.piece_length,
+                    total_size,
+                    row.info_dict.as_deref(),
+                )
+                .await
+            {
+                Ok(proof) => {
+                    proofs.insert(hash_arr, Some(proof));
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "torrent {}: failed to build verification proof: {err:#}",
+                        hex::encode(hash_arr)
+                    ));
+                    proofs.insert(hash_arr, None);
+                }
+            }
+        }
+
+        struct TargetMeta {
+            info_hash: [u8; 20],
+            file_index: i32,
+            path_in_torrent: String,
+            file_offset: i64,
+            file_size: i64,
+            piece_length: i64,
+            meta_version: TorrentVersion,
+            torrent_state: TorrentState,
+            proof: Arc<CandidateProof>,
+            current_disk_path: Option<String>,
+            bound_file_id: Option<i64>,
+            have_pieces: u32,
+            total_pieces: u32,
+        }
+
+        let mut metas = Vec::new();
+        let mut indexed = Vec::new();
+
+        for entry in matchable {
+            if entry.bound_paused || entry.size <= 0 {
+                continue;
+            }
+            let db_complete = entry.current_disk_path.is_some()
+                && entry.bound_file_id.is_some()
+                && entry.bound_file_size == Some(entry.size)
+                && entry.total_pieces > 0
+                && entry.have_pieces >= entry.total_pieces;
+            if db_complete {
+                continue;
+            }
+            let Ok(hash_arr): Result<[u8; 20], _> = entry.info_hash.as_slice().try_into() else {
+                continue;
+            };
+            let Some(Some(proof)) = proofs.get(&hash_arr) else {
+                continue;
+            };
+            if proof.is_synthetic(entry.file_index) {
+                continue;
+            }
+
+            let target_id = metas.len();
+            indexed.push(IndexedTarget {
+                target_id,
+                file_index: entry.file_index,
+                file_offset: entry.file_offset,
+                file_size: entry.size,
+                proof: Arc::clone(proof),
+            });
+            metas.push(TargetMeta {
+                info_hash: hash_arr,
+                file_index: entry.file_index,
+                path_in_torrent: entry.path_in_torrent,
+                file_offset: entry.file_offset,
+                file_size: entry.size,
+                piece_length: entry.piece_length,
+                meta_version: entry.meta_version,
+                torrent_state: entry.torrent_state,
+                proof: Arc::clone(proof),
+                current_disk_path: entry.current_disk_path,
+                bound_file_id: entry.bound_file_id,
+                have_pieces: entry.have_pieces,
+                total_pieces: entry.total_pieces,
+            });
+        }
+
+        if indexed.is_empty() {
+            return Ok((changed_topics, errors));
+        }
+
+        let index = PieceIndex::build(&indexed);
+        if index.is_empty() {
+            return Ok((changed_topics, errors));
+        }
+
+        // Deterministic fingerprint of the active target set and authenticated proof
+        // coverage (excluding `have_pieces` so unrelated piece credit changes do not
+        // thrash cached misses, while newly learned BEP 30 proofs do invalidate them).
+        let index_fingerprint = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for m in &metas {
+                m.info_hash.hash(&mut hasher);
+                m.file_index.hash(&mut hasher);
+                m.file_size.hash(&mut hasher);
+                m.piece_length.hash(&mut hasher);
+                (m.meta_version as u8).hash(&mut hasher);
+                m.proof
+                    .authenticated_coverage_fingerprint(m.file_index, m.file_offset, m.file_size)
+                    .hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        let cached_misses: std::collections::HashSet<i64> = self
+            .scan_miss_cache
+            .iter()
+            .filter_map(|(&fid, &fp)| (fp == index_fingerprint).then_some(fid))
+            .collect();
+
+        struct VerifySpec {
+            file_index: i32,
+            file_offset: i64,
+            file_size: i64,
+            proof: Arc<CandidateProof>,
+            current_disk_path: Option<String>,
+            bound_file_id: Option<i64>,
+            have_pieces: u32,
+            incomplete_in_db: bool,
+            is_active_swarm: bool,
+            is_stopped: bool,
+            has_shared_boundary: bool,
+        }
+
+        let verify_specs: Vec<VerifySpec> = metas
+            .iter()
+            .map(|m| VerifySpec {
+                file_index: m.file_index,
+                file_offset: m.file_offset,
+                file_size: m.file_size,
+                proof: Arc::clone(&m.proof),
+                current_disk_path: m.current_disk_path.clone(),
+                bound_file_id: m.bound_file_id,
+                have_pieces: m.have_pieces,
+                incomplete_in_db: m.total_pieces > 0 && m.have_pieces < m.total_pieces,
+                is_active_swarm: self.active_swarms.contains_key(&m.info_hash),
+                is_stopped: m.torrent_state == TorrentState::Stopped,
+                has_shared_boundary: m.proof.has_shared_boundary(
+                    m.file_index,
+                    m.file_offset,
+                    m.file_size,
+                ),
+            })
+            .collect();
+        let cand_list = candidates.clone();
+
+        enum TargetSelection {
+            Direct {
+                cand_idx: usize,
+                outcome: MatchOutcome,
+            },
+            BoundaryTie {
+                compare_against_current: bool,
+                candidates: Vec<(usize, MatchOutcome)>,
+            },
+        }
+
+        let (selections, new_misses, io_errors): (
+            Vec<(usize, TargetSelection)>,
+            Vec<i64>,
+            Vec<String>,
+        ) = tokio::task::spawn_blocking(move || {
+            let mut current_ranks: HashMap<usize, Option<(u8, u32)>> = HashMap::new();
+            let mut best_by_target: HashMap<usize, ((u8, u32), Vec<(usize, MatchOutcome)>)> =
+                HashMap::new();
+            let mut tied_with_current: HashMap<usize, Vec<(usize, MatchOutcome)>> = HashMap::new();
+            let mut refresh_same_path: HashMap<usize, (usize, MatchOutcome)> = HashMap::new();
+            let mut new_misses: Vec<i64> = Vec::new();
+            let mut io_errors: Vec<String> = Vec::new();
+
+            for (cand_idx, cand) in cand_list.iter().enumerate() {
+                if cached_misses.contains(&cand.file_id) {
+                    continue;
+                }
+                let path = PathBuf::from(&cand.disk_path);
+                let hits = match index.try_match_candidate_sync(
+                    &path,
+                    cand.size,
+                    cand.v2_pieces_root.as_deref(),
+                ) {
+                    Ok(hits) => hits,
+                    Err(e) => {
+                        io_errors.push(format!("{}: piece-index read failed: {e}", cand.disk_path));
+                        continue;
+                    }
+                };
+                if hits.is_empty() {
+                    new_misses.push(cand.file_id);
+                    continue;
+                }
+                for target_id in hits {
+                    let spec = &verify_specs[target_id];
+                    let outcome = spec.proof.verify_path_sync(
+                        spec.file_index,
+                        spec.file_offset,
+                        spec.file_size,
+                        &path,
+                    );
+                    let Some(rank) = outcome.rank() else {
+                        continue;
+                    };
+                    let current_rank = *current_ranks.entry(target_id).or_insert_with(|| {
+                        spec.current_disk_path.as_deref().and_then(|cur_path| {
+                            spec.proof
+                                .verify_path_sync(
+                                    spec.file_index,
+                                    spec.file_offset,
+                                    spec.file_size,
+                                    std::path::Path::new(cur_path),
+                                )
+                                .rank()
+                        })
+                    });
+
+                    if let Some(cur) = current_rank {
+                        if rank < cur {
+                            continue;
+                        }
+                        if rank == cur {
+                            if spec.current_disk_path.as_deref() == Some(cand.disk_path.as_str()) {
+                                // Same bound path became valid/repaired on disk while DB
+                                // piece state or non-Stopped swarm state is stale.
+                                if spec.bound_file_id != Some(cand.file_id)
+                                    || outcome.verified_pieces() > spec.have_pieces
+                                    || (!spec.is_active_swarm && !spec.is_stopped)
+                                {
+                                    refresh_same_path
+                                        .entry(target_id)
+                                        .or_insert((cand_idx, outcome));
+                                }
+                            } else if spec.has_shared_boundary
+                                && matches!(
+                                    outcome,
+                                    MatchOutcome::InteriorVerified { .. }
+                                        | MatchOutcome::Partial { .. }
+                                )
+                                && spec.incomplete_in_db
+                            {
+                                tied_with_current
+                                    .entry(target_id)
+                                    .or_default()
+                                    .push((cand_idx, outcome));
+                            }
+                            continue;
+                        }
+                    }
+
+                    match best_by_target.entry(target_id) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert((rank, vec![(cand_idx, outcome)]));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            let (prev_rank, list) = e.get_mut();
+                            if rank > *prev_rank {
+                                *prev_rank = rank;
+                                *list = vec![(cand_idx, outcome)];
+                            } else if rank == *prev_rank
+                                && spec.has_shared_boundary
+                                && matches!(
+                                    outcome,
+                                    MatchOutcome::InteriorVerified { .. }
+                                        | MatchOutcome::Partial { .. }
+                                )
+                            {
+                                // Retain ALL equal-best boundary-bearing candidates so
+                                // shared boundary pieces are scored before choosing one.
+                                list.push((cand_idx, outcome));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut out: Vec<(usize, TargetSelection)> = Vec::new();
+            let mut seen_targets = std::collections::HashSet::new();
+
+            for (target_id, (_rank, cands)) in best_by_target {
+                seen_targets.insert(target_id);
+                if cands.len() == 1 {
+                    let (cand_idx, outcome) = cands[0];
+                    out.push((target_id, TargetSelection::Direct { cand_idx, outcome }));
+                } else {
+                    out.push((
+                        target_id,
+                        TargetSelection::BoundaryTie {
+                            compare_against_current: false,
+                            candidates: cands,
+                        },
+                    ));
+                }
+            }
+            for (target_id, cands) in tied_with_current {
+                if seen_targets.insert(target_id) {
+                    out.push((
+                        target_id,
+                        TargetSelection::BoundaryTie {
+                            compare_against_current: true,
+                            candidates: cands,
+                        },
+                    ));
+                }
+            }
+            for (target_id, (cand_idx, outcome)) in refresh_same_path {
+                if seen_targets.insert(target_id) {
+                    out.push((target_id, TargetSelection::Direct { cand_idx, outcome }));
+                }
+            }
+            (out, new_misses, io_errors)
+        })
+        .await?;
+
+        errors.extend(io_errors);
+        for fid in new_misses {
+            self.scan_miss_cache.insert(fid, index_fingerprint);
+        }
+
+        let mut winners: HashMap<usize, (usize, MatchOutcome)> = HashMap::new();
+        let mut boundary_ties: Vec<(usize, bool, Vec<(usize, MatchOutcome)>)> = Vec::new();
+        for (target_id, selection) in selections {
+            match selection {
+                TargetSelection::Direct { cand_idx, outcome } => {
+                    winners.insert(target_id, (cand_idx, outcome));
+                }
+                TargetSelection::BoundaryTie {
+                    compare_against_current,
+                    candidates: tied_cands,
+                } => {
+                    boundary_ties.push((target_id, compare_against_current, tied_cands));
+                }
+            }
+        }
+
+        // Overlay uncontested direct winners onto provisional per-torrent layouts so
+        // neighboring files discovered in the same scan participate in boundary scoring.
+        let mut provisional_layouts: HashMap<[u8; 20], TorrentLayout> = HashMap::new();
+        let mut layout_errors_reported: std::collections::HashSet<[u8; 20]> =
+            std::collections::HashSet::new();
+
+        for (target_id, compare_against_current, tied_cands) in boundary_ties {
+            let meta = &metas[target_id];
+            if layout_errors_reported.contains(&meta.info_hash) {
+                continue;
+            }
+            let layout = match provisional_layouts.entry(meta.info_hash) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    match self
+                        .db
+                        .get_torrent_layout(&meta.info_hash, meta.meta_version, meta.piece_length)
+                        .await
+                    {
+                        Ok(mut layout) => {
+                            for (&win_tid, &(win_cand_idx, _)) in &winners {
+                                let win_meta = &metas[win_tid];
+                                if win_meta.info_hash == meta.info_hash
+                                    && let Ok(updated) = layout.with_disk_path(
+                                        win_meta.file_index,
+                                        PathBuf::from(&candidates[win_cand_idx].disk_path),
+                                    )
+                                {
+                                    layout = updated;
+                                }
+                            }
+                            e.insert(layout)
+                        }
+                        Err(err) => {
+                            layout_errors_reported.insert(meta.info_hash);
+                            errors.push(format!(
+                                "torrent {}: failed to load layout for boundary scoring: {err:#}",
+                                hex::encode(meta.info_hash)
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            };
+            let min_required = if compare_against_current {
+                let Some(cur_path) = meta.current_disk_path.as_deref() else {
+                    continue;
+                };
+                Some(
+                    self.count_verified_pieces_for_candidate(
+                        layout,
+                        &meta.proof,
+                        meta.file_index,
+                        meta.file_offset,
+                        meta.file_size,
+                        meta.piece_length,
+                        cur_path,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+
+            let mut best_tied: Option<(usize, MatchOutcome, u32)> = None;
+            for (cand_idx, outcome) in tied_cands {
+                let cand = &candidates[cand_idx];
+                let score = self
+                    .count_verified_pieces_for_candidate(
+                        layout,
+                        &meta.proof,
+                        meta.file_index,
+                        meta.file_offset,
+                        meta.file_size,
+                        meta.piece_length,
+                        &cand.disk_path,
+                    )
+                    .await;
+                if let Some(cur_score) = min_required
+                    && score <= cur_score
+                {
+                    continue;
+                }
+                if best_tied.is_none_or(|(_, _, prev)| score > prev) {
+                    best_tied = Some((cand_idx, outcome, score));
+                }
+            }
+            if let Some((cand_idx, outcome, _)) = best_tied {
+                winners.insert(target_id, (cand_idx, outcome));
+            }
+        }
+
+        for (target_id, (cand_idx, outcome)) in winners {
+            let meta = &metas[target_id];
+            let cand = &candidates[cand_idx];
+            let actual_id = match self.refresh_candidate_identity(&cand.disk_path).await {
+                Ok(Some(id)) => id,
+                Ok(None) => continue,
+                Err(e) => {
+                    errors.push(format!("{}: refresh failed: {e:#}", cand.disk_path));
+                    continue;
+                }
+            };
+            if let Err(e) = self
+                .db
+                .replace_torrent_file_binding(
+                    &meta.info_hash,
+                    meta.file_index,
+                    actual_id,
+                    &cand.disk_path,
+                    &meta.path_in_torrent,
+                )
+                .await
+            {
+                errors.push(format!(
+                    "{}: binding failed for {}:{}: {e:#}",
+                    cand.disk_path,
+                    hex::encode(meta.info_hash),
+                    meta.file_index
+                ));
+                continue;
+            }
+            info!(
+                "hash-matched ({:?}) file_id={} ({}) → {}:{}",
+                outcome,
+                actual_id,
+                cand.disk_path,
+                hex::encode(meta.info_hash),
+                meta.file_index
+            );
+            if !changed_topics.contains(&meta.info_hash) {
+                changed_topics.push(meta.info_hash);
+            }
+        }
+        Ok((changed_topics, errors))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn count_verified_pieces_for_candidate(
+        &self,
+        layout: &TorrentLayout,
+        proof: &CandidateProof,
+        file_index: i32,
+        file_offset: i64,
+        file_size: i64,
+        piece_length: i64,
+        disk_path: &str,
+    ) -> u32 {
+        if file_size <= 0 || piece_length <= 0 {
+            return 0;
+        }
+        let Ok(candidate_layout) = layout.with_disk_path(file_index, PathBuf::from(disk_path))
+        else {
+            return 0;
+        };
+        let first = (file_offset / piece_length) as u32;
+        let last = ((file_offset + file_size - 1) / piece_length) as u32;
+        let mut verified = 0u32;
+        for piece_idx in first..=last {
+            let Some(expected) = proof.v1_or_merkle_piece_hash(piece_idx) else {
+                continue;
+            };
+            if let Ok(data) = candidate_layout.read_piece(piece_idx).await
+                && PieceHash::from(expected).matches(&data)
+            {
+                verified += 1;
+            }
+        }
+        verified
+    }
+
+    /// Re-verify pieces for a torrent after its file bindings changed, refreshing
+    /// its live swarm view (rebuilding BEP 30 Merkle swarms so newly authenticated
+    /// proofs are installed) or promoting `registered`/`discovered` → `seeding`
+    /// while respecting `TorrentState::Stopped`.
+    async fn refresh_verified_torrent(&mut self, info_hash: [u8; 20]) -> Result<()> {
+        let Some(row) = self.db.get_torrent_info(&info_hash).await? else {
+            return Ok(());
+        };
+        let validated_hybrid = if row.meta_version == TorrentVersion::Hybrid {
+            self.validate_restored_hybrid(
+                info_hash,
+                row.info_dict.as_deref(),
+                row.info_hash_v2.as_deref(),
+                row.piece_length,
+            )
+            .await?
+        } else {
+            None
+        };
+        let effective_version =
+            if row.meta_version == TorrentVersion::Hybrid && validated_hybrid.is_none() {
+                TorrentVersion::V1Only
+            } else {
+                row.meta_version
+            };
+        let layout = match &validated_hybrid {
+            Some((layout, _)) => layout.clone(),
+            None => {
+                self.db
+                    .get_torrent_layout(&info_hash, effective_version, row.piece_length)
+                    .await?
+            }
+        };
+        let (progress_tx, _) = mpsc::channel(1);
+        self.db.reset_pieces_have(&info_hash).await?;
+
+        let pieces_have = if let Some((validated_layout, meta)) = validated_hybrid {
+            let Verification::Hybrid { hashes, v2 } = &meta.verification else {
+                return Err(CatalogError::conflict("expected hybrid metainfo").into());
+            };
+            self.verify_pieces_v2(
+                &validated_layout,
+                &VerificationPlan::from_metainfo(v2),
+                Some(hashes),
+                &progress_tx,
+            )
+            .await
+            .context("hybrid piece verification failed")?
+        } else if effective_version == TorrentVersion::Merkle {
+            self.verify_merkle(&layout, row.info_dict.as_deref(), row.piece_length)
+                .await?
+        } else if effective_version == TorrentVersion::V2Only {
+            let v2_info = self
+                .load_v2_verify_info(&info_hash, row.piece_length)
+                .await?;
+            self.verify_pieces_v2(&layout, &v2_info, None, &progress_tx)
+                .await
+                .context("v2 piece verification failed")?
+        } else {
+            let expected = self
+                .db
+                .wire_hashes(&info_hash, row.meta_version, row.info_dict.as_deref())
+                .await?
+                .into_hashes();
+            if expected.is_empty() {
+                0
+            } else {
+                self.verify_stored_pieces(
+                    &layout,
+                    row.piece_length,
+                    row.meta_version,
+                    &expected,
+                    &progress_tx,
+                )
+                .await
+                .context("piece verification failed")?
+            }
+        };
+
+        if self.active_swarms.contains_key(&info_hash) {
+            if effective_version == TorrentVersion::Merkle {
+                if let Some(old) = self.active_swarms.remove(&info_hash) {
+                    self.routes.unregister(&old.cancel()).await;
+                }
+                if pieces_have > 0 {
+                    if let Err(err) = self.restore_swarm(row).await {
+                        let _ = self
+                            .db
+                            .update_torrent_state(&info_hash, TorrentState::Registered)
+                            .await;
+                        return Err(err);
+                    }
+                } else if row.state != TorrentState::Stopped {
+                    self.db
+                        .update_torrent_state(&info_hash, TorrentState::Registered)
+                        .await?;
+                }
+            } else {
+                let indices = self.db.get_have_piece_indices(&info_hash).await?;
+                let available = Bitfield::from_indices(layout.total_pieces, &indices);
+                if let Ok(view) = SeedView::measured(layout, available)
+                    && let Some(swarm) = self.active_swarms.get(&info_hash)
+                {
+                    swarm.publish(Arc::new(view));
+                }
+                if pieces_have == 0
+                    && let Some(old) = self.active_swarms.remove(&info_hash)
+                {
+                    self.routes.unregister(&old.cancel()).await;
+                    if row.state != TorrentState::Stopped {
+                        self.db
+                            .update_torrent_state(&info_hash, TorrentState::Registered)
+                            .await?;
+                    }
+                }
+            }
+        } else if row.state != TorrentState::Stopped && pieces_have > 0 {
+            let seeding_row = crate::db::own::TorrentRow {
+                state: TorrentState::Seeding,
+                meta_version: effective_version,
+                ..row
+            };
+            self.restore_swarm(seeding_row).await?;
+            self.db
+                .update_torrent_state(&info_hash, TorrentState::Seeding)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Resolve a single torrent file against managed_files by:
+    /// 1. Exact BEP 52 v2 Merkle root (O(1) indexed),
+    /// 2. Exact file size (complete or sparse swiss-cheese),
+    /// 3. Optional non-exact-size hash-indexed scan (`allow_size_range = true` on
+    ///    `add_torrent` / `attach_paths`, false on bulk inactive checks).
+    async fn resolve_managed_candidate(
+        &self,
+        proof: &Arc<CandidateProof>,
+        file_index: i32,
+        file_offset: i64,
+        file_size: i64,
+        hinted: Option<(&crate::db::own::hints::SeedCandidates, &str)>,
+        allow_size_range: bool,
+    ) -> Result<Option<(i64, String, MatchOutcome)>> {
+        // 1. Exact BEP 52 v2 Merkle root (O(1) lookup, filename-independent).
+        if let Some(root) = proof.v2_root(file_index) {
+            let by_root = self.db.find_managed_files_by_v2_root(&root).await?;
+            if !by_root.is_empty() {
+                let ordered: Vec<&(i64, String)> = by_root.iter().collect();
+                if let Some(((id, path), outcome)) = proof
+                    .select_candidate_with_outcome(
+                        file_index,
+                        file_offset,
+                        file_size,
+                        &ordered,
+                        false,
+                    )
+                    .await?
+                    && outcome.is_complete()
+                {
+                    return Ok(Some((*id, path.clone(), outcome)));
+                }
+            }
+        }
+
+        // 2. Exact-size candidates (complete v1/v2 or sparse/preallocated swiss-cheese).
+        let exact_candidates = self.db.find_managed_files_by_size(file_size).await?;
+        let ordered: Vec<&(i64, String)> = match hinted {
+            Some((h, path_in_torrent)) => h.ordered(path_in_torrent, &exact_candidates),
+            None => exact_candidates.iter().collect(),
+        };
+        let mut best: Option<(i64, String, MatchOutcome)> = proof
+            .select_candidate_with_outcome(file_index, file_offset, file_size, &ordered, false)
+            .await?
+            .map(|((id, path), outcome)| (*id, path.clone(), outcome));
+
+        if best.as_ref().is_some_and(|(_, _, o)| o.is_complete()) {
+            return Ok(best);
+        }
+
+        // 3. Non-exact-size candidates (truncated or boundary-modified files) via PieceIndex.
+        if allow_size_range
+            && let Some(min_size) = proof.min_verifiable_size(file_index, file_offset, file_size)
+        {
+            let max_size = max_partial_candidate_size(file_size, proof.piece_length());
+            let ranged = self
+                .db
+                .find_managed_files_in_size_range(min_size, max_size)
+                .await?;
+            let non_exact: Vec<_> = ranged.into_iter().filter(|c| c.size != file_size).collect();
+            if !non_exact.is_empty() {
+                let target = IndexedTarget {
+                    target_id: 0,
+                    file_index,
+                    file_offset,
+                    file_size,
+                    proof: Arc::clone(proof),
+                };
+                let index = PieceIndex::build(&[target]);
+                let check_proof = Arc::clone(proof);
+                let partial_best = tokio::task::spawn_blocking(move || {
+                    let mut winner: Option<(i64, String, MatchOutcome)> = None;
+                    for cand in non_exact {
+                        let path = PathBuf::from(&cand.disk_path);
+                        if index
+                            .match_candidate_sync(&path, cand.size, cand.v2_pieces_root.as_deref())
+                            .is_empty()
+                        {
+                            continue;
+                        }
+                        let outcome =
+                            check_proof.verify_path_sync(file_index, file_offset, file_size, &path);
+                        let Some(rank) = outcome.rank() else {
+                            continue;
+                        };
+                        let replace = winner
+                            .as_ref()
+                            .and_then(|(_, _, prev)| prev.rank())
+                            .is_none_or(|prev_rank| rank > prev_rank);
+                        if replace {
+                            winner = Some((cand.file_id, cand.disk_path, outcome));
+                        }
+                    }
+                    winner
+                })
+                .await?;
+                if let Some((id, path, outcome)) = partial_best {
+                    let replace = best
+                        .as_ref()
+                        .and_then(|(_, _, prev)| prev.rank())
+                        .is_none_or(|prev_rank| outcome.rank().is_some_and(|r| r > prev_rank));
+                    if replace {
+                        best = Some((id, path, outcome));
+                    }
+                }
+            }
+        }
+
+        if best.is_some() {
+            return Ok(best);
+        }
+
+        // 4. Hinted unverifiable fallback (tiny multi-file v1 entry sharing a boundary piece).
+        if let Some((h, _)) = hinted {
+            let hinted_only: Vec<&(i64, String)> =
+                ordered.into_iter().filter(|c| h.is_hinted(c)).collect();
+            if let Some(((id, path), outcome)) = proof
+                .select_candidate_with_outcome(
+                    file_index,
+                    file_offset,
+                    file_size,
+                    &hinted_only,
+                    true,
+                )
+                .await?
+            {
+                return Ok(Some((*id, path.clone(), outcome)));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Batch non-exact-size matching across all incomplete/unresolved targets of a
+    /// single torrent using ONE `PieceIndex` and ONE scan over managed candidates,
+    /// avoiding N×M re-reads when adding or attaching multi-file torrents.
+    async fn resolve_non_exact_batch(
+        &self,
+        proof: &Arc<CandidateProof>,
+        targets: &[(i32, i64, i64)],
+    ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
+        let mut indexed = Vec::new();
+        let mut specs = Vec::new();
+        let mut global_min = i64::MAX;
+        let mut global_max = 0i64;
+
+        for &(file_index, file_offset, file_size) in targets {
+            let Some(min_size) = proof.min_verifiable_size(file_index, file_offset, file_size)
+            else {
+                continue;
+            };
+            let max_size = max_partial_candidate_size(file_size, proof.piece_length());
+            global_min = global_min.min(min_size);
+            global_max = global_max.max(max_size);
+            let target_id = specs.len();
+            indexed.push(IndexedTarget {
+                target_id,
+                file_index,
+                file_offset,
+                file_size,
+                proof: Arc::clone(proof),
+            });
+            specs.push((file_index, file_offset, file_size));
+        }
+        if indexed.is_empty() || global_min > global_max {
+            return Ok(HashMap::new());
+        }
+
+        let ranged = self
+            .db
+            .find_managed_files_in_size_range(global_min, global_max)
+            .await?;
+        if ranged.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let index = PieceIndex::build(&indexed);
+        if index.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let check_proof = Arc::clone(proof);
+        let matches = tokio::task::spawn_blocking(move || {
+            let mut winners: HashMap<i32, (i64, String, MatchOutcome)> = HashMap::new();
+            for cand in ranged {
+                let path = PathBuf::from(&cand.disk_path);
+                let hits =
+                    index.match_candidate_sync(&path, cand.size, cand.v2_pieces_root.as_deref());
+                for target_id in hits {
+                    let (file_index, file_offset, file_size) = specs[target_id];
+                    if cand.size == file_size {
+                        continue;
+                    }
+                    let outcome =
+                        check_proof.verify_path_sync(file_index, file_offset, file_size, &path);
+                    let Some(rank) = outcome.rank() else {
+                        continue;
+                    };
+                    let replace = winners
+                        .get(&file_index)
+                        .and_then(|(_, _, prev)| prev.rank())
+                        .is_none_or(|prev_rank| rank > prev_rank);
+                    if replace {
+                        winners.insert(file_index, (cand.file_id, cand.disk_path.clone(), outcome));
+                    }
+                }
+            }
+            winners
+        })
+        .await?;
+        Ok(matches)
+    }
+
     /// Reconcile memberships for all torrents:
     /// 1. Bulk-create memberships where disk_path already matches a file_location.
     /// 2. For remaining unresolved torrent files, verify candidates by piece hash
-    ///    or BEP 52 Merkle proof.
+    ///    or BEP 52 Merkle proof, preferring complete over partial matches.
     pub async fn reconcile_memberships(&self) -> Result<u64> {
         // Fast path: bulk insert for torrent_files with a known disk_path
         let mut created = self.db.reconcile_memberships_by_disk_path().await?;
@@ -669,6 +1750,10 @@ impl SeedCatalog {
 
         let mut proofs: HashMap<Vec<u8>, Arc<CandidateProof>> = HashMap::new();
         let mut file_sizes: HashMap<Vec<u8>, HashMap<i32, i64>> = HashMap::new();
+        let mut best_by_entry: HashMap<
+            (Vec<u8>, i32),
+            (&crate::db::own::UnresolvedTorrentFile, MatchOutcome),
+        > = HashMap::new();
 
         for u in &unresolved {
             let Ok(hash_arr): Result<[u8; 20], _> = u.info_hash.as_slice().try_into() else {
@@ -689,13 +1774,25 @@ impl SeedCatalog {
             let proof = match proofs.entry(u.info_hash.clone()) {
                 std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let info_dict = self
-                        .db
-                        .get_torrent_info(&hash_arr)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|t| t.info_dict);
+                    let row = self.db.get_torrent_info(&hash_arr).await.ok().flatten();
+                    if u.meta_version == TorrentVersion::Hybrid {
+                        let Some(ref r) = row else {
+                            continue;
+                        };
+                        if self
+                            .validate_restored_hybrid(
+                                hash_arr,
+                                r.info_dict.as_deref(),
+                                r.info_hash_v2.as_deref(),
+                                r.piece_length,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            continue;
+                        }
+                    }
+                    let info_dict = row.and_then(|t| t.info_dict);
                     let total_size: i64 = sizes.values().copied().sum();
                     let Ok(p) = self
                         .candidate_proof_for_stored(
@@ -725,29 +1822,17 @@ impl SeedCatalog {
             })
             .await;
 
-            if matches!(outcome, Ok(crate::storage::resolve::MatchOutcome::Verified)) {
-                let Some(actual_id) = self.refresh_candidate_for_reconcile(&u.disk_path).await?
-                else {
-                    continue;
-                };
-                self.db
-                    .update_torrent_file_disk_path(&u.info_hash, u.file_index, &u.disk_path)
-                    .await?;
-                self.db
-                    .insert_torrent_membership(
-                        actual_id,
-                        &u.info_hash,
-                        u.file_index,
-                        &u.path_in_torrent,
-                    )
-                    .await?;
-                created += 1;
-                debug!(
-                    "verified and linked file_id={} to torrent file {}:{}",
-                    actual_id,
-                    hex::encode(&u.info_hash),
-                    u.file_index
-                );
+            if let Ok(outcome) = outcome
+                && let Some(rank) = outcome.rank()
+            {
+                let key = (u.info_hash.clone(), u.file_index);
+                let replace = best_by_entry
+                    .get(&key)
+                    .and_then(|(_, prev)| prev.rank())
+                    .is_none_or(|prev_rank| rank > prev_rank);
+                if replace {
+                    best_by_entry.insert(key, (u, outcome));
+                }
             } else {
                 debug!(
                     "content proof did not verify file_id={} candidate for {}:{}",
@@ -756,6 +1841,30 @@ impl SeedCatalog {
                     u.file_index
                 );
             }
+        }
+
+        for ((_, _), (u, _outcome)) in best_by_entry {
+            let Some(actual_id) = self.refresh_candidate_for_reconcile(&u.disk_path).await? else {
+                continue;
+            };
+            self.db
+                .update_torrent_file_disk_path(&u.info_hash, u.file_index, &u.disk_path)
+                .await?;
+            self.db
+                .insert_torrent_membership(
+                    actual_id,
+                    &u.info_hash,
+                    u.file_index,
+                    &u.path_in_torrent,
+                )
+                .await?;
+            created += 1;
+            debug!(
+                "verified and linked file_id={} to torrent file {}:{}",
+                actual_id,
+                hex::encode(&u.info_hash),
+                u.file_index
+            );
         }
 
         if created > 0 {
@@ -774,10 +1883,27 @@ impl SeedCatalog {
         let piece_length = row.piece_length;
         let meta_version = row.meta_version;
         let info_dict = &row.info_dict;
+        let validated_hybrid = if meta_version == TorrentVersion::Hybrid {
+            self.validate_restored_hybrid(
+                info_hash,
+                info_dict.as_deref(),
+                row.info_hash_v2.as_deref(),
+                piece_length,
+            )
+            .await?
+        } else {
+            None
+        };
+        let effective_version =
+            if meta_version == TorrentVersion::Hybrid && validated_hybrid.is_none() {
+                TorrentVersion::V1Only
+            } else {
+                meta_version
+            };
         // Get torrent file list from DB
         let db_file_layout = self
             .db
-            .get_torrent_layout(&info_hash, meta_version, piece_length)
+            .get_torrent_layout(&info_hash, effective_version, piece_length)
             .await?;
         let total_size: i64 = db_file_layout.files.iter().map(|f| f.size).sum();
         let proof = self
@@ -802,19 +1928,24 @@ impl SeedCatalog {
                 continue;
             }
 
-            let candidates = self.db.find_managed_files_by_size(f.size).await?;
-            let ordered: Vec<&(i64, String)> = candidates.iter().collect();
-            if let Some((_file_id, disk_path)) = proof
-                .select_candidate(f.file_index, f.offset_in_torrent, f.size, &ordered, false)
+            if let Some((_file_id, disk_path, _outcome)) = self
+                .resolve_managed_candidate(
+                    &proof,
+                    f.file_index,
+                    f.offset_in_torrent,
+                    f.size,
+                    None,
+                    false,
+                )
                 .await?
-                && let Some(actual_id) = self.refresh_candidate_identity(disk_path).await?
+                && let Some(actual_id) = self.refresh_candidate_identity(&disk_path).await?
             {
                 info!(
                     "resolved torrent file index {} (size={}) → {} (file_id={})",
                     f.file_index, f.size, disk_path, actual_id
                 );
                 self.db
-                    .update_torrent_file_disk_path(&info_hash, f.file_index, disk_path)
+                    .update_torrent_file_disk_path(&info_hash, f.file_index, &disk_path)
                     .await?;
                 let path_in_torrent = self
                     .db
@@ -839,7 +1970,7 @@ impl SeedCatalog {
         // Re-read layout with updated paths, verify pieces
         let layout = self
             .db
-            .get_torrent_layout(&info_hash, meta_version, piece_length)
+            .get_torrent_layout(&info_hash, effective_version, piece_length)
             .await?;
 
         // Use a dummy progress channel (no client listening) — drop receiver immediately
@@ -850,10 +1981,22 @@ impl SeedCatalog {
             .update_torrent_state(&info_hash, TorrentState::Verifying)
             .await?;
 
-        let pieces_have = if meta_version == TorrentVersion::Merkle {
+        let pieces_have = if let Some((_, meta)) = validated_hybrid {
+            let Verification::Hybrid { hashes, v2 } = &meta.verification else {
+                return Err(CatalogError::conflict("expected hybrid metainfo").into());
+            };
+            self.verify_pieces_v2(
+                &layout,
+                &VerificationPlan::from_metainfo(v2),
+                Some(hashes),
+                &progress_tx,
+            )
+            .await
+            .context("hybrid piece verification failed")?
+        } else if effective_version == TorrentVersion::Merkle {
             self.verify_merkle(&layout, info_dict.as_deref(), piece_length)
                 .await?
-        } else if meta_version == TorrentVersion::V2Only {
+        } else if effective_version == TorrentVersion::V2Only {
             let v2_info = self.load_v2_verify_info(&info_hash, piece_length).await?;
             self.verify_pieces_v2(&layout, &v2_info, None, &progress_tx)
                 .await
@@ -879,7 +2022,11 @@ impl SeedCatalog {
             self.db
                 .update_torrent_state(&info_hash, TorrentState::Seeding)
                 .await?;
-            self.restore_swarm(row).await?;
+            let seeding_row = crate::db::own::TorrentRow {
+                meta_version: effective_version,
+                ..row
+            };
+            self.restore_swarm(seeding_row).await?;
             Ok(true)
         } else {
             // Back to registered
@@ -923,6 +2070,26 @@ impl SeedCatalog {
             }
         }
 
+        // Validate stored hybrid identity and layout BEFORE stopping the active swarm,
+        // resetting credit, or modifying any file bindings.
+        let validated_hybrid = if torrent_info.meta_version == TorrentVersion::Hybrid {
+            self.validate_restored_hybrid(
+                *info_hash,
+                torrent_info.info_dict.as_deref(),
+                torrent_info.info_hash_v2.as_deref(),
+                torrent_info.piece_length,
+            )
+            .await?
+        } else {
+            None
+        };
+        let effective_version =
+            if torrent_info.meta_version == TorrentVersion::Hybrid && validated_hybrid.is_none() {
+                TorrentVersion::V1Only
+            } else {
+                torrent_info.meta_version
+            };
+
         // Stop the active swarm if running (we'll restart with updated bitfield)
         if self.active_swarms.contains_key(info_hash) {
             let _ = self.stop_torrent(info_hash).await;
@@ -950,28 +2117,69 @@ impl SeedCatalog {
                 torrent_info.info_dict.as_deref(),
             )
             .await?;
-        let mut files_resolved = 0u32;
+
+        let mut exact_matches: HashMap<i32, (i64, String, MatchOutcome)> = HashMap::new();
+        let mut needs_range: Vec<(i32, i64, i64)> = Vec::new();
+        let mut eligible_indices: Vec<i32> = Vec::new();
 
         for f in db_file_layout.files.iter() {
             if f.is_padding || proof.is_synthetic(f.file_index) {
                 continue;
             }
-            let candidates = self.db.find_managed_files_by_size(f.size).await?;
-            let ordered: Vec<&(i64, String)> = candidates.iter().collect();
-            if let Some((_file_id, disk_path)) = proof
-                .select_candidate(f.file_index, f.offset_in_torrent, f.size, &ordered, false)
+            if self
+                .db
+                .is_torrent_file_paused(info_hash, f.file_index)
                 .await?
-                && let Some(actual_id) = self.refresh_candidate_identity(disk_path).await?
             {
+                continue;
+            }
+            eligible_indices.push(f.file_index);
+            let matched = self
+                .resolve_managed_candidate(
+                    &proof,
+                    f.file_index,
+                    f.offset_in_torrent,
+                    f.size,
+                    None,
+                    false,
+                )
+                .await?;
+            let is_complete = matched.as_ref().is_some_and(|(_, _, o)| o.is_complete());
+            if let Some(m) = matched {
+                exact_matches.insert(f.file_index, m);
+            }
+            if !is_complete {
+                needs_range.push((f.file_index, f.offset_in_torrent, f.size));
+            }
+        }
+
+        if !needs_range.is_empty() {
+            let ranged = self.resolve_non_exact_batch(&proof, &needs_range).await?;
+            for (file_index, cand) in ranged {
+                let replace = exact_matches
+                    .get(&file_index)
+                    .and_then(|(_, _, prev)| prev.rank())
+                    .is_none_or(|prev_rank| cand.2.rank().is_some_and(|r| r > prev_rank));
+                if replace {
+                    exact_matches.insert(file_index, cand);
+                }
+            }
+        }
+
+        let mut files_resolved = 0u32;
+        for file_index in eligible_indices {
+            if let Some((_file_id, disk_path, _outcome)) = exact_matches.remove(&file_index)
+                && let Some(actual_id) = self.refresh_candidate_identity(&disk_path).await?
+            {
+                let path_in_torrent = self.db.get_torrent_file_path(info_hash, file_index).await?;
                 self.db
-                    .update_torrent_file_disk_path(info_hash, f.file_index, disk_path)
-                    .await?;
-                let path_in_torrent = self
-                    .db
-                    .get_torrent_file_path(info_hash, f.file_index)
-                    .await?;
-                self.db
-                    .insert_torrent_membership(actual_id, info_hash, f.file_index, &path_in_torrent)
+                    .replace_torrent_file_binding(
+                        info_hash,
+                        file_index,
+                        actual_id,
+                        &disk_path,
+                        &path_in_torrent,
+                    )
                     .await?;
                 files_resolved += 1;
             }
@@ -994,7 +2202,18 @@ impl SeedCatalog {
 
         let (pieces_have, total_pieces) = if files_resolved == 0 {
             (0u32, 0u32)
-        } else if torrent_info.meta_version == TorrentVersion::Merkle {
+        } else if let Some((_, meta)) = validated_hybrid {
+            let Verification::Hybrid { hashes, v2 } = &meta.verification else {
+                return Err(CatalogError::conflict("expected hybrid metainfo").into());
+            };
+            let plan = VerificationPlan::from_metainfo(v2);
+            let tp = hashes.len() as u32;
+            let ph = self
+                .verify_pieces_v2(&layout, &plan, Some(hashes), &progress_tx)
+                .await
+                .context("hybrid piece verification failed")?;
+            (ph, tp)
+        } else if effective_version == TorrentVersion::Merkle {
             (
                 self.verify_merkle(
                     &layout,
@@ -1004,7 +2223,7 @@ impl SeedCatalog {
                 .await?,
                 layout.total_pieces,
             )
-        } else if torrent_info.meta_version == TorrentVersion::V2Only {
+        } else if effective_version == TorrentVersion::V2Only {
             let v2_info = self
                 .load_v2_verify_info(info_hash, torrent_info.piece_length)
                 .await?;
@@ -1045,7 +2264,11 @@ impl SeedCatalog {
             self.db
                 .update_torrent_state(info_hash, TorrentState::Seeding)
                 .await?;
-            self.restore_swarm(torrent_info).await?;
+            let seeding_row = crate::db::own::TorrentRow {
+                meta_version: effective_version,
+                ..torrent_info
+            };
+            self.restore_swarm(seeding_row).await?;
             "seeding"
         } else {
             self.db
@@ -1174,14 +2397,53 @@ impl SeedCatalog {
         let data_dir = data_directory.map(PathBuf::from);
 
         let proof = Self::candidate_proof_for_metainfo(&meta);
+        let mut exact_matches: HashMap<i32, (i64, String, MatchOutcome)> = HashMap::new();
+        let mut needs_range: Vec<(i32, i64, i64)> = Vec::new();
+        let mut file_offsets: Vec<i64> = Vec::with_capacity(meta.file_metas.len());
+        let mut running_offset = 0i64;
+        for fm in &meta.file_metas {
+            let current_offset = running_offset;
+            running_offset += fm.size;
+            file_offsets.push(current_offset);
+            if fm.is_padding() || fm.is_symlink() {
+                continue;
+            }
+            let matched = self
+                .resolve_managed_candidate(
+                    &proof,
+                    fm.file_index,
+                    current_offset,
+                    fm.size,
+                    Some((&hinted, &fm.path)),
+                    false,
+                )
+                .await?;
+            let is_complete = matched.as_ref().is_some_and(|(_, _, o)| o.is_complete());
+            if let Some(m) = matched {
+                exact_matches.insert(fm.file_index, m);
+            }
+            if !is_complete {
+                needs_range.push((fm.file_index, current_offset, fm.size));
+            }
+        }
+        if !needs_range.is_empty() {
+            let ranged = self.resolve_non_exact_batch(&proof, &needs_range).await?;
+            for (file_index, cand) in ranged {
+                let replace = exact_matches
+                    .get(&file_index)
+                    .and_then(|(_, _, prev)| prev.rank())
+                    .is_none_or(|prev_rank| cand.2.rank().is_some_and(|r| r > prev_rank));
+                if replace {
+                    exact_matches.insert(file_index, cand);
+                }
+            }
+        }
+
         let mut torrent_files = Vec::new();
         let mut memberships: Vec<(i32, i64, String)> = Vec::new();
-        let mut file_offset = 0i64;
+        let mut provisional_merkle_indices: Vec<i32> = Vec::new();
 
-        for fm in &meta.file_metas {
-            let current_offset = file_offset;
-            file_offset += fm.size;
-
+        for (fm, &current_offset) in meta.file_metas.iter().zip(file_offsets.iter()) {
             if fm.is_padding() || fm.is_symlink() {
                 debug!(
                     "synthetic entry {:?} (size={}) — skipping resolution",
@@ -1197,44 +2459,14 @@ impl SeedCatalog {
                 continue;
             }
 
-            let candidates = self.db.find_managed_files_by_size(fm.size).await?;
-            let ordered = hinted.ordered(&fm.path, &candidates);
-            let verified_match = proof
-                .select_candidate(fm.file_index, current_offset, fm.size, &ordered, false)
-                .await?;
-            let matched = match verified_match {
-                Some(found) => Some(found),
-                None => {
-                    let hinted_only: Vec<&(i64, String)> = ordered
-                        .iter()
-                        .copied()
-                        .filter(|c| hinted.is_hinted(c))
-                        .collect();
-                    proof
-                        .select_candidate(
-                            fm.file_index,
-                            current_offset,
-                            fm.size,
-                            &hinted_only,
-                            true,
-                        )
-                        .await?
-                }
-            };
+            let matched = exact_matches.remove(&fm.file_index);
 
-            let resolved_path = if let Some((_file_id, disk_path)) = matched {
-                match self.refresh_candidate_identity(disk_path).await? {
-                    Some(actual_id) => {
-                        info!(
-                            "resolved torrent file {:?} (size={}) → {} (file_id={})",
-                            fm.path, fm.size, disk_path, actual_id
-                        );
-                        memberships.push((fm.file_index, actual_id, fm.path.clone()));
-                        disk_path.clone()
-                    }
-                    None => String::new(),
-                }
-            } else if let Some(ref dd) = data_dir {
+            // If no complete managed match was found and an explicit data_directory
+            // was supplied, inspect the explicit path and prefer it whenever it
+            // outranks a managed partial match (or when nothing managed matched).
+            let explicit_fallback = if !matched.as_ref().is_some_and(|(_, _, o)| o.is_complete())
+                && let Some(ref dd) = data_dir
+            {
                 let fallback_nested = dd.join(&meta.name).join(&fm.path);
                 let fallback_flat = dd.join(&fm.path);
                 let fallback = if fallback_nested.exists() {
@@ -1242,8 +2474,6 @@ impl SeedCatalog {
                 } else {
                     fallback_flat
                 };
-                // Registration stores canonical locations. Detach needs that
-                // same path to reroute or revoke this piece even through an alias.
                 if let Ok(fallback) = tokio::fs::canonicalize(&fallback).await {
                     let check_proof = Arc::clone(&proof);
                     let check_path = fallback.clone();
@@ -1260,57 +2490,85 @@ impl SeedCatalog {
                     .await?;
                     let allow_fallback =
                         if outcome == crate::storage::resolve::MatchOutcome::Mismatch {
-                            // Explicit BEP 30 data_directory paths may contain partial or
-                            // damaged files (size <= expected) that `verify_merkle` checks
-                            // piece-by-piece. Never accept oversized or non-regular files.
                             matches!(meta.verification, Verification::Merkle(_))
                                 && tokio::fs::symlink_metadata(&fallback)
                                     .await
                                     .is_ok_and(|m| m.is_file() && m.len() as i64 <= fm.size)
                         } else {
-                            // Allow both Verified and Unverifiable (e.g. small multi-file v1
-                            // entries sharing a boundary piece) from an explicit data_directory;
-                            // the full-torrent verification pass below authenticates every piece.
                             true
                         };
-                    if !allow_fallback {
+                    if allow_fallback {
+                        Some((fallback, outcome))
+                    } else {
                         warn!(
                             "rejected data_directory fallback {:?} for {:?}: content verification failed",
                             fallback, fm.path
                         );
-                        String::new()
-                    } else {
-                        let fallback_path = fallback.to_string_lossy().into_owned();
-                        info!(
-                            "resolved torrent file {:?} via data_directory fallback → {:?}",
-                            fm.path, fallback
-                        );
-                        match self.file_store.register_file(&fallback).await {
-                            Ok(RegisterResult::Registered(file_id))
-                            | Ok(RegisterResult::AlreadyKnown(file_id)) => {
-                                memberships.push((fm.file_index, file_id, fm.path.clone()));
-                                if self.db.is_managed_file_paused(file_id).await? {
-                                    info!(
-                                        "skipping paused file {:?} (file_id={}) during data_directory fallback",
-                                        fallback, file_id
-                                    );
-                                    String::new()
-                                } else {
-                                    fallback_path
-                                }
-                            }
-                            Err(e) => {
-                                warn!("failed to register fallback file {:?}: {e}", fallback);
-                                String::new()
-                            }
-                        }
+                        None
                     }
                 } else {
-                    warn!(
-                        "unresolved torrent file {:?} (size={}) — no matching managed file, fallback {:?} not found",
-                        fm.path, fm.size, fallback
-                    );
-                    String::new()
+                    None
+                }
+            } else {
+                None
+            };
+
+            let prefer_explicit = match (&matched, &explicit_fallback) {
+                (None, Some(_)) => true,
+                (Some((_, _, managed_outcome)), Some((_, explicit_outcome))) => {
+                    match (managed_outcome.rank(), explicit_outcome.rank()) {
+                        (Some(m), Some(e)) => e > m,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+
+            let resolved_path = if prefer_explicit {
+                let (fallback, explicit_outcome) = explicit_fallback.expect("checked above");
+                let fallback_path = fallback.to_string_lossy().into_owned();
+                info!(
+                    "resolved torrent file {:?} via data_directory fallback → {:?}",
+                    fm.path, fallback
+                );
+                match self.file_store.register_file(&fallback).await {
+                    Ok(RegisterResult::Registered(file_id))
+                    | Ok(RegisterResult::AlreadyKnown(file_id)) => {
+                        if explicit_outcome == crate::storage::resolve::MatchOutcome::Mismatch {
+                            provisional_merkle_indices.push(fm.file_index);
+                        }
+                        memberships.push((fm.file_index, file_id, fm.path.clone()));
+                        if self.db.is_managed_file_paused(file_id).await? {
+                            info!(
+                                "skipping paused file {:?} (file_id={}) during data_directory fallback",
+                                fallback, file_id
+                            );
+                            String::new()
+                        } else {
+                            fallback_path
+                        }
+                    }
+                    Err(e) => {
+                        warn!("failed to register fallback file {:?}: {e}", fallback);
+                        String::new()
+                    }
+                }
+            } else if let Some((_file_id, disk_path, outcome)) = matched {
+                match self.refresh_candidate_identity(&disk_path).await {
+                    Ok(Some(actual_id)) => {
+                        info!(
+                            "resolved torrent file {:?} ({:?}, size={}) → {} (file_id={})",
+                            fm.path, outcome, fm.size, disk_path, actual_id
+                        );
+                        memberships.push((fm.file_index, actual_id, fm.path.clone()));
+                        disk_path
+                    }
+                    Ok(None) => String::new(),
+                    Err(e) => {
+                        warn!("failed to refresh matched file {disk_path}: {e}");
+                        String::new()
+                    }
                 }
             } else {
                 warn!(
@@ -1429,8 +2687,20 @@ impl SeedCatalog {
                     .await
                     .context("hybrid piece verification failed")?,
                 Verification::Merkle(_) => {
-                    self.verify_merkle(&layout, Some(&meta.info_dict_bytes), meta.piece_length)
-                        .await?
+                    let verified = self
+                        .verify_merkle(&layout, Some(&meta.info_dict_bytes), meta.piece_length)
+                        .await?;
+                    if verified == 0 {
+                        for file_index in &provisional_merkle_indices {
+                            self.db
+                                .clear_provisional_torrent_file_binding(
+                                    &meta.info_hash,
+                                    *file_index,
+                                )
+                                .await?;
+                        }
+                    }
+                    verified
                 }
                 Verification::V1(v1_pieces) => self
                     .verify_pieces(&layout, v1_pieces, &progress_tx)
@@ -1984,20 +3254,14 @@ impl SeedCatalog {
     }
 
     /// Refresh a candidate path's registered identity, propagating any
-    /// edited-path invalidations to live swarms and rejecting paused content
-    /// or refresh failures.
+    /// edited-path invalidations to live swarms and returning `Ok(None)` only
+    /// when the content is paused (propagating registration I/O errors as `Err`).
     async fn refresh_candidate_identity(&mut self, disk_path: &str) -> Result<Option<i64>> {
-        let (result, edited_paths) = match self
+        let (result, edited_paths) = self
             .file_store
             .register_file_tracking(std::path::Path::new(disk_path))
             .await
-        {
-            Ok(res) => res,
-            Err(e) => {
-                warn!("candidate refresh failed for {disk_path}: {e}");
-                return Ok(None);
-            }
-        };
+            .with_context(|| format!("candidate refresh failed for {disk_path}"))?;
         if !edited_paths.is_empty() {
             let topics = self.db.invalidate_edited_paths(&edited_paths).await?;
             if !topics.is_empty() {
@@ -3441,7 +4705,8 @@ mod tests {
             .map(|i| ((i * 31) % 251) as u8)
             .collect();
         let mut decoy_bytes = real_bytes.clone();
-        // Equal-prefix decoy: piece 0 matches, piece 1 differs!
+        // Zero-verified decoy: every piece differs so no piece can be served.
+        decoy_bytes[7] ^= 0xFF;
         decoy_bytes[piece_length as usize + 7] ^= 0xFF;
 
         let pieces: Vec<u8> = real_bytes
@@ -4909,6 +6174,1242 @@ mod tests {
         );
         assert!(!catalog.active_swarms.contains_key(&hash));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_matches_swiss_cheese_truncated_renamed_v1_and_v2_and_upgrades_to_complete()
+    -> Result<()> {
+        use crate::bep::bep_0052::merkle::merkle_root;
+        use serde_bencode::value::Value;
+        use std::collections::HashMap;
+
+        const PIECE_LEN: usize = 16_384;
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+
+        // Build 3-piece v1 torrent (48 KiB).
+        let mut v1_real = vec![0x11u8; PIECE_LEN];
+        v1_real.extend_from_slice(&[0x22u8; PIECE_LEN]);
+        v1_real.extend_from_slice(&[0x33u8; PIECE_LEN]);
+        let v1_pieces: Vec<u8> = v1_real.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+        let mut v1_info = HashMap::new();
+        v1_info.insert(b"name".to_vec(), Value::Bytes(b"archive.bin".to_vec()));
+        v1_info.insert(b"piece length".to_vec(), Value::Int(PIECE_LEN as i64));
+        v1_info.insert(b"length".to_vec(), Value::Int(v1_real.len() as i64));
+        v1_info.insert(b"pieces".to_vec(), Value::Bytes(v1_pieces));
+        let mut v1_torrent = HashMap::new();
+        v1_torrent.insert(b"info".to_vec(), Value::Dict(v1_info));
+        let v1_torrent_path = tmp.path().join("v1.torrent");
+        std::fs::write(
+            &v1_torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(v1_torrent))?,
+        )?;
+
+        // Build 3-piece v2 torrent (48 KiB).
+        let mut v2_real = vec![0x44u8; PIECE_LEN];
+        v2_real.extend_from_slice(&[0x55u8; PIECE_LEN]);
+        v2_real.extend_from_slice(&[0x66u8; PIECE_LEN]);
+        let v2_root = merkle_root(&v2_real);
+        let v2_layer = [
+            merkle_root(&v2_real[..PIECE_LEN]),
+            merkle_root(&v2_real[PIECE_LEN..2 * PIECE_LEN]),
+            merkle_root(&v2_real[2 * PIECE_LEN..]),
+        ]
+        .concat();
+        let mut v2_leaf = HashMap::new();
+        v2_leaf.insert(b"length".to_vec(), Value::Int(v2_real.len() as i64));
+        v2_leaf.insert(b"pieces root".to_vec(), Value::Bytes(v2_root.to_vec()));
+        let mut v2_entry = HashMap::new();
+        v2_entry.insert(Vec::new(), Value::Dict(v2_leaf));
+        let mut v2_tree = HashMap::new();
+        v2_tree.insert(b"video.mkv".to_vec(), Value::Dict(v2_entry));
+        let mut v2_info = HashMap::new();
+        v2_info.insert(b"name".to_vec(), Value::Bytes(b"video.mkv".to_vec()));
+        v2_info.insert(b"meta version".to_vec(), Value::Int(2));
+        v2_info.insert(b"piece length".to_vec(), Value::Int(PIECE_LEN as i64));
+        v2_info.insert(b"file tree".to_vec(), Value::Dict(v2_tree));
+        let mut v2_layers = HashMap::new();
+        v2_layers.insert(v2_root.to_vec(), Value::Bytes(v2_layer));
+        let mut v2_torrent = HashMap::new();
+        v2_torrent.insert(b"info".to_vec(), Value::Dict(v2_info));
+        v2_torrent.insert(b"piece layers".to_vec(), Value::Dict(v2_layers));
+        let v2_torrent_path = tmp.path().join("v2.torrent");
+        std::fs::write(
+            &v2_torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(v2_torrent))?,
+        )?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [2u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+
+        // Register both torrents before scanning (no files on disk yet).
+        let (tx1, _rx1) = mpsc::channel(16);
+        let added_v1 = catalog
+            .add_torrent(v1_torrent_path.to_string_lossy().as_ref(), None, tx1)
+            .await?;
+        let v1_hash: [u8; 20] = hex::decode(&added_v1.info_hash)?.try_into().unwrap();
+        assert_eq!(added_v1.pieces_have, 0);
+
+        let (tx2, _rx2) = mpsc::channel(16);
+        let added_v2 = catalog
+            .add_torrent(v2_torrent_path.to_string_lossy().as_ref(), None, tx2)
+            .await?;
+        let v2_hash: [u8; 20] = hex::decode(&added_v2.info_hash)?.try_into().unwrap();
+        assert_eq!(added_v2.pieces_have, 0);
+
+        // Populate directory with:
+        // 1. Renamed swiss-cheese v1 file (only piece 1 intact, pieces 0 & 2 zero holes)
+        // 2. Renamed truncated v2 file (only piece 0 intact, file length = 1 piece instead of 3!)
+        // 3. All-zero sparse file of same size (must NOT match)
+        // 4. Unrelated file (must NOT match)
+        let scan_dir = tmp.path().join("old_client");
+        std::fs::create_dir_all(&scan_dir)?;
+
+        let mut v1_swiss = vec![0u8; 3 * PIECE_LEN];
+        v1_swiss[PIECE_LEN..2 * PIECE_LEN].copy_from_slice(&[0x22u8; PIECE_LEN]);
+        std::fs::write(scan_dir.join("different_name_v1.part"), &v1_swiss)?;
+
+        std::fs::write(scan_dir.join("renamed_trunc_v2.!qB"), &v2_real[..PIECE_LEN])?;
+        std::fs::write(scan_dir.join("empty_sparse.bin"), vec![0u8; 3 * PIECE_LEN])?;
+        std::fs::write(scan_dir.join("notes.txt"), b"totally unrelated")?;
+
+        let (stx, _srx) = mpsc::channel(32);
+        let scan_res = catalog
+            .scan(&[scan_dir.to_string_lossy().into_owned()], false, &stx)
+            .await?;
+        assert_eq!(scan_res.files_found, 4);
+        assert_eq!(scan_res.files_registered, 4);
+
+        // Only the 2 matching files appear in list_matched_managed_files!
+        let matched = db.list_matched_managed_files().await?;
+        assert_eq!(matched.len(), 2);
+        assert_eq!(db.count_managed_files().await?, 4);
+        assert_eq!(db.count_matched_managed_files().await?, 2);
+
+        // V1 torrent is partially seeding piece 1 only (1/3).
+        assert_eq!(db.get_have_piece_indices(&v1_hash).await?, vec![1]);
+        assert!(catalog.active_swarms.contains_key(&v1_hash));
+        let v1_view = catalog.active_swarms[&v1_hash].current_view();
+        assert!(!v1_view.serves(0) && v1_view.serves(1) && !v1_view.serves(2));
+
+        // V2 torrent is partially seeding piece 0 only (1/3).
+        assert_eq!(db.get_have_piece_indices(&v2_hash).await?, vec![0]);
+        assert!(catalog.active_swarms.contains_key(&v2_hash));
+        let v2_view = catalog.active_swarms[&v2_hash].current_view();
+        assert!(v2_view.serves(0) && !v2_view.serves(1) && !v2_view.serves(2));
+
+        // Later scan discovers a complete copy of v1 (under yet another name) ->
+        // automatically upgrades binding and live SeedView from 1/3 to 3/3!
+        let complete_dir = tmp.path().join("complete_backup");
+        std::fs::create_dir_all(&complete_dir)?;
+        std::fs::write(complete_dir.join("restored_copy.dat"), &v1_real)?;
+        let (stx2, _srx2) = mpsc::channel(32);
+        catalog
+            .scan(&[complete_dir.to_string_lossy().into_owned()], false, &stx2)
+            .await?;
+
+        assert_eq!(db.get_have_piece_indices(&v1_hash).await?, vec![0, 1, 2]);
+        let v1_view_after = catalog.active_swarms[&v1_hash].current_view();
+        assert!(v1_view_after.serves(0) && v1_view_after.serves(1) && v1_view_after.serves(2));
+
+        // Reverse order test: new catalog scans swiss-cheese files FIRST, then adds v1 & v2 torrents.
+        let db2 = OwnDb::connect_in_memory().await?;
+        let mut catalog2 = SeedCatalog::new(
+            db2.clone(),
+            SwarmRoutes::new(None),
+            [3u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (stx3, _srx3) = mpsc::channel(32);
+        catalog2
+            .scan(&[scan_dir.to_string_lossy().into_owned()], false, &stx3)
+            .await?;
+
+        let (tx3, _rx3) = mpsc::channel(16);
+        let rev_v1 = catalog2
+            .add_torrent(v1_torrent_path.to_string_lossy().as_ref(), None, tx3)
+            .await?;
+        assert_eq!(rev_v1.pieces_have, 1);
+        assert_eq!(rev_v1.pieces_total, 3);
+        assert_eq!(rev_v1.state, "seeding");
+
+        let (tx4, _rx4) = mpsc::channel(16);
+        let rev_v2 = catalog2
+            .add_torrent(v2_torrent_path.to_string_lossy().as_ref(), None, tx4)
+            .await?;
+        assert_eq!(rev_v2.pieces_have, 1);
+        assert_eq!(rev_v2.pieces_total, 3);
+        assert_eq!(rev_v2.state, "seeding");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_handles_truncated_v1_boundary_upgrade_relocation_and_explicit_data_dir()
+    -> Result<()> {
+        use serde_bencode::value::Value;
+        use std::collections::HashMap;
+
+        const PIECE_LEN: usize = 16_384;
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+
+        // 1. Multi-file v1 torrent: file0 = 20 KiB, file1 = 12 KiB (total 32 KiB, 2 pieces).
+        //    Piece 0 = file0[0..16K], Piece 1 = file0[16K..20K] + file1[0..12K].
+        let mut f0_good = vec![0x1Au8; PIECE_LEN];
+        f0_good.extend_from_slice(&[0x1Bu8; 4_096]);
+        let f1_good = vec![0x2Cu8; 12_288];
+        let mut combined = f0_good.clone();
+        combined.extend_from_slice(&f1_good);
+        let pieces: Vec<u8> = combined.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+
+        let make_file_entry = |name: &[u8], len: i64| {
+            let mut d = HashMap::new();
+            d.insert(b"length".to_vec(), Value::Int(len));
+            d.insert(
+                b"path".to_vec(),
+                Value::List(vec![Value::Bytes(name.to_vec())]),
+            );
+            Value::Dict(d)
+        };
+        let mut info = HashMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"pair".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(PIECE_LEN as i64));
+        info.insert(
+            b"files".to_vec(),
+            Value::List(vec![
+                make_file_entry(b"first.bin", f0_good.len() as i64),
+                make_file_entry(b"second.bin", f1_good.len() as i64),
+            ]),
+        );
+        info.insert(b"pieces".to_vec(), Value::Bytes(pieces));
+        let mut torrent = HashMap::new();
+        torrent.insert(b"info".to_vec(), Value::Dict(info));
+        let pair_torrent = tmp.path().join("pair.torrent");
+        std::fs::write(
+            &pair_torrent,
+            serde_bencode::to_bytes(&Value::Dict(torrent))?,
+        )?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [4u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+
+        // Provide file0 with good first 16 KiB + corrupt final 4 KiB, and good file1 via data_dir.
+        let mut f0_bad_tail = f0_good.clone();
+        f0_bad_tail[PIECE_LEN + 10] ^= 0xFF;
+        let init_dir = tmp.path().join("init");
+        std::fs::create_dir_all(init_dir.join("pair"))?;
+        std::fs::write(init_dir.join("pair").join("first.bin"), &f0_bad_tail)?;
+        std::fs::write(init_dir.join("pair").join("second.bin"), &f1_good)?;
+
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(
+                pair_torrent.to_string_lossy().as_ref(),
+                Some(init_dir.to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        let pair_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        // Piece 0 verifies, shared boundary piece 1 fails due to corrupt tail of file0.
+        assert_eq!(db.get_have_piece_indices(&pair_hash).await?, vec![0]);
+
+        // Now scan a directory with the GOOD file0 -> boundary check upgrades file0 -> 2/2 pieces!
+        let fix_dir = tmp.path().join("fix");
+        std::fs::create_dir_all(&fix_dir)?;
+        std::fs::write(fix_dir.join("repaired_first.dat"), &f0_good)?;
+        let (stx, _srx) = mpsc::channel(16);
+        let scan_res = catalog
+            .scan(&[fix_dir.to_string_lossy().into_owned()], false, &stx)
+            .await?;
+        assert!(scan_res.errors.is_empty());
+        assert_eq!(db.get_have_piece_indices(&pair_hash).await?, vec![0, 1]);
+        let view = catalog.active_swarms[&pair_hash].current_view();
+        assert!(view.serves(0) && view.serves(1));
+
+        // 2. Truncated v1 file (2-piece torrent, 1-piece truncated file) + relocated file with stale earlier path.
+        let mut trunc_real = vec![0x51u8; PIECE_LEN];
+        trunc_real.extend_from_slice(&[0x52u8; PIECE_LEN]);
+        let trunc_pieces: Vec<u8> = trunc_real.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+        let mut t_info = HashMap::new();
+        t_info.insert(b"name".to_vec(), Value::Bytes(b"trunc.bin".to_vec()));
+        t_info.insert(b"piece length".to_vec(), Value::Int(PIECE_LEN as i64));
+        t_info.insert(b"length".to_vec(), Value::Int(trunc_real.len() as i64));
+        t_info.insert(b"pieces".to_vec(), Value::Bytes(trunc_pieces));
+        let mut t_dict = HashMap::new();
+        t_dict.insert(b"info".to_vec(), Value::Dict(t_info));
+        let trunc_torrent = tmp.path().join("trunc.torrent");
+        std::fs::write(
+            &trunc_torrent,
+            serde_bencode::to_bytes(&Value::Dict(t_dict))?,
+        )?;
+
+        let (tx2, _rx2) = mpsc::channel(16);
+        let added_t = catalog
+            .add_torrent(trunc_torrent.to_string_lossy().as_ref(), None, tx2)
+            .await?;
+        let trunc_hash: [u8; 20] = hex::decode(&added_t.info_hash)?.try_into().unwrap();
+        assert_eq!(added_t.pieces_have, 0);
+
+        // Register a copy at `/a_old/part.bin`, then delete it (leaving stale lexicographically earlier path),
+        // write the same truncated content to `/z_new/part.bin`, and scan `/z_new`.
+        let dir_a = tmp.path().join("a_old");
+        let dir_z = tmp.path().join("z_new");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_z)?;
+        let old_copy = dir_a.join("part.bin");
+        let new_copy = dir_z.join("part.bin");
+        std::fs::write(&old_copy, &trunc_real[..PIECE_LEN])?;
+        catalog.register_file(&old_copy).await?;
+        std::fs::remove_file(&old_copy)?;
+        std::fs::write(&new_copy, &trunc_real[..PIECE_LEN])?;
+
+        let (stx2, _srx2) = mpsc::channel(16);
+        let res2 = catalog
+            .scan(&[dir_z.to_string_lossy().into_owned()], false, &stx2)
+            .await?;
+        assert!(res2.errors.is_empty());
+        assert_eq!(
+            db.get_have_piece_indices(&trunc_hash).await?,
+            vec![0],
+            "truncated v1 file at z_new must match despite stale earlier a_old location"
+        );
+        let trunc_view = catalog.active_swarms[&trunc_hash].current_view();
+        assert!(trunc_view.serves(0) && !trunc_view.serves(1));
+
+        // 3. Explicit complete data_directory must outrank an already-registered managed partial!
+        let db3 = OwnDb::connect_in_memory().await?;
+        let mut cat3 = SeedCatalog::new(
+            db3.clone(),
+            SwarmRoutes::new(None),
+            [5u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        // Register truncated 1/2 partial in managed_files first.
+        cat3.register_file(&new_copy).await?;
+        // Place complete 2/2 file in explicit data_directory.
+        let complete_dd = tmp.path().join("explicit_complete");
+        std::fs::create_dir_all(&complete_dd)?;
+        std::fs::write(complete_dd.join("trunc.bin"), &trunc_real)?;
+
+        let (tx3, _rx3) = mpsc::channel(16);
+        let added3 = cat3
+            .add_torrent(
+                trunc_torrent.to_string_lossy().as_ref(),
+                Some(complete_dd.to_string_lossy().as_ref()),
+                tx3,
+            )
+            .await?;
+        assert_eq!(
+            added3.pieces_have, 2,
+            "complete explicit data_directory file must beat managed partial match"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_rejects_mismatched_hybrid_v2_digest_and_surfaces_error() -> Result<()> {
+        use serde_bencode::value::Value;
+        use sha2::{Digest, Sha256};
+
+        let tmp = TempDir::new()?;
+        let data = vec![0x6Au8; 16_384];
+        let size = data.len() as i64;
+
+        let mut info = HashMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"sample.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(16_384));
+        info.insert(b"length".to_vec(), Value::Int(size));
+        info.insert(b"pieces".to_vec(), Value::Bytes(sha1_hash(&data).to_vec()));
+        info.insert(b"meta version".to_vec(), Value::Int(2));
+        let info_bytes = serde_bencode::to_bytes(&Value::Dict(info))?;
+        let hash = sha1_hash(&info_bytes);
+
+        let mut catalog = test_catalog().await;
+        let db = catalog.db.clone();
+        let wrong_v2 = Sha256::digest(b"wrong v2 digest");
+        db.upsert_torrent(
+            &hash,
+            "sample",
+            16_384,
+            size,
+            &[],
+            &[0; 20],
+            0,
+            Some(&info_bytes),
+            Some(&wrong_v2),
+            TorrentVersion::Hybrid,
+        )
+        .await?;
+        db.insert_torrent_files(
+            &hash,
+            &[TorrentFile {
+                file_index: 0,
+                path: "sample.bin".into(),
+                size,
+                disk_path: String::new(),
+                is_padding: false,
+            }],
+        )
+        .await?;
+        db.insert_torrent_pieces(&hash, &[sha1_hash(&data)]).await?;
+
+        let scan_dir = tmp.path().join("scan");
+        std::fs::create_dir_all(&scan_dir)?;
+        std::fs::write(scan_dir.join("sample.bin"), &data)?;
+
+        let (stx, _srx) = mpsc::channel(16);
+        let scan_res = catalog
+            .scan(&[scan_dir.to_string_lossy().into_owned()], false, &stx)
+            .await?;
+
+        assert!(
+            scan_res
+                .errors
+                .iter()
+                .any(|e| e.contains("hybrid identity validation failed")),
+            "expected hybrid identity error in scan results, got: {:?}",
+            scan_res.errors
+        );
+        assert!(db.get_have_piece_indices(&hash).await?.is_empty());
+        assert!(!catalog.active_swarms.contains_key(&hash));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_preserves_paused_complete_slot_against_partial_copy_and_allows_resume()
+    -> Result<()> {
+        use serde_bencode::value::Value;
+
+        const PIECE_LEN: usize = 16_384;
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+
+        let mut real = vec![0x31u8; PIECE_LEN];
+        real.extend_from_slice(&[0x32u8; PIECE_LEN]);
+        let pieces: Vec<u8> = real.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+        let mut info = HashMap::new();
+        info.insert(b"name".to_vec(), Value::Bytes(b"movie.bin".to_vec()));
+        info.insert(b"piece length".to_vec(), Value::Int(PIECE_LEN as i64));
+        info.insert(b"length".to_vec(), Value::Int(real.len() as i64));
+        info.insert(b"pieces".to_vec(), Value::Bytes(pieces));
+        let torrent_path = tmp.path().join("movie.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([(
+                b"info".to_vec(),
+                Value::Dict(info),
+            )])))?,
+        )?;
+
+        let complete_dir = tmp.path().join("complete");
+        std::fs::create_dir_all(&complete_dir)?;
+        let complete_path = complete_dir.join("movie.bin");
+        std::fs::write(&complete_path, &real)?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [6u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(
+                torrent_path.to_string_lossy().as_ref(),
+                Some(complete_dir.to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        let hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        assert_eq!(added.pieces_have, 2);
+
+        // Pause the complete file (clears torrent_files.disk_path, retains paused membership).
+        let canonical_complete = tokio::fs::canonicalize(&complete_path).await?;
+        catalog
+            .stop_file(&canonical_complete.to_string_lossy())
+            .await?;
+        assert_eq!(db.count_have_pieces(&hash).await?.0, 0);
+        assert!(!catalog.active_swarms.contains_key(&hash));
+
+        // Scan a different file containing only piece 0 (partial copy).
+        let partial_dir = tmp.path().join("partial");
+        std::fs::create_dir_all(&partial_dir)?;
+        std::fs::write(partial_dir.join("movie.part"), &real[..PIECE_LEN])?;
+
+        let (stx, _srx) = mpsc::channel(16);
+        let scan_res = catalog
+            .scan(&[partial_dir.to_string_lossy().into_owned()], false, &stx)
+            .await?;
+        assert!(scan_res.errors.is_empty());
+        assert_eq!(
+            db.count_have_pieces(&hash).await?.0,
+            0,
+            "scanning a partial copy must NOT overwrite a paused complete slot"
+        );
+        assert!(!catalog.active_swarms.contains_key(&hash));
+
+        // Resuming the paused file restores full 2/2 seeding.
+        let resumed = catalog
+            .resume_file(&canonical_complete.to_string_lossy())
+            .await?;
+        assert_eq!(resumed, vec![hex::encode(hash)]);
+        assert_eq!(db.get_have_piece_indices(&hash).await?, vec![0, 1]);
+        assert!(catalog.active_swarms.contains_key(&hash));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_boundary_tie_breaking_scores_all_interior_candidates_in_both_orders() -> Result<()>
+    {
+        use serde_bencode::value::Value;
+
+        const PIECE_LEN: usize = 16_384;
+        let tmp = TempDir::new()?;
+
+        let mut f0_good = vec![0x4Au8; PIECE_LEN];
+        f0_good.extend_from_slice(&[0x4Bu8; 4_096]);
+        let f1_good = vec![0x4Cu8; 12_288];
+        let mut combined = f0_good.clone();
+        combined.extend_from_slice(&f1_good);
+        let pieces: Vec<u8> = combined.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+
+        let make_entry = |name: &[u8], len: i64| {
+            Value::Dict(HashMap::from([
+                (b"length".to_vec(), Value::Int(len)),
+                (
+                    b"path".to_vec(),
+                    Value::List(vec![Value::Bytes(name.to_vec())]),
+                ),
+            ]))
+        };
+        let info = HashMap::from([
+            (b"name".to_vec(), Value::Bytes(b"tie".to_vec())),
+            (b"piece length".to_vec(), Value::Int(PIECE_LEN as i64)),
+            (
+                b"files".to_vec(),
+                Value::List(vec![
+                    make_entry(b"first.bin", f0_good.len() as i64),
+                    make_entry(b"second.bin", f1_good.len() as i64),
+                ]),
+            ),
+            (b"pieces".to_vec(), Value::Bytes(pieces)),
+        ]);
+        let torrent_path = tmp.path().join("tie.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([(
+                b"info".to_vec(),
+                Value::Dict(info),
+            )])))?,
+        )?;
+
+        let mut f0_bad_init = f0_good.clone();
+        f0_bad_init[PIECE_LEN + 1] ^= 0xFF;
+        let mut f0_bad_alt = f0_good.clone();
+        f0_bad_alt[PIECE_LEN + 2] ^= 0xAA;
+
+        // Test both lexicographic candidate orders (corrupt-first AND good-first),
+        // both when upgrading an existing bound bad file AND when starting unbound.
+        for (case_idx, (corrupt_name, good_name, start_bound)) in [
+            ("a_corrupt.bin", "z_good.bin", true),
+            ("z_corrupt.bin", "a_good.bin", true),
+            ("a_corrupt.bin", "z_good.bin", false),
+            ("z_corrupt.bin", "a_good.bin", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = OwnDb::connect_in_memory().await?;
+            let mut catalog = SeedCatalog::new(
+                db.clone(),
+                SwarmRoutes::new(None),
+                [7u8; 20],
+                None,
+                Arc::new(TrackerClient::new()),
+            );
+
+            let init_dir = tmp.path().join(format!("init_{case_idx}"));
+            std::fs::create_dir_all(init_dir.join("tie"))?;
+            if start_bound {
+                std::fs::write(init_dir.join("tie").join("first.bin"), &f0_bad_init)?;
+            }
+            std::fs::write(init_dir.join("tie").join("second.bin"), &f1_good)?;
+
+            let (tx, _rx) = mpsc::channel(16);
+            let added = catalog
+                .add_torrent(
+                    torrent_path.to_string_lossy().as_ref(),
+                    Some(init_dir.to_string_lossy().as_ref()),
+                    tx,
+                )
+                .await?;
+            let hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+            assert_eq!(added.pieces_have, if start_bound { 1 } else { 0 });
+
+            let scan_dir = tmp.path().join(format!("scan_{case_idx}"));
+            std::fs::create_dir_all(&scan_dir)?;
+            std::fs::write(scan_dir.join(corrupt_name), &f0_bad_alt)?;
+            std::fs::write(scan_dir.join(good_name), &f0_good)?;
+
+            let (stx, _srx) = mpsc::channel(16);
+            let scan_res = catalog
+                .scan(&[scan_dir.to_string_lossy().into_owned()], false, &stx)
+                .await?;
+            assert!(scan_res.errors.is_empty());
+            assert_eq!(
+                db.get_have_piece_indices(&hash).await?,
+                vec![0, 1],
+                "case {case_idx} (corrupt={corrupt_name}, good={good_name}, bound={start_bound}): good tail must win"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_relocates_complete_file_moved_to_new_directory() -> Result<()> {
+        use serde_bencode::value::Value;
+
+        const PIECE_LEN: usize = 16_384;
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+
+        let data = vec![0x88u8; 2 * PIECE_LEN];
+        let pieces: Vec<u8> = data.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+        let info = HashMap::from([
+            (b"name".to_vec(), Value::Bytes(b"moved.bin".to_vec())),
+            (b"piece length".to_vec(), Value::Int(PIECE_LEN as i64)),
+            (b"length".to_vec(), Value::Int(data.len() as i64)),
+            (b"pieces".to_vec(), Value::Bytes(pieces)),
+        ]);
+        let torrent_path = tmp.path().join("moved.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([(
+                b"info".to_vec(),
+                Value::Dict(info),
+            )])))?,
+        )?;
+
+        let dir_a = tmp.path().join("dir_a");
+        let dir_b = tmp.path().join("dir_b");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_b)?;
+        let path_a = dir_a.join("moved.bin");
+        let path_b = dir_b.join("renamed_moved.bin");
+        std::fs::write(&path_a, &data)?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [8u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(
+                torrent_path.to_string_lossy().as_ref(),
+                Some(dir_a.to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        let hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        assert_eq!(added.pieces_have, 2);
+
+        // Move on the same filesystem (preserves inode -> AlreadyKnown during scan!).
+        std::fs::rename(&path_a, &path_b)?;
+        let canonical_b = tokio::fs::canonicalize(&path_b).await?;
+
+        let (stx, _srx) = mpsc::channel(16);
+        let scan_res = catalog
+            .scan(&[dir_b.to_string_lossy().into_owned()], false, &stx)
+            .await?;
+        assert!(scan_res.errors.is_empty());
+
+        let layout = db
+            .get_torrent_layout(&hash, TorrentVersion::V1Only, PIECE_LEN as i64)
+            .await?;
+        assert_eq!(
+            layout.files[0].disk_path, canonical_b,
+            "relocated complete file must rebind to its newly scanned location"
+        );
+        assert_eq!(db.get_have_piece_indices(&hash).await?, vec![0, 1]);
+        let matched = db.list_matched_managed_files().await?;
+        assert_eq!(matched.len(), 1);
+        let paths: Vec<&str> = matched[0].2.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![canonical_b.to_string_lossy().as_ref()],
+            "vanished old location must be pruned from Matched Files on relocation"
+        );
+        let view = catalog.active_swarms[&hash].current_view();
+        assert!(view.serves(0) && view.serves(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_surfaces_malformed_merkle_proof_error_while_matching_valid_v1_torrent()
+    -> Result<()> {
+        use serde_bencode::value::Value;
+
+        const PIECE_LEN: usize = 16_384;
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+
+        // Insert a malformed stored Merkle torrent (invalid bencode info_dict).
+        let bad_hash = [0xABu8; 20];
+        db.upsert_torrent(
+            &bad_hash,
+            "broken-merkle",
+            PIECE_LEN as i64,
+            PIECE_LEN as i64,
+            &[],
+            &[0; 20],
+            0,
+            Some(b"not-valid-bencode"),
+            None,
+            TorrentVersion::Merkle,
+        )
+        .await?;
+        db.insert_torrent_files(
+            &bad_hash,
+            &[TorrentFile {
+                file_index: 0,
+                path: "broken.bin".into(),
+                size: PIECE_LEN as i64,
+                disk_path: String::new(),
+                is_padding: false,
+            }],
+        )
+        .await?;
+
+        // Add a valid v1 torrent.
+        let valid_data = vec![0x99u8; PIECE_LEN];
+        let v1_info = HashMap::from([
+            (b"name".to_vec(), Value::Bytes(b"good.bin".to_vec())),
+            (b"piece length".to_vec(), Value::Int(PIECE_LEN as i64)),
+            (b"length".to_vec(), Value::Int(valid_data.len() as i64)),
+            (
+                b"pieces".to_vec(),
+                Value::Bytes(sha1_hash(&valid_data).to_vec()),
+            ),
+        ]);
+        let v1_torrent = tmp.path().join("good.torrent");
+        std::fs::write(
+            &v1_torrent,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([(
+                b"info".to_vec(),
+                Value::Dict(v1_info),
+            )])))?,
+        )?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [9u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(v1_torrent.to_string_lossy().as_ref(), None, tx)
+            .await?;
+        let good_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        assert_eq!(added.pieces_have, 0);
+
+        let scan_dir = tmp.path().join("scan");
+        std::fs::create_dir_all(&scan_dir)?;
+        std::fs::write(scan_dir.join("renamed_good.dat"), &valid_data)?;
+
+        let (stx, _srx) = mpsc::channel(16);
+        let scan_res = catalog
+            .scan(&[scan_dir.to_string_lossy().into_owned()], false, &stx)
+            .await?;
+        assert!(
+            scan_res
+                .errors
+                .iter()
+                .any(|e| e.contains(&hex::encode(bad_hash)) && e.contains("verification proof")),
+            "expected contextual proof failure error for malformed Merkle torrent, got: {:?}",
+            scan_res.errors
+        );
+        assert_eq!(
+            db.get_have_piece_indices(&good_hash).await?,
+            vec![0],
+            "healthy v1 torrent must still match and verify despite malformed sibling torrent"
+        );
+        assert!(catalog.active_swarms.contains_key(&good_hash));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_matches_hybrid_swiss_cheese_and_caches_unrelated_equal_size_misses() -> Result<()>
+    {
+        use crate::bep::bep_0052::merkle::merkle_root;
+        use serde_bencode::value::Value;
+
+        const PIECE_LEN: usize = 16_384;
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+
+        // 3-piece hybrid torrent (48 KiB).
+        let mut hybrid_real = vec![0xA1u8; PIECE_LEN];
+        hybrid_real.extend_from_slice(&[0xB2u8; PIECE_LEN]);
+        hybrid_real.extend_from_slice(&[0xC3u8; PIECE_LEN]);
+        let v1_pieces: Vec<u8> = hybrid_real.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+        let v2_root = merkle_root(&hybrid_real);
+        let v2_layer = [
+            merkle_root(&hybrid_real[..PIECE_LEN]),
+            merkle_root(&hybrid_real[PIECE_LEN..2 * PIECE_LEN]),
+            merkle_root(&hybrid_real[2 * PIECE_LEN..]),
+        ]
+        .concat();
+
+        let leaf = Value::Dict(HashMap::from([
+            (b"length".to_vec(), Value::Int(hybrid_real.len() as i64)),
+            (b"pieces root".to_vec(), Value::Bytes(v2_root.to_vec())),
+        ]));
+        let file_tree = Value::Dict(HashMap::from([(
+            b"hybrid.bin".to_vec(),
+            Value::Dict(HashMap::from([(Vec::new(), leaf)])),
+        )]));
+        let info = HashMap::from([
+            (b"name".to_vec(), Value::Bytes(b"hybrid.bin".to_vec())),
+            (b"meta version".to_vec(), Value::Int(2)),
+            (b"piece length".to_vec(), Value::Int(PIECE_LEN as i64)),
+            (b"length".to_vec(), Value::Int(hybrid_real.len() as i64)),
+            (b"pieces".to_vec(), Value::Bytes(v1_pieces)),
+            (b"file tree".to_vec(), file_tree),
+        ]);
+        let layers = HashMap::from([(v2_root.to_vec(), Value::Bytes(v2_layer))]);
+        let torrent_path = tmp.path().join("hybrid.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([
+                (b"info".to_vec(), Value::Dict(info)),
+                (b"piece layers".to_vec(), Value::Dict(layers)),
+            ])))?,
+        )?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [10u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(torrent_path.to_string_lossy().as_ref(), None, tx)
+            .await?;
+        let hybrid_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        assert_eq!(added.pieces_have, 0);
+
+        // Write a swiss-cheese hybrid copy (only piece 1 intact) + 4 unrelated equal-size files.
+        let scan_dir = tmp.path().join("scan");
+        std::fs::create_dir_all(&scan_dir)?;
+        let mut swiss = vec![0u8; 3 * PIECE_LEN];
+        swiss[PIECE_LEN..2 * PIECE_LEN].copy_from_slice(&[0xB2u8; PIECE_LEN]);
+        std::fs::write(scan_dir.join("hybrid_partial.part"), &swiss)?;
+        for i in 0u8..4 {
+            std::fs::write(
+                scan_dir.join(format!("unrelated_{i}.bin")),
+                vec![0xD0 + i; 3 * PIECE_LEN],
+            )?;
+        }
+
+        let (stx, _srx) = mpsc::channel(32);
+        let scan_res = catalog
+            .scan(&[scan_dir.to_string_lossy().into_owned()], false, &stx)
+            .await?;
+        assert!(scan_res.errors.is_empty());
+        assert_eq!(db.get_have_piece_indices(&hybrid_hash).await?, vec![1]);
+        assert!(catalog.active_swarms.contains_key(&hybrid_hash));
+        let view = catalog.active_swarms[&hybrid_hash].current_view();
+        assert!(!view.serves(0) && view.serves(1) && !view.serves(2));
+
+        // All 4 unrelated equal-size files were cached as deterministic index misses.
+        assert_eq!(
+            catalog.scan_miss_cache.len(),
+            4,
+            "unrelated equal-size files must be recorded in scan_miss_cache"
+        );
+        // Rescanning the same directory stays clean and keeps the miss cache populated.
+        let (stx2, _srx2) = mpsc::channel(32);
+        let rescan = catalog
+            .scan(&[scan_dir.to_string_lossy().into_owned()], false, &stx2)
+            .await?;
+        assert!(rescan.errors.is_empty());
+        assert_eq!(db.get_have_piece_indices(&hybrid_hash).await?, vec![1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_boundary_scoring_uses_same_scan_neighbor_and_partial_ties() -> Result<()> {
+        use serde_bencode::value::Value;
+
+        const PIECE_LEN: usize = 16_384;
+        let tmp = TempDir::new()?;
+
+        let make_entry = |name: &[u8], len: i64| {
+            Value::Dict(HashMap::from([
+                (b"length".to_vec(), Value::Int(len)),
+                (
+                    b"path".to_vec(),
+                    Value::List(vec![Value::Bytes(name.to_vec())]),
+                ),
+            ]))
+        };
+
+        // 1. Both neighboring files initially unbound, discovered in the SAME scan.
+        //    file0 = 20 KiB (piece 0 + 4 KiB of piece 1), file1 = 28 KiB (12 KiB of piece 1 + piece 2).
+        let mut f0_good = vec![0x11u8; PIECE_LEN];
+        f0_good.extend_from_slice(&[0x12u8; 4_096]);
+        let mut f1_good = vec![0x21u8; 12_288];
+        f1_good.extend_from_slice(&[0x22u8; PIECE_LEN]);
+        let mut combined = f0_good.clone();
+        combined.extend_from_slice(&f1_good);
+        let pieces: Vec<u8> = combined.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+
+        let info = HashMap::from([
+            (b"name".to_vec(), Value::Bytes(b"both_unbound".to_vec())),
+            (b"piece length".to_vec(), Value::Int(PIECE_LEN as i64)),
+            (
+                b"files".to_vec(),
+                Value::List(vec![
+                    make_entry(b"first.bin", f0_good.len() as i64),
+                    make_entry(b"second.bin", f1_good.len() as i64),
+                ]),
+            ),
+            (b"pieces".to_vec(), Value::Bytes(pieces)),
+        ]);
+        let t_path = tmp.path().join("both_unbound.torrent");
+        std::fs::write(
+            &t_path,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([(
+                b"info".to_vec(),
+                Value::Dict(info),
+            )])))?,
+        )?;
+
+        let mut f0_bad = f0_good.clone();
+        f0_bad[PIECE_LEN + 5] ^= 0xFF;
+
+        for (idx, (bad_name, good_name)) in
+            [("a_bad.bin", "z_good.bin"), ("z_bad.bin", "a_good.bin")]
+                .into_iter()
+                .enumerate()
+        {
+            let db = OwnDb::connect_in_memory().await?;
+            let mut catalog = SeedCatalog::new(
+                db.clone(),
+                SwarmRoutes::new(None),
+                [11u8; 20],
+                None,
+                Arc::new(TrackerClient::new()),
+            );
+            let (tx, _rx) = mpsc::channel(16);
+            let added = catalog
+                .add_torrent(t_path.to_string_lossy().as_ref(), None, tx)
+                .await?;
+            let hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+            assert_eq!(added.pieces_have, 0);
+
+            let scan_dir = tmp.path().join(format!("same_scan_{idx}"));
+            std::fs::create_dir_all(&scan_dir)?;
+            std::fs::write(scan_dir.join(bad_name), &f0_bad)?;
+            std::fs::write(scan_dir.join(good_name), &f0_good)?;
+            std::fs::write(scan_dir.join("neighbor.dat"), &f1_good)?;
+
+            let (stx, _srx) = mpsc::channel(16);
+            let res = catalog
+                .scan(&[scan_dir.to_string_lossy().into_owned()], false, &stx)
+                .await?;
+            assert!(res.errors.is_empty());
+            assert_eq!(
+                db.get_have_piece_indices(&hash).await?,
+                vec![0, 1, 2],
+                "case {idx}: same-scan neighbor must break tie for good tail"
+            );
+        }
+
+        // 2. Partial-ranked tie with shared boundary:
+        //    file0 = 36 KiB (piece 0, piece 1, 4 KiB of piece 2), file1 = 12 KiB (rest of piece 2).
+        let mut p_f0 = vec![0x31u8; PIECE_LEN];
+        p_f0.extend_from_slice(&[0x32u8; PIECE_LEN]);
+        p_f0.extend_from_slice(&[0x33u8; 4_096]);
+        let p_f1 = vec![0x44u8; 12_288];
+        let mut p_stream = p_f0.clone();
+        p_stream.extend_from_slice(&p_f1);
+        let p_pieces: Vec<u8> = p_stream.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+        let p_info = HashMap::from([
+            (b"name".to_vec(), Value::Bytes(b"partial_tie".to_vec())),
+            (b"piece length".to_vec(), Value::Int(PIECE_LEN as i64)),
+            (
+                b"files".to_vec(),
+                Value::List(vec![
+                    make_entry(b"a.bin", p_f0.len() as i64),
+                    make_entry(b"b.bin", p_f1.len() as i64),
+                ]),
+            ),
+            (b"pieces".to_vec(), Value::Bytes(p_pieces)),
+        ]);
+        let p_torrent = tmp.path().join("partial_tie.torrent");
+        std::fs::write(
+            &p_torrent,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([(
+                b"info".to_vec(),
+                Value::Dict(p_info),
+            )])))?,
+        )?;
+
+        let db = OwnDb::connect_in_memory().await?;
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [12u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let init_dir = tmp.path().join("p_init");
+        std::fs::create_dir_all(init_dir.join("partial_tie"))?;
+        std::fs::write(init_dir.join("partial_tie").join("b.bin"), &p_f1)?;
+
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(
+                p_torrent.to_string_lossy().as_ref(),
+                Some(init_dir.to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        let p_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+
+        // Two partial copies: both have piece 0 intact and piece 1 zeroed (Partial 1/2),
+        // one has corrupt 4 KiB tail and one has good 4 KiB tail.
+        let mut partial_bad_tail = p_f0.clone();
+        partial_bad_tail[PIECE_LEN..2 * PIECE_LEN].fill(0);
+        partial_bad_tail[2 * PIECE_LEN + 3] ^= 0xFF;
+
+        let mut partial_good_tail = p_f0.clone();
+        partial_good_tail[PIECE_LEN..2 * PIECE_LEN].fill(0);
+
+        let p_scan = tmp.path().join("p_scan");
+        std::fs::create_dir_all(&p_scan)?;
+        std::fs::write(p_scan.join("a_corrupt_tail.part"), &partial_bad_tail)?;
+        std::fs::write(p_scan.join("z_good_tail.part"), &partial_good_tail)?;
+
+        let (stx, _srx) = mpsc::channel(16);
+        let res = catalog
+            .scan(&[p_scan.to_string_lossy().into_owned()], false, &stx)
+            .await?;
+        assert!(res.errors.is_empty());
+        assert_eq!(
+            db.get_have_piece_indices(&p_hash).await?,
+            vec![0, 2],
+            "Partial tie with shared boundary must pick the copy that verifies piece 2"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn attach_preserves_paused_slot_and_rejects_mismatched_hybrid_before_reset() -> Result<()>
+    {
+        use serde_bencode::value::Value;
+        use sha2::{Digest, Sha256};
+
+        const PIECE_LEN: usize = 16_384;
+        let tmp = TempDir::new()?;
+
+        // 1. Mismatched hybrid info_hash_v2: attach must fail BEFORE resetting existing credit!
+        let data = vec![0x77u8; PIECE_LEN];
+        let size = data.len() as i64;
+        let orig_path = tmp.path().join("orig.bin");
+        std::fs::write(&orig_path, &data)?;
+
+        let mut h_info = HashMap::new();
+        h_info.insert(b"name".to_vec(), Value::Bytes(b"orig.bin".to_vec()));
+        h_info.insert(b"piece length".to_vec(), Value::Int(PIECE_LEN as i64));
+        h_info.insert(b"length".to_vec(), Value::Int(size));
+        h_info.insert(b"pieces".to_vec(), Value::Bytes(sha1_hash(&data).to_vec()));
+        h_info.insert(b"meta version".to_vec(), Value::Int(2));
+        let info_bytes = serde_bencode::to_bytes(&Value::Dict(h_info))?;
+        let hybrid_hash = sha1_hash(&info_bytes);
+
+        let mut catalog = test_catalog().await;
+        let db = catalog.db.clone();
+        let wrong_v2 = Sha256::digest(b"wrong-v2");
+        db.upsert_torrent(
+            &hybrid_hash,
+            "orig",
+            PIECE_LEN as i64,
+            size,
+            &[],
+            &[0; 20],
+            0,
+            Some(&info_bytes),
+            Some(&wrong_v2),
+            TorrentVersion::Hybrid,
+        )
+        .await?;
+        db.insert_torrent_files(
+            &hybrid_hash,
+            &[TorrentFile {
+                file_index: 0,
+                path: "orig.bin".into(),
+                size,
+                disk_path: orig_path.to_string_lossy().into_owned(),
+                is_padding: false,
+            }],
+        )
+        .await?;
+        db.insert_torrent_pieces(&hybrid_hash, &[sha1_hash(&data)])
+            .await?;
+        db.mark_pieces_have(&hybrid_hash, &[0]).await?;
+
+        let err = match catalog
+            .attach_paths(&hybrid_hash, &[tmp.path().to_string_lossy().into_owned()])
+            .await
+        {
+            Ok(_) => panic!("expected hybrid validation conflict error"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err.downcast_ref::<CatalogError>(),
+            Some(CatalogError::Conflict(_))
+        ));
+        assert_eq!(
+            db.get_have_piece_indices(&hybrid_hash).await?,
+            vec![0],
+            "failed hybrid validation in attach must preserve prior piece credit"
+        );
+
+        // 2. Paused complete v1 slot: attach on truncated copy must NOT overwrite it.
+        let mut v1_real = vec![0x91u8; PIECE_LEN];
+        v1_real.extend_from_slice(&[0x92u8; PIECE_LEN]);
+        let v1_pieces: Vec<u8> = v1_real.chunks(PIECE_LEN).flat_map(sha1_hash).collect();
+        let v1_info = HashMap::from([
+            (
+                b"name".to_vec(),
+                Value::Bytes(b"paused_attach.bin".to_vec()),
+            ),
+            (b"piece length".to_vec(), Value::Int(PIECE_LEN as i64)),
+            (b"length".to_vec(), Value::Int(v1_real.len() as i64)),
+            (b"pieces".to_vec(), Value::Bytes(v1_pieces)),
+        ]);
+        let v1_torrent = tmp.path().join("paused_attach.torrent");
+        std::fs::write(
+            &v1_torrent,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([(
+                b"info".to_vec(),
+                Value::Dict(v1_info),
+            )])))?,
+        )?;
+        let full_dir = tmp.path().join("full");
+        std::fs::create_dir_all(&full_dir)?;
+        let full_path = full_dir.join("paused_attach.bin");
+        std::fs::write(&full_path, &v1_real)?;
+
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(
+                v1_torrent.to_string_lossy().as_ref(),
+                Some(full_dir.to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        let v1_hash: [u8; 20] = hex::decode(&added.info_hash)?.try_into().unwrap();
+        let canonical_full = tokio::fs::canonicalize(&full_path).await?;
+        catalog.stop_file(&canonical_full.to_string_lossy()).await?;
+
+        let trunc_dir = tmp.path().join("trunc");
+        std::fs::create_dir_all(&trunc_dir)?;
+        std::fs::write(trunc_dir.join("trunc.part"), &v1_real[..PIECE_LEN])?;
+
+        let att = catalog
+            .attach_paths(&v1_hash, &[trunc_dir.to_string_lossy().into_owned()])
+            .await?;
+        assert_eq!(att.files_resolved, 0);
+        assert_eq!(att.pieces_have, 0);
+
+        let resumed = catalog
+            .resume_file(&canonical_full.to_string_lossy())
+            .await?;
+        assert_eq!(resumed, vec![hex::encode(v1_hash)]);
+        assert_eq!(db.get_have_piece_indices(&v1_hash).await?, vec![0, 1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn merkle_unverified_explicit_fallback_stays_out_of_matched_files() -> Result<()> {
+        use serde_bencode::value::Value;
+
+        const PIECE_LEN: usize = 16_384;
+        let db = OwnDb::connect_in_memory().await?;
+        let tmp = TempDir::new()?;
+
+        let real = vec![0x5Au8; PIECE_LEN];
+        let root_hash = sha1_hash(&real);
+        let info = HashMap::from([
+            (b"name".to_vec(), Value::Bytes(b"merkle.bin".to_vec())),
+            (b"piece length".to_vec(), Value::Int(PIECE_LEN as i64)),
+            (b"length".to_vec(), Value::Int(real.len() as i64)),
+            (b"root hash".to_vec(), Value::Bytes(root_hash.to_vec())),
+        ]);
+        let torrent_path = tmp.path().join("merkle.torrent");
+        std::fs::write(
+            &torrent_path,
+            serde_bencode::to_bytes(&Value::Dict(HashMap::from([(
+                b"info".to_vec(),
+                Value::Dict(info),
+            )])))?,
+        )?;
+
+        // Supply an unrelated same-size file under the expected name in data_directory.
+        let dd = tmp.path().join("dd");
+        std::fs::create_dir_all(&dd)?;
+        std::fs::write(dd.join("merkle.bin"), vec![0xFFu8; PIECE_LEN])?;
+
+        let mut catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::new(None),
+            [13u8; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let added = catalog
+            .add_torrent(
+                torrent_path.to_string_lossy().as_ref(),
+                Some(dd.to_string_lossy().as_ref()),
+                tx,
+            )
+            .await?;
+        assert_eq!(added.pieces_have, 0);
+        assert_eq!(
+            db.count_matched_managed_files().await?,
+            0,
+            "unverified BEP 30 Merkle fallback must NOT appear in matched_files count"
+        );
+        assert!(
+            db.list_matched_managed_files().await?.is_empty(),
+            "unverified BEP 30 Merkle fallback must NOT appear in Matched Files listing"
+        );
         Ok(())
     }
 }

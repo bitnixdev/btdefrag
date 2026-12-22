@@ -1,13 +1,14 @@
 mod api;
 mod assets;
 pub mod events;
+mod scan;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post};
+use axum::{Extension, Router};
 use tokio::sync::mpsc;
 
 use crate::db::own::OwnDb;
@@ -16,6 +17,7 @@ use crate::swarm::downloads::Downloads;
 use crate::tracker::ExtraTrackers;
 
 use self::events::EventTx;
+use self::scan::ScanTracker;
 
 const MAX_TORRENT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 
@@ -35,6 +37,7 @@ pub fn routes(state: AppState) -> Router {
         .route("/torrents/{hash}", get(assets::index))
         .route("/settings", get(assets::index))
         .route("/api/dashboard", get(api::dashboard))
+        .route("/api/scan", post(api::scan_directory))
         .route(
             "/api/settings/trackers",
             get(api::tracker_list_settings).put(api::update_tracker_list_settings),
@@ -66,6 +69,7 @@ pub fn routes(state: AppState) -> Router {
             post(api::download_torrent_file),
         )
         .fallback(assets::asset)
+        .layer(Extension(ScanTracker::new()))
         .with_state(state)
 }
 

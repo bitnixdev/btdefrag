@@ -55,6 +55,10 @@ pub enum AddComposer {
         file_bytes: Option<Vec<u8>>,
         drag_hover: bool,
     },
+    Scan {
+        path: TextEdit,
+        include_dotfiles: bool,
+    },
 }
 
 /// Dashboard filter, search query, and expandable add-transfer composer state.
@@ -95,6 +99,16 @@ impl WorkspaceControls {
                 file_name: None,
                 file_bytes: None,
                 drag_hover: false,
+            };
+        }
+    }
+
+    pub fn open_scan(&mut self) {
+        if !matches!(self.composer, AddComposer::Scan { .. }) {
+            self.bump_composer_gen();
+            self.composer = AddComposer::Scan {
+                path: TextEdit::default(),
+                include_dotfiles: false,
             };
         }
     }
@@ -181,6 +195,10 @@ enum SubmittedDraft {
         filename: String,
         data_dir: Option<String>,
     },
+    Scan {
+        path: String,
+        include_dotfiles: bool,
+    },
     TrackerListUrl(String),
 }
 
@@ -202,6 +220,16 @@ impl SubmittedDraft {
                     ..
                 },
             ) => cur_name == filename && trimmed_non_empty(&cur_dir.text) == *data_dir,
+            (
+                Self::Scan {
+                    path,
+                    include_dotfiles,
+                },
+                AddComposer::Scan {
+                    path: cur_path,
+                    include_dotfiles: cur_dotfiles,
+                },
+            ) => cur_path.text.trim() == path && cur_dotfiles == include_dotfiles,
             _ => false,
         }
     }
@@ -464,8 +492,59 @@ impl UiState {
         self.view.controls.open_upload();
     }
 
+    pub fn open_scan_composer(&mut self) {
+        self.view.controls.open_scan();
+    }
+
     pub fn close_composer(&mut self) {
         self.view.controls.close_composer();
+    }
+
+    pub fn scan_path_edit_mut(&mut self) -> Option<&mut TextEdit> {
+        match &mut self.view.controls.composer {
+            AddComposer::Scan { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    pub fn toggle_scan_dotfiles(&mut self) {
+        if let AddComposer::Scan {
+            include_dotfiles, ..
+        } = &mut self.view.controls.composer
+        {
+            *include_dotfiles = !*include_dotfiles;
+        }
+    }
+
+    pub fn submit_scan(&mut self) -> bool {
+        let (path, include_dotfiles) = match &self.view.controls.composer {
+            AddComposer::Scan {
+                path,
+                include_dotfiles,
+            } => {
+                let trimmed = path.text.trim().to_owned();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                (trimmed, *include_dotfiles)
+            }
+            _ => return false,
+        };
+        let context = SubmissionContext {
+            composer_gen: self.view.controls.composer_gen(),
+            origin_route: self.route.clone(),
+            draft: SubmittedDraft::Scan {
+                path: path.clone(),
+                include_dotfiles,
+            },
+        };
+        self.trigger_submission(
+            ActionKind::ScanDirectory {
+                path,
+                include_dotfiles,
+            },
+            context,
+        )
     }
 
     pub fn magnet_uri_edit_mut(&mut self) -> Option<&mut TextEdit> {
@@ -836,7 +915,8 @@ impl UiState {
                         let ok = outcome.ok;
                         self.view.toast = Some(ToastNotice::from_outcome(outcome));
                         if ok {
-                            if key == ActionKey::new("add-magnet")
+                            if (key == ActionKey::new("add-magnet")
+                                || key == ActionKey::new("scan-directory"))
                                 && let Some(ref ctx) = submission
                                 && ctx.draft.matches(&self.view.controls.composer)
                             {
@@ -1070,7 +1150,7 @@ impl UiState {
                 .view
                 .dashboard
                 .ready()
-                .is_some_and(|d| d.has_active_downloads()),
+                .is_some_and(|d| d.has_active_downloads() || d.has_active_scan()),
             Route::TorrentDetail(_) => self
                 .view
                 .torrent

@@ -31,6 +31,8 @@ pub struct ScanResult {
     pub errors: Vec<String>,
     pub file_paths: Vec<String>,
     pub edited_paths: Vec<String>,
+    /// Scanned `(file_id, canonical_disk_path)` pairs observed during this scan.
+    pub seen_files: Vec<(i64, String)>,
 }
 
 /// A directory scan that walks paths and registers files via FileStore.
@@ -90,7 +92,8 @@ impl DirectoryScan {
         let file_paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let mut files_registered = 0u64;
         let mut files_skipped = 0u64;
-        let mut seen_file_ids = std::collections::HashSet::new();
+        let mut seen_files_map: std::collections::BTreeMap<i64, String> =
+            std::collections::BTreeMap::new();
         let mut errors = Vec::new();
         let mut edited_paths = Vec::new();
 
@@ -112,12 +115,18 @@ impl DirectoryScan {
                 Ok((RegisterResult::Registered(file_id), edited)) => {
                     files_registered += 1;
                     edited_paths.extend(edited);
-                    seen_file_ids.insert(file_id);
+                    let canonical = tokio::fs::canonicalize(path)
+                        .await
+                        .unwrap_or_else(|_| path.clone());
+                    seen_files_map.insert(file_id, canonical.to_string_lossy().into_owned());
                 }
                 Ok((RegisterResult::AlreadyKnown(file_id), edited)) => {
                     files_skipped += 1;
                     edited_paths.extend(edited);
-                    seen_file_ids.insert(file_id);
+                    let canonical = tokio::fs::canonicalize(path)
+                        .await
+                        .unwrap_or_else(|_| path.clone());
+                    seen_files_map.insert(file_id, canonical.to_string_lossy().into_owned());
                 }
                 Err(e) => {
                     errors.push(format!("{}: {}", path.display(), e));
@@ -137,7 +146,8 @@ impl DirectoryScan {
             }
         }
 
-        let ids: Vec<i64> = seen_file_ids.into_iter().collect();
+        let ids: Vec<i64> = seen_files_map.keys().copied().collect();
+        let seen_files: Vec<(i64, String)> = seen_files_map.into_iter().collect();
         match self.file_store.count_paused(&ids).await {
             Ok(paused_matches) if paused_matches > 0 => {
                 info!(
@@ -166,6 +176,7 @@ impl DirectoryScan {
             errors,
             file_paths,
             edited_paths,
+            seen_files,
         })
     }
 }

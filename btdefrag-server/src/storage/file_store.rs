@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use log::debug;
 use sha2::{Digest, Sha256};
 
+use crate::bep::bep_0052::merkle::StreamingMerkleRoot;
 use crate::db::own::{DedupGroup, OwnDb};
 
 /// Result of registering a single file.
@@ -67,17 +68,24 @@ impl FileStore {
             return Ok((RegisterResult::AlreadyKnown(file_id), invalidated));
         }
 
-        // Slow path: open, fstat, hash, and verify metadata stability in one blocking unit.
+        // Slow path: open, fstat, hash (SHA-256 + BEP 52 Merkle root), and verify stability in one blocking unit.
         let path_owned = path.to_path_buf();
-        let (sha256, stable_size, stable_inode, stable_device, stable_mtime_ns) =
-            tokio::task::spawn_blocking(move || FileDigest::new(&path_owned).sha256_checked())
+        let (sha256, v2_root, stable_size, stable_inode, stable_device, stable_mtime_ns) =
+            tokio::task::spawn_blocking(move || FileDigest::new(&path_owned).hashes_checked())
                 .await
                 .context("sha256 task panicked")?
                 .with_context(|| format!("sha256 failed: {}", path.display()))?;
 
         debug!("SHA-256 {} -> {}", path.display(), hex::encode(&sha256));
 
-        let file_id = self.db.upsert_managed_file(&sha256, stable_size).await?;
+        let file_id = self
+            .db
+            .upsert_managed_file_with_v2_root(
+                &sha256,
+                stable_size,
+                v2_root.as_ref().map(|r| r.as_slice()),
+            )
+            .await?;
         let invalidated = self
             .db
             .upsert_file_location_with_mtime(
@@ -163,9 +171,17 @@ impl FileDigest<'_> {
         Ok(hasher.finalize().into())
     }
 
-    /// Hash an opened file handle and verify its inode, device, size, and mtime
-    /// did not change before/after reading or at the path on disk.
     pub(crate) fn sha256_checked(&self) -> Result<([u8; 32], i64, i64, i64, i64)> {
+        let (sha256, _v2_root, size, ino, dev, mtime) = self.hashes_checked()?;
+        Ok((sha256, size, ino, dev, mtime))
+    }
+
+    /// Hash an opened file handle (SHA-256 and BEP 52 Merkle root in one pass)
+    /// and verify its inode, device, size, and mtime did not change before/after
+    /// reading or at the path on disk.
+    pub(crate) fn hashes_checked(
+        &self,
+    ) -> Result<([u8; 32], Option<[u8; 32]>, i64, i64, i64, i64)> {
         let mut file = std::fs::File::open(self.0)
             .with_context(|| format!("open failed: {}", self.0.display()))?;
         let before = file
@@ -173,6 +189,7 @@ impl FileDigest<'_> {
             .with_context(|| format!("fstat before hash failed: {}", self.0.display()))?;
         anyhow::ensure!(before.is_file(), "not a regular file: {}", self.0.display());
         let mut hasher = Sha256::new();
+        let mut merkle = StreamingMerkleRoot::new();
         let mut buf = [0u8; 64 * 1024];
         let mut total = 0u64;
         loop {
@@ -184,6 +201,7 @@ impl FileDigest<'_> {
             }
             total += n as u64;
             hasher.update(&buf[..n]);
+            merkle.update(&buf[..n]);
         }
         let after = file
             .metadata()
@@ -209,6 +227,7 @@ impl FileDigest<'_> {
         );
         Ok((
             hasher.finalize().into(),
+            merkle.finish(),
             before.len() as i64,
             before.ino() as i64,
             before.dev() as i64,

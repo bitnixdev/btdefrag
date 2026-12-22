@@ -79,6 +79,15 @@ impl TorrentVersion {
         }
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TorrentVersion::V1Only => "v1",
+            TorrentVersion::V2Only => "v2",
+            TorrentVersion::Hybrid => "hybrid",
+            TorrentVersion::Merkle => "merkle",
+        }
+    }
+
     pub fn has_v2(self) -> bool {
         matches!(self, TorrentVersion::V2Only | TorrentVersion::Hybrid)
     }

@@ -6,11 +6,15 @@ pub struct DashboardSnapshot {
     pub torrents: Vec<TorrentSummary>,
     pub files: Vec<ManagedFileSummary>,
     pub downloads: Vec<DownloadSummary>,
+    #[serde(default)]
+    pub scan: Option<ScanStatusSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DashboardStats {
     pub managed_files: u64,
+    #[serde(default)]
+    pub matched_files: u64,
     pub tracked_torrents: u64,
     pub seeding_torrents: u64,
     pub active_downloads: u64,
@@ -35,6 +39,8 @@ pub struct TorrentSummary {
     pub info_hash: String,
     pub name: String,
     pub state: String,
+    #[serde(default)]
+    pub meta_version: String,
     pub have_pieces: u64,
     pub total_pieces: u64,
     pub uploaded: i64,
@@ -57,6 +63,18 @@ pub struct FileTorrentRef {
     pub info_hash: String,
     pub name: String,
     pub state: String,
+    #[serde(default)]
+    pub meta_version: String,
+    #[serde(default)]
+    pub file_index: i32,
+    #[serde(default)]
+    pub path_in_torrent: String,
+    #[serde(default)]
+    pub torrent_file_size: i64,
+    #[serde(default)]
+    pub have_pieces: u64,
+    #[serde(default)]
+    pub total_pieces: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +82,8 @@ pub struct TorrentDetailSnapshot {
     pub info_hash: String,
     pub name: String,
     pub state: String,
+    #[serde(default)]
+    pub meta_version: String,
     pub have_pieces: u64,
     pub total_pieces: u64,
     pub uploaded: i64,
@@ -158,6 +178,26 @@ pub struct TrackerListSettingsSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateTrackerListSettingsRequest {
     pub urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanDirectoryRequest {
+    pub path: String,
+    #[serde(default)]
+    pub include_dotfiles: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanStatusSummary {
+    pub active: bool,
+    pub phase: String,
+    pub path: String,
+    pub files_found: u64,
+    pub files_registered: u64,
+    pub files_skipped: u64,
+    pub current_path: String,
+    pub errors: Vec<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -191,17 +191,31 @@ impl OwnDb {
 
     /// Insert or update a managed file by SHA-256, returning its id.
     pub async fn upsert_managed_file(&self, sha256: &[u8], size: i64) -> Result<i64> {
+        self.upsert_managed_file_with_v2_root(sha256, size, None)
+            .await
+    }
+
+    /// Insert or update a managed file by SHA-256 and optional BEP 52 Merkle root.
+    pub async fn upsert_managed_file_with_v2_root(
+        &self,
+        sha256: &[u8],
+        size: i64,
+        v2_pieces_root: Option<&[u8]>,
+    ) -> Result<i64> {
         let row = sqlx::query_scalar::<_, i64>(
-            "INSERT INTO managed_files (content_sha256, size)
-             VALUES (?1, ?2)
-             ON CONFLICT (content_sha256) DO UPDATE SET size = EXCLUDED.size
+            "INSERT INTO managed_files (content_sha256, size, v2_pieces_root)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (content_sha256) DO UPDATE SET
+                 size = EXCLUDED.size,
+                 v2_pieces_root = COALESCE(EXCLUDED.v2_pieces_root, managed_files.v2_pieces_root)
              RETURNING id",
         )
         .bind(sha256)
         .bind(size)
+        .bind(v2_pieces_root)
         .fetch_one(&self.pool)
         .await
-        .context("upsert_managed_file failed")?;
+        .context("upsert_managed_file_with_v2_root failed")?;
 
         Ok(row)
     }
@@ -500,7 +514,8 @@ impl OwnDb {
         Ok(affected_hashes)
     }
 
-    /// Find a managed file id whose stored location matches inode, device, size, and mtime.
+    /// Find a managed file id whose stored location matches inode, device, size, and mtime,
+    /// and whose BEP 52 Merkle root has been computed (for non-empty files).
     pub async fn find_verified_location_by_inode(
         &self,
         inode: i64,
@@ -513,6 +528,7 @@ impl OwnDb {
              FROM file_locations fl
              JOIN managed_files mf ON mf.id = fl.file_id
              WHERE fl.inode = ?1 AND fl.device = ?2 AND mf.size = ?3 AND fl.mtime_ns = ?4
+               AND (mf.size = 0 OR mf.v2_pieces_root IS NOT NULL)
              LIMIT 1",
         )
         .bind(inode)
@@ -628,6 +644,252 @@ impl OwnDb {
         }
 
         Ok(groups)
+    }
+
+    /// List managed files that have at least one torrent membership, together with
+    /// their paused flag and disk locations.
+    pub async fn list_matched_managed_files(
+        &self,
+    ) -> Result<Vec<(ManagedFile, bool, Vec<FileLocation>)>> {
+        let files = sqlx::query_as::<_, (i64, Vec<u8>, i64, i64)>(
+            "SELECT mf.id, mf.content_sha256, mf.size, mf.paused
+             FROM managed_files mf
+             WHERE EXISTS (
+                 SELECT 1 FROM torrent_memberships tm WHERE tm.file_id = mf.id
+             )
+             ORDER BY mf.id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list_matched_managed_files failed")?;
+
+        let mut results = Vec::with_capacity(files.len());
+        for (id, content_sha256, size, paused) in files {
+            let locations = sqlx::query_as::<_, (i64, i64, String, i64, i64)>(
+                "SELECT id, file_id, path, inode, device
+                 FROM file_locations WHERE file_id = ?1
+                 ORDER BY path",
+            )
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await
+            .context("list file_locations for matched file failed")?;
+
+            let locs: Vec<FileLocation> = locations
+                .into_iter()
+                .map(|(loc_id, file_id, path, inode, device)| FileLocation {
+                    id: loc_id,
+                    file_id,
+                    path,
+                    inode,
+                    device,
+                })
+                .collect();
+
+            results.push((
+                ManagedFile {
+                    id,
+                    content_sha256,
+                    size,
+                },
+                paused != 0,
+                locs,
+            ));
+        }
+        Ok(results)
+    }
+
+    /// Count distinct managed files currently matched to at least one torrent.
+    pub async fn count_matched_managed_files(&self) -> Result<u64> {
+        let count =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(DISTINCT file_id) FROM torrent_memberships")
+                .fetch_one(&self.pool)
+                .await
+                .context("count_matched_managed_files failed")?;
+        Ok(count as u64)
+    }
+
+    /// Count paused managed files.
+    pub async fn count_paused_managed_files(&self) -> Result<u64> {
+        let count =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM managed_files WHERE paused != 0")
+                .fetch_one(&self.pool)
+                .await
+                .context("count_paused_managed_files failed")?;
+        Ok(count as u64)
+    }
+
+    /// Atomically bind (or upgrade an existing binding for) a torrent file entry
+    /// to a managed file and disk path.
+    pub async fn replace_torrent_file_binding(
+        &self,
+        info_hash: &[u8],
+        file_index: i32,
+        file_id: i64,
+        disk_path: &str,
+        path_in_torrent: &str,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE torrent_files SET disk_path = ?3
+             WHERE info_hash = ?1 AND file_index = ?2",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .bind(disk_path)
+        .execute(&mut *tx)
+        .await
+        .context("replace_torrent_file_binding: update disk_path failed")?;
+
+        sqlx::query(
+            "DELETE FROM torrent_memberships
+             WHERE info_hash = ?1 AND file_index = ?2 AND file_id != ?3",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .bind(file_id)
+        .execute(&mut *tx)
+        .await
+        .context("replace_torrent_file_binding: delete prior membership failed")?;
+
+        sqlx::query(
+            "INSERT INTO torrent_memberships (file_id, info_hash, file_index, path_in_torrent)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (file_id, info_hash, file_index) DO NOTHING",
+        )
+        .bind(file_id)
+        .bind(info_hash)
+        .bind(file_index)
+        .bind(path_in_torrent)
+        .execute(&mut *tx)
+        .await
+        .context("replace_torrent_file_binding: insert membership failed")?;
+
+        tx.commit()
+            .await
+            .context("commit replace_torrent_file_binding")?;
+        Ok(())
+    }
+
+    /// List all non-padding torrent file entries eligible for initial matching or
+    /// partial-match upgrade across torrents not actively downloading.
+    pub async fn list_matchable_torrent_files(&self) -> Result<Vec<MatchableTorrentFile>> {
+        let torrents = sqlx::query_as::<_, (Vec<u8>, i64, i32, TorrentState)>(
+            "SELECT t.info_hash, t.piece_length, t.meta_version, t.state
+             FROM torrents t
+             WHERE t.info_hash NOT IN (
+                 SELECT ds.info_hash FROM download_sources ds
+                 JOIN downloads d ON d.id = ds.download_id
+                 WHERE d.state IN ('pending', 'downloading')
+             )
+             ORDER BY t.added_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list_matchable_torrent_files: query torrents failed")?;
+
+        let mut results = Vec::new();
+        for (info_hash, piece_length, meta_version_int, torrent_state) in torrents {
+            let meta_version = TorrentVersion::from_db_int(meta_version_int);
+            let alignment = meta_version.implicit_alignment(piece_length);
+            let files = sqlx::query_as::<
+                _,
+                (
+                    i32,
+                    String,
+                    i64,
+                    Option<String>,
+                    bool,
+                    Option<Vec<u8>>,
+                    Option<i64>,
+                    Option<i64>,
+                    i64,
+                ),
+            >(
+                "SELECT tf.file_index, tf.path, tf.size, tf.disk_path, tf.is_padding,
+                        tf.pieces_root,
+                        (SELECT tm.file_id FROM torrent_memberships tm
+                         WHERE tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index
+                         LIMIT 1) AS bound_file_id,
+                        (SELECT mf.size FROM torrent_memberships tm
+                         JOIN managed_files mf ON mf.id = tm.file_id
+                         WHERE tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index
+                         LIMIT 1) AS bound_file_size,
+                        COALESCE((SELECT MAX(mf.paused) FROM torrent_memberships tm
+                         JOIN managed_files mf ON mf.id = tm.file_id
+                         WHERE tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index), 0) AS bound_paused
+                 FROM torrent_files tf
+                 WHERE tf.info_hash = ?1
+                 ORDER BY tf.file_index",
+            )
+            .bind(&info_hash)
+            .fetch_all(&self.pool)
+            .await
+            .context("list_matchable_torrent_files: query files failed")?;
+
+            let mut offset = 0i64;
+            for (
+                file_index,
+                path_in_torrent,
+                size,
+                disk_path,
+                is_padding,
+                pieces_root,
+                bound_file_id,
+                bound_file_size,
+                bound_paused,
+            ) in files
+            {
+                if size > 0
+                    && let Some(align) = alignment
+                {
+                    offset = align.aligned_end(offset);
+                }
+                let file_offset = offset;
+                offset += size;
+                if is_padding {
+                    continue;
+                }
+                let current_disk_path = disk_path.filter(|p| !p.is_empty());
+                let (have_pieces, total_pieces) = if current_disk_path.is_some()
+                    && bound_file_id.is_some()
+                    && size > 0
+                    && piece_length > 0
+                {
+                    let first = (file_offset / piece_length) as u32;
+                    let last = ((file_offset + size - 1) / piece_length) as u32;
+                    self.count_have_pieces_range(&info_hash, first, last)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "list_matchable_torrent_files: count pieces for {}:{}",
+                                hex::encode(&info_hash),
+                                file_index
+                            )
+                        })?
+                } else {
+                    (0, 0)
+                };
+                results.push(MatchableTorrentFile {
+                    info_hash: info_hash.clone(),
+                    file_index,
+                    path_in_torrent,
+                    size,
+                    piece_length,
+                    file_offset,
+                    meta_version,
+                    torrent_state,
+                    pieces_root,
+                    current_disk_path,
+                    bound_file_id,
+                    bound_file_size,
+                    bound_paused: bound_paused != 0,
+                    have_pieces,
+                    total_pieces,
+                });
+            }
+        }
+        Ok(results)
     }
 
     /// List all managed files with their locations.
@@ -813,29 +1075,45 @@ impl OwnDb {
         Ok(count)
     }
 
-    /// Get torrent memberships with torrent state for a managed file.
+    /// Get torrent memberships with torrent state, version, and torrent file size for a managed file.
     pub async fn get_file_torrent_info(&self, file_id: i64) -> Result<Vec<FileTorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, String, TorrentState)>(
-            "SELECT tm.info_hash, tm.file_index, tm.path_in_torrent, t.name, t.state
+        let rows =
+            sqlx::query_as::<_, (Vec<u8>, i32, String, String, TorrentState, i32, i64, i64)>(
+                "SELECT tm.info_hash, tm.file_index, tm.path_in_torrent, t.name, t.state,
+                    t.meta_version, t.piece_length, COALESCE(tf.size, 0)
              FROM torrent_memberships tm
              JOIN torrents t ON t.info_hash = tm.info_hash
+             LEFT JOIN torrent_files tf
+                 ON tf.info_hash = tm.info_hash AND tf.file_index = tm.file_index
              WHERE tm.file_id = ?1
-             ORDER BY t.name",
-        )
-        .bind(file_id)
-        .fetch_all(&self.pool)
-        .await
-        .context("get_file_torrent_info failed")?;
+             ORDER BY t.name, tm.file_index",
+            )
+            .bind(file_id)
+            .fetch_all(&self.pool)
+            .await
+            .context("get_file_torrent_info failed")?;
 
         Ok(rows
             .into_iter()
             .map(
-                |(info_hash, file_index, path_in_torrent, torrent_name, state)| FileTorrentRow {
+                |(
                     info_hash,
                     file_index,
                     path_in_torrent,
                     torrent_name,
                     state,
+                    meta_version,
+                    piece_length,
+                    torrent_file_size,
+                )| FileTorrentRow {
+                    info_hash,
+                    file_index,
+                    path_in_torrent,
+                    torrent_name,
+                    state,
+                    meta_version: TorrentVersion::from_db_int(meta_version),
+                    piece_length,
+                    torrent_file_size,
                 },
             )
             .collect())
@@ -847,11 +1125,14 @@ impl OwnDb {
         &self,
         info_hash: &[u8],
     ) -> Result<Vec<ContributingFile>> {
-        let rows = sqlx::query_as::<_, (i64, i64, i32, String, i64, String)>(
-            "SELECT mf.id, mf.size, tm.file_index, tm.path_in_torrent, mf.paused,
+        let rows = sqlx::query_as::<_, (i64, i64, i64, i32, String, i64, String)>(
+            "SELECT mf.id, mf.size, COALESCE(tf.size, mf.size), tm.file_index,
+                    tm.path_in_torrent, mf.paused,
                     COALESCE(GROUP_CONCAT(fl.path, '\n'), '')
              FROM torrent_memberships tm
              JOIN managed_files mf ON mf.id = tm.file_id
+             LEFT JOIN torrent_files tf
+                 ON tf.info_hash = tm.info_hash AND tf.file_index = tm.file_index
              LEFT JOIN file_locations fl ON fl.file_id = mf.id
              WHERE tm.info_hash = ?1
              GROUP BY tm.id
@@ -865,10 +1146,19 @@ impl OwnDb {
         Ok(rows
             .into_iter()
             .map(
-                |(file_id, size, file_index, path_in_torrent, paused, disk_paths)| {
+                |(
+                    file_id,
+                    size,
+                    torrent_file_size,
+                    file_index,
+                    path_in_torrent,
+                    paused,
+                    disk_paths,
+                )| {
                     ContributingFile {
                         file_id,
                         size,
+                        torrent_file_size,
                         file_index,
                         path_in_torrent,
                         paused: paused != 0,
@@ -973,6 +1263,66 @@ impl OwnDb {
         Ok(paused.unwrap_or(0) != 0)
     }
 
+    /// Return whether a torrent file slot currently holds a paused membership.
+    pub async fn is_torrent_file_paused(&self, info_hash: &[u8], file_index: i32) -> Result<bool> {
+        let paused = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MAX(mf.paused), 0)
+             FROM torrent_memberships tm
+             JOIN managed_files mf ON mf.id = tm.file_id
+             WHERE tm.info_hash = ?1 AND tm.file_index = ?2",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .fetch_one(&self.pool)
+        .await
+        .context("is_torrent_file_paused failed")?;
+        Ok(paused != 0)
+    }
+
+    /// Remove a single vanished location for `file_id`, preserving all other locations.
+    pub async fn delete_file_location_by_path(&self, file_id: i64, path: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM file_locations WHERE file_id = ?1 AND path = ?2")
+            .bind(file_id)
+            .bind(path)
+            .execute(&self.pool)
+            .await
+            .context("delete_file_location_by_path failed")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Clear a provisional unverified binding (used when an unverified BEP 30
+    /// Merkle explicit fallback fails full-root verification).
+    pub async fn clear_provisional_torrent_file_binding(
+        &self,
+        info_hash: &[u8],
+        file_index: i32,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE torrent_files SET disk_path = ''
+             WHERE info_hash = ?1 AND file_index = ?2",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .execute(&mut *tx)
+        .await
+        .context("clear_provisional_torrent_file_binding: clear disk_path failed")?;
+        sqlx::query(
+            "DELETE FROM torrent_memberships
+             WHERE info_hash = ?1 AND file_index = ?2
+               AND file_id IN (SELECT id FROM managed_files WHERE paused = 0)",
+        )
+        .bind(info_hash)
+        .bind(file_index)
+        .execute(&mut *tx)
+        .await
+        .context("clear_provisional_torrent_file_binding: delete membership failed")?;
+        tx.commit()
+            .await
+            .context("commit clear_provisional_torrent_file_binding")?;
+        Ok(())
+    }
+
     /// Count how many of the given managed file IDs are paused, in one query.
     pub async fn count_paused_files(&self, file_ids: &[i64]) -> Result<u64> {
         if file_ids.is_empty() {
@@ -1051,6 +1401,102 @@ impl OwnDb {
         .context("find_managed_files_by_size failed")?;
 
         Ok(rows)
+    }
+
+    /// Find unpaused managed files by exact BEP 52 Merkle `pieces_root`.
+    pub async fn find_managed_files_by_v2_root(
+        &self,
+        v2_root: &[u8],
+    ) -> Result<Vec<(i64, String)>> {
+        let rows = sqlx::query_as::<_, (i64, String)>(
+            "SELECT mf.id, fl.path
+             FROM managed_files mf
+             JOIN file_locations fl ON fl.file_id = mf.id
+             WHERE mf.v2_pieces_root = ?1
+               AND mf.paused = 0
+             ORDER BY fl.verified_at DESC",
+        )
+        .bind(v2_root)
+        .fetch_all(&self.pool)
+        .await
+        .context("find_managed_files_by_v2_root failed")?;
+
+        Ok(rows)
+    }
+
+    /// Find unpaused managed files whose disk size falls in `[min_size, max_size]`.
+    pub async fn find_managed_files_in_size_range(
+        &self,
+        min_size: i64,
+        max_size: i64,
+    ) -> Result<Vec<ScannedManagedFile>> {
+        let rows = sqlx::query_as::<_, (i64, i64, Option<Vec<u8>>, String)>(
+            "SELECT mf.id, mf.size, mf.v2_pieces_root, fl.path
+             FROM managed_files mf
+             JOIN file_locations fl ON fl.file_id = mf.id
+             WHERE mf.size >= ?1
+               AND mf.size <= ?2
+               AND mf.paused = 0
+             ORDER BY fl.verified_at DESC",
+        )
+        .bind(min_size)
+        .bind(max_size)
+        .fetch_all(&self.pool)
+        .await
+        .context("find_managed_files_in_size_range failed")?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(file_id, size, v2_pieces_root, disk_path)| ScannedManagedFile {
+                    file_id,
+                    size,
+                    v2_pieces_root,
+                    disk_path,
+                },
+            )
+            .collect())
+    }
+
+    /// Fetch unpaused managed file metadata for a set of scanned `(file_id, disk_path)`
+    /// pairs, preserving the exact freshly-scanned disk path for each file ID instead
+    /// of collapsing to an arbitrary older location.
+    pub async fn find_managed_files_for_scanned(
+        &self,
+        seen_files: &[(i64, String)],
+    ) -> Result<Vec<ScannedManagedFile>> {
+        if seen_files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = seen_files.iter().map(|(id, _)| *id).collect();
+        let rows = sqlx::query_as::<_, (i64, i64, Option<Vec<u8>>)>(
+            "SELECT mf.id, mf.size, mf.v2_pieces_root
+             FROM managed_files mf
+             WHERE mf.paused = 0
+               AND mf.id IN (SELECT value FROM json_each(?1))",
+        )
+        .bind(sqlx::types::Json(&ids))
+        .fetch_all(&self.pool)
+        .await
+        .context("find_managed_files_for_scanned failed")?;
+
+        let meta_by_id: std::collections::HashMap<i64, (i64, Option<Vec<u8>>)> = rows
+            .into_iter()
+            .map(|(id, size, root)| (id, (size, root)))
+            .collect();
+
+        let mut result = Vec::with_capacity(meta_by_id.len());
+        for (file_id, disk_path) in seen_files {
+            if let Some((size, v2_pieces_root)) = meta_by_id.get(file_id) {
+                result.push(ScannedManagedFile {
+                    file_id: *file_id,
+                    size: *size,
+                    v2_pieces_root: v2_pieces_root.clone(),
+                    disk_path: disk_path.clone(),
+                });
+            }
+        }
+        Ok(result)
     }
 
     // ---- Torrent seeding methods ----
@@ -2308,9 +2754,37 @@ pub struct UnresolvedTorrentFile {
 }
 
 #[derive(Debug, Clone)]
+pub struct ScannedManagedFile {
+    pub file_id: i64,
+    pub size: i64,
+    pub v2_pieces_root: Option<Vec<u8>>,
+    pub disk_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchableTorrentFile {
+    pub info_hash: Vec<u8>,
+    pub file_index: i32,
+    pub path_in_torrent: String,
+    pub size: i64,
+    pub piece_length: i64,
+    pub file_offset: i64,
+    pub meta_version: TorrentVersion,
+    pub torrent_state: TorrentState,
+    pub pieces_root: Option<Vec<u8>>,
+    pub current_disk_path: Option<String>,
+    pub bound_file_id: Option<i64>,
+    pub bound_file_size: Option<i64>,
+    pub bound_paused: bool,
+    pub have_pieces: u32,
+    pub total_pieces: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct ContributingFile {
     pub file_id: i64,
     pub size: i64,
+    pub torrent_file_size: i64,
     pub file_index: i32,
     pub path_in_torrent: String,
     pub paused: bool,
@@ -2324,6 +2798,9 @@ pub struct FileTorrentRow {
     pub path_in_torrent: String,
     pub torrent_name: String,
     pub state: TorrentState,
+    pub meta_version: TorrentVersion,
+    pub piece_length: i64,
+    pub torrent_file_size: i64,
 }
 
 #[cfg(test)]

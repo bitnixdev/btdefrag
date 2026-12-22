@@ -203,6 +203,113 @@ impl MerkleVerification {
     pub fn has_piece_hashes(&self) -> bool {
         self.tree.is_some()
     }
+
+    /// Return the authenticated piece-layer hashes (one 32-byte Merkle root per piece).
+    pub fn piece_hashes(&self) -> Option<&[Hash256]> {
+        self.tree.as_ref().map(|t| t.unpadded())
+    }
+}
+
+/// Compute the BEP 52 Merkle hash of a full all-zero piece of `piece_length` bytes
+/// in O(log piece_length) time without allocating a piece buffer.
+pub fn zero_piece_merkle_hash(piece_length: u64) -> Hash256 {
+    let blocks = (piece_length / BLOCK_SIZE as u64).max(1);
+    let levels = blocks.next_power_of_two().trailing_zeros();
+    let mut hash: Hash256 = Sha256::digest([0u8; BLOCK_SIZE]).into();
+    for _ in 0..levels {
+        hash = hash.parent(&hash);
+    }
+    hash
+}
+
+/// Streaming BEP 52 Merkle root calculator over 16 KiB blocks in O(log N) memory.
+pub struct StreamingMerkleRoot {
+    pending: Vec<u8>,
+    stack: Vec<Option<Hash256>>,
+    blocks: u64,
+}
+
+impl StreamingMerkleRoot {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::with_capacity(BLOCK_SIZE),
+            stack: Vec::new(),
+            blocks: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        if !self.pending.is_empty() {
+            let need = BLOCK_SIZE - self.pending.len();
+            let take = bytes.len().min(need);
+            self.pending.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.pending.len() == BLOCK_SIZE {
+                let leaf: Hash256 = Sha256::digest(&self.pending).into();
+                self.pending.clear();
+                self.push_leaf(leaf);
+            }
+        }
+        while bytes.len() >= BLOCK_SIZE {
+            let (block, rest) = bytes.split_at(BLOCK_SIZE);
+            let leaf: Hash256 = Sha256::digest(block).into();
+            self.push_leaf(leaf);
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            self.pending.extend_from_slice(bytes);
+        }
+    }
+
+    /// Finalize the BEP 52 file `pieces root`. Returns `None` for empty (0-byte) files.
+    pub fn finish(mut self) -> Option<Hash256> {
+        if !self.pending.is_empty() {
+            let leaf: Hash256 = Sha256::digest(&self.pending).into();
+            self.pending.clear();
+            self.push_leaf(leaf);
+        }
+        if self.blocks == 0 {
+            return None;
+        }
+        if self.blocks == 1 {
+            return self.stack.first().copied().flatten();
+        }
+        let target_level = self.blocks.next_power_of_two().trailing_zeros() as usize;
+        let mut empty = [0u8; 32];
+        let mut carry: Option<Hash256> = None;
+        for level in 0..target_level {
+            let left = self.stack.get_mut(level).and_then(Option::take);
+            carry = match (left, carry) {
+                (Some(l), Some(r)) => Some(l.parent(&r)),
+                (Some(l), None) => Some(l.parent(&empty)),
+                (None, Some(r)) => Some(r.parent(&empty)),
+                (None, None) => None,
+            };
+            empty = empty.parent(&empty);
+        }
+        carry.or_else(|| self.stack.get(target_level).copied().flatten())
+    }
+
+    fn push_leaf(&mut self, mut hash: Hash256) {
+        self.blocks += 1;
+        let mut level = 0usize;
+        while let Some(slot) = self.stack.get_mut(level) {
+            if let Some(left) = slot.take() {
+                hash = left.parent(&hash);
+                level += 1;
+            } else {
+                *slot = Some(hash);
+                return;
+            }
+        }
+        self.stack.push(Some(hash));
+    }
+}
+
+impl Default for StreamingMerkleRoot {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
@@ -252,5 +359,45 @@ mod tests {
         padded[BLOCK_SIZE - 1] = 0;
         padded[0] ^= 1;
         assert!(!file.verify_hybrid_piece(0, &padded, sha1::Sha1::digest(&padded).into()));
+    }
+
+    #[test]
+    fn streaming_merkle_root_matches_reference_across_sizes_and_chunkings() {
+        let mut empty = StreamingMerkleRoot::new();
+        empty.update(&[]);
+        assert_eq!(empty.finish(), None);
+
+        let sizes = [
+            1usize,
+            13,
+            BLOCK_SIZE - 1,
+            BLOCK_SIZE,
+            BLOCK_SIZE + 1,
+            2 * BLOCK_SIZE,
+            2 * BLOCK_SIZE + 7,
+            3 * BLOCK_SIZE,
+            4 * BLOCK_SIZE,
+            5 * BLOCK_SIZE + 999,
+            7 * BLOCK_SIZE + 1,
+            8 * BLOCK_SIZE,
+            9 * BLOCK_SIZE + 500,
+        ];
+        let chunk_sizes = [1usize, 7, 4096, BLOCK_SIZE - 1, BLOCK_SIZE, 64 * 1024];
+
+        for size in sizes {
+            let data: Vec<u8> = (0..size).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            let expected = merkle_root(&data);
+            for &chunk_size in &chunk_sizes {
+                let mut streaming = StreamingMerkleRoot::new();
+                for chunk in data.chunks(chunk_size) {
+                    streaming.update(chunk);
+                }
+                assert_eq!(
+                    streaming.finish(),
+                    Some(expected),
+                    "mismatch for size={size}, chunk_size={chunk_size}"
+                );
+            }
+        }
     }
 }

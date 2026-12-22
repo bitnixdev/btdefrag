@@ -3,7 +3,8 @@ use std::sync::Arc;
 use btdefrag_web_types::{
     ActionOutcome, ContributingFileDetail, DashboardSnapshot, DashboardStats, DownloadSummary,
     DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
-    TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot, TrackerListSourceStatus,
+    ScanStatusSummary, TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot,
+    TrackerListSourceStatus,
 };
 use rune::{FileHandle, HistoryAction, HistoryRequest, Runtime};
 use serde_json::Value;
@@ -37,6 +38,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
     DashboardViewData::from_wire(DashboardSnapshot {
         stats: DashboardStats {
             managed_files: 2,
+            matched_files: 1,
             tracked_torrents: 2,
             seeding_torrents: 1,
             active_downloads,
@@ -47,6 +49,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                 info_hash: sample_hash().to_owned(),
                 name: "linux-iso".to_owned(),
                 state: "seeding".to_owned(),
+                meta_version: "v1".to_owned(),
                 have_pieces: 100,
                 total_pieces: 100,
                 uploaded: 5 * 1024 * 1024,
@@ -58,6 +61,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                 info_hash: other_hash().to_owned(),
                 name: "docs-pack".to_owned(),
                 state: "registered".to_owned(),
+                meta_version: "v2".to_owned(),
                 have_pieces: 2,
                 total_pieces: 4,
                 uploaded: 0,
@@ -76,6 +80,12 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                     info_hash: sample_hash().to_owned(),
                     name: "linux-iso".to_owned(),
                     state: "seeding".to_owned(),
+                    meta_version: "v1".to_owned(),
+                    file_index: 0,
+                    path_in_torrent: "linux.iso".to_owned(),
+                    torrent_file_size: 2048,
+                    have_pieces: 100,
+                    total_pieces: 100,
                 }],
             },
             ManagedFileSummary {
@@ -87,6 +97,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
             },
         ],
         downloads,
+        scan: None,
     })
 }
 
@@ -108,6 +119,7 @@ fn empty_dashboard() -> Arc<DashboardViewData> {
     DashboardViewData::from_wire(DashboardSnapshot {
         stats: DashboardStats {
             managed_files: 0,
+            matched_files: 0,
             tracked_torrents: 0,
             seeding_torrents: 0,
             active_downloads: 0,
@@ -116,6 +128,7 @@ fn empty_dashboard() -> Arc<DashboardViewData> {
         torrents: Vec::new(),
         files: Vec::new(),
         downloads: Vec::new(),
+        scan: None,
     })
 }
 
@@ -124,6 +137,7 @@ fn sample_torrent(downloading: bool) -> Arc<TorrentDetailViewData> {
         info_hash: sample_hash().to_owned(),
         name: "linux-iso".to_owned(),
         state: "seeding".to_owned(),
+        meta_version: "v1".to_owned(),
         have_pieces: 10,
         total_pieces: 20,
         uploaded: 4096,
@@ -333,12 +347,14 @@ fn dashboard_desktop_narrow_and_empty_states() {
         "btdefrag",
         "+ Add Magnet",
         "+ Upload .torrent",
+        "Scan Directory",
         "All (5)",
         "Seeding (2)",
         "Downloading (2)",
         "Paused (1)",
         "Stopped (1)",
-        "managed files",
+        "scanned files",
+        "1 matched",
         "1 paused",
         "tracked torrents",
         "seeding",
@@ -407,7 +423,7 @@ fn dashboard_desktop_narrow_and_empty_states() {
     let _ = rt_empty.frame(0.032);
     let empty_dump = rt_empty.accessibility_json().to_string();
     assert!(empty_dump.contains("No torrents tracked"));
-    assert!(empty_dump.contains("No managed files"));
+    assert!(empty_dump.contains("No files matched to a v1 or v2 torrent yet"));
     clear_event_subscription();
 }
 
@@ -734,6 +750,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
         info_hash: sample_hash().to_owned(),
         name: "linux-iso".to_owned(),
         state: "stopped".to_owned(),
+        meta_version: "v1".to_owned(),
         have_pieces: 10,
         total_pieces: 20,
         uploaded: 4096,
@@ -784,6 +801,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
             info_hash: sample_hash().to_owned(),
             name: "linux-iso".to_owned(),
             state: "stopped".to_owned(),
+            meta_version: "v1".to_owned(),
             have_pieces: 10,
             total_pieces: 20,
             uploaded: 4096,
@@ -896,7 +914,7 @@ fn url_navigation_and_back_forward_history() {
     assert!(
         rt.accessibility_json()
             .to_string()
-            .contains("Managed Files")
+            .contains("Matched Files")
     );
 
     // Unrecognized route renders alert callout.
@@ -1186,6 +1204,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
         info_hash: hash.to_owned(),
         name: name.to_owned(),
         state: state.to_owned(),
+        meta_version: "v1".to_owned(),
         have_pieces: 5,
         total_pieces: 10,
         uploaded: 0,
@@ -1197,6 +1216,12 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
         info_hash: hash.to_owned(),
         name: name.to_owned(),
         state: state.to_owned(),
+        meta_version: "v1".to_owned(),
+        file_index: 0,
+        path_in_torrent: format!("{name}.bin"),
+        torrent_file_size: 512,
+        have_pieces: 10,
+        total_pieces: 10,
     };
     let mk_dl = |id: i64, name: &str, state: &str| DownloadSummary {
         download_id: id,
@@ -1221,6 +1246,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
     DashboardViewData::from_wire(DashboardSnapshot {
         stats: DashboardStats {
             managed_files: 6,
+            matched_files: 6,
             tracked_torrents: 5,
             seeding_torrents: 2,
             active_downloads: 2,
@@ -1276,6 +1302,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
                 vec![mk_ref(&h_seed, "tor-seed", "seeding")],
             ),
         ],
+        scan: None,
     })
 }
 
@@ -1881,6 +1908,156 @@ fn settings_route_renders_and_manages_tracker_list_urls() {
             "save must be serialized behind in-flight refresh"
         );
     });
+
+    clear_event_subscription();
+}
+
+#[test]
+fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_files() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 1400.0), None);
+    assert!(fake.reply_next_dashboard(Ok(empty_dashboard())));
+    let _ = rt.frame(0.032);
+
+    // Open Scan Directory composer, toggle dotfiles, enter directory path, submit.
+    rt.click("open-scan-composer");
+    let _ = rt.frame(0.048);
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("Scan Directory")
+    );
+
+    rt.click("scan-include-dotfiles");
+    rt.update(|s, _| {
+        s.scan_path_edit_mut().unwrap().text = "/srv/incomplete".to_owned();
+    });
+    let _ = rt.frame(0.064);
+
+    rt.click("submit-scan");
+    let _ = rt.frame(0.080);
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::ScanDirectory {
+                path,
+                include_dotfiles: true,
+            },
+            ..
+        }) if path == "/srv/incomplete"
+    ));
+
+    // Action succeeds -> composer closes and dashboard refreshes with active scan + matched v1/v2 files.
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "Scanning /srv/incomplete".to_owned(),
+    })));
+    let _ = rt.frame(0.096);
+    rt.update(|s, _| {
+        assert!(matches!(s.composer(), AddComposer::Closed));
+    });
+
+    let matched_dash = DashboardViewData::from_wire(DashboardSnapshot {
+        stats: DashboardStats {
+            managed_files: 120,
+            matched_files: 2,
+            tracked_torrents: 2,
+            seeding_torrents: 2,
+            active_downloads: 0,
+            paused_files: 0,
+        },
+        torrents: vec![
+            TorrentSummary {
+                info_hash: sample_hash().to_owned(),
+                name: "v1-archive".to_owned(),
+                state: "seeding".to_owned(),
+                meta_version: "v1".to_owned(),
+                have_pieces: 4,
+                total_pieces: 10,
+                uploaded: 0,
+                peer_count: 1,
+                contributing_files: 1,
+                downloading_files: 0,
+            },
+            TorrentSummary {
+                info_hash: other_hash().to_owned(),
+                name: "v2-release".to_owned(),
+                state: "seeding".to_owned(),
+                meta_version: "v2".to_owned(),
+                have_pieces: 8,
+                total_pieces: 8,
+                uploaded: 0,
+                peer_count: 2,
+                contributing_files: 1,
+                downloading_files: 0,
+            },
+        ],
+        files: vec![
+            ManagedFileSummary {
+                id: 101,
+                size: 163_840,
+                paused: false,
+                paths: vec!["/srv/incomplete/swiss_cheese.dat".to_owned()],
+                torrents: vec![FileTorrentRef {
+                    info_hash: sample_hash().to_owned(),
+                    name: "v1-archive".to_owned(),
+                    state: "seeding".to_owned(),
+                    meta_version: "v1".to_owned(),
+                    file_index: 0,
+                    path_in_torrent: "archive.tar".to_owned(),
+                    torrent_file_size: 163_840,
+                    have_pieces: 4,
+                    total_pieces: 10,
+                }],
+            },
+            ManagedFileSummary {
+                id: 102,
+                size: 131_072,
+                paused: false,
+                paths: vec!["/srv/incomplete/renamed_v2.iso".to_owned()],
+                torrents: vec![FileTorrentRef {
+                    info_hash: other_hash().to_owned(),
+                    name: "v2-release".to_owned(),
+                    state: "seeding".to_owned(),
+                    meta_version: "v2".to_owned(),
+                    file_index: 0,
+                    path_in_torrent: "release.iso".to_owned(),
+                    torrent_file_size: 131_072,
+                    have_pieces: 8,
+                    total_pieces: 8,
+                }],
+            },
+        ],
+        downloads: Vec::new(),
+        scan: Some(ScanStatusSummary {
+            active: true,
+            phase: "registering".to_owned(),
+            path: "/srv/incomplete".to_owned(),
+            files_found: 120,
+            files_registered: 60,
+            files_skipped: 10,
+            current_path: "/srv/incomplete/swiss_cheese.dat".to_owned(),
+            errors: Vec::new(),
+            error: None,
+        }),
+    });
+    assert!(fake.reply_next_dashboard(Ok(matched_dash)));
+    let _ = rt.frame(0.112);
+
+    let json = rt.accessibility_json().to_string();
+    assert!(json.contains("Hashing files"));
+    assert!(json.contains("Matched Files (2)"));
+    assert!(json.contains("v1-archive"));
+    assert!(json.contains("v2-release"));
+    assert!(json.contains("Partial 4/10 (40%)"));
+    assert!(json.contains("Complete"));
+
+    // Filter to Partial shows only the swiss-cheese v1 file.
+    rt.click(TransferFilter::Partial.key());
+    let _ = rt.frame(0.128);
+    let partial_json = rt.accessibility_json().to_string();
+    assert!(partial_json.contains("swiss_cheese.dat"));
+    assert!(!partial_json.contains("renamed_v2.iso"));
 
     clear_event_subscription();
 }

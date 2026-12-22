@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use btdefrag_web_types::{
-    ActionOutcome, AddMagnetOutcome, AddMagnetRequest, DashboardSnapshot, TorrentDetailSnapshot,
-    TrackerListSettingsOutcome, TrackerListSettingsSnapshot, UpdateTrackerListSettingsRequest,
-    UploadTorrentOutcome,
+    ActionOutcome, AddMagnetOutcome, AddMagnetRequest, DashboardSnapshot, ScanDirectoryRequest,
+    TorrentDetailSnapshot, TrackerListSettingsOutcome, TrackerListSettingsSnapshot,
+    UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
 };
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
@@ -1669,4 +1669,330 @@ async fn tracker_list_settings_get_put_refresh_and_validation() {
     )
     .await;
     assert_eq!(after.trackers, vec!["udp://t3.example:6969/announce"]);
+}
+
+#[tokio::test]
+async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatched_files() {
+    use crate::bep::bep_0052::merkle::merkle_root;
+    use crate::swarm::catalog::SeedCatalog;
+    use crate::swarm::command_loop::SeedingLoop;
+    use crate::swarm::inbound::SwarmRoutes;
+    use serde_bencode::value::Value;
+    use sha1::{Digest, Sha1};
+    use std::collections::HashMap;
+
+    const PIECE_LEN: usize = 16_384;
+
+    let db = OwnDb::connect_in_memory().await.unwrap();
+    let (events, _) = broadcast::channel(16);
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+
+    let catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::new(None),
+        [7u8; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let loop_task = tokio::spawn(SeedingLoop::new(catalog, cmd_rx, events.clone()).run());
+
+    let server = TestServer::start(AppState {
+        db: db.clone(),
+        events: events.clone(),
+        command_tx: Some(cmd_tx.clone()),
+        downloads: None,
+        extra_trackers: None,
+        ui_dir: None,
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Validation errors on POST /api/scan.
+    let empty_resp = post_json(
+        &server,
+        "/api/scan",
+        &ScanDirectoryRequest {
+            path: "   ".to_owned(),
+            include_dotfiles: false,
+        },
+    )
+    .await;
+    assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+    let missing_resp = post_json(
+        &server,
+        "/api/scan",
+        &ScanDirectoryRequest {
+            path: tmp.path().join("does-not-exist").display().to_string(),
+            include_dotfiles: false,
+        },
+    )
+    .await;
+    assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
+
+    let plain_file = tmp.path().join("not_a_dir.txt");
+    std::fs::write(&plain_file, b"hi").unwrap();
+    let not_dir_resp = post_json(
+        &server,
+        "/api/scan",
+        &ScanDirectoryRequest {
+            path: plain_file.display().to_string(),
+            include_dotfiles: false,
+        },
+    )
+    .await;
+    assert_eq!(not_dir_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Build and upload a v1 torrent (3 pieces) and a v2 torrent (3 pieces).
+    let mut v1_real = vec![0xA1u8; PIECE_LEN];
+    v1_real.extend_from_slice(&[0xB2u8; PIECE_LEN]);
+    v1_real.extend_from_slice(&[0xC3u8; PIECE_LEN]);
+    let v1_pieces: Vec<u8> = v1_real
+        .chunks(PIECE_LEN)
+        .flat_map(|c| Sha1::digest(c))
+        .collect();
+    let mut v1_info = HashMap::new();
+    v1_info.insert(b"name".to_vec(), Value::Bytes(b"v1-pack.bin".to_vec()));
+    v1_info.insert(b"piece length".to_vec(), Value::Int(PIECE_LEN as i64));
+    v1_info.insert(b"length".to_vec(), Value::Int(v1_real.len() as i64));
+    v1_info.insert(b"pieces".to_vec(), Value::Bytes(v1_pieces));
+    let mut v1_dict = HashMap::new();
+    v1_dict.insert(b"info".to_vec(), Value::Dict(v1_info));
+    let v1_bytes = serde_bencode::to_bytes(&Value::Dict(v1_dict)).unwrap();
+
+    let mut v2_real = vec![0xD4u8; PIECE_LEN];
+    v2_real.extend_from_slice(&[0xE5u8; PIECE_LEN]);
+    v2_real.extend_from_slice(&[0xF6u8; PIECE_LEN]);
+    let v2_root = merkle_root(&v2_real);
+    let v2_layer = [
+        merkle_root(&v2_real[..PIECE_LEN]),
+        merkle_root(&v2_real[PIECE_LEN..2 * PIECE_LEN]),
+        merkle_root(&v2_real[2 * PIECE_LEN..]),
+    ]
+    .concat();
+    let mut v2_leaf = HashMap::new();
+    v2_leaf.insert(b"length".to_vec(), Value::Int(v2_real.len() as i64));
+    v2_leaf.insert(b"pieces root".to_vec(), Value::Bytes(v2_root.to_vec()));
+    let mut v2_entry = HashMap::new();
+    v2_entry.insert(Vec::new(), Value::Dict(v2_leaf));
+    let mut v2_tree = HashMap::new();
+    v2_tree.insert(b"v2-pack.bin".to_vec(), Value::Dict(v2_entry));
+    let mut v2_info = HashMap::new();
+    v2_info.insert(b"name".to_vec(), Value::Bytes(b"v2-pack.bin".to_vec()));
+    v2_info.insert(b"meta version".to_vec(), Value::Int(2));
+    v2_info.insert(b"piece length".to_vec(), Value::Int(PIECE_LEN as i64));
+    v2_info.insert(b"file tree".to_vec(), Value::Dict(v2_tree));
+    let mut v2_layers = HashMap::new();
+    v2_layers.insert(v2_root.to_vec(), Value::Bytes(v2_layer));
+    let mut v2_dict = HashMap::new();
+    v2_dict.insert(b"info".to_vec(), Value::Dict(v2_info));
+    v2_dict.insert(b"piece layers".to_vec(), Value::Dict(v2_layers));
+    let v2_bytes = serde_bencode::to_bytes(&Value::Dict(v2_dict)).unwrap();
+
+    let v1_up: UploadTorrentOutcome = read_json(
+        server
+            .client
+            .post(server.url("/api/torrents/upload"))
+            .body(v1_bytes)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
+    .await;
+    assert!(v1_up.ok);
+    let v1_hash = v1_up.info_hash.unwrap();
+
+    let v2_up: UploadTorrentOutcome = read_json(
+        server
+            .client
+            .post(server.url("/api/torrents/upload"))
+            .body(v2_bytes)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
+    .await;
+    assert!(v2_up.ok);
+    let v2_hash = v2_up.info_hash.unwrap();
+
+    // Create a scan directory with:
+    // - 1 unrelated file (must be counted in managed_files, NOT returned in dashboard.files)
+    // - 1 renamed swiss-cheese v1 file (only piece 1 intact -> 1/3)
+    // - 1 renamed complete v2 file (3/3)
+    let scan_dir = tmp.path().join("library");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+    std::fs::write(scan_dir.join("unmatched_notes.txt"), b"no torrent here").unwrap();
+
+    let mut v1_swiss = vec![0u8; 3 * PIECE_LEN];
+    v1_swiss[PIECE_LEN..2 * PIECE_LEN].copy_from_slice(&[0xB2u8; PIECE_LEN]);
+    std::fs::write(scan_dir.join("partial_legacy.part"), &v1_swiss).unwrap();
+    std::fs::write(scan_dir.join("completely_renamed_v2.dat"), &v2_real).unwrap();
+
+    let scan_resp = post_json(
+        &server,
+        "/api/scan",
+        &ScanDirectoryRequest {
+            path: scan_dir.display().to_string(),
+            include_dotfiles: false,
+        },
+    )
+    .await;
+    assert_eq!(scan_resp.status(), StatusCode::OK);
+    let scan_outcome: ActionOutcome = read_json(scan_resp).await;
+    assert!(scan_outcome.ok);
+
+    // Wait for background scan to reach phase == "done".
+    let mut snapshot = None;
+    for _ in 0..100 {
+        let dash: DashboardSnapshot = read_json(
+            server
+                .client
+                .get(server.url("/api/dashboard"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap(),
+        )
+        .await;
+        if dash
+            .scan
+            .as_ref()
+            .is_some_and(|s| !s.active && s.phase == "done")
+        {
+            snapshot = Some(dash);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let dash = snapshot.expect("scan did not finish in time");
+    let scan_state = dash.scan.as_ref().unwrap();
+    assert_eq!(scan_state.files_found, 3);
+    assert_eq!(scan_state.files_registered, 3);
+    assert!(scan_state.error.is_none());
+
+    // Stats track all 3 scanned files, while dashboard.files exposes ONLY the 2 torrent-matched files!
+    assert_eq!(dash.stats.managed_files, 3);
+    assert_eq!(dash.stats.matched_files, 2);
+    assert_eq!(dash.files.len(), 2);
+    assert!(
+        !dash
+            .files
+            .iter()
+            .any(|f| f.paths.iter().any(|p| p.contains("unmatched_notes.txt"))),
+        "unmatched scanned files must not clutter dashboard matched files"
+    );
+
+    let v1_file = dash
+        .files
+        .iter()
+        .find(|f| f.torrents.iter().any(|t| t.info_hash == v1_hash))
+        .expect("expected matched v1 swiss-cheese file");
+    assert_eq!(v1_file.torrents[0].meta_version, "v1");
+    assert_eq!(v1_file.torrents[0].have_pieces, 1);
+    assert_eq!(v1_file.torrents[0].total_pieces, 3);
+
+    let v2_file = dash
+        .files
+        .iter()
+        .find(|f| f.torrents.iter().any(|t| t.info_hash == v2_hash))
+        .expect("expected matched v2 file");
+    assert_eq!(v2_file.torrents[0].meta_version, "v2");
+    assert_eq!(v2_file.torrents[0].have_pieces, 3);
+    assert_eq!(v2_file.torrents[0].total_pieces, 3);
+
+    // Torrent detail also reports version and full torrent file piece total.
+    let v1_detail: TorrentDetailSnapshot = read_json(
+        server
+            .client
+            .get(server.url(&format!("/api/torrents/{v1_hash}")))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(v1_detail.meta_version, "v1");
+    assert_eq!(v1_detail.tracked_files.len(), 1);
+    assert_eq!(v1_detail.tracked_files[0].have_pieces, 1);
+    assert_eq!(v1_detail.tracked_files[0].total_pieces, 3);
+    assert_eq!(v1_detail.tracked_files[0].size, (3 * PIECE_LEN) as i64);
+
+    drop(cmd_tx);
+    loop_task.abort();
+}
+
+#[tokio::test]
+async fn scan_directory_closed_command_channel_transitions_to_error_and_unblocks() {
+    let db = OwnDb::connect_in_memory().await.unwrap();
+    let (events, _) = broadcast::channel(16);
+    let (cmd_tx, cmd_rx) = mpsc::channel(4);
+    // Drop receiver so command_tx.send fails immediately.
+    drop(cmd_rx);
+
+    let server = TestServer::start(AppState {
+        db: db.clone(),
+        events,
+        command_tx: Some(cmd_tx),
+        downloads: None,
+        extra_trackers: None,
+        ui_dir: None,
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let resp = post_json(
+        &server,
+        "/api/scan",
+        &ScanDirectoryRequest {
+            path: tmp.path().display().to_string(),
+            include_dotfiles: false,
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Wait for background task to observe closed channel and terminate with error.
+    let mut final_scan = None;
+    for _ in 0..80 {
+        let dash: DashboardSnapshot = read_json(
+            server
+                .client
+                .get(server.url("/api/dashboard"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap(),
+        )
+        .await;
+        if let Some(scan) = dash.scan
+            && !scan.active
+        {
+            final_scan = Some(scan);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let scan = final_scan.expect("scan must not stay stuck active on closed channel");
+    assert_eq!(scan.phase, "error");
+    assert!(scan.error.is_some());
+
+    // Subsequent scan request must NOT be blocked with 409 Conflict.
+    let second = post_json(
+        &server,
+        "/api/scan",
+        &ScanDirectoryRequest {
+            path: tmp.path().display().to_string(),
+            include_dotfiles: false,
+        },
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::OK);
 }

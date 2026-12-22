@@ -9,7 +9,8 @@ use rune_kit_core::{
 };
 
 use crate::domain::{
-    ActionKind, DownloadId, DownloadStatus, FileId, InfoHashHex, ToastNotice, TorrentStatus,
+    ActionKind, DownloadId, DownloadStatus, FileId, InfoHashHex, PieceRatio, ToastNotice,
+    TorrentMetaVersion, TorrentStatus,
 };
 use crate::state::UiState;
 
@@ -249,6 +250,38 @@ pub(crate) fn state_badge(kit: &Kit, status: TorrentStatus) -> El {
         .variant(status.badge_variant())
         .non_live()
         .build(kit)
+}
+
+pub(crate) fn version_badge(kit: &Kit, version: TorrentMetaVersion) -> Option<El> {
+    version.is_known().then(|| {
+        Badge::new(version.label())
+            .variant(version.badge_variant())
+            .non_live()
+            .build(kit)
+    })
+}
+
+pub(crate) fn completeness_badge(kit: &Kit, pieces: PieceRatio, paused: bool) -> Option<El> {
+    if paused {
+        return None;
+    }
+    if pieces.is_partial() {
+        Some(
+            Badge::new(format!("Partial {} ({})", pieces, pieces.percent_text()))
+                .variant(BadgeVariant::Warning)
+                .non_live()
+                .build(kit),
+        )
+    } else if pieces.is_complete() {
+        Some(
+            Badge::new("Complete")
+                .variant(BadgeVariant::Success)
+                .non_live()
+                .build(kit),
+        )
+    } else {
+        None
+    }
 }
 
 pub(crate) fn download_badge(kit: &Kit, status: DownloadStatus) -> El {
