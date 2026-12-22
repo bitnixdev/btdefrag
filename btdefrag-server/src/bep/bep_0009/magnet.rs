@@ -38,6 +38,10 @@ impl PeerHints {
     pub(crate) fn on_secondary(&self, hash: [u8; 20]) -> bool {
         self.swarm == hash
     }
+
+    pub(crate) fn topic(&self) -> [u8; 20] {
+        self.swarm
+    }
     pub(crate) fn contacts(&self) -> impl Iterator<Item = (std::net::SocketAddr, [u8; 20])> + '_ {
         self.peers.iter().take(64).copied().map(|p| (p, self.swarm))
     }

@@ -91,12 +91,26 @@ struct Args {
     super_seed: bool,
 
     /// Public DHT socket. Repeat for distinct IPv4 or IPv6 addresses.
+    /// When omitted (and neither --no-dht nor --anonymous-proxy is set), DHT
+    /// binds automatically alongside --bt-listen.
     #[arg(long, env = "BTDEFRAG_DHT_LISTEN", value_delimiter = ',')]
     dht_listen: Vec<std::net::SocketAddr>,
 
+    /// Disable public DHT discovery completely.
+    #[arg(
+        long,
+        env = "BTDEFRAG_NO_DHT",
+        conflicts_with_all = ["dht_listen", "dht_read_only"]
+    )]
+    no_dht: bool,
+
     /// Query the DHT without serving requests or advertising a DHT port.
     /// Public peer announcements still go out (BEP 43).
-    #[arg(long, env = "BTDEFRAG_DHT_READ_ONLY", requires = "dht_listen")]
+    #[arg(
+        long,
+        env = "BTDEFRAG_DHT_READ_ONLY",
+        conflicts_with_all = ["anonymous_proxy", "no_dht"]
+    )]
     dht_read_only: bool,
 
     /// Offer public pieces via GET /seed on a dedicated BEP 17 socket.
@@ -177,7 +191,7 @@ mod bep_0037_cli {
 }
 
 #[test]
-fn bep_0043_cli_requires_an_explicit_dht_socket() {
+fn bep_0043_cli_allows_default_dht_and_rejects_conflicting_modes() {
     use clap::{CommandFactory, error::ErrorKind};
     let command = Args::command().mut_args(|arg| arg.env(None));
     let enabled = ["btdefrag-server", "--dht-listen=127.0.0.1:0"];
@@ -196,12 +210,27 @@ fn bep_0043_cli_requires_an_explicit_dht_socket() {
             .unwrap()
             .get_flag("dht_read_only")
     );
+    assert!(
+        command
+            .clone()
+            .try_get_matches_from(["btdefrag-server", flag])
+            .unwrap()
+            .get_flag("dht_read_only")
+    );
     assert_eq!(
         command
-            .try_get_matches_from(["btdefrag-server", flag])
+            .clone()
+            .try_get_matches_from(["btdefrag-server", "--no-dht", flag])
             .unwrap_err()
             .kind(),
-        ErrorKind::MissingRequiredArgument
+        ErrorKind::ArgumentConflict
+    );
+    assert_eq!(
+        command
+            .try_get_matches_from(["btdefrag-server", "--anonymous-proxy=127.0.0.1:9050", flag,])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ArgumentConflict
     );
 }
 
@@ -350,25 +379,57 @@ async fn main() -> Result<()> {
             .await
             .with_context(|| format!("failed to bind BT listener on {bt_addr}"))?;
         let bt_addr = listener.local_addr()?;
-        let (utp, dht) = crate::bep::bep_0032::DhtBindings::try_from(args.dht_listen)?
-            .open_with_mode(
+        let (utp, dht) = if args.no_dht {
+            crate::bep::bep_0032::DhtBindings::try_from(Vec::new())?
+                .open_with_mode(
+                    &listener,
+                    args.utp,
+                    args.dht_read_only.into(),
+                    cancel.clone(),
+                )
+                .await
+                .context("bind uTP listener")?
+        } else if !args.dht_listen.is_empty() {
+            crate::bep::bep_0032::DhtBindings::try_from(args.dht_listen)?
+                .open_with_mode(
+                    &listener,
+                    args.utp,
+                    args.dht_read_only.into(),
+                    cancel.clone(),
+                )
+                .await
+                .context("bind uTP or DHT listener")?
+        } else {
+            crate::bep::bep_0032::DhtBindings::open_default_with_mode(
                 &listener,
                 args.utp,
                 args.dht_read_only.into(),
                 cancel.clone(),
             )
             .await
-            .context("bind uTP or DHT listener")?;
-        if let (Some(node), Some(db)) = (dht.clone(), own_db.clone()) {
+            .context("bind default uTP or DHT listener")?
+        };
+        if let Some(node) = dht.clone() {
             let stop = cancel.clone();
-            let contacts = swarm::dht::RoutingContacts::new(&db);
-            if let Err(error) = contacts.restore(&node).await {
-                log::warn!("cannot restore DHT contacts: {error}");
-            }
+            let db = own_db.clone();
             tokio::spawn(async move {
-                swarm::dht::RoutingContacts::new(&db)
-                    .remember(&node, stop)
-                    .await;
+                if let Some(ref db) = db
+                    && let Err(error) = swarm::dht::RoutingContacts::new(db).restore(&node).await
+                {
+                    log::warn!("cannot restore DHT contacts: {error}");
+                }
+                let seed_node = node.clone();
+                let seed_stop = stop.clone();
+                tokio::spawn(async move {
+                    swarm::dht::BootstrapRouters::default()
+                        .seed(&seed_node, seed_stop)
+                        .await;
+                });
+                if let Some(db) = db {
+                    swarm::dht::RoutingContacts::new(&db)
+                        .remember(&node, stop)
+                        .await;
+                }
             });
         }
         let routes = SwarmRoutes::new(dht.clone()).with_utp(utp.as_ref());
@@ -506,6 +567,29 @@ async fn main() -> Result<()> {
             .await?;
     }
 
+    let pending_magnets = if let (Some(db), Some(cmd_tx)) = (&own_db, &command_tx) {
+        let lookup = swarm::magnet::MagnetLookup::new(
+            routes.clone(),
+            tracker_client.clone(),
+            peer_id,
+            listen_port,
+        );
+        let pm = Arc::new(swarm::pending_magnets::PendingMagnets::new(
+            db.clone(),
+            lookup,
+            cmd_tx.clone(),
+            event_tx.clone(),
+        ));
+        match pm.resume_all().await {
+            Ok(0) => {}
+            Ok(n) => info!("resumed {} pending magnet(s)", n),
+            Err(e) => log::error!("failed to resume pending magnets: {e:#}"),
+        }
+        Some(pm)
+    } else {
+        None
+    };
+
     // Spawn web UI if configured
     if !args.web_listen.is_empty() {
         if let Some(ref db) = own_db {
@@ -514,6 +598,7 @@ async fn main() -> Result<()> {
                 events: event_tx.clone(),
                 command_tx: command_tx.clone(),
                 downloads: downloads.clone(),
+                pending_magnets: pending_magnets.clone(),
                 extra_trackers: Some(extra_trackers.clone()),
                 ui_dir: args.ui_dir.clone(),
             };

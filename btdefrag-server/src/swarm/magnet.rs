@@ -28,8 +28,14 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::codec::Framed;
+use tokio_util::sync::CancellationToken;
+
+mod pool;
+use pool::{CandidateOrigin, CandidatePeer, MetadataPool};
+pub use pool::{DiscoveryPolicy, MetadataProgress};
 
 /// Keep authenticated bytes and the route which supplied them together.
 pub(super) struct ResolvedMagnet {
@@ -369,6 +375,47 @@ impl MetadataChannel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackerHealth {
+    Searching,
+    HasPeers,
+    RoundFailed,
+}
+
+/// Gate public fallback (DHT & extra trackers) behind magnet `tr=` tracker health
+/// so live `tr=` trackers are never needlessly leaked to public discovery.
+async fn wait_for_public_fallback(
+    mut health: watch::Receiver<TrackerHealth>,
+    cancel: &CancellationToken,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let current = *health.borrow();
+        match current {
+            TrackerHealth::RoundFailed => return true,
+            TrackerHealth::HasPeers => {
+                // Listed trackers returned peers; only fall back if metadata still
+                // hasn't resolved after an extended grace window.
+                return cancel
+                    .run_until_cancelled(tokio::time::sleep(Duration::from_secs(30)))
+                    .await
+                    .is_some();
+            }
+            TrackerHealth::Searching => {
+                let res = tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    r = timeout_at(deadline, health.changed()) => r,
+                };
+                match res {
+                    Ok(Ok(())) => continue,
+                    // Timed out with zero response from listed trackers, or producer closed.
+                    Err(_) | Ok(Err(_)) => return true,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MagnetLookup {
     routes: SwarmRoutes,
@@ -397,6 +444,442 @@ impl MagnetLookup {
         timeout_at(deadline, self.lookup(magnet, deadline))
             .await
             .context("magnet resolution timed out")?
+    }
+
+    /// Continuously resolve a user-added magnet using concurrent non-blocking
+    /// discovery producers (`x.pe`, magnet `tr=` trackers, streaming DHT with
+    /// bootstrap-readiness wakeup, and batched extra tracker lists) feeding one
+    /// shared multi-peer `MetadataPool`. Never blocks HTTP, gRPC, or other swarms.
+    pub(super) async fn resolve_continuous(
+        &self,
+        magnet: &Magnet,
+        policy: DiscoveryPolicy,
+        progress: watch::Sender<MetadataProgress>,
+        cancel: CancellationToken,
+    ) -> Result<ResolvedMagnet> {
+        let identity = magnet.identity();
+        let topics: Vec<[u8; 20]> = std::iter::once(identity.wire_hash())
+            .chain(identity.alternate())
+            .collect();
+        let mut seen_tr = HashSet::new();
+        let tiers: Vec<Vec<String>> = magnet
+            .trackers()
+            .filter(|&url| seen_tr.insert(url))
+            .map(|uri| vec![uri.to_owned()])
+            .collect();
+
+        let run_cancel = cancel.child_token();
+        let _drop_guard = run_cancel.clone().drop_guard();
+        // Dedicated cancellation token for public/untrusted discovery so
+        // authenticating private metadata stops DHT and extra trackers immediately.
+        let public_cancel = run_cancel.child_token();
+        let (cand_tx, cand_rx) = mpsc::channel::<CandidatePeer>(256);
+
+        // Producer 1: direct x.pe hints (immediate, non-blocking).
+        let direct_hints: Vec<String> = magnet.peers().take(32).map(str::to_owned).collect();
+        if !direct_hints.is_empty() && !self.routes.anonymous_mode() {
+            let tx = cand_tx.clone();
+            let topics = topics.clone();
+            let stop = public_cancel.clone();
+            tokio::spawn(async move {
+                for direct in direct_hints {
+                    if stop.is_cancelled() {
+                        break;
+                    }
+                    let Ok(Ok(resolved)) =
+                        timeout(Duration::from_secs(2), tokio::net::lookup_host(direct)).await
+                    else {
+                        continue;
+                    };
+                    for addr in resolved.filter(|addr| addr.port() != 0).take(2) {
+                        for &topic in &topics {
+                            if tx
+                                .send(CandidatePeer {
+                                    target: addr.into(),
+                                    topic,
+                                    origin: CandidateOrigin::Untrusted,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Track whether listed `tr=` trackers are alive so public fallback only
+        // triggers when listed trackers are dead/empty (or fail to supply metadata
+        // within an extended grace window).
+        let (tracker_health_tx, tracker_health_rx) = watch::channel(TrackerHealth::Searching);
+
+        // Producer 2: magnet's own tr= trackers (runs immediately, keeps each
+        // tracker session alive while its peers are tried so PeerScope stays valid).
+        if !tiers.is_empty() {
+            let lookup = self.clone();
+            let tiers = tiers.clone();
+            let topics = topics.clone();
+            let tx = cand_tx.clone();
+            let stop = run_cancel.clone();
+            tokio::spawn(async move {
+                lookup
+                    .produce_magnet_trackers(identity, topics, tiers, tx, tracker_health_tx, stop)
+                    .await;
+            });
+        }
+
+        let allow_public = tiers.is_empty()
+            || (policy == DiscoveryPolicy::FallbackPublic && !self.routes.anonymous_mode());
+
+        // Producer 3: non-blocking streaming DHT (wakes on bootstrap, aborts on cancel).
+        if allow_public {
+            let lookup = self.clone();
+            let topics = topics.clone();
+            let tx = cand_tx.clone();
+            let prog = progress.clone();
+            let stop = public_cancel.clone();
+            let has_tiers = !tiers.is_empty();
+            let health = tracker_health_rx.clone();
+            tokio::spawn(async move {
+                if has_tiers && !wait_for_public_fallback(health, &stop).await {
+                    return;
+                }
+                lookup.produce_dht_peers(topics, tx, prog, stop).await;
+            });
+        }
+
+        // Producer 4: extra public tracker lists (batched, wakes on live settings update).
+        let allow_extra = (magnet.is_trackerless() || policy == DiscoveryPolicy::FallbackPublic)
+            && self.trackers.extra_trackers().is_some();
+        if allow_extra {
+            let lookup = self.clone();
+            let topics = topics.clone();
+            let tx = cand_tx.clone();
+            let stop = public_cancel.clone();
+            let has_tiers = !tiers.is_empty();
+            let health = tracker_health_rx;
+            tokio::spawn(async move {
+                if has_tiers && !wait_for_public_fallback(health, &stop).await {
+                    return;
+                }
+                lookup.produce_extra_trackers(topics, tx, stop).await;
+            });
+        }
+
+        drop(cand_tx);
+
+        let pool = MetadataPool::new(
+            self.routes.clone(),
+            self.peer_id,
+            identity,
+            self.port,
+            tiers,
+        );
+        let result = pool
+            .run(cand_rx, &progress, public_cancel, run_cancel.clone())
+            .await;
+        run_cancel.cancel();
+        result
+    }
+
+    async fn produce_magnet_trackers(
+        &self,
+        identity: MetadataIdentity,
+        topics: Vec<[u8; 20]>,
+        tiers: Vec<Vec<String>>,
+        tx: mpsc::Sender<CandidatePeer>,
+        health: watch::Sender<TrackerHealth>,
+        cancel: CancellationToken,
+    ) {
+        let mut backoff = Duration::from_secs(15);
+        loop {
+            let mut round_found_peers = false;
+            for (tier_index, tier) in tiers.iter().enumerate() {
+                for &hash in &topics {
+                    if cancel.is_cancelled() || tx.is_closed() {
+                        return;
+                    }
+                    let network = self.routes.network(SwarmIdentity::new(
+                        identity.wire_hash(),
+                        Discovery::TrackerOnly,
+                    ));
+                    let mut session = TrackerSession::new(
+                        self.trackers.clone(),
+                        AnnounceList::from_tiers(vec![tier.clone()]),
+                        network.join_trackers(),
+                        hash,
+                        self.peer_id,
+                        self.port,
+                        1,
+                    );
+                    let mut tier_peers = Vec::new();
+                    {
+                        let replies = session.announce(AnnounceEvent::Started, 0, 0);
+                        futures::pin_mut!(replies);
+                        let announce_deadline = Instant::now() + Duration::from_secs(10);
+                        loop {
+                            let next = tokio::select! {
+                                _ = cancel.cancelled() => return,
+                                r = timeout_at(announce_deadline, replies.next()) => r,
+                            };
+                            let Ok(Some(reply)) = next else {
+                                break;
+                            };
+                            match reply {
+                                Announcement::TrackerChanged => tier_peers.clear(),
+                                Announcement::Response { response, .. } => {
+                                    tier_peers.extend(
+                                        response.identities.targets(response.peers).take(64),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Capture PeerScope AFTER processing announcements (including TrackerChanged)
+                    // and keep `session` alive while peers connect and exchange metadata.
+                    if !tier_peers.is_empty() {
+                        round_found_peers = true;
+                        let _ = health.send(TrackerHealth::HasPeers);
+                        let scope = session.bind_outbound();
+                        for target in tier_peers {
+                            if tx
+                                .send(CandidatePeer {
+                                    target,
+                                    topic: hash,
+                                    origin: CandidateOrigin::AuthorizedTracker {
+                                        scope: scope.clone(),
+                                        tier_index,
+                                    },
+                                })
+                                .await
+                                .is_err()
+                            {
+                                let _ =
+                                    timeout(Duration::from_secs(2), session.stop(0, 0, Some(1)))
+                                        .await;
+                                return;
+                            }
+                        }
+                        // Hold this tracker's scope live while the pool dials its peers
+                        // before rotating to the next tier.
+                        let _ = cancel
+                            .run_until_cancelled(tokio::time::sleep(Duration::from_secs(20)))
+                            .await;
+                    }
+                    let _ = timeout(Duration::from_secs(2), session.stop(0, 0, Some(1))).await;
+                }
+            }
+            if !round_found_peers {
+                let _ = health.send(TrackerHealth::RoundFailed);
+            }
+            if cancel
+                .run_until_cancelled(tokio::time::sleep(backoff))
+                .await
+                .is_none()
+            {
+                return;
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+        }
+    }
+
+    async fn produce_dht_peers(
+        &self,
+        topics: Vec<[u8; 20]>,
+        tx: mpsc::Sender<CandidatePeer>,
+        progress: watch::Sender<MetadataProgress>,
+        cancel: CancellationToken,
+    ) {
+        let Some(&first) = topics.first() else {
+            return;
+        };
+        let probe = self
+            .routes
+            .network(SwarmIdentity::new(first, Discovery::Public));
+        if !probe.has_dht() {
+            return;
+        }
+        let mut backoff = Duration::from_secs(15);
+        loop {
+            if cancel.is_cancelled() || tx.is_closed() {
+                return;
+            }
+            if !probe.dht_bootstrapped() {
+                progress.send_modify(|p| {
+                    if p.peers_connected == 0 && p.last_error.is_none() {
+                        p.last_error = Some("Waiting for DHT bootstrap\u{2026}".to_owned());
+                    }
+                });
+                let ready = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    ok = probe.wait_for_dht_bootstrap() => ok,
+                };
+                if !ready {
+                    return;
+                }
+                progress.send_modify(|p| {
+                    if p.last_error.as_deref() == Some("Waiting for DHT bootstrap\u{2026}") {
+                        p.last_error = None;
+                    }
+                });
+            }
+
+            // Launch streaming lookups for all topics directly under the cancellation
+            // scope (no orphaned tasks) and make `tx.send` cancellation-aware so full
+            // channel backpressure never retains a cancelled DHT receiver.
+            let mut forwarders = Vec::with_capacity(topics.len());
+            for &hash in &topics {
+                let net = self
+                    .routes
+                    .network(SwarmIdentity::new(hash, Discovery::Public));
+                let Some(mut stream) = net.locate_stream(hash) else {
+                    continue;
+                };
+                let tx = tx.clone();
+                let stop = cancel.clone();
+                forwarders.push(async move {
+                    loop {
+                        let next = tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => break,
+                            peer = stream.recv() => peer,
+                        };
+                        let Some(addr) = next else {
+                            break;
+                        };
+                        let candidate = CandidatePeer {
+                            target: addr.into(),
+                            topic: hash,
+                            origin: CandidateOrigin::Untrusted,
+                        };
+                        let sent = tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => break,
+                            res = tx.send(candidate) => res,
+                        };
+                        if sent.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            let _ = cancel
+                .run_until_cancelled(futures::future::join_all(forwarders))
+                .await;
+            if cancel
+                .run_until_cancelled(tokio::time::sleep(backoff))
+                .await
+                .is_none()
+            {
+                return;
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+        }
+    }
+
+    async fn produce_extra_trackers(
+        &self,
+        topics: Vec<[u8; 20]>,
+        tx: mpsc::Sender<CandidatePeer>,
+        cancel: CancellationToken,
+    ) {
+        const BATCH_SIZE: usize = 8;
+        let Some(extra) = self.trackers.extra_trackers().cloned() else {
+            return;
+        };
+        let mut updates = extra.subscribe();
+        let mut backoff = Duration::from_secs(20);
+        loop {
+            if cancel.is_cancelled() || tx.is_closed() {
+                return;
+            }
+            let urls = extra.tracker_urls();
+            if !urls.is_empty() {
+                for &hash in &topics {
+                    if cancel.is_cancelled() || tx.is_closed() {
+                        return;
+                    }
+                    let public = self
+                        .routes
+                        .network(SwarmIdentity::new(hash, Discovery::Public));
+                    let mut tracker = TrackerSession::new(
+                        self.trackers.clone(),
+                        AnnounceList::from_tiers(vec![]),
+                        public.join_trackers(),
+                        hash,
+                        self.peer_id,
+                        self.port,
+                        1,
+                    );
+                    let mut receiver_closed = false;
+                    for batch in urls.chunks(BATCH_SIZE) {
+                        if cancel.is_cancelled() || tx.is_closed() {
+                            break;
+                        }
+                        let batch_deadline = Instant::now() + Duration::from_secs(8);
+                        {
+                            let replies = tracker.announce_extra_batch(
+                                batch.to_vec(),
+                                AnnounceEvent::Started,
+                                0,
+                                0,
+                            );
+                            futures::pin_mut!(replies);
+                            loop {
+                                let next = tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    r = timeout_at(batch_deadline, replies.next()) => r,
+                                };
+                                let Ok(Some(reply)) = next else {
+                                    break;
+                                };
+                                let Announcement::Response { response, .. } = reply else {
+                                    continue;
+                                };
+                                for target in response.identities.targets(response.peers).take(64) {
+                                    if tx
+                                        .send(CandidatePeer {
+                                            target,
+                                            topic: hash,
+                                            origin: CandidateOrigin::Untrusted,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        receiver_closed = true;
+                                        break;
+                                    }
+                                }
+                                if receiver_closed {
+                                    break;
+                                }
+                            }
+                        }
+                        if receiver_closed {
+                            break;
+                        }
+                    }
+                    let _ = timeout(Duration::from_secs(2), tracker.stop(0, 0, Some(1))).await;
+                    if receiver_closed {
+                        return;
+                    }
+                }
+            }
+            // Wait for backoff OR an immediate extra-tracker settings update.
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = updates.changed() => {
+                    if changed.is_ok() {
+                        backoff = Duration::from_secs(20);
+                    }
+                }
+                _ = tokio::time::sleep(backoff) => {
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                }
+            }
+        }
     }
 
     pub(super) async fn direct(&self, magnet: &Magnet) -> Vec<SocketAddr> {

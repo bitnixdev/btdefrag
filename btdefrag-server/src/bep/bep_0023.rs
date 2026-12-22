@@ -93,6 +93,10 @@ impl NamedPeer {
         self.authority == other.authority
     }
 
+    pub(crate) fn endpoint_key(&self) -> String {
+        self.authority.to_string()
+    }
+
     pub(crate) fn refreshed(&self, next: Self) -> Self {
         Self {
             expected: next.expected.or(self.expected),

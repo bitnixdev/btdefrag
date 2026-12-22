@@ -370,6 +370,29 @@ impl SwarmNetwork {
         node.get_peers(hash).await
     }
 
+    /// Stream DHT peers incrementally on every KRPC reply without blocking on
+    /// full Kademlia convergence. Never announces until metadata is authenticated.
+    pub fn locate_stream(&self, hash: [u8; 20]) -> Option<mpsc::Receiver<SocketAddr>> {
+        Some(self.dht.as_ref()?.stream_peers(hash))
+    }
+
+    pub fn has_dht(&self) -> bool {
+        self.dht.is_some()
+    }
+
+    pub fn dht_bootstrapped(&self) -> bool {
+        self.dht
+            .as_ref()
+            .is_some_and(DhtHandle::has_bootstrap_contacts)
+    }
+
+    pub async fn wait_for_dht_bootstrap(&self) -> bool {
+        match &self.dht {
+            Some(node) => node.wait_for_bootstrap().await,
+            None => false,
+        }
+    }
+
     /// Keep discovery off the peer event loop. A lookup can span several RPC
     /// timeouts. Cancellation drops both the pending lookup and its receiver.
     pub fn discover(

@@ -83,6 +83,11 @@ enum DhtCommand {
         info_hash: [u8; 20],
         reply: oneshot::Sender<Vec<SocketAddr>>,
     },
+    StreamPeers {
+        options: PeerQuery,
+        info_hash: [u8; 20],
+        peers_tx: mpsc::Sender<SocketAddr>,
+    },
     Announce {
         seed: bool,
         info_hash: [u8; 20],
@@ -101,6 +106,7 @@ enum DhtCommand {
 struct NodeRoute {
     tx: mpsc::Sender<DhtCommand>,
     local: SocketAddr,
+    bootstrapped: tokio::sync::watch::Receiver<bool>,
 }
 
 impl NodeRoute {
@@ -281,6 +287,81 @@ impl DhtHandle {
 
     pub async fn get_peers(&self, info_hash: [u8; 20]) -> Result<Vec<SocketAddr>> {
         self.get_peers_as(info_hash, false).await
+    }
+
+    /// Stream discovered peers immediately on every KRPC reply without waiting
+    /// for full Kademlia convergence or blocking across IPv4/IPv6 families.
+    /// Dropping the returned receiver aborts any in-flight lookups.
+    pub fn stream_peers(&self, info_hash: [u8; 20]) -> mpsc::Receiver<SocketAddr> {
+        let (tx, rx) = mpsc::channel(256);
+        for (position, route) in self
+            .nodes
+            .iter()
+            .filter(|node| !node.tx.is_closed())
+            .enumerate()
+        {
+            let route_tx = route.tx.clone();
+            let peers_tx = tx.clone();
+            let delay = StartDelay::from(position);
+            tokio::spawn(async move {
+                delay.wait().await;
+                if peers_tx.is_closed() {
+                    return;
+                }
+                let _ = route_tx
+                    .send(DhtCommand::StreamPeers {
+                        info_hash,
+                        options: PeerQuery::discovery(false),
+                        peers_tx,
+                    })
+                    .await;
+            });
+        }
+        rx
+    }
+
+    /// Returns true once at least one DHT route has verified a routing contact.
+    pub fn has_bootstrap_contacts(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|route| !route.tx.is_closed() && *route.bootstrapped.borrow())
+    }
+
+    /// Resolves as soon as any DHT route has at least one verified contact,
+    /// returning `false` if all DHT routes shut down before bootstrapping.
+    pub async fn wait_for_bootstrap(&self) -> bool {
+        if self.has_bootstrap_contacts() {
+            return true;
+        }
+        let mut waiters: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|route| !route.tx.is_closed())
+            .map(|route| {
+                let mut rx = route.bootstrapped.clone();
+                Box::pin(async move {
+                    if *rx.borrow() {
+                        return true;
+                    }
+                    loop {
+                        if rx.changed().await.is_err() {
+                            return false;
+                        }
+                        if *rx.borrow() {
+                            return true;
+                        }
+                    }
+                })
+            })
+            .collect();
+        while !waiters.is_empty() {
+            let (ready, _idx, remaining) = futures::future::select_all(waiters).await;
+            if ready {
+                return true;
+            }
+            waiters = remaining;
+        }
+        false
     }
 
     pub(crate) async fn get_peers_as(
@@ -618,6 +699,12 @@ enum ActiveLookupKind {
         info_hash: [u8; 20],
         reply: oneshot::Sender<Vec<SocketAddr>>,
     },
+    StreamPeers {
+        options: PeerQuery,
+        info_hash: [u8; 20],
+        peers_tx: mpsc::Sender<SocketAddr>,
+        emitted: HashSet<SocketAddr>,
+    },
     FindNode {
         target: NodeId,
     },
@@ -633,6 +720,7 @@ impl ActiveLookupKind {
         match self {
             Self::Topic { info_hash }
             | Self::GetPeers { info_hash, .. }
+            | Self::StreamPeers { info_hash, .. }
             | Self::Announce { info_hash, .. }
             | Self::Scrape { info_hash, .. } => NodeId::from(*info_hash),
             Self::Item(read) => read.target(),
@@ -643,6 +731,9 @@ impl ActiveLookupKind {
     fn query(&self, id: NodeId, dual: bool) -> QueryKind {
         match self {
             Self::GetPeers {
+                info_hash, options, ..
+            }
+            | Self::StreamPeers {
                 info_hash, options, ..
             } => QueryKind::GetPeers {
                 want: Want::default(),
@@ -691,6 +782,7 @@ pub struct DhtNode {
     own_id: NodeId,
     address_reports: ExternalIpConsensus,
     routing_table: SharedTable,
+    bootstrapped: tokio::sync::watch::Sender<bool>,
     partner: Option<Partner>,
     announce_tokens: AnnounceTokens,
     sampling: Sampling,
@@ -785,6 +877,7 @@ impl DhtNode {
 
     fn bound(socket: Datagrams, own_id: NodeId, cancel: CancellationToken) -> (Self, NodeRoute) {
         let (tx, rx) = mpsc::channel(256);
+        let (bootstrapped_tx, bootstrapped_rx) = tokio::sync::watch::channel(false);
         let local = socket.local_addr();
         let own_id = if PublicAddress::try_from(local.ip()).is_ok() {
             own_id.bound_to(local.ip())
@@ -797,6 +890,7 @@ impl DhtNode {
             own_id,
             address_reports: ExternalIpConsensus::default(),
             routing_table: SharedTable::new(own_id),
+            bootstrapped: bootstrapped_tx,
             partner: None,
             announce_tokens: AnnounceTokens::new(),
             sampling: Sampling::default(),
@@ -810,7 +904,14 @@ impl DhtNode {
             command_rx: rx,
             cancel,
         };
-        (node, NodeRoute { tx, local })
+        (
+            node,
+            NodeRoute {
+                tx,
+                local,
+                bootstrapped: bootstrapped_rx,
+            },
+        )
     }
 
     fn next_tid(&self) -> TransactionId {
@@ -1162,6 +1263,9 @@ impl DhtNode {
         let actions = self
             .routing_table
             .apply(RoutingEvent::NodeResponded { id: from_id, addr });
+        if !self.routing_table.is_empty() && !*self.bootstrapped.borrow() {
+            let _ = self.bootstrapped.send(true);
+        }
         self.execute_routing_actions(actions).await;
 
         if let Some(ActiveLookup {
@@ -1301,6 +1405,32 @@ impl DhtNode {
                 })
                 .await;
             }
+            DhtCommand::StreamPeers {
+                info_hash,
+                options,
+                peers_tx,
+            } => {
+                let mut emitted = HashSet::new();
+                for (addr, seed) in self.peer_store.live(&info_hash) {
+                    if options.includes(seed) && emitted.insert(addr) {
+                        match peers_tx.try_send(addr) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        }
+                    }
+                }
+                if peers_tx.is_closed() {
+                    return;
+                }
+                self.start_lookup(ActiveLookupKind::StreamPeers {
+                    info_hash,
+                    options,
+                    peers_tx,
+                    emitted,
+                })
+                .await;
+            }
             DhtCommand::Announce {
                 info_hash,
                 port,
@@ -1391,14 +1521,51 @@ impl DhtNode {
         self.execute_lookup_actions(lid, actions).await;
     }
 
+    fn retire_lookup(&mut self, lid: LookupId) {
+        self.active_lookups.remove(&lid);
+        self.pending_queries
+            .retain(|_, pending| pending.lookup != Some(lid));
+    }
+
     async fn advance_lookup(&mut self, lid: LookupId, event: LookupEvent) {
-        if let Some(active) = self.active_lookups.get_mut(&lid) {
-            let actions = active.lookup.apply(event);
-            self.execute_lookup_actions(lid, actions).await;
+        let Some(active) = self.active_lookups.get_mut(&lid) else {
+            return;
+        };
+        if let ActiveLookupKind::StreamPeers {
+            peers_tx, emitted, ..
+        } = &mut active.kind
+        {
+            if peers_tx.is_closed() {
+                self.retire_lookup(lid);
+                return;
+            }
+            if let LookupEvent::Response { peers, .. } = &event {
+                for &peer in peers {
+                    if emitted.insert(peer) {
+                        match peers_tx.try_send(peer) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                self.retire_lookup(lid);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
         }
+        let actions = active.lookup.apply(event);
+        self.execute_lookup_actions(lid, actions).await;
     }
 
     async fn execute_lookup_actions(&mut self, lid: LookupId, actions: Vec<LookupAction>) {
+        if matches!(
+            self.active_lookups.get(&lid).map(|a| &a.kind),
+            Some(ActiveLookupKind::StreamPeers { peers_tx, .. }) if peers_tx.is_closed()
+        ) {
+            self.retire_lookup(lid);
+            return;
+        }
         for LookupAction::SendQuery { id, addr } in actions {
             let query = self.active_lookups[&lid]
                 .kind
@@ -1433,6 +1600,7 @@ impl DhtNode {
                 }
                 let _ = reply.send(peers);
             }
+            ActiveLookupKind::StreamPeers { .. } => {}
             ActiveLookupKind::Announce {
                 info_hash,
                 port,
@@ -1472,6 +1640,17 @@ impl DhtNode {
 
     async fn cleanup_transactions(&mut self) {
         self.service_topics().await;
+        let closed: Vec<LookupId> = self
+            .active_lookups
+            .iter()
+            .filter_map(|(&lid, active)| {
+                matches!(&active.kind, ActiveLookupKind::StreamPeers { peers_tx, .. } if peers_tx.is_closed())
+                    .then_some(lid)
+            })
+            .collect();
+        for lid in closed {
+            self.retire_lookup(lid);
+        }
         let timed_out: Vec<_> = self
             .pending_queries
             .iter()
@@ -2512,6 +2691,136 @@ mod tests {
             trace.push(json!({"action":"receive","args":args,"state":observe(&node)}));
         }
         crate::bep::conformance::trace_model("bep_0005_transaction", 5, trace);
+    }
+
+    #[tokio::test]
+    async fn stream_peers_yields_immediately_before_convergence_and_aborts_on_drop() {
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let handle = DhtNode::start("127.0.0.1:0".parse().unwrap(), cancel.clone())
+            .await
+            .unwrap();
+
+        let fast = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast.local_addr().unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let expected_peer: SocketAddr = "127.0.0.1:41111".parse().unwrap();
+        let hash = [0x42; 20];
+        let fast_id = NodeId::from([0x11; 20]);
+        let silent_id = NodeId::from([0x22; 20]);
+
+        let wait_task = {
+            let h = handle.clone();
+            tokio::spawn(async move { h.wait_for_bootstrap().await })
+        };
+
+        // Fast responder answers ping/find_node and returns a peer + referral to a silent node.
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok((n, src)) = fast.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(KrpcMessage::Query {
+                    transaction_id,
+                    query,
+                }) = KrpcMessage::decode(&buf[..n])
+                else {
+                    continue;
+                };
+                let response = match query {
+                    QueryKind::Ping { .. } => ResponseKind::Ping { id: fast_id },
+                    QueryKind::FindNode { .. } => ResponseKind::FindNode {
+                        id: fast_id,
+                        nodes: Referrals::v4(vec![crate::bep::bep_0005::rpc::CompactNodeInfo {
+                            id: silent_id,
+                            addr: silent_addr,
+                        }]),
+                    },
+                    QueryKind::GetPeers { .. } => ResponseKind::GetPeers {
+                        id: fast_id,
+                        token: vec![1, 2],
+                        nodes: Referrals::v4(vec![crate::bep::bep_0005::rpc::CompactNodeInfo {
+                            id: silent_id,
+                            addr: silent_addr,
+                        }]),
+                        values: vec![CompactPeerInfo {
+                            addr: expected_peer,
+                        }],
+                        filters: None,
+                    },
+                    _ => continue,
+                };
+                let encoded = KrpcMessage::Response {
+                    transaction_id,
+                    response,
+                }
+                .encode()
+                .unwrap();
+                let _ = fast.send_to(&encoded, src).await;
+            }
+        });
+
+        handle.ping(fast_addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), wait_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            "wait_for_bootstrap must wake immediately when first contact replies"
+        );
+        assert!(handle.has_bootstrap_contacts());
+
+        // Stream peers: must deliver expected_peer well before the 5s timeout of `silent`.
+        let mut rx = handle.stream_peers(hash);
+        let got = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("peer should arrive immediately without waiting for silent node timeout");
+        assert_eq!(got, Some(expected_peer));
+
+        // Dropping receiver cancels the lookup and retires pending transactions
+        // before the 5s transaction timeout can trigger NodeFailed.
+        drop(rx);
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_peers_drop_retires_pending_queries_without_node_failed() {
+        let cancel = CancellationToken::new();
+        let socket = Datagrams::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (mut node, _handle) = DhtNode::with_socket(socket, cancel).unwrap();
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let silent_id = NodeId::from([0x33; 20]);
+        node.routing_table.apply(RoutingEvent::NodeResponded {
+            id: silent_id,
+            addr: silent_addr,
+        });
+
+        let (peers_tx, peers_rx) = mpsc::channel(8);
+        node.handle_command(DhtCommand::StreamPeers {
+            info_hash: [0x99; 20],
+            options: PeerQuery::discovery(false),
+            peers_tx,
+        })
+        .await;
+        assert_eq!(node.active_lookups.len(), 1);
+        assert_eq!(node.pending_queries.len(), 1);
+
+        // Drop the receiver and run the 1s cleanup tick before the 5s query timeout.
+        drop(peers_rx);
+        node.cleanup_transactions().await;
+        assert!(node.active_lookups.is_empty(), "lookup must be retired");
+        assert!(
+            node.pending_queries.is_empty(),
+            "pending queries for cancelled stream must be retired immediately"
+        );
+        // Routing table must still contain the node unharmed (no NodeFailed).
+        assert!(
+            !node.routing_table.referrals(&silent_id).is_empty(),
+            "cancelled lookup must not penalize silent node"
+        );
     }
 }
 

@@ -90,6 +90,46 @@ impl DhtBindings {
         };
         Ok((port, dht))
     }
+
+    /// Best-effort default DHT binding when the user did not pass explicit
+    /// `--dht-listen` sockets. Tolerates a missing address family (for example
+    /// IPv4-only hosts) while still surfacing uTP bind errors when requested.
+    pub async fn open_default_with_mode(
+        listener: &TcpListener,
+        utp: bool,
+        mode: crate::bep::bep_0043::DhtMode,
+        cancel: CancellationToken,
+    ) -> Result<(Option<UtpPort>, Option<DhtHandle>)> {
+        let peer = listener.local_addr()?;
+        let candidates: Vec<SocketAddr> = if peer.ip().is_unspecified() {
+            vec![
+                SocketAddr::from(([0, 0, 0, 0], peer.port())),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, peer.port())),
+            ]
+        } else {
+            vec![peer]
+        };
+        if let Ok(result) = Self(candidates.clone())
+            .open_with_mode(listener, utp, mode, cancel.clone())
+            .await
+        {
+            return Ok(result);
+        }
+        // Fallback: try each family individually (e.g. IPv4-only host where IPv6
+        // bind fails or port collision on one family).
+        for candidate in &candidates {
+            if let Ok(result) = Self(vec![*candidate])
+                .open_with_mode(listener, utp, mode, cancel.clone())
+                .await
+            {
+                return Ok(result);
+            }
+        }
+        log::warn!("default DHT binding unavailable on {peer}; continuing without DHT");
+        Self(Vec::new())
+            .open_with_mode(listener, utp, mode, cancel)
+            .await
+    }
 }
 
 /// Absent means the family of the request. An explicit list with only

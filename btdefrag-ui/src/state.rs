@@ -669,14 +669,14 @@ impl UiState {
     }
 
     pub fn submit_magnet(&mut self) -> bool {
-        let (uri, output_directory) = match &self.view.controls.composer {
+        let (uri, data_directory) = match &self.view.controls.composer {
             AddComposer::Magnet { uri, output_dir } => {
                 let trimmed_uri = uri.text.trim().to_owned();
                 if trimmed_uri.is_empty() {
                     return false;
                 }
-                let out_dir = trimmed_non_empty(&output_dir.text);
-                (trimmed_uri, out_dir)
+                let dir = trimmed_non_empty(&output_dir.text);
+                (trimmed_uri, dir)
             }
             _ => return false,
         };
@@ -685,13 +685,13 @@ impl UiState {
             origin_route: self.route.clone(),
             draft: SubmittedDraft::Magnet {
                 uri: uri.clone(),
-                output_dir: output_directory.clone(),
+                output_dir: data_directory.clone(),
             },
         };
         self.trigger_submission(
             ActionKind::AddMagnet {
                 uri,
-                output_directory,
+                data_directory,
             },
             context,
         )
@@ -735,6 +735,10 @@ impl UiState {
 
     pub fn stop_torrent(&mut self, hash: InfoHashHex) -> bool {
         self.trigger_action(ActionKind::StopTorrent(hash))
+    }
+
+    pub fn cancel_magnet(&mut self, hash: InfoHashHex) -> bool {
+        self.trigger_action(ActionKind::CancelMagnet(hash))
     }
 
     pub fn pause_file(&mut self, id: FileId) -> bool {
@@ -969,6 +973,12 @@ impl UiState {
                 action_id,
                 result,
                 info_hash,
+            }
+            | BackendReply::MagnetAdded {
+                key,
+                action_id,
+                result,
+                info_hash,
             } => {
                 let submission = self.view.actions.finish(&key, action_id);
                 match result {
@@ -1146,16 +1156,14 @@ impl UiState {
 
     fn active_has_downloads(&self) -> bool {
         match self.route {
-            Route::Dashboard => self
-                .view
-                .dashboard
-                .ready()
-                .is_some_and(|d| d.has_active_downloads() || d.has_active_scan()),
+            Route::Dashboard => self.view.dashboard.ready().is_some_and(|d| {
+                d.has_active_downloads() || d.has_active_scan() || d.has_resolving_magnets()
+            }),
             Route::TorrentDetail(_) => self
                 .view
                 .torrent
                 .ready()
-                .is_some_and(|d| d.has_active_downloads()),
+                .is_some_and(|d| d.has_active_downloads() || d.is_resolving_magnet()),
             Route::Settings | Route::NotFound(_) => false,
         }
     }

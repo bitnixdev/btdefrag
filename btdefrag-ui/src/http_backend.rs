@@ -236,34 +236,45 @@ impl Backend for HttpBackend {
         match action {
             ActionKind::AddMagnet {
                 uri,
-                output_directory,
+                data_directory,
             } => {
                 spawn_local(async move {
                     let payload = AddMagnetRequest {
                         uri,
-                        output_directory,
+                        data_directory,
                     };
-                    let result = match serde_json::to_string(&payload) {
+                    let (result, info_hash) = match serde_json::to_string(&payload) {
                         Ok(json) => {
                             let body = JsValue::from_str(&json);
-                            request_json_with_body::<AddMagnetOutcome>(
+                            match request_json_with_body::<AddMagnetOutcome>(
                                 method,
                                 &url,
                                 Some("application/json"),
                                 Some(&body),
                             )
                             .await
-                            .map(|out| ActionOutcome {
-                                ok: out.ok,
-                                message: out.message,
-                            })
+                            {
+                                Ok(out) => {
+                                    let hash =
+                                        out.info_hash.as_deref().and_then(InfoHashHex::parse);
+                                    (
+                                        Ok(ActionOutcome {
+                                            ok: out.ok,
+                                            message: out.message,
+                                        }),
+                                        hash,
+                                    )
+                                }
+                                Err(err) => (Err(err), None),
+                            }
                         }
-                        Err(err) => Err(BackendError::Decode(err.to_string())),
+                        Err(err) => (Err(BackendError::Decode(err.to_string())), None),
                     };
-                    reply(BackendReply::Action {
+                    reply(BackendReply::MagnetAdded {
                         key,
                         action_id,
                         result,
+                        info_hash,
                     });
                 });
             }

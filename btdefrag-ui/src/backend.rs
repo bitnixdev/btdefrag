@@ -72,6 +72,12 @@ pub enum BackendReply {
         result: Result<ActionOutcome, BackendError>,
         info_hash: Option<InfoHashHex>,
     },
+    MagnetAdded {
+        key: ActionKey,
+        action_id: u64,
+        result: Result<ActionOutcome, BackendError>,
+        info_hash: Option<InfoHashHex>,
+    },
     TrackerSettingsUpdated {
         key: ActionKey,
         action_id: u64,
@@ -322,6 +328,40 @@ impl FakeBackend {
                 key: action.key(),
                 action_id,
                 result,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reply_next_magnet(
+        &self,
+        result: Result<ActionOutcome, BackendError>,
+        info_hash: Option<InfoHashHex>,
+    ) -> bool {
+        let found = {
+            let mut inner = self.inner.lock().unwrap();
+            let pos = inner.pending.iter().position(|p| {
+                matches!(
+                    p.request,
+                    FakeRequest::Action {
+                        action: ActionKind::AddMagnet { .. },
+                        ..
+                    }
+                )
+            });
+            pos.map(|idx| inner.pending.remove(idx))
+        };
+        let Some(PendingRequest { request, reply }) = found else {
+            return false;
+        };
+        if let FakeRequest::Action { action, action_id } = request {
+            reply(BackendReply::MagnetAdded {
+                key: action.key(),
+                action_id,
+                result,
+                info_hash,
             });
             true
         } else {

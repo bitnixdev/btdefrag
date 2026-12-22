@@ -29,6 +29,10 @@ impl OutboundHandshake {
         }
     }
 
+    pub(super) fn with_scope(self, scope: Option<crate::bep::bep_0027::PeerScope>) -> Self {
+        Self { scope, ..self }
+    }
+
     pub async fn connect(&self, addr: SocketAddr, timeout: Duration) -> Result<IncomingPeer> {
         self.dial(addr.into(), timeout).await
     }

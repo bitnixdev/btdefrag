@@ -6,17 +6,17 @@ use rune_kit_core::{
 
 use crate::domain::{
     ActionKey, ActionKind, ByteSize, DashboardViewData, DownloadItem, ManagedFileItem,
-    ScanStatusItem, TorrentRefItem, TorrentSummaryItem, TransferFilter,
+    ScanStatusItem, TorrentRefItem, TorrentStatus, TorrentSummaryItem, TransferFilter,
 };
 use crate::state::{AddComposer, LoadState, UiState};
 use crate::views::{
     ACCENT_BLUE, BG_BLUE_PILL, BG_CARD, BG_DANGER_BTN, BG_DROPZONE, BG_DROPZONE_HOVER, BG_SUBTLE,
     BG_SUCCESS_BTN, BG_WARN_BTN, BORDER_BLUE_ACCENT, BORDER_ROW, BORDER_SUBTLE, PROGRESS_BLUE,
     SECTION_STYLE, STAT_VALUE_STYLE, TEXT_BODY, TEXT_DANGER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SUCCESS, TEXT_WARN, TITLE_STYLE, View, cancel_download_button, card_box,
-    completeness_badge, detail_pair, download_badge, empty_card, file_status_badge, loading_card,
-    pause_resume_button, section_heading, state_badge, status_callout, torrent_transfer_button,
-    version_badge,
+    TEXT_SUCCESS, TEXT_WARN, TITLE_STYLE, View, cancel_download_button, cancel_magnet_button,
+    card_box, completeness_badge, detail_pair, download_badge, empty_card, file_status_badge,
+    loading_card, pause_resume_button, section_heading, state_badge, status_callout,
+    torrent_transfer_button, version_badge,
 };
 
 /// Dashboard page displaying daemon summary stats, transfer controls, downloads, torrents, and managed files.
@@ -265,8 +265,8 @@ fn composer_section(kit: &Kit, state: &UiState) -> Option<El> {
                 .key("magnet-uri-input");
 
             let out_input = TextInput::new(output_dir)
-                .label("Output directory")
-                .placeholder("Output directory (optional)")
+                .label("Data directory")
+                .placeholder("Data directory (optional, match existing files)")
                 .width(None)
                 .on_edit_opt(|s: &mut UiState| s.magnet_output_dir_edit_mut())
                 .on_submit(|s: &mut UiState, _tx: &mut Tx| {
@@ -854,16 +854,26 @@ fn torrent_table_row(kit: &Kit, state: &UiState, t: &TorrentSummaryItem, show_bo
         )
         .child(text(pct_text).font(kit.ty.text_small).color(TEXT_MUTED));
 
-    let action_cell = match torrent_transfer_button(
-        kit,
-        state,
-        &t.info_hash,
-        t.can_stop(),
-        t.can_start(),
-        ControlSize::Small,
-    ) {
-        Some(btn) => btn,
-        None => text("\u{2014}").font(kit.ty.text_small).color(TEXT_FAINT),
+    let action_cell = if t.can_cancel_magnet() {
+        cancel_magnet_button(
+            kit,
+            state,
+            &t.info_hash,
+            t.status == TorrentStatus::Failed,
+            ControlSize::Small,
+        )
+    } else {
+        match torrent_transfer_button(
+            kit,
+            state,
+            &t.info_hash,
+            t.can_stop(),
+            t.can_start(),
+            ControlSize::Small,
+        ) {
+            Some(btn) => btn,
+            None => text("\u{2014}").font(kit.ty.text_small).color(TEXT_FAINT),
+        }
     };
 
     let mut name_cell = row()
@@ -989,7 +999,15 @@ fn torrent_compact_card(kit: &Kit, state: &UiState, t: &TorrentSummaryItem) -> E
                         .color(if files_empty { TEXT_FAINT } else { TEXT_BODY }),
                 ),
         );
-    if let Some(btn) = torrent_transfer_button(
+    if t.can_cancel_magnet() {
+        card = card.child(row().child(cancel_magnet_button(
+            kit,
+            state,
+            &t.info_hash,
+            t.status == TorrentStatus::Failed,
+            ControlSize::Small,
+        )));
+    } else if let Some(btn) = torrent_transfer_button(
         kit,
         state,
         &t.info_hash,

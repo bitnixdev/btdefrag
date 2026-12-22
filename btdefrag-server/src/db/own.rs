@@ -1,6 +1,8 @@
 mod detach;
 pub(crate) use detach::{ResumeTorrentUpdate, UnregisterTarget};
 pub(crate) mod hints;
+mod magnets;
+pub use magnets::{PendingMagnetRow, PendingMagnetState};
 mod state;
 pub use state::{DownloadState, TorrentState};
 mod merkle;
@@ -2313,6 +2315,29 @@ impl OwnDb {
         .fetch_optional(&self.pool)
         .await
         .context("get_torrent_info failed")?;
+
+        row.map(torrent_row_from_db).transpose()
+    }
+
+    /// Look up a torrent by its primary `info_hash` or by the 20-byte truncated
+    /// v2 wire hash (so `btmh`-only magnets resolving to hybrid torrents remain
+    /// addressable by the submitted wire hash).
+    pub async fn get_torrent_info_by_wire_hash(
+        &self,
+        wire_hash: &[u8],
+    ) -> Result<Option<TorrentRow>> {
+        if let Some(row) = self.get_torrent_info(wire_hash).await? {
+            return Ok(Some(row));
+        }
+        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
+            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
+             FROM torrents WHERE substr(info_hash_v2, 1, 20) = ?1
+             LIMIT 1",
+        )
+        .bind(wire_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .context("get_torrent_info_by_wire_hash failed")?;
 
         row.map(torrent_row_from_db).transpose()
     }

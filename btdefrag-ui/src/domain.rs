@@ -162,6 +162,14 @@ impl InfoHashHex {
     pub fn stop_key(&self) -> ActionKey {
         ActionKey::new(format!("stop:{}", self.0))
     }
+
+    pub fn cancel_magnet_path(&self) -> String {
+        format!("/api/magnets/{}", self.0)
+    }
+
+    pub fn cancel_magnet_key(&self) -> ActionKey {
+        ActionKey::new(format!("cancel-magnet:{}", self.0))
+    }
 }
 
 impl fmt::Display for InfoHashHex {
@@ -327,6 +335,8 @@ impl TorrentMetaVersion {
 /// Closed set of daemon torrent states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TorrentStatus {
+    FetchingMetadata,
+    Failed,
     Seeding,
     Registered,
     Verifying,
@@ -337,6 +347,8 @@ pub enum TorrentStatus {
 impl TorrentStatus {
     pub fn parse(raw: &str) -> Self {
         match raw {
+            "fetching_metadata" | "resolving" => Self::FetchingMetadata,
+            "failed" => Self::Failed,
             "seeding" => Self::Seeding,
             "registered" => Self::Registered,
             "verifying" => Self::Verifying,
@@ -347,6 +359,8 @@ impl TorrentStatus {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::FetchingMetadata => "fetching metadata",
+            Self::Failed => "failed",
             Self::Seeding => "seeding",
             Self::Registered => "registered",
             Self::Verifying => "verifying",
@@ -357,12 +371,18 @@ impl TorrentStatus {
 
     pub fn badge_variant(self) -> BadgeVariant {
         match self {
+            Self::FetchingMetadata => BadgeVariant::Accent,
+            Self::Failed => BadgeVariant::Danger,
             Self::Seeding => BadgeVariant::Success,
             Self::Registered => BadgeVariant::Neutral,
             Self::Verifying => BadgeVariant::Warning,
             Self::Stopped => BadgeVariant::Danger,
             Self::Unknown => BadgeVariant::Neutral,
         }
+    }
+
+    pub fn is_pending_magnet(self) -> bool {
+        matches!(self, Self::FetchingMetadata | Self::Failed)
     }
 }
 
@@ -464,10 +484,17 @@ impl TransferFilter {
         match self {
             Self::All => true,
             Self::Seeding => t.status == TorrentStatus::Seeding,
-            Self::Downloading => t.downloading_files > 0,
-            Self::Partial => t.pieces.has_any() && t.pieces.is_partial(),
+            Self::Downloading => {
+                t.downloading_files > 0 || t.status == TorrentStatus::FetchingMetadata
+            }
+            Self::Partial => {
+                !t.status.is_pending_magnet() && t.pieces.has_any() && t.pieces.is_partial()
+            }
             Self::Paused => false,
-            Self::Stopped => matches!(t.status, TorrentStatus::Stopped | TorrentStatus::Registered),
+            Self::Stopped => matches!(
+                t.status,
+                TorrentStatus::Stopped | TorrentStatus::Registered | TorrentStatus::Failed
+            ),
         }
     }
 
@@ -637,8 +664,9 @@ pub enum ActionKind {
     },
     AddMagnet {
         uri: String,
-        output_directory: Option<String>,
+        data_directory: Option<String>,
     },
+    CancelMagnet(InfoHashHex),
     UploadTorrent {
         filename: String,
         bytes: Vec<u8>,
@@ -665,6 +693,7 @@ impl ActionKind {
             Self::DetachTorrentFile { hash, file_id } => file_id.torrent_detach_key(hash),
             Self::DownloadFile { hash, file_index } => file_index.download_key(hash),
             Self::AddMagnet { .. } => ActionKey::new("add-magnet"),
+            Self::CancelMagnet(hash) => hash.cancel_magnet_key(),
             Self::UploadTorrent { .. } => ActionKey::new("upload-torrent"),
             Self::ScanDirectory { .. } => ActionKey::new("scan-directory"),
             Self::StartTorrent(hash) => hash.start_key(),
@@ -687,6 +716,7 @@ impl ActionKind {
             }
             Self::DownloadFile { hash, file_index } => ("POST", file_index.download_path(hash)),
             Self::AddMagnet { .. } => ("POST", "/api/torrents/magnet".to_owned()),
+            Self::CancelMagnet(hash) => ("DELETE", hash.cancel_magnet_path()),
             Self::UploadTorrent { data_directory, .. } => {
                 ("POST", upload_torrent_path(data_directory.as_deref()))
             }
@@ -755,6 +785,7 @@ pub struct DashboardStatsData {
     seeding_torrents: u64,
     active_downloads: u64,
     paused_files: u64,
+    resolving_magnets: u64,
 }
 
 impl DashboardStatsData {
@@ -765,6 +796,7 @@ impl DashboardStatsData {
         seeding_torrents: u64,
         active_downloads: u64,
         paused_files: u64,
+        resolving_magnets: u64,
     ) -> Self {
         Self {
             managed_files,
@@ -773,6 +805,7 @@ impl DashboardStatsData {
             seeding_torrents,
             active_downloads,
             paused_files,
+            resolving_magnets,
         }
     }
 
@@ -787,6 +820,10 @@ impl DashboardStatsData {
         (!parts.is_empty()).then(|| parts.join(" \u{00b7} "))
     }
 
+    pub fn torrents_note(&self) -> Option<String> {
+        (self.resolving_magnets > 0).then(|| format!("{} resolving", self.resolving_magnets))
+    }
+
     pub fn cards(&self) -> [(String, &'static str, Option<String>); 4] {
         [
             (
@@ -794,7 +831,11 @@ impl DashboardStatsData {
                 "scanned files",
                 self.files_note(),
             ),
-            (self.tracked_torrents.to_string(), "tracked torrents", None),
+            (
+                self.tracked_torrents.to_string(),
+                "tracked torrents",
+                self.torrents_note(),
+            ),
             (self.seeding_torrents.to_string(), "seeding", None),
             (self.active_downloads.to_string(), "active downloads", None),
         ]
@@ -960,10 +1001,14 @@ pub struct TorrentSummaryItem {
     pub peer_count: i64,
     contributing_files: u64,
     downloading_files: u64,
+    pub status_detail: Option<String>,
 }
 
 impl TorrentSummaryItem {
     pub fn files_summary(&self) -> (String, bool) {
+        if let Some(ref detail) = self.status_detail {
+            return (detail.clone(), false);
+        }
         match (self.contributing_files, self.downloading_files) {
             (0, 0) => ("none".to_owned(), true),
             (0, dl) => (format!("{dl} downloading"), false),
@@ -989,12 +1034,20 @@ impl TorrentSummaryItem {
         ) && self.pieces.has_any()
     }
 
+    pub fn can_cancel_magnet(&self) -> bool {
+        self.status.is_pending_magnet()
+    }
+
     pub fn matches_query(&self, query: &str) -> bool {
         contains_ignore_ascii_case(&self.name, query)
             || contains_ignore_ascii_case(self.info_hash.full(), query)
             || contains_ignore_ascii_case(self.status.label(), query)
             || (self.meta_version.is_known()
                 && contains_ignore_ascii_case(self.meta_version.label(), query))
+            || self
+                .status_detail
+                .as_deref()
+                .is_some_and(|detail| contains_ignore_ascii_case(detail, query))
     }
 }
 
@@ -1010,6 +1063,7 @@ impl From<TorrentSummary> for TorrentSummaryItem {
             peer_count: wire.peer_count,
             contributing_files: wire.contributing_files,
             downloading_files: wire.downloading_files,
+            status_detail: wire.status_detail,
         }
     }
 }
@@ -1117,6 +1171,7 @@ impl DashboardViewData {
                 wire.stats.seeding_torrents,
                 wire.stats.active_downloads,
                 wire.stats.paused_files,
+                wire.stats.resolving_magnets,
             ),
             torrents: wire
                 .torrents
@@ -1135,6 +1190,12 @@ impl DashboardViewData {
 
     pub fn has_active_scan(&self) -> bool {
         self.scan.as_ref().is_some_and(|s| s.active)
+    }
+
+    pub fn has_resolving_magnets(&self) -> bool {
+        self.torrents
+            .iter()
+            .any(|t| t.status == TorrentStatus::FetchingMetadata)
     }
 
     pub fn filter_count(&self, filter: TransferFilter) -> usize {
@@ -1237,6 +1298,7 @@ pub struct TorrentDetailViewData {
     pub tracked_files: Vec<ContributingFileItem>,
     pub downloading_files: Vec<DownloadingFileItem>,
     pub inactive_files: Vec<InactiveFileItem>,
+    pub status_detail: Option<String>,
 }
 
 impl TorrentDetailViewData {
@@ -1267,11 +1329,20 @@ impl TorrentDetailViewData {
                 .into_iter()
                 .map(InactiveFileItem::from)
                 .collect(),
+            status_detail: wire.status_detail,
         })
     }
 
     pub fn has_active_downloads(&self) -> bool {
         self.downloading_files.iter().any(|d| d.status.is_active())
+    }
+
+    pub fn is_resolving_magnet(&self) -> bool {
+        self.status == TorrentStatus::FetchingMetadata
+    }
+
+    pub fn can_cancel_magnet(&self) -> bool {
+        self.status.is_pending_magnet()
     }
 
     pub fn can_stop(&self) -> bool {

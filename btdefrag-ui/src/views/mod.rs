@@ -408,6 +408,38 @@ pub(crate) fn pause_resume_button(
     }
 }
 
+pub(crate) fn cancel_magnet_button(
+    kit: &Kit,
+    state: &UiState,
+    hash: &InfoHashHex,
+    failed: bool,
+    size: ControlSize,
+) -> El {
+    let action = ActionKind::CancelMagnet(hash.clone());
+    let pending = state.is_action_pending(&action.key());
+    let skin = ButtonSkin::for_variant(kit, ButtonVariant::Danger)
+        .fill(BG_DANGER_BTN)
+        .ink(TEXT_DANGER)
+        .icon(TEXT_DANGER);
+    let label = if pending {
+        "Removing\u{2026}"
+    } else if failed {
+        "Remove"
+    } else {
+        "Cancel"
+    };
+    let h = hash.clone();
+    Button::new(label)
+        .control_size(size)
+        .skin(skin)
+        .disabled(pending)
+        .on_press(move |s: &mut UiState| {
+            s.cancel_magnet(h.clone());
+        })
+        .build(kit)
+        .key(format!("cancel-magnet-{}", hash.full()))
+}
+
 pub(crate) fn cancel_download_button(
     kit: &Kit,
     state: &UiState,

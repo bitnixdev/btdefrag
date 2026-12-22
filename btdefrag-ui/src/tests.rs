@@ -43,6 +43,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
             seeding_torrents: 1,
             active_downloads,
             paused_files: 1,
+            resolving_magnets: 0,
         },
         torrents: vec![
             TorrentSummary {
@@ -56,6 +57,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                 peer_count: 3,
                 contributing_files: 1,
                 downloading_files: 1,
+                status_detail: None,
             },
             TorrentSummary {
                 info_hash: other_hash().to_owned(),
@@ -68,6 +70,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                 peer_count: 0,
                 contributing_files: 0,
                 downloading_files: 0,
+                status_detail: None,
             },
         ],
         files: vec![
@@ -124,6 +127,7 @@ fn empty_dashboard() -> Arc<DashboardViewData> {
             seeding_torrents: 0,
             active_downloads: 0,
             paused_files: 0,
+            resolving_magnets: 0,
         },
         torrents: Vec::new(),
         files: Vec::new(),
@@ -175,6 +179,7 @@ fn sample_torrent(downloading: bool) -> Arc<TorrentDetailViewData> {
             path_in_torrent: "iso/README.txt".to_owned(),
             size: 256,
         }],
+        status_detail: None,
     })
 }
 
@@ -527,14 +532,17 @@ fn magnet_and_upload_composers_submit_and_navigate() {
     assert!(matches!(
         fake.history().last(),
         Some(FakeRequest::Action {
-            action: ActionKind::AddMagnet { uri, output_directory },
+            action: ActionKind::AddMagnet { uri, data_directory },
             ..
-        }) if uri.starts_with("magnet:?xt=") && output_directory.as_deref() == Some("/srv/dl")
+        }) if uri.starts_with("magnet:?xt=") && data_directory.as_deref() == Some("/srv/dl")
     ));
-    assert!(fake.reply_next_action(Ok(ActionOutcome {
-        ok: true,
-        message: "Magnet added".to_owned(),
-    })));
+    assert!(fake.reply_next_magnet(
+        Ok(ActionOutcome {
+            ok: true,
+            message: "Magnet added".to_owned(),
+        }),
+        None,
+    ));
     let _ = rt.frame(0.096);
     assert!(matches!(rt.state.composer(), AddComposer::Closed));
     assert!(rt.accessibility_json().to_string().contains("Magnet added"));
@@ -770,6 +778,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
         }],
         downloading_files: Vec::new(),
         inactive_files: Vec::new(),
+        status_detail: None,
     });
     fake.emit_data_changed();
     let _ = rt.frame(0.092);
@@ -821,6 +830,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
             }],
             downloading_files: Vec::new(),
             inactive_files: Vec::new(),
+            status_detail: None,
         }
     ))));
     let _ = rt.frame(0.108);
@@ -1211,6 +1221,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
         peer_count: 1,
         contributing_files: 1,
         downloading_files,
+        status_detail: None,
     };
     let mk_ref = |hash: &str, name: &str, state: &str| FileTorrentRef {
         info_hash: hash.to_owned(),
@@ -1251,6 +1262,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
             seeding_torrents: 2,
             active_downloads: 2,
             paused_files: 1,
+            resolving_magnets: 0,
         },
         torrents: vec![
             mk_torrent(&h_seed, "tor-seed", "seeding", 0),
@@ -1456,10 +1468,13 @@ fn late_magnet_reply_does_not_close_switched_upload_composer() {
     let _ = rt.frame(0.080);
 
     // Late magnet success arrives -> toast & refresh run, Upload composer stays intact!
-    assert!(fake.reply_next_action(Ok(ActionOutcome {
-        ok: true,
-        message: "Magnet added late".to_owned(),
-    })));
+    assert!(fake.reply_next_magnet(
+        Ok(ActionOutcome {
+            ok: true,
+            message: "Magnet added late".to_owned(),
+        }),
+        Some(InfoHashHex::new(sample_hash())),
+    ));
     let _ = rt.frame(0.088);
 
     assert!(
@@ -1689,10 +1704,13 @@ fn late_submission_reply_does_not_discard_edits_in_same_composer() {
             "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
     });
     let _ = rt.frame(0.048);
-    assert!(fake.reply_next_action(Ok(ActionOutcome {
-        ok: true,
-        message: "Added magnet A".to_owned(),
-    })));
+    assert!(fake.reply_next_magnet(
+        Ok(ActionOutcome {
+            ok: true,
+            message: "Added magnet A".to_owned(),
+        }),
+        Some(InfoHashHex::new(sample_hash())),
+    ));
     let _ = rt.frame(0.056);
 
     assert!(
@@ -1965,6 +1983,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
             seeding_torrents: 2,
             active_downloads: 0,
             paused_files: 0,
+            resolving_magnets: 0,
         },
         torrents: vec![
             TorrentSummary {
@@ -1978,6 +1997,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
                 peer_count: 1,
                 contributing_files: 1,
                 downloading_files: 0,
+                status_detail: None,
             },
             TorrentSummary {
                 info_hash: other_hash().to_owned(),
@@ -1990,6 +2010,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
                 peer_count: 2,
                 contributing_files: 1,
                 downloading_files: 0,
+                status_detail: None,
             },
         ],
         files: vec![
@@ -2059,5 +2080,64 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
     assert!(partial_json.contains("swiss_cheese.dat"));
     assert!(!partial_json.contains("renamed_v2.iso"));
 
+    clear_event_subscription();
+}
+
+#[test]
+fn pending_magnet_displays_fetching_state_polls_and_cancels() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(
+        &fake,
+        Route::Dashboard,
+        (1280.0, 1200.0),
+        Some("http://localhost:3000/"),
+    );
+    let magnet_hash = "0123456789abcdef0123456789abcdef01234567";
+    let dash = DashboardViewData::from_wire(DashboardSnapshot {
+        stats: DashboardStats {
+            managed_files: 0,
+            matched_files: 0,
+            tracked_torrents: 0,
+            seeding_torrents: 0,
+            active_downloads: 0,
+            paused_files: 0,
+            resolving_magnets: 1,
+        },
+        torrents: vec![TorrentSummary {
+            info_hash: magnet_hash.to_owned(),
+            name: "Ubuntu ISO".to_owned(),
+            state: "fetching_metadata".to_owned(),
+            meta_version: String::new(),
+            have_pieces: 1,
+            total_pieces: 4,
+            uploaded: 0,
+            peer_count: 2,
+            contributing_files: 0,
+            downloading_files: 0,
+            status_detail: Some("Fetching metadata (1/4 pieces, 2 peers)".to_owned()),
+        }],
+        files: Vec::new(),
+        downloads: Vec::new(),
+        scan: None,
+    });
+    assert!(fake.reply_next_dashboard(Ok(dash)));
+    let _ = rt.frame(0.032);
+
+    let dump = rt.accessibility_json().to_string();
+    assert!(dump.contains("Ubuntu ISO"));
+    assert!(dump.contains("fetching metadata"));
+    assert!(dump.contains("1 resolving"));
+    assert!(dump.contains("Fetching metadata (1/4 pieces, 2 peers)"));
+
+    // Clicking Cancel dispatches DELETE /api/magnets/{hash}.
+    rt.click(&format!("cancel-magnet-{magnet_hash}"));
+    let _ = rt.frame(0.048);
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::CancelMagnet(h),
+            ..
+        }) if h.full() == magnet_hash
+    ));
     clear_event_subscription();
 }

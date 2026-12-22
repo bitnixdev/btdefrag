@@ -6,14 +6,15 @@ use rune_kit_core::{
 
 use crate::domain::{
     ActionKind, ContributingFileItem, DownloadingFileItem, InactiveFileItem, TorrentDetailViewData,
+    TorrentStatus,
 };
 use crate::state::{LoadState, UiState};
 use crate::views::{
     ACCENT_BLUE, BG_BLUE_PILL, BG_DANGER_BTN, BG_SUBTLE, BG_WARN_BTN, DETAIL_TITLE_STYLE,
     PROGRESS_BLUE, SECTION_STYLE, TEXT_BODY, TEXT_DANGER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_WARN, View, back_dashboard_link, cancel_download_button, card_box, completeness_badge,
-    detail_pair, download_badge, loading_card, pause_resume_button, section_heading, state_badge,
-    status_callout, torrent_transfer_button, version_badge,
+    TEXT_WARN, View, back_dashboard_link, cancel_download_button, cancel_magnet_button, card_box,
+    completeness_badge, detail_pair, download_badge, loading_card, pause_resume_button,
+    section_heading, state_badge, status_callout, torrent_transfer_button, version_badge,
 };
 
 /// Torrent detail page showing metadata, transfer controls, trackers, tracked/downloading/available files.
@@ -61,16 +62,50 @@ impl View for TorrentDetailView {
                 msg,
                 "torrent-error",
             ),
-            LoadState::Ready(data) => col()
-                .key("torrent-ready")
-                .w_full()
-                .gap(24.0)
-                .child(header(kit, state, data))
-                .child(info_grid(kit, data, narrow))
-                .child(trackers_card(kit, data))
-                .child(tracked_files_section(kit, state, data))
-                .child(downloading_files_section(kit, state, data))
-                .child(inactive_files_section(kit, state, data)),
+            LoadState::Ready(data) => {
+                let mut content = col()
+                    .key("torrent-ready")
+                    .w_full()
+                    .gap(24.0)
+                    .child(header(kit, state, data))
+                    .child(info_grid(kit, data, narrow));
+                if data.status == TorrentStatus::FetchingMetadata {
+                    let detail = data
+                        .status_detail
+                        .as_deref()
+                        .unwrap_or("Searching DHT & trackers for metadata peers\u{2026}");
+                    content = content
+                        .child(status_callout(
+                            kit,
+                            CalloutVariant::Info,
+                            "Fetching magnet metadata",
+                            detail,
+                            "magnet-resolving-callout",
+                        ))
+                        .child(trackers_card(kit, data));
+                } else if data.status == TorrentStatus::Failed {
+                    let detail = data
+                        .status_detail
+                        .as_deref()
+                        .unwrap_or("Magnet metadata resolution failed");
+                    content = content
+                        .child(status_callout(
+                            kit,
+                            CalloutVariant::Danger,
+                            "Magnet resolution failed",
+                            detail,
+                            "magnet-failed-callout",
+                        ))
+                        .child(trackers_card(kit, data));
+                } else {
+                    content = content
+                        .child(trackers_card(kit, data))
+                        .child(tracked_files_section(kit, state, data))
+                        .child(downloading_files_section(kit, state, data))
+                        .child(inactive_files_section(kit, state, data));
+                }
+                content
+            }
         };
 
         col()
@@ -114,7 +149,15 @@ fn header(kit: &Kit, state: &UiState, data: &TorrentDetailViewData) -> El {
         .items_center()
         .child(title_col);
 
-    if let Some(btn) = torrent_transfer_button(
+    if data.can_cancel_magnet() {
+        header_row = header_row.child(cancel_magnet_button(
+            kit,
+            state,
+            &data.info_hash,
+            data.status == TorrentStatus::Failed,
+            ControlSize::Regular,
+        ));
+    } else if let Some(btn) = torrent_transfer_button(
         kit,
         state,
         &data.info_hash,

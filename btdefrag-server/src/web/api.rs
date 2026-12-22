@@ -22,8 +22,12 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::bep::bep_0052::metainfo::TorrentVersion;
+use crate::db::own::{PendingMagnetState, TorrentState};
 use crate::swarm::catalog::CatalogError;
 use crate::swarm::commands::{Command, FileRef};
+use crate::swarm::pending_magnets::{
+    SubmitMagnetOutcome, sanitize_tracker_url, sanitized_trackers,
+};
 use crate::torrent::Metainfo;
 use crate::web::AppState;
 
@@ -151,6 +155,9 @@ fn magnet_error(
         Json(AddMagnetOutcome {
             ok: false,
             message: message.into(),
+            info_hash: None,
+            name: None,
+            state: None,
             download_ids: Vec::new(),
         }),
     )
@@ -237,8 +244,92 @@ pub(super) async fn dashboard(
     let seeding_torrent_count = db.get_seeding_torrents().await.map_err(ApiError::db)?.len() as u64;
 
     let all_torrents = db.get_all_torrents().await.map_err(ApiError::db)?;
-    let mut torrents = Vec::with_capacity(all_torrents.len());
+    let pending_rows = db.list_pending_magnets().await.map_err(ApiError::db)?;
+    let live_magnets = state
+        .pending_magnets
+        .as_ref()
+        .map(|pm| pm.live_all())
+        .unwrap_or_default();
+
+    let mut torrents = Vec::with_capacity(pending_rows.len() + all_torrents.len());
+    let mut resolving_magnets = 0u64;
+    let mut shown_pending_wire_hashes: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::new();
+    for pending in pending_rows {
+        // Hide the pending row only once a matching torrent (by primary v1 hash OR
+        // truncated v2 wire hash for btmh-only hybrids) has finished registering durably.
+        let completed = all_torrents.iter().any(|t| {
+            let matches_hash = t.info_hash == pending.info_hash
+                || t.info_hash_v2.as_deref().and_then(|v2| v2.get(..20))
+                    == Some(pending.info_hash.as_slice());
+            matches_hash
+                && matches!(
+                    t.state,
+                    TorrentState::Registered | TorrentState::Seeding | TorrentState::Stopped
+                )
+        });
+        if completed {
+            continue;
+        }
+        shown_pending_wire_hashes.insert(pending.info_hash.clone());
+        if pending.state == PendingMagnetState::Resolving {
+            resolving_magnets += 1;
+        }
+        let live = pending
+            .info_hash
+            .as_slice()
+            .try_into()
+            .ok()
+            .and_then(|hash: [u8; 20]| live_magnets.get(&hash));
+        let (have_pieces, total_pieces, peer_count, status_detail) = match (pending.state, live) {
+            (PendingMagnetState::Resolving, Some(progress)) => (
+                u64::from(progress.pieces_received),
+                u64::from(progress.pieces_total.unwrap_or(0)),
+                i64::from(progress.peers_connected),
+                Some(progress.status_detail()),
+            ),
+            (PendingMagnetState::Resolving, None) => {
+                (0, 0, 0, Some("Searching DHT & trackers\u{2026}".to_owned()))
+            }
+            (PendingMagnetState::Failed, _) => (
+                0,
+                0,
+                0,
+                pending
+                    .last_error
+                    .or_else(|| Some("Metadata resolution failed".to_owned())),
+            ),
+        };
+        torrents.push(TorrentSummary {
+            info_hash: hex::encode(&pending.info_hash),
+            name: pending.display_name,
+            state: pending.state.ui_state().to_owned(),
+            meta_version: String::new(),
+            have_pieces,
+            total_pieces,
+            uploaded: 0,
+            peer_count,
+            contributing_files: 0,
+            downloading_files: 0,
+            status_detail,
+        });
+    }
+
     for torrent in all_torrents {
+        // Avoid emitting a duplicate row while a pending magnet is mid-registration
+        // (`discovered`/`verifying`), matching either primary hash or truncated v2 hash.
+        if matches!(
+            torrent.state,
+            TorrentState::Discovered | TorrentState::Verifying
+        ) && (shown_pending_wire_hashes.contains(&torrent.info_hash)
+            || torrent
+                .info_hash_v2
+                .as_deref()
+                .and_then(|v2| v2.get(..20))
+                .is_some_and(|w| shown_pending_wire_hashes.contains(w)))
+        {
+            continue;
+        }
         let (have, total) = db
             .count_have_pieces(&torrent.info_hash)
             .await
@@ -263,6 +354,7 @@ pub(super) async fn dashboard(
             peer_count: i64::from(torrent.peer_count),
             contributing_files,
             downloading_files,
+            status_detail: None,
         });
     }
 
@@ -349,6 +441,7 @@ pub(super) async fn dashboard(
             seeding_torrents: seeding_torrent_count,
             active_downloads,
             paused_files,
+            resolving_magnets,
         },
         torrents,
         files,
@@ -364,22 +457,82 @@ pub(super) async fn torrent_detail(
     let info_hash = InfoHash::try_from(hash.as_str())?;
     let db = &state.db;
 
-    let torrent = db
-        .get_torrent_info(info_hash.as_slice())
+    let torrent = match db
+        .get_torrent_info_by_wire_hash(info_hash.as_slice())
         .await
         .map_err(ApiError::db)?
-        .ok_or_else(|| ApiError::not_found("torrent not found"))?;
+    {
+        Some(torrent)
+            if matches!(
+                torrent.state,
+                TorrentState::Registered | TorrentState::Seeding | TorrentState::Stopped
+            ) =>
+        {
+            torrent
+        }
+        maybe_partial => {
+            if let Some(pending) = db
+                .get_pending_magnet(info_hash.as_slice())
+                .await
+                .map_err(ApiError::db)?
+            {
+                let live = state
+                    .pending_magnets
+                    .as_ref()
+                    .and_then(|pm| pm.live_progress(info_hash.as_bytes()));
+                let (have_pieces, total_pieces, peer_count, status_detail) =
+                    match (pending.state, live) {
+                        (PendingMagnetState::Resolving, Some(progress)) => (
+                            u64::from(progress.pieces_received),
+                            u64::from(progress.pieces_total.unwrap_or(0)),
+                            i64::from(progress.peers_connected),
+                            Some(progress.status_detail()),
+                        ),
+                        (PendingMagnetState::Resolving, None) => {
+                            (0, 0, 0, Some("Searching DHT & trackers\u{2026}".to_owned()))
+                        }
+                        (PendingMagnetState::Failed, _) => (
+                            0,
+                            0,
+                            0,
+                            pending
+                                .last_error
+                                .or_else(|| Some("Metadata resolution failed".to_owned())),
+                        ),
+                    };
+                return Ok(Json(TorrentDetailSnapshot {
+                    info_hash: hex::encode(&pending.info_hash),
+                    name: pending.display_name,
+                    state: pending.state.ui_state().to_owned(),
+                    meta_version: String::new(),
+                    have_pieces,
+                    total_pieces,
+                    uploaded: 0,
+                    peer_count,
+                    piece_length: 0,
+                    total_size: 0,
+                    trackers: sanitized_trackers(&pending.uri),
+                    tracked_files: Vec::new(),
+                    downloading_files: Vec::new(),
+                    inactive_files: Vec::new(),
+                    status_detail,
+                }));
+            }
+            maybe_partial.ok_or_else(|| ApiError::not_found("torrent not found"))?
+        }
+    };
 
+    let canonical_hash = torrent.info_hash.as_slice();
     let (have, total) = db
-        .count_have_pieces(info_hash.as_slice())
+        .count_have_pieces(canonical_hash)
         .await
         .map_err(ApiError::db)?;
     let contributing = db
-        .get_torrent_contributing_files(info_hash.as_slice())
+        .get_torrent_contributing_files(canonical_hash)
         .await
         .map_err(ApiError::db)?;
     let file_sizes = db
-        .get_torrent_file_sizes(info_hash.as_slice())
+        .get_torrent_file_sizes(canonical_hash)
         .await
         .map_err(ApiError::db)?;
 
@@ -393,7 +546,7 @@ pub(super) async fn torrent_detail(
             torrent.meta_version,
         ) {
             Some((first_piece, last_piece)) => db
-                .count_have_pieces_range(info_hash.as_slice(), first_piece, last_piece)
+                .count_have_pieces_range(canonical_hash, first_piece, last_piece)
                 .await
                 .map_err(ApiError::db)?,
             None => (0, 0),
@@ -412,7 +565,7 @@ pub(super) async fn torrent_detail(
     }
 
     let downloading_rows = db
-        .get_torrent_downloading_files(info_hash.as_slice())
+        .get_torrent_downloading_files(canonical_hash)
         .await
         .map_err(ApiError::db)?;
     let live_peers: HashMap<i64, u32> = match state.downloads.as_ref() {
@@ -444,7 +597,7 @@ pub(super) async fn torrent_detail(
         .collect();
 
     let inactive_rows = db
-        .get_torrent_inactive_files(info_hash.as_slice())
+        .get_torrent_inactive_files(canonical_hash)
         .await
         .map_err(ApiError::db)?;
     let inactive_files = inactive_rows
@@ -456,7 +609,14 @@ pub(super) async fn torrent_detail(
         })
         .collect();
 
-    let trackers = torrent.tracker_url_tiers.into_iter().flatten().collect();
+    let mut trackers = Vec::new();
+    for raw in torrent.tracker_url_tiers.into_iter().flatten() {
+        if let Some(cleaned) = sanitize_tracker_url(&raw)
+            && !trackers.contains(&cleaned)
+        {
+            trackers.push(cleaned);
+        }
+    }
 
     Ok(Json(TorrentDetailSnapshot {
         info_hash: hex::encode(&torrent.info_hash),
@@ -473,6 +633,7 @@ pub(super) async fn torrent_detail(
         tracked_files,
         downloading_files,
         inactive_files,
+        status_detail: None,
     }))
 }
 
@@ -702,70 +863,75 @@ pub(super) async fn add_magnet(
         ));
     }
 
-    let dl_coord = state.downloads.clone().ok_or_else(|| {
+    let pending_magnets = state.pending_magnets.clone().ok_or_else(|| {
         magnet_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "download coordinator not available",
+            "magnet resolver not available",
         )
     })?;
 
-    let output_dir = match req
-        .output_directory
+    let data_dir = req
+        .data_directory
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(dir) => dir.to_string(),
-        None => state
-            .db
-            .get_setting("default_download_dir")
-            .await
-            .map_err(|e| {
-                log::error!("web api database error: {e:#}");
-                magnet_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("database error: {e:#}"),
-                )
-            })?
-            .ok_or_else(|| {
-                magnet_error(
-                    StatusCode::BAD_REQUEST,
-                    "no download directory configured (set --default-download-dir)",
-                )
-            })?,
-    };
+        .map(str::to_owned);
 
-    std::fs::create_dir_all(&output_dir).map_err(|e| {
-        magnet_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to create output directory: {e}"),
-        )
-    })?;
-
-    let sources = dl_coord.lock().await.sources();
-    let magnet = sources
-        .select(uri)
+    let outcome = pending_magnets
+        .submit(uri, data_dir)
         .await
         .map_err(|e| magnet_error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
 
-    let mut coord = dl_coord.lock().await;
-    let download_ids = magnet
-        .start(&mut coord, FsPath::new(&output_dir))
-        .await
-        .map_err(|e| magnet_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    drop(coord);
+    match outcome {
+        SubmitMagnetOutcome::Resolving { info_hash, name } => Ok(Json(AddMagnetOutcome {
+            ok: true,
+            message: format!("Fetching metadata for {name}\u{2026}"),
+            info_hash: Some(info_hash),
+            name: Some(name),
+            state: Some("fetching_metadata".to_owned()),
+            download_ids: Vec::new(),
+        })),
+        SubmitMagnetOutcome::AlreadyResolving { info_hash, name } => Ok(Json(AddMagnetOutcome {
+            ok: true,
+            message: format!("Already fetching metadata for {name}"),
+            info_hash: Some(info_hash),
+            name: Some(name),
+            state: Some("fetching_metadata".to_owned()),
+            download_ids: Vec::new(),
+        })),
+        SubmitMagnetOutcome::AlreadyTracked {
+            info_hash,
+            name,
+            state,
+        } => Ok(Json(AddMagnetOutcome {
+            ok: true,
+            message: format!("Torrent already tracked: {name}"),
+            info_hash: Some(info_hash),
+            name: Some(name),
+            state: Some(state),
+            download_ids: Vec::new(),
+        })),
+    }
+}
 
-    let _ = state.events.send(StateEvent::DataChanged);
-    let count = download_ids.len();
-    Ok(Json(AddMagnetOutcome {
-        ok: true,
-        message: if count == 0 {
-            "magnet already selected".to_string()
-        } else {
-            format!("started {count} download(s)")
-        },
-        download_ids,
-    }))
+pub(super) async fn cancel_magnet(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let info_hash = InfoHash::try_from(hash.as_str())?;
+    let pending_magnets = state
+        .pending_magnets
+        .clone()
+        .ok_or_else(|| ApiError::unavailable("magnet resolver not available"))?;
+
+    let removed = pending_magnets
+        .cancel(*info_hash.as_bytes())
+        .await
+        .map_err(catalog_api_error)?;
+    if !removed {
+        return Err(ApiError::not_found("pending magnet not found"));
+    }
+    Ok(ok_outcome("Magnet removed"))
 }
 
 pub(super) async fn upload_torrent(

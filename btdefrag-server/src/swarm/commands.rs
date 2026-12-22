@@ -4,6 +4,10 @@
 // SeedingLoop actor, which owns the mutable state (active_swarms, etc.).
 
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
@@ -12,6 +16,7 @@ use btdefrag_proto::btdefrag::AddTorrentProgress;
 
 use crate::storage::scan::{ScanProgress, ScanResult};
 use crate::swarm::catalog::{AddTorrentResult, AttachResult, DetachResult, FillFileResult};
+use crate::torrent::Metainfo;
 
 /// A managed file named by its database id or by a disk path.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +38,54 @@ impl FileRef {
     }
 }
 
+/// Atomic one-way transition gate between pending-magnet cancellation and
+/// durable catalog registration. Exactly one side wins.
+#[derive(Clone, Debug)]
+pub struct RegistrationGate(Arc<AtomicU8>);
+
+impl Default for RegistrationGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegistrationGate {
+    const PENDING: u8 = 0;
+    const REGISTERING: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(Self::PENDING)))
+    }
+
+    /// Attempt to claim registration ownership before durable DB writes start.
+    pub fn try_begin_registration(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::REGISTERING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Attempt to cancel before registration begins. Returns `false` if
+    /// registration has already been admitted by `SeedingLoop`.
+    pub fn try_cancel(&self) -> bool {
+        match self.0.compare_exchange(
+            Self::PENDING,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(Self::CANCELLED) => true,
+            Err(_) => false,
+        }
+    }
+}
+
 /// Commands that mutate seeding state. Each variant carries a oneshot sender
 /// for the reply so the API handler can await the result.
 pub enum Command {
@@ -40,6 +93,13 @@ pub enum Command {
         torrent_path: String,
         data_directory: Option<String>,
         progress_tx: mpsc::Sender<AddTorrentProgress>,
+        reply: oneshot::Sender<Result<AddTorrentResult>>,
+    },
+    RegisterMetainfo {
+        meta: Box<Metainfo>,
+        data_directory: Option<String>,
+        preferred_topic: Option<[u8; 20]>,
+        gate: RegistrationGate,
         reply: oneshot::Sender<Result<AddTorrentResult>>,
     },
     AttachPaths {

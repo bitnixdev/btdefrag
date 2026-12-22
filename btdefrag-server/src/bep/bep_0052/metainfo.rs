@@ -115,6 +115,7 @@ struct V2FileEntry {
 
 /// BEP 9 transfers exactly `info`. Larger v2 files need their authenticated
 /// piece layer from BEP 52 before the metainfo can be published.
+#[derive(Clone)]
 pub struct LayerPlan {
     root: Hash256,
     base: u32,

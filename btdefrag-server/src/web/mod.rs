@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use crate::db::own::OwnDb;
 use crate::swarm::commands::Command;
 use crate::swarm::downloads::Downloads;
+use crate::swarm::pending_magnets::PendingMagnets;
 use crate::tracker::ExtraTrackers;
 
 use self::events::EventTx;
@@ -27,6 +28,7 @@ pub struct AppState {
     pub events: EventTx,
     pub command_tx: Option<mpsc::Sender<Command>>,
     pub downloads: Option<Arc<tokio::sync::Mutex<Downloads>>>,
+    pub pending_magnets: Option<Arc<PendingMagnets>>,
     pub extra_trackers: Option<ExtraTrackers>,
     pub ui_dir: Option<PathBuf>,
 }
@@ -47,6 +49,7 @@ pub fn routes(state: AppState) -> Router {
             post(api::refresh_tracker_lists),
         )
         .route("/api/torrents/magnet", post(api::add_magnet))
+        .route("/api/magnets/{hash}", delete(api::cancel_magnet))
         .route(
             "/api/torrents/upload",
             post(api::upload_torrent).layer(DefaultBodyLimit::max(MAX_TORRENT_UPLOAD_BYTES)),

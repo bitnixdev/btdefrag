@@ -97,6 +97,7 @@ async fn base_state(db: OwnDb, ui_dir: Option<std::path::PathBuf>) -> AppState {
         events,
         command_tx: None,
         downloads: None,
+        pending_magnets: None,
         extra_trackers: None,
         ui_dir,
     }
@@ -422,6 +423,7 @@ async fn mutations_handle_unavailable_and_success_and_errors() {
         events,
         command_tx: Some(cmd_tx),
         downloads: None,
+        pending_magnets: None,
         extra_trackers: None,
         ui_dir: None,
     };
@@ -599,6 +601,7 @@ async fn download_dir_precedence_prefers_torrent_over_default() {
         events,
         command_tx: None,
         downloads: Some(downloads),
+        pending_magnets: None,
         extra_trackers: None,
         ui_dir: None,
     })
@@ -877,6 +880,7 @@ async fn dashboard_and_detail_report_paused_files_and_downloads() {
         events,
         command_tx: None,
         downloads: Some(downloads),
+        pending_magnets: None,
         extra_trackers: None,
         ui_dir: None,
     })
@@ -944,7 +948,7 @@ async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
         "/api/torrents/magnet",
         &AddMagnetRequest {
             uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
-            output_directory: None,
+            data_directory: None,
         },
     )
     .await;
@@ -989,11 +993,23 @@ async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
     )));
     let (events, _) = broadcast::channel(16);
     let mut events_rx = events.subscribe();
+    let pending_magnets = Arc::new(crate::swarm::pending_magnets::PendingMagnets::new(
+        db.clone(),
+        crate::swarm::magnet::MagnetLookup::new(
+            Default::default(),
+            Arc::new(TrackerClient::new()),
+            [0; 20],
+            std::num::NonZeroU16::new(6881),
+        ),
+        cmd_tx.clone(),
+        events.clone(),
+    ));
     let server = TestServer::start(AppState {
         db: db.clone(),
         events,
         command_tx: Some(cmd_tx),
         downloads: Some(downloads),
+        pending_magnets: Some(pending_magnets),
         extra_trackers: None,
         ui_dir: None,
     })
@@ -1052,31 +1068,159 @@ async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
     });
 
     // POST /api/torrents/magnet validation errors -> 400
-    for uri in ["", "   ", "http://example.com/file.torrent"] {
+    for uri in [
+        "",
+        "   ",
+        "http://example.com/file.torrent",
+        "magnet:?xt=urn:btih:not-valid",
+    ] {
         let r = post_json(
             &server,
             "/api/torrents/magnet",
             &AddMagnetRequest {
                 uri: uri.to_string(),
-                output_directory: None,
+                data_directory: None,
             },
         )
         .await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST, "uri={uri:?}");
         assert!(!read_json::<AddMagnetOutcome>(r).await.ok);
     }
+
+    // Valid magnet returns immediately in fetching_metadata state, surfaces on dashboard + detail,
+    // and can be cancelled via DELETE /api/magnets/{hash}.
+    let magnet_hash = "0123456789abcdef0123456789abcdef01234567";
     let r = post_json(
         &server,
         "/api/torrents/magnet",
         &AddMagnetRequest {
-            uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
-            output_directory: None,
+            uri: format!(
+                "magnet:?xt=urn:btih:{magnet_hash}&dn=Async+Test&tr=https://secret@tracker.test/pass/announce?k=1"
+            ),
+            data_directory: None,
         },
     )
     .await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(r.status(), StatusCode::OK);
     let body: AddMagnetOutcome = read_json(r).await;
-    assert!(body.message.contains("download directory"));
+    assert!(body.ok);
+    assert_eq!(body.info_hash.as_deref(), Some(magnet_hash));
+    assert_eq!(body.state.as_deref(), Some("fetching_metadata"));
+
+    let dash: DashboardSnapshot = read_json(
+        server
+            .client
+            .get(server.url("/api/dashboard"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dash.stats.resolving_magnets, 1);
+    assert!(dash.torrents.iter().any(|t| t.info_hash == magnet_hash
+        && t.state == "fetching_metadata"
+        && t.name == "Async Test"));
+
+    let detail: TorrentDetailSnapshot = read_json(
+        server
+            .client
+            .get(server.url(&format!("/api/torrents/{magnet_hash}")))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(detail.state, "fetching_metadata");
+    assert_eq!(detail.trackers, vec!["https://tracker.test".to_owned()]);
+
+    let del = server
+        .client
+        .delete(server.url(&format!("/api/magnets/{magnet_hash}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    assert!(read_json::<ActionOutcome>(del).await.ok);
+
+    let missing = server
+        .client
+        .get(server.url(&format!("/api/torrents/{magnet_hash}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Registered torrent with credential-bearing tracker URLs redacts passkeys in detail API,
+    // and a hybrid torrent stored under v1 hash is also reachable via its truncated v2 wire hash.
+    use serde_bencode::value::Value::{Bytes as BBytes, Dict as BDict, Int as BInt, List as BList};
+    use sha2::Sha256;
+    let payload = [0x42u8; 16384];
+    let root = Sha256::digest(payload).to_vec();
+    let v1_piece = Sha1::digest(payload).to_vec();
+    let leaf = BDict(
+        [
+            (b"length".to_vec(), BInt(16384)),
+            (b"pieces root".to_vec(), BBytes(root)),
+        ]
+        .into(),
+    );
+    let mut tree = std::collections::HashMap::new();
+    tree.insert(b"secret.bin".to_vec(), BDict([(Vec::new(), leaf)].into()));
+    let hybrid_info = serde_bencode::to_bytes(&BDict(
+        [
+            (b"file tree".to_vec(), BDict(tree)),
+            (
+                b"files".to_vec(),
+                BList(vec![BDict(
+                    [
+                        (b"length".to_vec(), BInt(16384)),
+                        (
+                            b"path".to_vec(),
+                            BList(vec![BBytes(b"secret.bin".to_vec())]),
+                        ),
+                    ]
+                    .into(),
+                )]),
+            ),
+            (b"meta version".to_vec(), BInt(2)),
+            (b"name".to_vec(), BBytes(b"hybrid-secret".to_vec())),
+            (b"piece length".to_vec(), BInt(16384)),
+            (b"pieces".to_vec(), BBytes(v1_piece)),
+        ]
+        .into(),
+    ))
+    .unwrap();
+    let hybrid_meta = crate::torrent::Metainfo::restore(
+        &hybrid_info,
+        Vec::new(),
+        vec![vec![
+            "https://user:secret@private.tracker.test:8443/passkey123/announce?k=xyz".to_string(),
+        ]],
+    )
+    .unwrap();
+    let v1_hash = hybrid_meta.info_hash;
+    let v2_wire_hex = hex::encode(&hybrid_meta.v2().unwrap().identity_bytes()[..20]);
+    db.register_torrent(&hybrid_meta, &[1; 20], None)
+        .await
+        .unwrap();
+    db.update_torrent_state(&v1_hash, TorrentState::Registered)
+        .await
+        .unwrap();
+    let hybrid_detail: TorrentDetailSnapshot = read_json(
+        server
+            .client
+            .get(server.url(&format!("/api/torrents/{v2_wire_hex}")))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(hybrid_detail.info_hash, hex::encode(v1_hash));
+    assert_eq!(hybrid_detail.name, "hybrid-secret");
+    assert_eq!(
+        hybrid_detail.trackers,
+        vec!["https://private.tracker.test:8443".to_owned()]
+    );
 
     // POST /api/torrents/upload: empty -> 400, garbage -> 400, valid bencode -> 200
     let r = server
@@ -1214,6 +1358,7 @@ async fn upload_torrent_closed_command_receiver_returns_503_without_hanging() {
         events,
         command_tx: Some(cmd_tx),
         downloads: None,
+        pending_magnets: None,
         extra_trackers: None,
         ui_dir: None,
     })
@@ -1257,6 +1402,7 @@ async fn transfer_control_maps_catalog_errors_to_http_statuses() {
         events,
         command_tx: Some(cmd_tx),
         downloads: None,
+        pending_magnets: None,
         extra_trackers: None,
         ui_dir: None,
     })
@@ -1507,6 +1653,7 @@ async fn resume_modified_managed_file_returns_conflict() {
         events,
         command_tx: Some(cmd_tx),
         downloads: None,
+        pending_magnets: None,
         extra_trackers: None,
         ui_dir: None,
     })
@@ -1557,6 +1704,7 @@ async fn tracker_list_settings_get_put_refresh_and_validation() {
         events,
         command_tx: None,
         downloads: None,
+        pending_magnets: None,
         extra_trackers: Some(extra),
         ui_dir: None,
     })
@@ -1701,6 +1849,7 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
         events: events.clone(),
         command_tx: Some(cmd_tx.clone()),
         downloads: None,
+        pending_magnets: None,
         extra_trackers: None,
         ui_dir: None,
     })
@@ -1941,6 +2090,7 @@ async fn scan_directory_closed_command_channel_transitions_to_error_and_unblocks
         events,
         command_tx: Some(cmd_tx),
         downloads: None,
+        pending_magnets: None,
         extra_trackers: None,
         ui_dir: None,
     })

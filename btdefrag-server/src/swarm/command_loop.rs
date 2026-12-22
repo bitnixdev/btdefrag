@@ -63,6 +63,36 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
 
+            Command::RegisterMetainfo {
+                meta,
+                data_directory,
+                preferred_topic,
+                gate,
+                reply,
+            } => {
+                if !gate.try_begin_registration() {
+                    let _ = reply.send(Err(crate::swarm::catalog::CatalogError::conflict(
+                        "magnet cancelled",
+                    )
+                    .into()));
+                    return;
+                }
+                let info_hash = meta.info_hash;
+                let result = self
+                    .catalog
+                    .register_metainfo(*meta, None, data_directory.as_deref(), None)
+                    .await;
+                if result.is_ok() {
+                    if let Some(topic) = preferred_topic
+                        && topic != info_hash
+                    {
+                        let _ = self.catalog.set_preferred_topic(&info_hash, &topic).await;
+                    }
+                    self.emit_event();
+                }
+                let _ = reply.send(result);
+            }
+
             Command::AttachPaths {
                 info_hash,
                 paths,

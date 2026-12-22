@@ -8,6 +8,97 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const CONTACTS: &str = "dht_bootstrap";
 
+/// Standard public BitTorrent mainline DHT bootstrap routers.
+pub const DEFAULT_BOOTSTRAP_ROUTERS: &[(&str, u16)] = &[
+    ("router.bittorrent.com", 6881),
+    ("dht.transmissionbt.com", 6881),
+    ("router.utorrent.com", 6881),
+    ("dht.libtorrent.org", 25401),
+];
+
+/// Seeds a freshly started DHT node with public bootstrap routers without
+/// blocking startup. Retries periodically only while the routing table is empty.
+#[derive(Clone)]
+pub struct BootstrapRouters {
+    endpoints: Vec<(String, u16)>,
+    retry_interval: Duration,
+}
+
+impl Default for BootstrapRouters {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_BOOTSTRAP_ROUTERS
+                .iter()
+                .map(|&(host, port)| (host.to_owned(), port))
+                .collect(),
+        )
+    }
+}
+
+impl BootstrapRouters {
+    pub fn new(endpoints: Vec<(String, u16)>) -> Self {
+        Self {
+            endpoints,
+            retry_interval: Duration::from_secs(30),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_retry_interval(self, retry_interval: Duration) -> Self {
+        Self {
+            retry_interval,
+            ..self
+        }
+    }
+
+    /// Resolve and probe all configured routers concurrently in the background,
+    /// repeating while no verified contact has entered the routing table yet.
+    pub async fn seed(&self, node: &DhtHandle, cancel: CancellationToken) {
+        if self.endpoints.is_empty() {
+            return;
+        }
+        loop {
+            if cancel.is_cancelled() || node.has_bootstrap_contacts() {
+                return;
+            }
+            let lookups = self.endpoints.iter().map(|(host, port)| {
+                let target = (host.clone(), *port);
+                let node = node.clone();
+                async move {
+                    let Ok(Ok(addrs)) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::lookup_host(target),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    for addr in addrs.filter(|addr| addr.port() != 0).take(4) {
+                        let _ = node.add_bootstrap_node(addr).await;
+                    }
+                }
+            });
+            if cancel
+                .run_until_cancelled(futures::future::join_all(lookups))
+                .await
+                .is_none()
+            {
+                return;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                ready = node.wait_for_bootstrap() => {
+                    if ready {
+                        return;
+                    }
+                    return;
+                }
+                _ = tokio::time::sleep(self.retry_interval) => {}
+            }
+        }
+    }
+}
+
 pub struct RoutingContacts<'a>(&'a OwnDb);
 
 impl<'a> RoutingContacts<'a> {
@@ -168,6 +259,24 @@ mod tests {
         let (_, _, negotiated) = public.answer(&private.offer([1; 20]), [2; 20])?;
         assert!(public.port_message(negotiated, expected).is_none());
         cancel.cancel();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bootstrap_routers_seed_populates_contacts_and_stops() -> Result<()> {
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let router = LocalNode::start(&cancel, Ipv4Addr::LOCALHOST.into()).await?;
+        let client = LocalNode::start(&cancel, Ipv4Addr::LOCALHOST.into()).await?;
+
+        let routers = BootstrapRouters::new(vec![("127.0.0.1".into(), router.address.port())])
+            .with_retry_interval(Duration::from_millis(50));
+        timeout(
+            Duration::from_secs(3),
+            routers.seed(&client.node, cancel.clone()),
+        )
+        .await?;
+        assert!(client.node.has_bootstrap_contacts());
         Ok(())
     }
 }

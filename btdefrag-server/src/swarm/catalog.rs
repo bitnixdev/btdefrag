@@ -156,6 +156,10 @@ impl SeedCatalog {
         self.file_store.register_file(path).await
     }
 
+    pub async fn set_preferred_topic(&self, info_hash: &[u8; 20], topic: &[u8; 20]) -> Result<()> {
+        self.db.set_torrent_preferred_topic(info_hash, topic).await
+    }
+
     pub async fn unregister(&mut self, file: FileRef) -> Result<(bool, String)> {
         let (label, target_path, target_id) = match file {
             FileRef::Id(file_id) => (format!("file_id={file_id}"), None, Some(file_id)),
@@ -2369,14 +2373,42 @@ impl SeedCatalog {
 
         let meta = Metainfo::parse(&raw_torrent_bytes)
             .with_context(|| format!("failed to parse torrent: {torrent_path}"))?;
+
+        self.register_metainfo(
+            meta,
+            Some(&raw_torrent_bytes),
+            data_directory,
+            Some(progress_tx),
+        )
+        .await
+    }
+
+    /// Register an already-authenticated `Metainfo` (from `.torrent` upload or
+    /// resolved magnet metadata), match files against `managed_files` (and
+    /// optional `data_directory`), verify local pieces, and promote to seeding
+    /// if any pieces verify. Unmatched files remain inactive for selective download.
+    pub async fn register_metainfo(
+        &mut self,
+        meta: Metainfo,
+        raw_torrent_bytes: Option<&[u8]>,
+        data_directory: Option<&str>,
+        progress_tx: Option<mpsc::Sender<AddTorrentProgress>>,
+    ) -> Result<AddTorrentResult> {
+        let progress_tx = match progress_tx {
+            Some(tx) => tx,
+            None => mpsc::channel(1).0,
+        };
         let version = meta.version();
         let info_hash_hex = hex::encode(meta.info_hash);
         if self.active_swarms.contains_key(&meta.info_hash) {
             return Err(CatalogError::conflict("torrent already seeding").into());
         }
 
-        let discovery = crate::bep::bep_0027::Discovery::try_from(meta.info_dict_bytes.as_slice())?;
-        self.routes.bootstrap(&raw_torrent_bytes, discovery).await?;
+        if let Some(raw_bytes) = raw_torrent_bytes {
+            let discovery =
+                crate::bep::bep_0027::Discovery::try_from(meta.info_dict_bytes.as_slice())?;
+            self.routes.bootstrap(raw_bytes, discovery).await?;
+        }
         let total_pieces = meta.piece_count();
         let _ = progress_tx
             .send(AddTorrentProgress {

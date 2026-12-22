@@ -19,6 +19,8 @@ pub struct DashboardStats {
     pub seeding_torrents: u64,
     pub active_downloads: u64,
     pub paused_files: u64,
+    #[serde(default)]
+    pub resolving_magnets: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,6 +49,8 @@ pub struct TorrentSummary {
     pub peer_count: i64,
     pub contributing_files: u64,
     pub downloading_files: u64,
+    #[serde(default)]
+    pub status_detail: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +98,8 @@ pub struct TorrentDetailSnapshot {
     pub tracked_files: Vec<ContributingFileDetail>,
     pub downloading_files: Vec<DownloadingFileDetail>,
     pub inactive_files: Vec<InactiveFileDetail>,
+    #[serde(default)]
+    pub status_detail: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,13 +143,21 @@ pub struct ActionOutcome {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AddMagnetRequest {
     pub uri: String,
-    pub output_directory: Option<String>,
+    #[serde(default, alias = "output_directory")]
+    pub data_directory: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AddMagnetOutcome {
     pub ok: bool,
     pub message: String,
+    #[serde(default)]
+    pub info_hash: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
     pub download_ids: Vec<i64>,
 }
 

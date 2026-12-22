@@ -518,7 +518,10 @@ impl Downloads {
         file_index: i32,
         target_path: &str,
     ) -> Result<i64> {
-        let source = self.stored_source(*info_hash, file_index).await?;
+        let mut source = self.stored_source(*info_hash, file_index).await?;
+        if let Some(topic) = self.db.get_torrent_preferred_topic(info_hash).await? {
+            source = source.with_direct(Some(Arc::new(PeerHints::from((topic, Vec::new())))));
+        }
         let input = source.registration(file_index, None);
         let id = self
             .db
