@@ -1,26 +1,14 @@
 # Private swarm pilot
 
-The Nomad service `btdefrag-swarm` runs in namespace `btdefrag-lab` on
-`tasty-paper`. Four unprivileged Nix allocations share an isolated bridge.
-The tracker generates a private 32 MiB v1 torrent and gives the fixture bytes
-only to the two seeders during setup. The benchmark requests the metainfo and
-calls the daemon through loopback gRPC. Each download starts with an empty
-directory and database.
+Nomad job `btdefrag-swarm` (namespace `btdefrag-lab` on `tasty-paper`) runs four unprivileged Nix allocations on an isolated bridge:
 
-Each cycle tries Transmission, qBittorrent, then both. The tracker restricts
-discovery by IP for single-seed runs. The mixed run allows both peers without
-requiring each to contribute bytes. The controller waits five seconds between
-trials and another five minutes between cycles. Time to publication starts
-before DownloadFile and ends when the output becomes visible, sampled every
-50 ms. It excludes daemon startup and independent SHA-256 verification.
-These are LAN interoperability measurements. Shared host load and filesystem
-caches affect timings.
+- Tracker serves a private 32 MiB v1 torrent; only the two seeders (Transmission, qBittorrent) receive the fixture bytes.
+- Runner starts each trial with an empty DB/dir, calls `DownloadFile` over loopback gRPC, and loops through Transmission, qBittorrent, and both (5 s between trials, 5 min between cycles).
+- Timing measures `DownloadFile` to visible output (50 ms polling), excluding daemon startup and SHA-256 verification. Shared host load and page cache affect LAN timings.
 
 ## Inspect results
 
-With Nomad access, select the running benchmark allocation from
-`nomad job status -namespace=btdefrag-lab btdefrag-swarm`. The runner prints
-one JSON record per finished trial. Daemon diagnostics go to stderr.
+Pick the benchmark allocation from `nomad job status -namespace=btdefrag-lab btdefrag-swarm` (runner logs one JSON record per trial; daemon logs go to stderr):
 
 ```sh
 nomad alloc logs -namespace=btdefrag-lab "$ALLOC" runner
@@ -28,10 +16,7 @@ nomad alloc logs -namespace=btdefrag-lab -stderr "$ALLOC" runner
 nomad alloc exec -namespace=btdefrag-lab -task=runner -t=false "$ALLOC" bun /local/nix-profile/share/btdefrag-lab/verify.ts
 ```
 
-The benchmark stores the same observations in `/results/trials.sqlite` on
-the dedicated ZFS volume. The build and harness columns identify Nix outputs.
-Count errors separately when comparing timing distributions. An interrupted
-allocation can leave a gap before a trial is recorded.
+Trials are also recorded in `/results/trials.sqlite` on the ZFS volume (keyed by Nix `build`/`harness` store paths; interrupted runs may leave gaps):
 
 ```sql
 SELECT build, scenario, count(*) AS attempts,
@@ -41,21 +26,14 @@ FROM trials
 GROUP BY build, harness, scenario;
 ```
 
-## Update a build
+## Deploy a new build
 
-Run `bun test lab` and build the two Linux outputs on the target or copy their
-closures to it. Keep the outputs rooted while deploying. The job reads exact
-store paths, so every deployment must stage both outputs first.
+Run `bun test lab`, build both Linux outputs on the target (or copy closures), and keep GC roots while deploying:
 
 ```sh
 nix build .#btdefrag-server -o result-server
 nix build .#btdefrag-lab -o result-lab
-readlink result-server
-readlink result-lab
+readlink result-server result-lab
 ```
 
-Pin the paths in `terraform/stacks/tasty-paper/btdefrag-swarm.tf` in the
-infrastructure repo. Review the Terraform plan for `nomad_job.btdefrag_swarm`
-and apply from that repo's dev shell. Preserve the results volume across
-updates. Verify all four allocations are running and check each scenario for
-the expected SHA-256 digest before comparing builds.
+Pin both store paths in `terraform/stacks/tasty-paper/btdefrag-swarm.tf` (infrastructure repo), review the `nomad_job.btdefrag_swarm` plan, and apply. Preserve the results volume, verify all four allocations are running, and confirm each scenario's SHA-256 digest before comparing timings.

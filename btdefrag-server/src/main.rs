@@ -27,8 +27,10 @@ use crate::swarm::inbound::{InboundPeers, SwarmRoutes};
 #[derive(Debug, clap::Subcommand)]
 enum Offline {
     /// Sign a .torrent with a local RSA key and X.509 certificate.
+    /// Uses legacy BEP 35 RSA/SHA-1; use an independent modern integrity check for sensitive releases.
     Sign(crate::bep::bep_0035::Sign),
     /// Check BEP 35 signatures against explicitly trusted certificates.
+    /// Legacy RSA/SHA-1 authenticates only info dictionaries; trackers and other outer fields are unauthenticated.
     Verify(crate::bep::bep_0035::Verify),
     /// Create BEP 49 metainfo from local items, in publication order.
     CreateFeed(crate::bep::bep_0049::CreateFeed),
@@ -55,8 +57,8 @@ struct Args {
 
     /// Route outgoing BitTorrent peers and HTTP(S) trackers through SOCKS5 (BEP 37).
     /// Requires a literal proxy IP and port, without proxy authentication.
-    /// Disables incoming peer connections and UDP. The web UI, gRPC and
-    /// Bitmagnet PostgreSQL connection use their own configured addresses.
+    /// Disables incoming peer connections and UDP, and announces port 0. The web UI,
+    /// gRPC and Bitmagnet PostgreSQL connection use their own configured addresses.
     #[arg(long, env = "BTDEFRAG_ANONYMOUS_PROXY", value_name = "IP:PORT", conflicts_with_all = ["utp", "bt_listen", "bt_announce_source", "dht_listen", "cache_discovery", "local_discovery", "super_seed"])]
     anonymous_proxy: Option<bep::bep_0037::AnonymousProxy>,
 
@@ -74,6 +76,7 @@ struct Args {
     bt_announce_source: Vec<std::net::IpAddr>,
 
     /// Download from HTTP and HTTPS mirrors listed in public torrents (BEPs 17, 19).
+    /// Mirrors see requested paths and ranges; BEP 17 scripts also receive the info hash.
     #[arg(long, env = "BTDEFRAG_WEBSEEDS")]
     webseeds: bool,
 
@@ -114,6 +117,7 @@ struct Args {
     dht_read_only: bool,
 
     /// Offer public pieces via GET /seed on a dedicated BEP 17 socket.
+    /// Anyone who can reach it and knows a public info hash can request available pieces.
     #[arg(long, env = "BTDEFRAG_HTTP_SEED_LISTEN", value_name = "IP:PORT", conflicts_with_all = ["anonymous_proxy", "super_seed"])]
     http_seed_listen: Option<std::net::SocketAddr>,
 

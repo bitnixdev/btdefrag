@@ -23,9 +23,11 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Inspect or retrieve a distributed torrent feed.
+    /// Resolving a magnet source can contact peers and trackers even without --output.
     Feed(feed::Feed),
 
-    /// Follow a signed BEP 46 torrent source and download selected revisions until stopped
+    /// Follow a signed BEP 46 torrent source and download selected revisions until stopped.
+    /// Metadata discovery may reveal a requested hash before its private flag is known.
     FollowUpdate(updates::Following),
 
     /// Sign and publish a BEP 46 torrent update and keep it available until stopped
@@ -177,6 +179,7 @@ enum Commands {
     },
 
     /// Preview a torrent RSS feed. Item links are followed only with --output.
+    /// Magnet metadata discovery may reveal a requested hash before its private flag is known.
     Rss {
         /// Public HTTP(S) feed URL
         url: String,
@@ -192,6 +195,7 @@ enum Commands {
     },
 
     /// Fetch magnet metadata and add the selected files (BEP 53 so= ranges).
+    /// Metadata discovery may reveal the requested hash before its private flag is known.
     Magnet {
         uri: String,
         /// Existing directory. Each output is named INDEX-BASENAME.
