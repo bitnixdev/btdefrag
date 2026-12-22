@@ -4,7 +4,7 @@ use std::sync::Arc;
 use btdefrag_web_types::{
     ActionOutcome, ContributingFileDetail, DashboardSnapshot, DownloadSummary,
     DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
-    TorrentDetailSnapshot, TorrentSummary,
+    TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot, TrackerListSourceStatus,
 };
 use rune_kit_core::BadgeVariant;
 
@@ -447,6 +447,7 @@ impl TransferFilter {
 pub enum Route {
     Dashboard,
     TorrentDetail(InfoHashHex),
+    Settings,
     NotFound(String),
 }
 
@@ -456,6 +457,9 @@ impl Route {
         let normalized = path.trim_end_matches('/');
         if normalized.is_empty() || normalized == "/" {
             return Self::Dashboard;
+        }
+        if normalized == "/settings" {
+            return Self::Settings;
         }
         if let Some(rest) = normalized.strip_prefix("/torrents/") {
             if !rest.is_empty() && !rest.contains('/') {
@@ -473,6 +477,7 @@ impl Route {
         match self {
             Self::Dashboard => "/".to_owned(),
             Self::TorrentDetail(hash) => hash.detail_path(),
+            Self::Settings => "/settings".to_owned(),
             Self::NotFound(path) => path.clone(),
         }
     }
@@ -584,6 +589,8 @@ pub enum ActionKind {
     PauseFile(FileId),
     ResumeFile(FileId),
     CancelDownload(DownloadId),
+    SaveTrackerListUrls(Vec<String>),
+    RefreshTrackerLists,
 }
 
 impl ActionKind {
@@ -600,6 +607,9 @@ impl ActionKind {
             Self::PauseFile(id) => id.pause_key(),
             Self::ResumeFile(id) => id.resume_key(),
             Self::CancelDownload(id) => id.cancel_key(),
+            Self::SaveTrackerListUrls(_) | Self::RefreshTrackerLists => {
+                ActionKey::new("tracker-settings")
+            }
         }
     }
 
@@ -620,6 +630,8 @@ impl ActionKind {
             Self::PauseFile(id) => ("POST", id.pause_path()),
             Self::ResumeFile(id) => ("POST", id.resume_path()),
             Self::CancelDownload(id) => ("POST", id.cancel_path()),
+            Self::SaveTrackerListUrls(_) => ("PUT", "/api/settings/trackers".to_owned()),
+            Self::RefreshTrackerLists => ("POST", "/api/settings/trackers/refresh".to_owned()),
         }
     }
 }
@@ -1078,5 +1090,49 @@ impl TorrentDetailViewData {
             self.status,
             TorrentStatus::Stopped | TorrentStatus::Registered
         ) && self.pieces.has_any()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackerListSourceItem {
+    pub url: String,
+    pub tracker_count: usize,
+    pub last_error: Option<String>,
+    pub last_fetched_at: Option<String>,
+}
+
+impl From<TrackerListSourceStatus> for TrackerListSourceItem {
+    fn from(wire: TrackerListSourceStatus) -> Self {
+        Self {
+            url: wire.url,
+            tracker_count: wire.tracker_count,
+            last_error: wire.last_error,
+            last_fetched_at: wire.last_fetched_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackerListSettingsViewData {
+    pub urls: Vec<String>,
+    pub active_tracker_count: usize,
+    pub trackers: Vec<String>,
+    pub sources: Vec<TrackerListSourceItem>,
+    pub last_refreshed_at: Option<String>,
+}
+
+impl TrackerListSettingsViewData {
+    pub fn from_wire(wire: TrackerListSettingsSnapshot) -> Arc<Self> {
+        Arc::new(Self {
+            urls: wire.urls,
+            active_tracker_count: wire.active_tracker_count,
+            trackers: wire.trackers,
+            sources: wire
+                .sources
+                .into_iter()
+                .map(TrackerListSourceItem::from)
+                .collect(),
+            last_refreshed_at: wire.last_refreshed_at,
+        })
     }
 }

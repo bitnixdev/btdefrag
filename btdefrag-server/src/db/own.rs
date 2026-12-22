@@ -2175,6 +2175,22 @@ impl OwnDb {
         Self::write_setting(&mut *self.pool.acquire().await?, key, value).await
     }
 
+    /// Atomically upsert multiple settings in a single SQLite transaction.
+    pub async fn set_settings_atomic(&self, entries: &[(&str, &str)]) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("begin settings tx")?;
+        for &(key, value) in entries {
+            Self::write_setting(&mut tx, key, value).await?;
+        }
+        tx.commit().await.context("commit settings tx")?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn execute_raw(&self, sql: &str) -> Result<()> {
+        sqlx::query(sql).execute(&self.pool).await?;
+        Ok(())
+    }
+
     async fn write_setting(
         connection: &mut sqlx::SqliteConnection,
         key: &str,

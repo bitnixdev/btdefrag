@@ -3,7 +3,7 @@ use std::sync::Arc;
 use btdefrag_web_types::{
     ActionOutcome, ContributingFileDetail, DashboardSnapshot, DashboardStats, DownloadSummary,
     DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
-    TorrentDetailSnapshot, TorrentSummary,
+    TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot, TrackerListSourceStatus,
 };
 use rune::{FileHandle, HistoryAction, HistoryRequest, Runtime};
 use serde_json::Value;
@@ -1708,5 +1708,179 @@ fn late_submission_reply_does_not_discard_edits_in_same_composer() {
     );
     assert_eq!(rt.state.route(), &Route::Dashboard);
     assert!(rt.take_history_requests().is_empty());
+    clear_event_subscription();
+}
+
+#[test]
+fn settings_route_renders_and_manages_tracker_list_urls() {
+    assert_eq!(Route::parse("/settings"), Route::Settings);
+    assert_eq!(Route::Settings.canonical_path(), "/settings");
+
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 800.0), None);
+    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let _ = rt.frame(0.032);
+
+    // Navigate from Dashboard header button to /settings.
+    rt.click("open-settings");
+    let _ = rt.frame(0.032);
+    assert_eq!(rt.state.route(), &Route::Settings);
+    assert_eq!(
+        rt.take_history_requests(),
+        vec![HistoryRequest {
+            action: HistoryAction::Push,
+            url: "/settings".to_owned(),
+        }]
+    );
+
+    let list_url = "https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_best.txt";
+    assert!(fake.reply_next_tracker_settings(Ok(
+        crate::domain::TrackerListSettingsViewData::from_wire(TrackerListSettingsSnapshot {
+            urls: vec![list_url.to_owned()],
+            active_tracker_count: 1,
+            trackers: vec!["udp://tracker.opentrackr.org:1337/announce".to_owned()],
+            sources: vec![TrackerListSourceStatus {
+                url: list_url.to_owned(),
+                tracker_count: 1,
+                last_error: None,
+                last_fetched_at: Some("2026-12-22T12:00:00Z".to_owned()),
+            }],
+            last_refreshed_at: Some("2026-12-22T12:00:00Z".to_owned()),
+        })
+    )));
+    let _ = rt.frame(0.048);
+
+    let tree = rt.accessibility_json().to_string();
+    assert!(tree.contains("Tracker List URLs (1)"));
+    assert!(tree.contains("Active Public Trackers (1)"));
+    assert!(tree.contains("udp://tracker.opentrackr.org:1337/announce"));
+
+    // Add a second URL and verify PUT action + input clear on success.
+    let second_url = "https://lists.example/more.txt";
+    rt.update(|s, _| {
+        s.tracker_url_edit_mut().text = second_url.to_owned();
+    });
+    let _ = rt.frame(0.064);
+    rt.click("add-tracker-list-url");
+    let _ = rt.frame(0.080);
+
+    assert!(fake.history().contains(&FakeRequest::Action {
+        action: ActionKind::SaveTrackerListUrls(vec![list_url.to_owned(), second_url.to_owned()]),
+        action_id: 1,
+    }));
+
+    // Trigger an SSE refresh while PUT is in flight to simulate a stale GET racing PUT.
+    fake.emit_data_changed();
+    let _ = rt.frame(0.088);
+
+    let after_add =
+        crate::domain::TrackerListSettingsViewData::from_wire(TrackerListSettingsSnapshot {
+            urls: vec![list_url.to_owned(), second_url.to_owned()],
+            active_tracker_count: 2,
+            trackers: vec![
+                "udp://tracker.opentrackr.org:1337/announce".to_owned(),
+                "https://t2.example/announce".to_owned(),
+            ],
+            sources: vec![
+                TrackerListSourceStatus {
+                    url: list_url.to_owned(),
+                    tracker_count: 1,
+                    last_error: None,
+                    last_fetched_at: Some("2026-12-22T12:00:00Z".to_owned()),
+                },
+                TrackerListSourceStatus {
+                    url: second_url.to_owned(),
+                    tracker_count: 1,
+                    last_error: None,
+                    last_fetched_at: Some("2026-12-22T12:01:00Z".to_owned()),
+                },
+            ],
+            last_refreshed_at: Some("2026-12-22T12:01:00Z".to_owned()),
+        });
+    assert!(fake.reply_next_tracker_settings_action(Ok((
+        ActionOutcome {
+            ok: true,
+            message: "Saved tracker lists: 2 tracker(s) from 2 list(s)".to_owned(),
+        },
+        after_add,
+    ))));
+    let _ = rt.frame(0.096);
+    assert!(rt.state.tracker_url_edit().text.is_empty());
+
+    // A stale pre-PUT GET reply must not overwrite the authoritative PUT snapshot.
+    assert!(fake.reply_next_tracker_settings(Ok(
+        crate::domain::TrackerListSettingsViewData::from_wire(TrackerListSettingsSnapshot {
+            urls: vec![list_url.to_owned()],
+            active_tracker_count: 1,
+            trackers: vec!["udp://tracker.opentrackr.org:1337/announce".to_owned()],
+            sources: vec![TrackerListSourceStatus {
+                url: list_url.to_owned(),
+                tracker_count: 1,
+                last_error: None,
+                last_fetched_at: Some("2026-12-22T12:00:00Z".to_owned()),
+            }],
+            last_refreshed_at: Some("2026-12-22T12:00:00Z".to_owned()),
+        })
+    )));
+    let _ = rt.frame(0.104);
+
+    // Rapid third URL addition submits all 3 URLs rather than overwriting the second.
+    let third_url = "https://lists.example/third.txt";
+    rt.update(|s, _| {
+        s.tracker_url_edit_mut().text = third_url.to_owned();
+    });
+    let _ = rt.frame(0.112);
+    rt.click("add-tracker-list-url");
+    let _ = rt.frame(0.120);
+    assert!(fake.history().contains(&FakeRequest::Action {
+        action: ActionKind::SaveTrackerListUrls(vec![
+            list_url.to_owned(),
+            second_url.to_owned(),
+            third_url.to_owned(),
+        ]),
+        action_id: 2,
+    }));
+
+    // Complete save #2 so saving is no longer pending, then click Refresh now.
+    let after_third =
+        crate::domain::TrackerListSettingsViewData::from_wire(TrackerListSettingsSnapshot {
+            urls: vec![
+                list_url.to_owned(),
+                second_url.to_owned(),
+                third_url.to_owned(),
+            ],
+            active_tracker_count: 3,
+            trackers: vec![
+                "udp://tracker.opentrackr.org:1337/announce".to_owned(),
+                "https://t2.example/announce".to_owned(),
+                "https://t3.example/announce".to_owned(),
+            ],
+            sources: vec![],
+            last_refreshed_at: Some("2026-12-22T12:02:00Z".to_owned()),
+        });
+    assert!(fake.reply_next_tracker_settings_action(Ok((
+        ActionOutcome {
+            ok: true,
+            message: "Saved tracker lists: 3 tracker(s) from 3 list(s)".to_owned(),
+        },
+        after_third,
+    ))));
+    let _ = rt.frame(0.124);
+
+    // Refresh action triggers POST /api/settings/trackers/refresh and blocks concurrent URL saves.
+    rt.click("refresh-tracker-lists");
+    let _ = rt.frame(0.128);
+    assert!(fake.history().contains(&FakeRequest::Action {
+        action: ActionKind::RefreshTrackerLists,
+        action_id: 3,
+    }));
+    rt.update(|s, _| {
+        s.tracker_url_edit_mut().text = "https://lists.example/blocked.txt".to_owned();
+        assert!(
+            !s.add_tracker_list_url(),
+            "save must be serialized behind in-flight refresh"
+        );
+    });
+
     clear_event_subscription();
 }

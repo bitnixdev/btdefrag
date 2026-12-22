@@ -11,7 +11,9 @@ use axum::response::{IntoResponse, Response};
 use btdefrag_web_types::{
     ActionOutcome, AddMagnetOutcome, AddMagnetRequest, ContributingFileDetail, DashboardSnapshot,
     DashboardStats, DownloadSummary, DownloadingFileDetail, FileTorrentRef, InactiveFileDetail,
-    ManagedFileSummary, TorrentDetailSnapshot, TorrentSummary, UploadTorrentOutcome,
+    ManagedFileSummary, TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsOutcome,
+    TrackerListSettingsSnapshot, TrackerListSourceStatus, UpdateTrackerListSettingsRequest,
+    UploadTorrentOutcome,
 };
 use bytes::Bytes;
 use http_body_util::StreamBody;
@@ -944,4 +946,86 @@ pub(super) async fn cancel_download(
         Ok(false) => Err(ApiError::not_found(format!("download {id} is not active"))),
         Err(e) => Err(ApiError::internal(format!("cancel failed: {e:#}"))),
     }
+}
+
+fn require_extra_trackers(state: &AppState) -> Result<&crate::tracker::ExtraTrackers, ApiError> {
+    state
+        .extra_trackers
+        .as_ref()
+        .ok_or_else(|| ApiError::unavailable("tracker list settings not available"))
+}
+
+fn format_tracker_settings(
+    snap: &crate::tracker::ExtraTrackerSnapshot,
+) -> TrackerListSettingsSnapshot {
+    TrackerListSettingsSnapshot {
+        urls: snap.urls.clone(),
+        active_tracker_count: snap.trackers.len(),
+        trackers: snap.trackers.clone(),
+        sources: snap
+            .sources
+            .iter()
+            .map(|s| TrackerListSourceStatus {
+                url: s.url.clone(),
+                tracker_count: s.tracker_count,
+                last_error: s.last_error.clone(),
+                last_fetched_at: s.last_fetched_at.clone(),
+            })
+            .collect(),
+        last_refreshed_at: snap.last_refreshed_at.clone(),
+    }
+}
+
+fn summarize_tracker_refresh(verb: &str, snap: &crate::tracker::ExtraTrackerSnapshot) -> String {
+    let failed = snap
+        .sources
+        .iter()
+        .filter(|s| s.last_error.is_some())
+        .count();
+    let base = format!(
+        "{verb}: {} tracker(s) from {} list(s)",
+        snap.trackers.len(),
+        snap.urls.len()
+    );
+    if failed > 0 {
+        format!("{base} ({failed} list(s) failed to fetch)")
+    } else {
+        base
+    }
+}
+
+pub(super) async fn tracker_list_settings(
+    State(state): State<AppState>,
+) -> Result<Json<TrackerListSettingsSnapshot>, ApiError> {
+    let extra = require_extra_trackers(&state)?;
+    let snap = extra.snapshot();
+    Ok(Json(format_tracker_settings(&snap)))
+}
+
+pub(super) async fn update_tracker_list_settings(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateTrackerListSettingsRequest>,
+) -> Result<Json<TrackerListSettingsOutcome>, ApiError> {
+    let extra = require_extra_trackers(&state)?;
+    let snap = extra
+        .set_urls(req.urls)
+        .await
+        .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
+    Ok(Json(TrackerListSettingsOutcome {
+        ok: true,
+        message: summarize_tracker_refresh("Saved tracker lists", &snap),
+        settings: format_tracker_settings(&snap),
+    }))
+}
+
+pub(super) async fn refresh_tracker_lists(
+    State(state): State<AppState>,
+) -> Result<Json<TrackerListSettingsOutcome>, ApiError> {
+    let extra = require_extra_trackers(&state)?;
+    let snap = extra.refresh().await;
+    Ok(Json(TrackerListSettingsOutcome {
+        ok: true,
+        message: summarize_tracker_refresh("Refreshed tracker lists", &snap),
+        settings: format_tracker_settings(&snap),
+    }))
 }

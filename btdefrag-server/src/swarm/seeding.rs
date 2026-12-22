@@ -185,6 +185,7 @@ impl SeedingSwarm {
             }
         }
 
+        schedule.settle(&mut self.trackers).await;
         drop(schedule);
         let left = Some(self.updates.borrow().left);
         self.trackers.stop(self.uploaded_total, 0, left).await;

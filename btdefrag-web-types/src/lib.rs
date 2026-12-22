@@ -137,3 +137,32 @@ pub struct UploadTorrentOutcome {
     pub pieces_have: Option<u32>,
     pub pieces_total: Option<u32>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerListSourceStatus {
+    pub url: String,
+    pub tracker_count: usize,
+    pub last_error: Option<String>,
+    pub last_fetched_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerListSettingsSnapshot {
+    pub urls: Vec<String>,
+    pub active_tracker_count: usize,
+    pub trackers: Vec<String>,
+    pub sources: Vec<TrackerListSourceStatus>,
+    pub last_refreshed_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTrackerListSettingsRequest {
+    pub urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerListSettingsOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub settings: TrackerListSettingsSnapshot,
+}

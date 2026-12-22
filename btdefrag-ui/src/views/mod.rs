@@ -1,4 +1,5 @@
 mod dashboard;
+mod settings;
 mod torrent_detail;
 
 use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
@@ -13,6 +14,7 @@ use crate::domain::{
 use crate::state::UiState;
 
 pub use dashboard::DashboardView;
+pub use settings::SettingsView;
 pub use torrent_detail::TorrentDetailView;
 
 // Tailwind dark palette matching the legacy btdefrag web UI.

@@ -52,6 +52,7 @@ impl From<([u8; 20], Vec<std::net::SocketAddr>)> for PeerHints {
 pub struct Magnet {
     identity: MetadataIdentity,
     parameters: Vec<(String, String)>,
+    had_trackers: bool,
 }
 
 impl Magnet {
@@ -60,6 +61,7 @@ impl Magnet {
     pub(crate) fn in_feed(&self, permits_tracker: impl Fn(&str) -> bool) -> Self {
         Self {
             identity: self.identity,
+            had_trackers: self.had_trackers,
             parameters: self
                 .parameters
                 .iter()
@@ -71,6 +73,10 @@ impl Magnet {
                 .cloned()
                 .collect(),
         }
+    }
+
+    pub fn is_trackerless(&self) -> bool {
+        !self.had_trackers && self.trackers().next().is_none()
     }
 
     pub fn identity(&self) -> MetadataIdentity {
@@ -171,9 +177,11 @@ impl TryFrom<&str> for Magnet {
             (None, Some(v2)) => MetadataIdentity::V2(v2),
             _ => bail!("magnet requires a btih or btmh exact topic"),
         };
+        let had_trackers = parameters.iter().any(|(name, _)| name == "tr");
         Ok(Self {
             identity,
             parameters,
+            had_trackers,
         })
     }
 }

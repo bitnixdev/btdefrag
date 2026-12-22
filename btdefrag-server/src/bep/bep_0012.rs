@@ -38,6 +38,16 @@ impl AnnounceList {
         self.0.iter().map(Vec::len).sum()
     }
 
+    pub(crate) fn contains(&self, url: &str) -> bool {
+        self.0.iter().flatten().any(|entry| entry == url)
+    }
+
+    pub(crate) fn in_first_tier(&self, url: &str) -> bool {
+        self.0
+            .first()
+            .is_some_and(|tier| tier.iter().any(|entry| entry == url))
+    }
+
     pub(crate) fn append(&mut self, additions: TrackerTiers) {
         self.0.extend(Self::shuffled(additions, &mut rand::rng()).0);
     }

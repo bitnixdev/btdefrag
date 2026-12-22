@@ -3,7 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use btdefrag_web_types::ActionOutcome;
 
-use crate::domain::{ActionKey, ActionKind, DashboardViewData, InfoHashHex, TorrentDetailViewData};
+use crate::domain::{
+    ActionKey, ActionKind, DashboardViewData, InfoHashHex, TorrentDetailViewData,
+    TrackerListSettingsViewData,
+};
 
 /// Typed transport and HTTP error states surfaced explicitly in the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +56,11 @@ pub enum BackendReply {
         initial: bool,
         result: Result<Arc<TorrentDetailViewData>, BackendError>,
     },
+    TrackerSettings {
+        epoch: u64,
+        initial: bool,
+        result: Result<Arc<TrackerListSettingsViewData>, BackendError>,
+    },
     Action {
         key: ActionKey,
         action_id: u64,
@@ -63,6 +71,11 @@ pub enum BackendReply {
         action_id: u64,
         result: Result<ActionOutcome, BackendError>,
         info_hash: Option<InfoHashHex>,
+    },
+    TrackerSettingsUpdated {
+        key: ActionKey,
+        action_id: u64,
+        result: Result<(ActionOutcome, Arc<TrackerListSettingsViewData>), BackendError>,
     },
 }
 
@@ -78,6 +91,7 @@ pub trait EventSubscription: 'static {}
 pub trait Backend: Send + Sync + 'static {
     fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink);
     fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink);
+    fn fetch_tracker_settings(&self, epoch: u64, initial: bool, reply: BackendSink);
     fn execute_action(&self, action: ActionKind, action_id: u64, reply: BackendSink);
     fn subscribe_events(&self, _sink: EventSink) -> Option<Box<dyn EventSubscription>> {
         None
@@ -92,6 +106,7 @@ pub struct IdleBackend;
 impl Backend for IdleBackend {
     fn fetch_dashboard(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
     fn fetch_torrent(&self, _hash: InfoHashHex, _epoch: u64, _initial: bool, _reply: BackendSink) {}
+    fn fetch_tracker_settings(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
     fn execute_action(&self, _action: ActionKind, _action_id: u64, _reply: BackendSink) {}
 }
 
@@ -104,6 +119,10 @@ pub enum FakeRequest {
     },
     Torrent {
         hash: InfoHashHex,
+        epoch: u64,
+        initial: bool,
+    },
+    TrackerSettings {
         epoch: u64,
         initial: bool,
     },
@@ -226,6 +245,33 @@ impl FakeBackend {
         }
     }
 
+    pub fn reply_next_tracker_settings(
+        &self,
+        result: Result<Arc<TrackerListSettingsViewData>, BackendError>,
+    ) -> bool {
+        let found = {
+            let mut inner = self.inner.lock().unwrap();
+            let pos = inner
+                .pending
+                .iter()
+                .position(|p| matches!(p.request, FakeRequest::TrackerSettings { .. }));
+            pos.map(|idx| inner.pending.remove(idx))
+        };
+        let Some(PendingRequest { request, reply }) = found else {
+            return false;
+        };
+        if let FakeRequest::TrackerSettings { epoch, initial } = request {
+            reply(BackendReply::TrackerSettings {
+                epoch,
+                initial,
+                result,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn reply_next_action(&self, result: Result<ActionOutcome, BackendError>) -> bool {
         let found = {
             let mut inner = self.inner.lock().unwrap();
@@ -240,6 +286,39 @@ impl FakeBackend {
         };
         if let FakeRequest::Action { action, action_id } = request {
             reply(BackendReply::Action {
+                key: action.key(),
+                action_id,
+                result,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reply_next_tracker_settings_action(
+        &self,
+        result: Result<(ActionOutcome, Arc<TrackerListSettingsViewData>), BackendError>,
+    ) -> bool {
+        let found = {
+            let mut inner = self.inner.lock().unwrap();
+            let pos = inner.pending.iter().position(|p| {
+                matches!(
+                    p.request,
+                    FakeRequest::Action {
+                        action: ActionKind::SaveTrackerListUrls(_)
+                            | ActionKind::RefreshTrackerLists,
+                        ..
+                    }
+                )
+            });
+            pos.map(|idx| inner.pending.remove(idx))
+        };
+        let Some(PendingRequest { request, reply }) = found else {
+            return false;
+        };
+        if let FakeRequest::Action { action, action_id } = request {
+            reply(BackendReply::TrackerSettingsUpdated {
                 key: action.key(),
                 action_id,
                 result,
@@ -305,6 +384,16 @@ impl Backend for FakeBackend {
             epoch,
             initial,
         };
+        let mut inner = self.inner.lock().unwrap();
+        inner.history.push(req.clone());
+        inner.pending.push(PendingRequest {
+            request: req,
+            reply,
+        });
+    }
+
+    fn fetch_tracker_settings(&self, epoch: u64, initial: bool, reply: BackendSink) {
+        let req = FakeRequest::TrackerSettings { epoch, initial };
         let mut inner = self.inner.lock().unwrap();
         inner.history.push(req.clone());
         inner.pending.push(PendingRequest {

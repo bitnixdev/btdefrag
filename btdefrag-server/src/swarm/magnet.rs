@@ -468,7 +468,8 @@ impl MagnetLookup {
             }
             bail!("no tracker peer supplied authenticated magnet metadata");
         }
-        for hash in topics {
+        let topic_list: Vec<[u8; 20]> = topics.collect();
+        for &hash in &topic_list {
             let public = self
                 .routes
                 .network(SwarmIdentity::new(hash, Discovery::Public));
@@ -483,7 +484,131 @@ impl MagnetLookup {
                 return supply.resolve(hash, Vec::new());
             }
         }
+        if magnet.is_trackerless()
+            && let Some(extra) = self.trackers.extra_trackers()
+        {
+            let urls = extra.tracker_urls();
+            if !urls.is_empty() {
+                let mut turns = u32::try_from(topic_list.len())?;
+                for &hash in &topic_list {
+                    let now = Instant::now();
+                    let topic_until = now + deadline.saturating_duration_since(now) / turns;
+                    turns -= 1;
+                    if let Some(supply) = self
+                        .via_extra_trackers(identity, hash, &urls, topic_until)
+                        .await
+                    {
+                        return supply.resolve(hash, Vec::new());
+                    }
+                }
+            }
+        }
         bail!("no peer supplied authenticated magnet metadata")
+    }
+
+    async fn via_extra_trackers(
+        &self,
+        identity: MetadataIdentity,
+        hash: [u8; 20],
+        extra_urls: &[String],
+        until: Instant,
+    ) -> Option<Supply> {
+        const BATCH_SIZE: usize = 8;
+        let public = self
+            .routes
+            .network(SwarmIdentity::new(hash, Discovery::Public));
+        let mut tracker = TrackerSession::new(
+            self.trackers.clone(),
+            AnnounceList::from_tiers(vec![]),
+            public.join_trackers(),
+            hash,
+            self.peer_id,
+            self.port,
+            1,
+        );
+        let peer = self.peer(identity, hash);
+        let mut seen_sockets: HashSet<SocketAddr> = HashSet::new();
+        let mut seen_named: Vec<crate::bep::bep_0023::NamedPeer> = Vec::new();
+        let mut result = None;
+
+        let batches: Vec<&[String]> = extra_urls.chunks(BATCH_SIZE).collect();
+        let mut remaining_batches = u32::try_from(batches.len()).unwrap_or(1).max(1);
+        'batches: for batch in batches {
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            // Share remaining topic budget across batches for both tracker replies and peer
+            // retrieval so silent UDP trackers or stalled peers cannot starve later batches.
+            let share = until.saturating_duration_since(now) / remaining_batches;
+            let batch_until = (now + share).min(until);
+            let announce_cap = if remaining_batches > 1 {
+                (share / 2).min(Duration::from_secs(5))
+            } else {
+                share
+            };
+            let announce_until = (now + announce_cap).min(batch_until);
+            remaining_batches -= 1;
+
+            let replies =
+                tracker.announce_extra_batch(batch.to_vec(), AnnounceEvent::Started, 0, 0);
+            futures::pin_mut!(replies);
+            // Collect replies across all responsive trackers in this batch within the announce
+            // window and round-robin interleave their candidates so stalled peers from one
+            // tracker cannot starve working peers returned by a sibling tracker.
+            let mut per_tracker: Vec<Vec<PeerTarget>> = Vec::new();
+            while let Ok(Some(reply)) = timeout_at(announce_until, replies.next()).await {
+                let Announcement::Response { response, .. } = reply else {
+                    continue;
+                };
+                let candidates: Vec<_> = response
+                    .identities
+                    .targets(response.peers)
+                    .filter(|target| match target {
+                        PeerTarget::Socket(ep) => seen_sockets.insert(*ep.as_ref()),
+                        PeerTarget::Named(named) => {
+                            if seen_named.iter().any(|known| known.same_endpoint(named)) {
+                                false
+                            } else {
+                                seen_named.push(named.clone());
+                                true
+                            }
+                        }
+                    })
+                    .take(32)
+                    .collect();
+                if !candidates.is_empty() {
+                    per_tracker.push(candidates);
+                }
+            }
+            let mut interleaved = Vec::new();
+            let mut round = 0usize;
+            while interleaved.len() < 32 {
+                let mut added = false;
+                for list in &per_tracker {
+                    if let Some(target) = list.get(round) {
+                        interleaved.push(target.clone());
+                        added = true;
+                        if interleaved.len() == 32 {
+                            break;
+                        }
+                    }
+                }
+                if !added {
+                    break;
+                }
+                round += 1;
+            }
+            if !interleaved.is_empty()
+                && let Ok(Some(supply)) =
+                    timeout_at(batch_until, peer.race(&interleaved, &[], Origin::Untrusted)).await
+            {
+                result = Some(supply);
+                break 'batches;
+            }
+        }
+        tracker.stop(0, 0, Some(1)).await;
+        result
     }
 
     async fn via_tracker(

@@ -131,6 +131,16 @@ struct Args {
     /// Default download directory for new file downloads
     #[arg(long, env = "BTDEFRAG_DOWNLOAD_DIR")]
     default_download_dir: Option<String>,
+
+    /// Plain-text tracker list URL to always announce on active public torrents.
+    /// Repeat or comma-separate for multiple lists. Private torrents are excluded.
+    #[arg(
+        long,
+        value_name = "URL",
+        env = "BTDEFRAG_TRACKER_LIST_URL",
+        value_delimiter = ','
+    )]
+    tracker_list_url: Vec<tracker::TrackerListUrl>,
 }
 
 #[cfg(test)]
@@ -387,7 +397,20 @@ async fn main() -> Result<()> {
             dht,
         )
     };
-    let tracker_client = Arc::new(trackers.with_retry_storage(own_db.clone()));
+    let tracker_feed = Arc::new(tracker::HttpTrackerListFeed::for_client(&trackers)?);
+    let extra_trackers =
+        tracker::ExtraTrackers::new(tracker_feed, own_db.clone(), Some(event_tx.clone()));
+    extra_trackers
+        .load(&args.tracker_list_url)
+        .await
+        .context("failed to load configured tracker list settings")?;
+    extra_trackers.spawn_refresh_loop(tracker::DEFAULT_REFRESH_INTERVAL, CancellationToken::new());
+
+    let tracker_client = Arc::new(
+        trackers
+            .with_retry_storage(own_db.clone())
+            .with_extra_trackers(extra_trackers.clone()),
+    );
 
     let command_tx = if let Some(ref db) = own_db {
         let coordinator = SeedCatalog::new(
@@ -491,6 +514,7 @@ async fn main() -> Result<()> {
                 events: event_tx.clone(),
                 command_tx: command_tx.clone(),
                 downloads: downloads.clone(),
+                extra_trackers: Some(extra_trackers.clone()),
                 ui_dir: args.ui_dir.clone(),
             };
             let web_app = web::routes(web_state);
@@ -550,5 +574,21 @@ fn bep_0032_dual_stack_arguments_preserve_both_addresses() -> Result<()> {
         [ipv4.parse::<std::net::SocketAddr>()?, ipv6.parse()?]
     );
     assert!(Args::try_parse_from(["server", "--dht-listen", "::1:6882"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn tracker_list_url_cli_accepts_multiple_http_urls_and_rejects_invalid() -> Result<()> {
+    let a = "https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_best.txt";
+    let b = "https://example.org/trackers.txt";
+    let repeated =
+        Args::try_parse_from(["server", "--tracker-list-url", a, "--tracker-list-url", b])?;
+    let comma = Args::try_parse_from(["server", "--tracker-list-url", &format!("{a},{b}")])?;
+    assert_eq!(repeated.tracker_list_url, comma.tracker_list_url);
+    assert_eq!(repeated.tracker_list_url.len(), 2);
+    assert!(
+        Args::try_parse_from(["server", "--tracker-list-url", "udp://tracker.example:6969"])
+            .is_err()
+    );
     Ok(())
 }

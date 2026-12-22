@@ -2,6 +2,7 @@ use std::cell::RefCell;
 
 use btdefrag_web_types::{
     ActionOutcome, AddMagnetOutcome, AddMagnetRequest, DashboardSnapshot, TorrentDetailSnapshot,
+    TrackerListSettingsOutcome, TrackerListSettingsSnapshot, UpdateTrackerListSettingsRequest,
     UploadTorrentOutcome,
 };
 use js_sys::Uint8Array;
@@ -17,7 +18,8 @@ use crate::backend::{
     Backend, BackendError, BackendReply, BackendSink, EventSink, EventSubscription, FilePickSink,
 };
 use crate::domain::{
-    ActionKind, DashboardViewData, InfoHashHex, TorrentDetailViewData, parse_http_error_message,
+    ActionKind, DashboardViewData, InfoHashHex, TorrentDetailViewData, TrackerListSettingsViewData,
+    parse_http_error_message,
 };
 
 struct ActiveFilePicker {
@@ -214,6 +216,20 @@ impl Backend for HttpBackend {
         });
     }
 
+    fn fetch_tracker_settings(&self, epoch: u64, initial: bool, reply: BackendSink) {
+        spawn_local(async move {
+            let result =
+                request_json::<TrackerListSettingsSnapshot>("GET", "/api/settings/trackers")
+                    .await
+                    .map(TrackerListSettingsViewData::from_wire);
+            reply(BackendReply::TrackerSettings {
+                epoch,
+                initial,
+                result,
+            });
+        });
+    }
+
     fn execute_action(&self, action: ActionKind, action_id: u64, reply: BackendSink) {
         let key = action.key();
         let (method, url) = action.method_and_path();
@@ -280,6 +296,58 @@ impl Backend for HttpBackend {
                         action_id,
                         result,
                         info_hash,
+                    });
+                });
+            }
+            ActionKind::SaveTrackerListUrls(urls) => {
+                spawn_local(async move {
+                    let payload = UpdateTrackerListSettingsRequest { urls };
+                    let result = match serde_json::to_string(&payload) {
+                        Ok(json) => {
+                            let body = JsValue::from_str(&json);
+                            request_json_with_body::<TrackerListSettingsOutcome>(
+                                method,
+                                &url,
+                                Some("application/json"),
+                                Some(&body),
+                            )
+                            .await
+                            .map(|out| {
+                                (
+                                    ActionOutcome {
+                                        ok: out.ok,
+                                        message: out.message,
+                                    },
+                                    TrackerListSettingsViewData::from_wire(out.settings),
+                                )
+                            })
+                        }
+                        Err(err) => Err(BackendError::Decode(err.to_string())),
+                    };
+                    reply(BackendReply::TrackerSettingsUpdated {
+                        key,
+                        action_id,
+                        result,
+                    });
+                });
+            }
+            ActionKind::RefreshTrackerLists => {
+                spawn_local(async move {
+                    let result = request_json::<TrackerListSettingsOutcome>(method, &url)
+                        .await
+                        .map(|out| {
+                            (
+                                ActionOutcome {
+                                    ok: out.ok,
+                                    message: out.message,
+                                },
+                                TrackerListSettingsViewData::from_wire(out.settings),
+                            )
+                        });
+                    reply(BackendReply::TrackerSettingsUpdated {
+                        key,
+                        action_id,
+                        result,
                     });
                 });
             }

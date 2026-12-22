@@ -36,16 +36,38 @@ impl Default for DashboardView {
 impl View for DashboardView {
     fn element(&self, state: &UiState, cx: &mut Cx<UiState>, kit: &Kit) -> El {
         let narrow = cx.window_size().0 < 760.0;
-        let header = col()
+        let settings_btn = Button::new("Settings")
+            .control_size(ControlSize::Small)
+            .skin(
+                ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
+                    .fill(BG_SUBTLE)
+                    .ink(TEXT_BODY)
+                    .icon(TEXT_BODY),
+            )
+            .on_press(|s: &mut UiState, tx: &mut Tx| {
+                s.open_settings(tx);
+            })
+            .build(kit)
+            .key("open-settings");
+
+        let header = row()
             .key("dashboard-header")
             .w_full()
-            .gap(4.0)
-            .child(text("btdefrag").font(TITLE_STYLE).color(TEXT_PRIMARY))
+            .gap(12.0)
+            .items_center()
+            .justify_between()
+            .flex_wrap()
             .child(
-                text("BitTorrent deduplication daemon")
-                    .font(kit.ty.body)
-                    .color(TEXT_FAINT),
-            );
+                col()
+                    .gap(4.0)
+                    .child(text("btdefrag").font(TITLE_STYLE).color(TEXT_PRIMARY))
+                    .child(
+                        text("BitTorrent deduplication daemon")
+                            .font(kit.ty.body)
+                            .color(TEXT_FAINT),
+                    ),
+            )
+            .child(settings_btn);
 
         let ready_data = state.dashboard().ready().map(|d| d.as_ref());
         let mut content = col()

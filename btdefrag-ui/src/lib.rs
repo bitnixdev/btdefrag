@@ -16,7 +16,9 @@ use rune_kit_core::Kit;
 use crate::backend::{Backend, BackendSink, EventSink, EventSubscription, FilePickSink};
 use crate::domain::Route;
 use crate::state::UiState;
-use crate::views::{DashboardView, NotFoundView, PageShell, TorrentDetailView, View, WithToast};
+use crate::views::{
+    DashboardView, NotFoundView, PageShell, SettingsView, TorrentDetailView, View, WithToast,
+};
 
 thread_local! {
     /// Holds the active SSE `EventSubscription` separately from immutable `Arc` snapshots
@@ -107,6 +109,9 @@ fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
         }
         Route::TorrentDetail(_) => {
             WithToast::new(PageShell::new(TorrentDetailView::new())).element(state, cx, &kit)
+        }
+        Route::Settings => {
+            WithToast::new(PageShell::new(SettingsView::new())).element(state, cx, &kit)
         }
         Route::NotFound(path) => {
             WithToast::new(PageShell::new(NotFoundView::new(path.clone()))).element(state, cx, &kit)

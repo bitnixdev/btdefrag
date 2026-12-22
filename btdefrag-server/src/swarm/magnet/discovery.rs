@@ -610,3 +610,158 @@ async fn spock_bep_0009_discovery_idle() -> Result<()> {
 mod budget;
 
 mod utp;
+
+#[tokio::test]
+async fn trackerless_magnet_uses_extra_trackers_for_public_and_rejects_private() -> Result<()> {
+    for private in [false, true] {
+        let seed = Seed::library(private)?;
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let peer_addr = peer_listener.local_addr()?;
+        let observed = Arc::new(Observed::default());
+        let seen = observed.clone();
+        let seed_task = tokio::spawn(async move {
+            let _ = seed
+                .serve(peer_listener, Scenario::Trackerless, false, &seen)
+                .await;
+        });
+
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let tracker_addr = tracker_listener.local_addr()?;
+        let mut peers = Vec::with_capacity(6);
+        let std::net::IpAddr::V4(ip) = peer_addr.ip() else {
+            unreachable!();
+        };
+        peers.extend_from_slice(&ip.octets());
+        peers.extend_from_slice(&peer_addr.port().to_be_bytes());
+        let mut reply = b"d8:intervali60e5:peers6:".to_vec();
+        reply.extend_from_slice(&peers);
+        reply.push(b'e');
+        let app = Router::new().route("/announce", get(move || std::future::ready(reply.clone())));
+        let tracker_task = tokio::spawn(async move {
+            let _ = axum::serve(tracker_listener, app).await;
+        });
+
+        let extra = crate::tracker::ExtraTrackers::static_trackers(vec![format!(
+            "http://{tracker_addr}/announce"
+        )]);
+        let client = Arc::new(TrackerClient::new().with_extra_trackers(extra));
+        let lookup = MagnetLookup::new(SwarmRoutes::default(), client, [1; 20], None);
+
+        let v1_hash = hex::encode(Sha1::digest(&Seed::library(private)?.info));
+        let uri = format!("magnet:?xt=urn:btih:{v1_hash}");
+        let magnet = Magnet::try_from(uri.as_str())?;
+        let outcome = timeout(Duration::from_secs(5), lookup.routed(&magnet)).await?;
+
+        tracker_task.abort();
+        seed_task.abort();
+
+        if private {
+            assert!(
+                outcome.is_err(),
+                "private metadata discovered via extra public tracker must be rejected"
+            );
+        } else {
+            let resolved = outcome?;
+            let (meta, _) = resolved.into_parts();
+            assert!(
+                meta.tracker_url_tiers.is_empty(),
+                "extra public trackers must not be persisted into torrent tiers"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn feed_filtered_magnet_never_falls_back_to_extra_trackers() -> Result<()> {
+    let tracker_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tracker_addr = tracker_listener.local_addr()?;
+    let contacted = Arc::new(AtomicBool::new(false));
+    let flag = contacted.clone();
+    let app = Router::new().route(
+        "/announce",
+        get(move || {
+            flag.store(true, SeqCst);
+            std::future::ready(b"d8:intervali60e5:peers0:e".to_vec())
+        }),
+    );
+    let tracker_task = tokio::spawn(async move {
+        let _ = axum::serve(tracker_listener, app).await;
+    });
+
+    let extra = crate::tracker::ExtraTrackers::static_trackers(vec![format!(
+        "http://{tracker_addr}/announce"
+    )]);
+    let client = Arc::new(TrackerClient::new().with_extra_trackers(extra));
+    let lookup = MagnetLookup::new(SwarmRoutes::default(), client, [2; 20], None);
+
+    let hash = hex::encode([0xab; 20]);
+    let uri = format!("magnet:?xt=urn:btih:{hash}&tr=http://127.0.0.1:1/rejected");
+    let raw = Magnet::try_from(uri.as_str())?;
+    let filtered = raw.in_feed(|_| false);
+    assert!(!filtered.is_trackerless());
+
+    let outcome = timeout(Duration::from_secs(3), lookup.routed(&filtered)).await?;
+    tracker_task.abort();
+
+    assert!(outcome.is_err());
+    assert!(
+        !contacted.load(SeqCst),
+        "feed-filtered tracker magnet must never query pulled public trackers"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn extra_magnet_lookup_reaches_ninth_tracker_past_eight_silent_udp_endpoints() -> Result<()> {
+    let seed = Seed::library(false)?;
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let peer_addr = peer_listener.local_addr()?;
+    let observed = Arc::new(Observed::default());
+    let seen = observed.clone();
+    let seed_task = tokio::spawn(async move {
+        let _ = seed
+            .serve(peer_listener, Scenario::Trackerless, false, &seen)
+            .await;
+    });
+
+    // Bind 8 silent UDP sockets that never reply.
+    let mut silent_sockets = Vec::new();
+    let mut urls = Vec::new();
+    for _ in 0..8 {
+        let sock = UdpSocket::bind("127.0.0.1:0").await?;
+        urls.push(format!("udp://{}/announce", sock.local_addr()?));
+        silent_sockets.push(sock);
+    }
+
+    // 9th endpoint is a responsive HTTP tracker pointing to `peer_addr`.
+    let tracker_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tracker_addr = tracker_listener.local_addr()?;
+    let std::net::IpAddr::V4(ip) = peer_addr.ip() else {
+        unreachable!();
+    };
+    let mut reply = b"d8:intervali60e5:peers6:".to_vec();
+    reply.extend_from_slice(&ip.octets());
+    reply.extend_from_slice(&peer_addr.port().to_be_bytes());
+    reply.push(b'e');
+    let app = Router::new().route("/announce", get(move || std::future::ready(reply.clone())));
+    let tracker_task = tokio::spawn(async move {
+        let _ = axum::serve(tracker_listener, app).await;
+    });
+    urls.push(format!("http://{tracker_addr}/announce"));
+
+    let extra = crate::tracker::ExtraTrackers::static_trackers(urls);
+    let client = Arc::new(TrackerClient::new().with_extra_trackers(extra));
+    let lookup = MagnetLookup::new(SwarmRoutes::default(), client, [3; 20], None);
+
+    let v1_hash = hex::encode(Sha1::digest(&Seed::library(false)?.info));
+    let uri = format!("magnet:?xt=urn:btih:{v1_hash}");
+    let magnet = Magnet::try_from(uri.as_str())?;
+    let resolved = timeout(Duration::from_secs(12), lookup.routed(&magnet)).await??;
+    assert!(resolved.into_parts().0.tracker_url_tiers.is_empty());
+
+    drop(silent_sockets);
+    tracker_task.abort();
+    seed_task.abort();
+    Ok(())
+}

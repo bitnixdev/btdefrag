@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use btdefrag_web_types::{
     ActionOutcome, AddMagnetOutcome, AddMagnetRequest, DashboardSnapshot, TorrentDetailSnapshot,
+    TrackerListSettingsOutcome, TrackerListSettingsSnapshot, UpdateTrackerListSettingsRequest,
     UploadTorrentOutcome,
 };
 use reqwest::{Client, StatusCode};
@@ -96,6 +97,7 @@ async fn base_state(db: OwnDb, ui_dir: Option<std::path::PathBuf>) -> AppState {
         events,
         command_tx: None,
         downloads: None,
+        extra_trackers: None,
         ui_dir,
     }
 }
@@ -420,6 +422,7 @@ async fn mutations_handle_unavailable_and_success_and_errors() {
         events,
         command_tx: Some(cmd_tx),
         downloads: None,
+        extra_trackers: None,
         ui_dir: None,
     };
     let server = TestServer::start(state).await;
@@ -596,6 +599,7 @@ async fn download_dir_precedence_prefers_torrent_over_default() {
         events,
         command_tx: None,
         downloads: Some(downloads),
+        extra_trackers: None,
         ui_dir: None,
     })
     .await;
@@ -873,6 +877,7 @@ async fn dashboard_and_detail_report_paused_files_and_downloads() {
         events,
         command_tx: None,
         downloads: Some(downloads),
+        extra_trackers: None,
         ui_dir: None,
     })
     .await;
@@ -989,6 +994,7 @@ async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
         events,
         command_tx: Some(cmd_tx),
         downloads: Some(downloads),
+        extra_trackers: None,
         ui_dir: None,
     })
     .await;
@@ -1208,6 +1214,7 @@ async fn upload_torrent_closed_command_receiver_returns_503_without_hanging() {
         events,
         command_tx: Some(cmd_tx),
         downloads: None,
+        extra_trackers: None,
         ui_dir: None,
     })
     .await;
@@ -1250,6 +1257,7 @@ async fn transfer_control_maps_catalog_errors_to_http_statuses() {
         events,
         command_tx: Some(cmd_tx),
         downloads: None,
+        extra_trackers: None,
         ui_dir: None,
     })
     .await;
@@ -1499,6 +1507,7 @@ async fn resume_modified_managed_file_returns_conflict() {
         events,
         command_tx: Some(cmd_tx),
         downloads: None,
+        extra_trackers: None,
         ui_dir: None,
     })
     .await;
@@ -1526,4 +1535,138 @@ async fn resume_modified_managed_file_returns_conflict() {
 
     drop(server);
     actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn tracker_list_settings_get_put_refresh_and_validation() {
+    let db = OwnDb::connect_in_memory().await.unwrap();
+    let (events, mut rx) = broadcast::channel(8);
+
+    let list_url = "https://lists.example/best.txt";
+    let feed = Arc::new(
+        crate::tracker::extra::FakeTrackerListFeed::default().with_body(
+            list_url,
+            "udp://t1.example:1337/announce\nhttps://t2.example/announce\n",
+        ),
+    );
+    let extra =
+        crate::tracker::ExtraTrackers::new(feed.clone(), Some(db.clone()), Some(events.clone()));
+
+    let server = TestServer::start(AppState {
+        db: db.clone(),
+        events,
+        command_tx: None,
+        downloads: None,
+        extra_trackers: Some(extra),
+        ui_dir: None,
+    })
+    .await;
+
+    let initial: TrackerListSettingsSnapshot = read_json(
+        server
+            .client
+            .get(server.url("/api/settings/trackers"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
+    .await;
+    assert!(initial.urls.is_empty());
+    assert_eq!(initial.active_tracker_count, 0);
+
+    // Invalid URL scheme is rejected with 400.
+    let bad = server
+        .client
+        .put(server.url("/api/settings/trackers"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(
+            serde_json::to_vec(&UpdateTrackerListSettingsRequest {
+                urls: vec!["udp://not-http.example:6969/announce".to_owned()],
+            })
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let bad_outcome: ActionOutcome = read_json(bad).await;
+    assert!(!bad_outcome.ok);
+
+    // Valid PUT persists, fetches trackers, and broadcasts DataChanged.
+    let put = server
+        .client
+        .put(server.url("/api/settings/trackers"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(
+            serde_json::to_vec(&UpdateTrackerListSettingsRequest {
+                urls: vec![list_url.to_owned()],
+            })
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+    let put_outcome: TrackerListSettingsOutcome = read_json(put).await;
+    assert!(put_outcome.ok);
+    assert!(put_outcome.message.contains("2 tracker(s)"));
+    assert_eq!(put_outcome.settings.urls, vec![list_url]);
+    assert_eq!(put_outcome.settings.active_tracker_count, 2);
+    assert!(rx.try_recv().is_ok());
+
+    let updated: TrackerListSettingsSnapshot = read_json(
+        server
+            .client
+            .get(server.url("/api/settings/trackers"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(updated.urls, vec![list_url]);
+    assert_eq!(updated.active_tracker_count, 2);
+    assert_eq!(
+        updated.trackers,
+        vec![
+            "udp://t1.example:1337/announce",
+            "https://t2.example/announce"
+        ]
+    );
+    assert_eq!(updated.sources.len(), 1);
+    assert_eq!(updated.sources[0].tracker_count, 2);
+    assert!(updated.sources[0].last_error.is_none());
+
+    // Update feed and trigger manual refresh.
+    feed.set_body(list_url, "udp://t3.example:6969/announce\n");
+    let refresh = server
+        .client
+        .post(server.url("/api/settings/trackers/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh.status(), StatusCode::OK);
+    let refresh_outcome: TrackerListSettingsOutcome = read_json(refresh).await;
+    assert!(refresh_outcome.ok);
+    assert!(refresh_outcome.message.contains("1 tracker(s)"));
+    assert_eq!(
+        refresh_outcome.settings.trackers,
+        vec!["udp://t3.example:6969/announce"]
+    );
+
+    let after: TrackerListSettingsSnapshot = read_json(
+        server
+            .client
+            .get(server.url("/api/settings/trackers"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(after.trackers, vec!["udp://t3.example:6969/announce"]);
 }

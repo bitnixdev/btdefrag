@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use crate::db::own::OwnDb;
 use crate::swarm::commands::Command;
 use crate::swarm::downloads::Downloads;
+use crate::tracker::ExtraTrackers;
 
 use self::events::EventTx;
 
@@ -24,6 +25,7 @@ pub struct AppState {
     pub events: EventTx,
     pub command_tx: Option<mpsc::Sender<Command>>,
     pub downloads: Option<Arc<tokio::sync::Mutex<Downloads>>>,
+    pub extra_trackers: Option<ExtraTrackers>,
     pub ui_dir: Option<PathBuf>,
 }
 
@@ -31,7 +33,16 @@ pub fn routes(state: AppState) -> Router {
     Router::new()
         .route("/", get(assets::index))
         .route("/torrents/{hash}", get(assets::index))
+        .route("/settings", get(assets::index))
         .route("/api/dashboard", get(api::dashboard))
+        .route(
+            "/api/settings/trackers",
+            get(api::tracker_list_settings).put(api::update_tracker_list_settings),
+        )
+        .route(
+            "/api/settings/trackers/refresh",
+            post(api::refresh_tracker_lists),
+        )
         .route("/api/torrents/magnet", post(api::add_magnet))
         .route(
             "/api/torrents/upload",

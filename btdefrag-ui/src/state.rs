@@ -7,7 +7,7 @@ use rune::{FileHandle, TextEdit, Tx};
 use crate::backend::{Backend, BackendError, BackendReply, BackendSink, EventSink, FilePickSink};
 use crate::domain::{
     ActionKey, ActionKind, DashboardViewData, DownloadId, FileId, InfoHashHex, Route, ToastNotice,
-    TorrentDetailViewData, TransferFilter,
+    TorrentDetailViewData, TrackerListSettingsViewData, TransferFilter,
 };
 
 const DOWNLOAD_POLL_SECS: f64 = 1.5;
@@ -64,6 +64,7 @@ pub struct WorkspaceControls {
     pub search: TextEdit,
     pub composer: AddComposer,
     composer_gen: u64,
+    pub tracker_url_input: TextEdit,
 }
 
 impl WorkspaceControls {
@@ -180,6 +181,7 @@ enum SubmittedDraft {
         filename: String,
         data_dir: Option<String>,
     },
+    TrackerListUrl(String),
 }
 
 impl SubmittedDraft {
@@ -250,6 +252,7 @@ impl ActionTracker {
 pub struct ViewStore {
     dashboard: LoadState<Arc<DashboardViewData>>,
     torrent: LoadState<Arc<TorrentDetailViewData>>,
+    tracker_settings: LoadState<Arc<TrackerListSettingsViewData>>,
     actions: ActionTracker,
     toast: Option<ToastNotice>,
     controls: WorkspaceControls,
@@ -260,6 +263,7 @@ impl Default for ViewStore {
         Self {
             dashboard: LoadState::Idle,
             torrent: LoadState::Idle,
+            tracker_settings: LoadState::Idle,
             actions: ActionTracker::default(),
             toast: None,
             controls: WorkspaceControls::default(),
@@ -354,6 +358,7 @@ impl Transport {
                 self.backend
                     .fetch_torrent(hash.clone(), epoch, initial, sink)
             }
+            Route::Settings => self.backend.fetch_tracker_settings(epoch, initial, sink),
             Route::NotFound(_) => {}
         }
     }
@@ -401,6 +406,18 @@ impl UiState {
 
     pub fn torrent(&self) -> &LoadState<Arc<TorrentDetailViewData>> {
         &self.view.torrent
+    }
+
+    pub fn tracker_settings(&self) -> &LoadState<Arc<TrackerListSettingsViewData>> {
+        &self.view.tracker_settings
+    }
+
+    pub fn tracker_url_edit(&self) -> &TextEdit {
+        &self.view.controls.tracker_url_input
+    }
+
+    pub fn tracker_url_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.view.controls.tracker_url_input
     }
 
     pub fn toast(&self) -> Option<&ToastNotice> {
@@ -653,6 +670,50 @@ impl UiState {
         self.trigger_action(ActionKind::CancelDownload(id))
     }
 
+    pub fn add_tracker_list_url(&mut self) -> bool {
+        let candidate = self.view.controls.tracker_url_input.text.trim().to_owned();
+        if candidate.is_empty() {
+            return false;
+        }
+        let mut urls = self
+            .view
+            .tracker_settings
+            .ready()
+            .map(|s| s.urls.clone())
+            .unwrap_or_default();
+        if urls.iter().any(|existing| existing == &candidate) {
+            self.view.toast = Some(ToastNotice::new(
+                false,
+                "Tracker list URL is already configured",
+            ));
+            return false;
+        }
+        urls.push(candidate.clone());
+        let context = SubmissionContext {
+            composer_gen: self.view.controls.composer_gen(),
+            origin_route: self.route.clone(),
+            draft: SubmittedDraft::TrackerListUrl(candidate),
+        };
+        self.trigger_submission(ActionKind::SaveTrackerListUrls(urls), context)
+    }
+
+    pub fn remove_tracker_list_url(&mut self, target: &str) -> bool {
+        let Some(current) = self.view.tracker_settings.ready() else {
+            return false;
+        };
+        let urls: Vec<String> = current
+            .urls
+            .iter()
+            .filter(|url| url.as_str() != target)
+            .cloned()
+            .collect();
+        self.trigger_action(ActionKind::SaveTrackerListUrls(urls))
+    }
+
+    pub fn refresh_tracker_lists(&mut self) -> bool {
+        self.trigger_action(ActionKind::RefreshTrackerLists)
+    }
+
     pub fn start_initial_load(&mut self, initial_url: Option<&str>, tx: &mut Tx) -> bool {
         if let Some(url) = initial_url {
             self.route = Route::parse(url);
@@ -749,6 +810,21 @@ impl UiState {
                 }
                 true
             }
+            BackendReply::TrackerSettings {
+                epoch,
+                initial,
+                result,
+            } => {
+                if !self.refresh.finish(epoch) || self.route != Route::Settings {
+                    return false;
+                }
+                self.apply_tracker_settings_result(result, initial, tx);
+                self.sync_download_poll(tx);
+                if self.refresh.take_pending() {
+                    self.request_refresh(false);
+                }
+                true
+            }
             BackendReply::Action {
                 key,
                 action_id,
@@ -761,12 +837,45 @@ impl UiState {
                         self.view.toast = Some(ToastNotice::from_outcome(outcome));
                         if ok {
                             if key == ActionKey::new("add-magnet")
-                                && let Some(ctx) = submission
+                                && let Some(ref ctx) = submission
                                 && ctx.draft.matches(&self.view.controls.composer)
                             {
                                 self.view.controls.close_composer_if_gen(ctx.composer_gen);
                             }
                             self.request_refresh(false);
+                        }
+                    }
+                    Err(err) => {
+                        self.view.toast = Some(ToastNotice::new(false, err.to_string()));
+                    }
+                }
+                true
+            }
+            BackendReply::TrackerSettingsUpdated {
+                key,
+                action_id,
+                result,
+            } => {
+                let submission = self.view.actions.finish(&key, action_id);
+                match result {
+                    Ok((outcome, snapshot)) => {
+                        let ok = outcome.ok;
+                        self.view.toast = Some(ToastNotice::from_outcome(outcome));
+                        // Apply authoritative server snapshot immediately and fence older in-flight GETs.
+                        self.view.tracker_settings = LoadState::Ready(snapshot);
+                        if self.route == Route::Settings {
+                            self.refresh.reset_for_route();
+                        }
+                        if ok
+                            && key == ActionKey::new("tracker-settings")
+                            && let Some(ref ctx) = submission
+                            && matches!(
+                                &ctx.draft,
+                                SubmittedDraft::TrackerListUrl(submitted)
+                                    if self.view.controls.tracker_url_input.text.trim() == submitted
+                            )
+                        {
+                            self.view.controls.tracker_url_input = TextEdit::default();
                         }
                     }
                     Err(err) => {
@@ -848,6 +957,10 @@ impl UiState {
         self.navigate(Route::Dashboard, true, tx)
     }
 
+    pub fn open_settings(&mut self, tx: &mut Tx) -> bool {
+        self.navigate(Route::Settings, true, tx)
+    }
+
     fn request_refresh(&mut self, initial: bool) {
         if matches!(self.route, Route::NotFound(_)) {
             return;
@@ -862,6 +975,7 @@ impl UiState {
         match self.route {
             Route::Dashboard => self.view.dashboard = LoadState::Loading,
             Route::TorrentDetail(_) => self.view.torrent = LoadState::Loading,
+            Route::Settings => self.view.tracker_settings = LoadState::Loading,
             Route::NotFound(_) => {}
         }
     }
@@ -922,6 +1036,34 @@ impl UiState {
         }
     }
 
+    fn apply_tracker_settings_result(
+        &mut self,
+        result: Result<Arc<TrackerListSettingsViewData>, BackendError>,
+        initial: bool,
+        tx: &mut Tx,
+    ) {
+        if initial {
+            tx.instant();
+        }
+        match result {
+            Ok(data) => self.view.tracker_settings = LoadState::Ready(data),
+            Err(err) => {
+                let keep_existing = matches!(self.view.tracker_settings, LoadState::Ready(_))
+                    && !matches!(
+                        err,
+                        BackendError::Unavailable(_)
+                            | BackendError::NotFound(_)
+                            | BackendError::InvalidInput(_)
+                    );
+                if keep_existing {
+                    self.view.toast = Some(ToastNotice::new(false, err.to_string()));
+                } else {
+                    self.view.tracker_settings = LoadState::from_error(err);
+                }
+            }
+        }
+    }
+
     fn active_has_downloads(&self) -> bool {
         match self.route {
             Route::Dashboard => self
@@ -934,7 +1076,7 @@ impl UiState {
                 .torrent
                 .ready()
                 .is_some_and(|d| d.has_active_downloads()),
-            Route::NotFound(_) => false,
+            Route::Settings | Route::NotFound(_) => false,
         }
     }
 
