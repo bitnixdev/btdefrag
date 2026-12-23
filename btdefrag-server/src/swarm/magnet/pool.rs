@@ -56,6 +56,7 @@ pub enum MetadataPhase {
     SearchingPeers,
     DownloadingMetadata,
     FetchingPieceLayers,
+    AwaitingRegistration,
 }
 
 /// Live, lock-free progress snapshot published by a resolving magnet.
@@ -83,6 +84,10 @@ impl Default for MetadataProgress {
 }
 
 impl MetadataProgress {
+    pub fn awaiting_registration(&self) -> bool {
+        self.phase == MetadataPhase::AwaitingRegistration
+    }
+
     pub fn status_detail(&self) -> String {
         match self.phase {
             MetadataPhase::DownloadingMetadata => match self.pieces_total {
@@ -107,6 +112,7 @@ impl MetadataProgress {
                     }
                 ),
             },
+            MetadataPhase::AwaitingRegistration => "Awaiting registration".to_owned(),
             MetadataPhase::FetchingPieceLayers => "Fetching v2 piece layers\u{2026}".to_owned(),
             MetadataPhase::SearchingPeers => {
                 if let Some(ref msg) = self.last_error {
@@ -726,6 +732,12 @@ impl MetadataPool {
         progress: &watch::Sender<MetadataProgress>,
         cancel: CancellationToken,
     ) -> Result<ResolvedMagnet> {
+        let total = info.len().div_ceil(METADATA_PIECE_SIZE) as u32;
+        progress.send_modify(|p| {
+            p.pieces_received = total;
+            p.pieces_total = Some(total);
+            p.last_error = None;
+        });
         let plans = LayerPlan::for_metadata(&info)?;
         let layers = if plans.is_empty() {
             Vec::new()
@@ -763,6 +775,10 @@ impl MetadataPool {
             .map(|(_, topic)| *topic)
             .unwrap_or_else(|| self.expected.wire_hash());
         let meta = Metainfo::restore(&info, layers, tiers)?;
+        progress.send_modify(|p| {
+            p.phase = MetadataPhase::AwaitingRegistration;
+            p.peers_connected = 0;
+        });
         Ok(ResolvedMagnet::new(meta, topic, Vec::new()))
     }
 
@@ -1393,6 +1409,8 @@ mod tests {
         assert_eq!(meta.info_hash, hash);
         assert_eq!(meta.info_dict_bytes, info);
         assert_eq!(progress_rx.borrow().pieces_total, Some(2));
+        assert_eq!(progress_rx.borrow().pieces_received, 2);
+        assert!(progress_rx.borrow().awaiting_registration());
 
         task_a.abort();
         task_b.abort();

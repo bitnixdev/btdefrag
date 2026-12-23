@@ -1,11 +1,19 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
-use log::{info, warn};
-use tokio::sync::mpsc;
+use futures::StreamExt;
+use log::info;
+use tokio::sync::{mpsc, oneshot};
 use walkdir::WalkDir;
 
-use crate::storage::file_store::{FileStore, RegisterResult};
+use crate::storage::file_store::{FileStore, PreparedFile, RegisterResult, Registration};
 
 /// Progress while a directory scan is walking or registering files.
 pub enum ScanProgress {
@@ -15,12 +23,25 @@ pub enum ScanProgress {
         registered: u64,
         skipped: u64,
         current: PathBuf,
+        rates: ScanRates,
     },
     Reconciling {
         found: u64,
         registered: u64,
         skipped: u64,
     },
+}
+
+pub struct ScanRates {
+    pub hashed: u64,
+    pub remaining: u64,
+    pub elapsed: Duration,
+    pub processed: u64,
+}
+
+pub(crate) struct ScanBatch {
+    pub(crate) files: Vec<PreparedFile>,
+    pub(crate) reply: oneshot::Sender<Result<Vec<Result<Registration>>>>,
 }
 
 /// Result of a directory scan.
@@ -38,11 +59,19 @@ pub struct ScanResult {
 /// A directory scan that walks paths and registers files via FileStore.
 pub struct DirectoryScan {
     file_store: FileStore,
+    workers: Option<u8>,
 }
 
 impl DirectoryScan {
     pub fn new(file_store: FileStore) -> Self {
-        Self { file_store }
+        Self {
+            file_store,
+            workers: None,
+        }
+    }
+
+    pub(crate) fn with_workers(self, workers: Option<u8>) -> Self {
+        Self { workers, ..self }
     }
 
     /// Scan the given directories, registering all regular files.
@@ -54,95 +83,152 @@ impl DirectoryScan {
         include_dotfiles: bool,
         progress_tx: &mpsc::Sender<ScanProgress>,
     ) -> Result<ScanResult> {
-        let _ = progress_tx.send(ScanProgress::Walking).await;
+        self.run(dirs, include_dotfiles, progress_tx, None).await
+    }
 
-        // Collect all file paths using spawn_blocking (walkdir is sync).
-        let dirs_owned: Vec<String> = dirs.to_vec();
-        let paths: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+    pub(crate) async fn run(
+        &self,
+        dirs: &[String],
+        include_dotfiles: bool,
+        progress_tx: &mpsc::Sender<ScanProgress>,
+        batches: Option<mpsc::Sender<ScanBatch>>,
+    ) -> Result<ScanResult> {
+        let concurrency = self.workers.map(usize::from).unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .min(4)
+        });
+        anyhow::ensure!(
+            (1..=32).contains(&concurrency),
+            "scan workers must be 1..=32"
+        );
+        let _ = progress_tx.send(ScanProgress::Walking).await;
+        let dirs_owned = dirs.to_vec();
+        let (paths, mut errors) = tokio::task::spawn_blocking(move || {
             let mut paths = Vec::new();
-            for dir in &dirs_owned {
-                let walker = WalkDir::new(dir).follow_links(false);
-                let mut it = walker.into_iter();
-                while let Some(entry) = it.next() {
-                    match entry {
-                        Ok(e) => {
-                            let name = e.file_name().to_string_lossy();
-                            if !include_dotfiles && e.depth() > 0 && name.starts_with('.') {
-                                if e.file_type().is_dir() {
-                                    it.skip_current_dir();
-                                }
-                                continue;
-                            }
-                            if e.file_type().is_file() {
-                                paths.push(e.into_path());
-                            }
-                        }
-                        Err(e) => {
-                            warn!("walk error: {}", e);
-                        }
+            let mut errors = Vec::new();
+            for dir in dirs_owned {
+                for item in WalkDir::new(dir)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_entry(|e| {
+                        include_dotfiles
+                            || e.depth() == 0
+                            || !e.file_name().to_string_lossy().starts_with('.')
+                    })
+                {
+                    match item {
+                        Ok(e) if e.file_type().is_file() => match e.metadata() {
+                            Ok(m) => paths.push((e.into_path(), m.len())),
+                            Err(e) => errors.push(e.to_string()),
+                        },
+                        Ok(_) => {}
+                        Err(e) => errors.push(e.to_string()),
                     }
                 }
             }
-            paths
+            (paths, errors)
         })
         .await
         .context("directory walk task panicked")?;
-
         let files_found = paths.len() as u64;
-        let file_paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-        let mut files_registered = 0u64;
-        let mut files_skipped = 0u64;
-        let mut seen_files_map: std::collections::BTreeMap<i64, String> =
-            std::collections::BTreeMap::new();
-        let mut errors = Vec::new();
+        let total = paths.iter().map(|(_, len)| *len).sum::<u64>();
+        let file_paths = paths.iter().map(|(p, _)| p.display().to_string()).collect();
+        let mut files_registered = 0;
+        let mut files_skipped = 0;
+        let mut seen_files_map = std::collections::BTreeMap::new();
         let mut edited_paths = Vec::new();
-
-        let _ = progress_tx
-            .send(ScanProgress::Registering {
-                found: files_found,
-                registered: 0,
-                skipped: 0,
-                current: PathBuf::new(),
+        let mut current = paths.first().map(|(p, _)| p.clone()).unwrap_or_default();
+        let started = Instant::now();
+        let bytes = Arc::new(AtomicU64::new(0));
+        let mut accounted = 0u64;
+        let mut hashed_done = 0u64;
+        let work = futures::stream::iter(paths)
+            .map(|(path, len)| {
+                let bytes = bytes.clone();
+                let store = self.file_store.clone();
+                // A lookup must keep polling even while the catalog waits for a
+                // write connection. Never park a pooled connection in the stream.
+                tokio::spawn(async move {
+                    let result = store.prepare(&path, Some(bytes)).await;
+                    (path, len, result)
+                })
             })
-            .await;
-
-        for (i, path) in paths.iter().enumerate() {
-            if (i + 1) % 1000 == 0 {
-                info!("scan progress: {}/{} files", i + 1, files_found);
-            }
-
-            match self.file_store.register_file_tracking(path).await {
-                Ok((RegisterResult::Registered(file_id), edited)) => {
-                    files_registered += 1;
-                    edited_paths.extend(edited);
-                    let canonical = tokio::fs::canonicalize(path)
+            .buffer_unordered(concurrency);
+        let chunks = tokio_stream::StreamExt::chunks_timeout(work, 32, Duration::from_millis(100));
+        tokio::pin!(chunks);
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = timer.tick() => None,
+                chunk = chunks.next() => Some(chunk),
+            };
+            if let Some(Some(chunk)) = chunk {
+                let mut files = Vec::with_capacity(chunk.len());
+                for item in chunk {
+                    let (path, len, result) = item.context("scan worker failed")?;
+                    current = path;
+                    accounted = accounted.saturating_add(len);
+                    match result {
+                        Ok(file) => {
+                            hashed_done += file.hashed_bytes();
+                            files.push(file);
+                        }
+                        Err(e) => errors.push(format!("{}: {e:#}", current.display())),
+                    }
+                }
+                let rows = if let Some(tx) = &batches {
+                    let (reply, rx) = oneshot::channel();
+                    tx.send(ScanBatch { files, reply })
                         .await
-                        .unwrap_or_else(|_| path.clone());
-                    seen_files_map.insert(file_id, canonical.to_string_lossy().into_owned());
+                        .map_err(|_| anyhow::anyhow!("scan catalog stopped"))?;
+                    rx.await??
+                } else {
+                    self.file_store.commit_batch(files).await?
+                };
+                for row in rows {
+                    match row {
+                        Ok(row) => {
+                            let id = match row.result {
+                                RegisterResult::Registered(id) => {
+                                    files_registered += 1;
+                                    id
+                                }
+                                RegisterResult::AlreadyKnown(id) => {
+                                    files_skipped += 1;
+                                    id
+                                }
+                            };
+                            edited_paths.extend(row.edited);
+                            seen_files_map.insert(id, row.path);
+                        }
+                        Err(e) => errors.push(format!("{e:#}")),
+                    }
                 }
-                Ok((RegisterResult::AlreadyKnown(file_id), edited)) => {
-                    files_skipped += 1;
-                    edited_paths.extend(edited);
-                    let canonical = tokio::fs::canonicalize(path)
-                        .await
-                        .unwrap_or_else(|_| path.clone());
-                    seen_files_map.insert(file_id, canonical.to_string_lossy().into_owned());
-                }
-                Err(e) => {
-                    errors.push(format!("{}: {}", path.display(), e));
-                }
+                continue;
             }
-
-            // Send progress every 10 files
-            if (i + 1) % 10 == 0 || i + 1 == paths.len() {
-                let _ = progress_tx
-                    .send(ScanProgress::Registering {
-                        found: files_found,
-                        registered: files_registered,
-                        skipped: files_skipped,
-                        current: path.clone(),
-                    })
-                    .await;
+            let hashed = bytes.load(Ordering::Relaxed);
+            let processed = accounted
+                .saturating_add(hashed.saturating_sub(hashed_done))
+                .min(total);
+            let _ = progress_tx
+                .send(ScanProgress::Registering {
+                    found: files_found,
+                    registered: files_registered,
+                    skipped: files_skipped,
+                    current: current.clone(),
+                    rates: ScanRates {
+                        hashed,
+                        remaining: total - processed,
+                        elapsed: started.elapsed(),
+                        processed,
+                    },
+                })
+                .await;
+            if chunk.is_some() {
+                break;
             }
         }
 
@@ -185,6 +271,73 @@ impl DirectoryScan {
 mod tests {
     use super::*;
     use crate::db::own::OwnDb;
+
+    /// Compare worker counts on the same warm files, with a fresh index each run.
+    #[tokio::test]
+    #[ignore = "manual throughput probe; writes 128 MiB to a temporary directory"]
+    async fn scan_throughput() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut data = vec![0u8; 8 * 1024 * 1024];
+        for i in 0..16 {
+            data[0] = i;
+            std::fs::write(dir.path().join(i.to_string()), &data)?;
+        }
+        for n in [1, 4] {
+            let db = OwnDb::connect_in_memory().await?;
+            let scan = DirectoryScan::new(FileStore::new(db)).with_workers(Some(n));
+            let (tx, _) = mpsc::channel(1);
+            let start = Instant::now();
+            let result = scan
+                .scan_directories(&[dir.path().display().to_string()], false, &tx)
+                .await?;
+            assert_eq!(result.seen_files.len(), 16, "{:?}", result.errors);
+            eprintln!(
+                "{n} workers: {:.1} MiB/s",
+                128.0 / start.elapsed().as_secs_f64()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_rescan_hashes_only_new_bytes_and_preserves_renamed_identity() -> Result<()> {
+        let db = OwnDb::connect_in_memory().await?;
+        let dir = tempfile::tempdir()?;
+        for i in 0..67u8 {
+            std::fs::write(dir.path().join(i.to_string()), [i; 4097])?;
+        }
+        let paths = [dir.path().display().to_string()];
+        let scan = DirectoryScan::new(FileStore::new(db.clone()));
+        let (tx, mut rx) = mpsc::channel(32);
+        let first = scan.scan_directories(&paths, false, &tx).await?;
+        assert_eq!(first.files_registered, 67);
+        let original = first
+            .seen_files
+            .iter()
+            .find(|(_, p)| p.ends_with("/0"))
+            .unwrap()
+            .0;
+        while rx.try_recv().is_ok() {}
+        std::fs::rename(dir.path().join("0"), dir.path().join("moved"))?;
+        std::fs::write(dir.path().join("1"), b"replacement")?;
+        let second = scan.scan_directories(&paths, false, &tx).await?;
+        assert_eq!((second.files_registered, second.files_skipped), (1, 66));
+        assert!(
+            second
+                .seen_files
+                .iter()
+                .any(|(id, p)| *id == original && p.ends_with("/moved"))
+        );
+        let mut last = None;
+        while let Ok(event) = rx.try_recv() {
+            if let ScanProgress::Registering { rates, .. } = event {
+                last = Some(rates);
+            }
+        }
+        let last = last.unwrap();
+        assert_eq!((last.hashed, last.remaining), (11, 0));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn scan_registers_empty_zero_byte_files() -> Result<()> {

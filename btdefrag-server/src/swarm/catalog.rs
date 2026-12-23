@@ -112,6 +112,7 @@ pub struct SeedCatalog {
     /// deterministically produced zero hits, avoiding repeated disk hashing on
     /// unchanged rescans.
     scan_miss_cache: HashMap<i64, u64>,
+    scan_workers: Option<u8>,
 }
 
 impl SeedCatalog {
@@ -132,8 +133,16 @@ impl SeedCatalog {
             listen_port,
             active_swarms: HashMap::new(),
             scan_miss_cache: HashMap::new(),
+            scan_workers: None,
             super_seed: false,
             http_seed: false,
+        }
+    }
+
+    pub fn with_scan_workers(self, scan_workers: Option<u8>) -> Self {
+        Self {
+            scan_workers,
+            ..self
         }
     }
 
@@ -208,6 +217,34 @@ impl SeedCatalog {
         Ok((existed, label))
     }
 
+    pub(super) fn directory_scan(&self) -> DirectoryScan {
+        DirectoryScan::new(self.file_store.clone()).with_workers(self.scan_workers)
+    }
+
+    pub(super) async fn commit_scan_batch(
+        &mut self,
+        files: Vec<crate::storage::file_store::PreparedFile>,
+    ) -> Result<Vec<Result<crate::storage::file_store::Registration>>> {
+        let mut rows = self.file_store.commit_batch(files).await?;
+        let edited = rows
+            .iter_mut()
+            .flatten()
+            .flat_map(|row| std::mem::take(&mut row.edited))
+            .collect::<Vec<_>>();
+        self.invalidate_scan_edits(&edited).await?;
+        Ok(rows)
+    }
+
+    async fn invalidate_scan_edits(&mut self, edited: &[String]) -> Result<()> {
+        if !edited.is_empty() {
+            let topics = self.db.invalidate_edited_paths(edited).await?;
+            if !topics.is_empty() {
+                self.sync_invalidated_swarms(&topics).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Scan paths into the file store, then reconcile memberships (including
     /// partial / swiss-cheese / truncated / renamed files via piece-hash matching)
     /// and re-verify + refresh any affected torrents.
@@ -217,19 +254,19 @@ impl SeedCatalog {
         include_dotfiles: bool,
         progress_tx: &mpsc::Sender<ScanProgress>,
     ) -> Result<ScanResult> {
-        let mut result = DirectoryScan::new(self.file_store.clone())
+        let result = self
+            .directory_scan()
             .scan_directories(paths, include_dotfiles, progress_tx)
             .await?;
+        self.finish_scan(result, progress_tx).await
+    }
 
-        if !result.edited_paths.is_empty() {
-            let topics = self
-                .db
-                .invalidate_edited_paths(&result.edited_paths)
-                .await?;
-            if !topics.is_empty() {
-                self.sync_invalidated_swarms(&topics).await;
-            }
-        }
+    pub(super) async fn finish_scan(
+        &mut self,
+        mut result: ScanResult,
+        progress_tx: &mpsc::Sender<ScanProgress>,
+    ) -> Result<ScanResult> {
+        self.invalidate_scan_edits(&result.edited_paths).await?;
 
         let _ = progress_tx
             .send(ScanProgress::Reconciling {
@@ -2057,7 +2094,7 @@ impl SeedCatalog {
             .ok_or_else(|| anyhow::anyhow!("torrent not found"))?;
 
         // Scan the provided paths into managed_files (dummy progress channel for attach)
-        let scan = DirectoryScan::new(self.file_store.clone());
+        let scan = self.directory_scan();
         let (dummy_tx, _) = mpsc::channel::<ScanProgress>(1);
         let scan_result = scan.scan_directories(paths, false, &dummy_tx).await?;
         info!(

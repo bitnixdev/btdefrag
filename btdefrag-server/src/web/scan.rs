@@ -37,6 +37,7 @@ impl ScanTracker {
             files_registered: 0,
             files_skipped: 0,
             current_path: String::new(),
+            rates: None,
             errors: Vec::new(),
             error: None,
         });
@@ -57,7 +58,14 @@ impl ScanTracker {
                 registered,
                 skipped,
                 current,
+                rates,
             } => {
+                status.rates = Some(btdefrag_web_types::ScanRates {
+                    bytes_hashed: rates.hashed,
+                    bytes_remaining: rates.remaining,
+                    elapsed_ms: rates.elapsed.as_millis() as u64,
+                    bytes_processed: rates.processed,
+                });
                 status.phase = "registering".to_owned();
                 status.files_found = found;
                 status.files_registered = registered;

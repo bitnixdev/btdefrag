@@ -51,6 +51,10 @@ struct Args {
     #[arg(long, env = "BTDEFRAG_DB")]
     db: Option<PathBuf>,
 
+    /// Concurrent scan hashes (1-32; defaults to available CPUs, capped at 4)
+    #[arg(long, env="BTDEFRAG_SCAN_WORKERS",value_parser=clap::value_parser!(u8).range(1..=32))]
+    scan_workers: Option<u8>,
+
     /// Bitmagnet PostgreSQL connection string (read-only)
     #[arg(long, env = "BITMAGNET_DB")]
     bitmagnet_db: Option<String>,
@@ -485,6 +489,7 @@ async fn main() -> Result<()> {
             listen_port,
             tracker_client.clone(),
         )
+        .with_scan_workers(args.scan_workers)
         .superseeding(args.super_seed)
         .http_seeding(args.http_seed_listen.is_some());
 

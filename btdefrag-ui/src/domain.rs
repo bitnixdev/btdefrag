@@ -336,6 +336,7 @@ impl TorrentMetaVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TorrentStatus {
     FetchingMetadata,
+    AwaitingRegistration,
     Failed,
     Seeding,
     Registered,
@@ -347,6 +348,7 @@ pub enum TorrentStatus {
 impl TorrentStatus {
     pub fn parse(raw: &str) -> Self {
         match raw {
+            "awaiting_registration" => Self::AwaitingRegistration,
             "fetching_metadata" | "resolving" => Self::FetchingMetadata,
             "failed" => Self::Failed,
             "seeding" => Self::Seeding,
@@ -360,6 +362,7 @@ impl TorrentStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::FetchingMetadata => "fetching metadata",
+            Self::AwaitingRegistration => "awaiting registration",
             Self::Failed => "failed",
             Self::Seeding => "seeding",
             Self::Registered => "registered",
@@ -371,7 +374,7 @@ impl TorrentStatus {
 
     pub fn badge_variant(self) -> BadgeVariant {
         match self {
-            Self::FetchingMetadata => BadgeVariant::Accent,
+            Self::FetchingMetadata | Self::AwaitingRegistration => BadgeVariant::Accent,
             Self::Failed => BadgeVariant::Danger,
             Self::Seeding => BadgeVariant::Success,
             Self::Registered => BadgeVariant::Neutral,
@@ -382,7 +385,11 @@ impl TorrentStatus {
     }
 
     pub fn is_pending_magnet(self) -> bool {
-        matches!(self, Self::FetchingMetadata | Self::Failed)
+        self.is_resolving() || self == Self::Failed
+    }
+
+    pub fn is_resolving(self) -> bool {
+        matches!(self, Self::FetchingMetadata | Self::AwaitingRegistration)
     }
 }
 
@@ -484,9 +491,7 @@ impl TransferFilter {
         match self {
             Self::All => true,
             Self::Seeding => t.status == TorrentStatus::Seeding,
-            Self::Downloading => {
-                t.downloading_files > 0 || t.status == TorrentStatus::FetchingMetadata
-            }
+            Self::Downloading => t.downloading_files > 0 || t.status.is_resolving(),
             Self::Partial => {
                 !t.status.is_pending_magnet() && t.pieces.has_any() && t.pieces.is_partial()
             }
@@ -851,6 +856,7 @@ pub struct ScanStatusItem {
     pub files_registered: u64,
     pub files_skipped: u64,
     pub current_path: String,
+    pub rates: Option<btdefrag_web_types::ScanRates>,
     pub errors: Vec<String>,
     pub error: Option<String>,
 }
@@ -865,6 +871,26 @@ impl ScanStatusItem {
         } else {
             None
         }
+    }
+
+    pub fn throughput(&self) -> Option<String> {
+        let rates = self.rates.as_ref()?;
+        if self.phase != "registering" || rates.elapsed_ms < 1000 {
+            return None;
+        }
+        let seconds = rates.elapsed_ms as f64 / 1000.0;
+        let mib = rates.bytes_hashed as f64 / 1048576.0 / seconds;
+        let files = (self.files_registered + self.files_skipped) as f64 / seconds;
+        let remaining = ByteSize::new(rates.bytes_remaining as i64);
+        let mut line = format!("{mib:.1} MiB/s · {files:.1} files/s · {remaining} remaining");
+        if rates.bytes_processed > 0 && rates.bytes_remaining > 0 {
+            let minutes = (seconds * rates.bytes_remaining as f64
+                / rates.bytes_processed as f64
+                / 60.)
+                .ceil() as u64;
+            line.push_str(&format!(" · ETA {}h {:02}m", minutes / 60, minutes % 60));
+        }
+        Some(line)
     }
 
     pub fn phase_label(&self) -> &'static str {
@@ -918,6 +944,7 @@ impl From<ScanStatusSummary> for ScanStatusItem {
             files_registered: wire.files_registered,
             files_skipped: wire.files_skipped,
             current_path: wire.current_path,
+            rates: wire.rates,
             errors: wire.errors,
             error: wire.error,
         }
@@ -1193,9 +1220,7 @@ impl DashboardViewData {
     }
 
     pub fn has_resolving_magnets(&self) -> bool {
-        self.torrents
-            .iter()
-            .any(|t| t.status == TorrentStatus::FetchingMetadata)
+        self.torrents.iter().any(|t| t.status.is_resolving())
     }
 
     pub fn filter_count(&self, filter: TransferFilter) -> usize {
@@ -1338,7 +1363,7 @@ impl TorrentDetailViewData {
     }
 
     pub fn is_resolving_magnet(&self) -> bool {
-        self.status == TorrentStatus::FetchingMetadata
+        self.status.is_resolving()
     }
 
     pub fn can_cancel_magnet(&self) -> bool {

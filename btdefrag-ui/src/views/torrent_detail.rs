@@ -69,7 +69,7 @@ impl View for TorrentDetailView {
                     .gap(24.0)
                     .child(header(kit, state, data))
                     .child(info_grid(kit, data, narrow));
-                if data.status == TorrentStatus::FetchingMetadata {
+                if data.is_resolving_magnet() {
                     let detail = data
                         .status_detail
                         .as_deref()
@@ -78,7 +78,11 @@ impl View for TorrentDetailView {
                         .child(status_callout(
                             kit,
                             CalloutVariant::Info,
-                            "Fetching magnet metadata",
+                            if data.status == TorrentStatus::AwaitingRegistration {
+                                "Metadata verified"
+                            } else {
+                                "Fetching magnet metadata"
+                            },
                             detail,
                             "magnet-resolving-callout",
                         ))

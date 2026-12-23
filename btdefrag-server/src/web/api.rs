@@ -281,6 +281,7 @@ pub(super) async fn dashboard(
             .try_into()
             .ok()
             .and_then(|hash: [u8; 20]| live_magnets.get(&hash));
+        let awaiting = live.is_some_and(|p| p.awaiting_registration());
         let (have_pieces, total_pieces, peer_count, status_detail) = match (pending.state, live) {
             (PendingMagnetState::Resolving, Some(progress)) => (
                 u64::from(progress.pieces_received),
@@ -303,7 +304,12 @@ pub(super) async fn dashboard(
         torrents.push(TorrentSummary {
             info_hash: hex::encode(&pending.info_hash),
             name: pending.display_name,
-            state: pending.state.ui_state().to_owned(),
+            state: if awaiting && matches!(pending.state, PendingMagnetState::Resolving) {
+                "awaiting_registration"
+            } else {
+                pending.state.ui_state()
+            }
+            .to_owned(),
             meta_version: String::new(),
             have_pieces,
             total_pieces,
@@ -480,6 +486,7 @@ pub(super) async fn torrent_detail(
                     .pending_magnets
                     .as_ref()
                     .and_then(|pm| pm.live_progress(info_hash.as_bytes()));
+                let awaiting = live.as_ref().is_some_and(|p| p.awaiting_registration());
                 let (have_pieces, total_pieces, peer_count, status_detail) =
                     match (pending.state, live) {
                         (PendingMagnetState::Resolving, Some(progress)) => (
@@ -503,7 +510,12 @@ pub(super) async fn torrent_detail(
                 return Ok(Json(TorrentDetailSnapshot {
                     info_hash: hex::encode(&pending.info_hash),
                     name: pending.display_name,
-                    state: pending.state.ui_state().to_owned(),
+                    state: if awaiting && matches!(pending.state, PendingMagnetState::Resolving) {
+                        "awaiting_registration"
+                    } else {
+                        pending.state.ui_state()
+                    }
+                    .to_owned(),
                     meta_version: String::new(),
                     have_pieces,
                     total_pieces,

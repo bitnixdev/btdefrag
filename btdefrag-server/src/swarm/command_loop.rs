@@ -35,7 +35,40 @@ impl SeedingLoop {
         }
 
         while let Some(cmd) = self.rx.recv().await {
-            self.handle_command(cmd).await;
+            if let Command::Scan {
+                paths,
+                include_dotfiles,
+                progress_tx,
+                reply,
+            } = cmd
+            {
+                let scan = self.catalog.directory_scan();
+                let (tx, mut batches) = mpsc::channel(1);
+                let result = {
+                    let work = scan.run(&paths, include_dotfiles, &progress_tx, Some(tx));
+                    tokio::pin!(work);
+                    loop {
+                        tokio::select! {
+                            result = &mut work => break result,
+                            Some(batch) = batches.recv() => {
+                                let result = self.catalog.commit_scan_batch(batch.files).await;
+                                let _ = batch.reply.send(result);
+                            }
+                            Some(other) = self.rx.recv() => self.handle_command(other).await,
+                        }
+                    }
+                };
+                let result = match result {
+                    Ok(result) => self.catalog.finish_scan(result, &progress_tx).await,
+                    Err(e) => Err(e),
+                };
+                if result.is_ok() {
+                    self.emit_event();
+                }
+                let _ = reply.send(result);
+            } else {
+                self.handle_command(cmd).await;
+            }
         }
 
         info!("seeding loop shutting down (channel closed)");
@@ -176,20 +209,8 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
 
-            Command::Scan {
-                paths,
-                include_dotfiles,
-                progress_tx,
-                reply,
-            } => {
-                let result = self
-                    .catalog
-                    .scan(&paths, include_dotfiles, &progress_tx)
-                    .await;
-                if result.is_ok() {
-                    self.emit_event();
-                }
-                let _ = reply.send(result);
+            Command::Scan { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!("directory scan already running")));
             }
 
             Command::FillFile {
@@ -225,6 +246,58 @@ mod tests {
     use crate::bep::bep_0052::metainfo::TorrentVersion;
     use crate::swarm::inbound::SwarmRoutes;
     use crate::tracker::TrackerClient;
+
+    #[tokio::test]
+    async fn registration_completes_while_scan_progress_is_backpressured() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("unrelated"), b"abc")?;
+        let db = crate::db::own::OwnDb::connect_in_memory().await?;
+        let catalog = SeedCatalog::new(
+            db,
+            SwarmRoutes::default(),
+            [1; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (tx, rx) = mpsc::channel(4);
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let actor = tokio::spawn(SeedingLoop::new(catalog, rx, events).run());
+        let (progress_tx, mut progress) = mpsc::channel(1);
+        let (reply, scan) = oneshot::channel();
+        tx.send(Command::Scan {
+            paths: vec![dir.path().display().to_string()],
+            include_dotfiles: false,
+            progress_tx,
+            reply,
+        })
+        .await
+        .unwrap();
+        let meta = crate::torrent::Metainfo::restore(
+            b"d6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrste",
+            vec![],
+            vec![],
+        )?;
+        let (reply, registered) = oneshot::channel();
+        tx.send(Command::RegisterMetainfo {
+            meta: Box::new(meta),
+            data_directory: None,
+            preferred_topic: None,
+            gate: crate::swarm::commands::RegistrationGate::new(),
+            reply,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), registered).await???;
+        assert!(matches!(
+            progress.recv().await,
+            Some(crate::storage::scan::ScanProgress::Walking)
+        ));
+        drop(progress);
+        assert_eq!(scan.await??.files_registered, 1);
+        drop(tx);
+        actor.await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn start_torrent_conflict_emits_data_changed_event() {

@@ -202,6 +202,14 @@ pub struct ScanDirectoryRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanRates {
+    pub bytes_hashed: u64,
+    pub bytes_remaining: u64,
+    pub elapsed_ms: u64,
+    pub bytes_processed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanStatusSummary {
     pub active: bool,
     pub phase: String,
@@ -210,6 +218,8 @@ pub struct ScanStatusSummary {
     pub files_registered: u64,
     pub files_skipped: u64,
     pub current_path: String,
+    #[serde(default)]
+    pub rates: Option<ScanRates>,
     pub errors: Vec<String>,
     pub error: Option<String>,
 }

@@ -592,6 +592,9 @@ fn scan_status_card(kit: &Kit, scan: &ScanStatusItem) -> El {
                 .key("scan-progress-bar"),
         );
     }
+    if let Some(line) = scan.throughput() {
+        card = card.child(text(line).font(kit.ty.text_small));
+    }
     if scan.active && !scan.current_path.is_empty() {
         card = card.child(
             text(scan.current_path.clone())

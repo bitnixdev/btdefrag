@@ -204,6 +204,20 @@ impl OwnDb {
         size: i64,
         v2_pieces_root: Option<&[u8]>,
     ) -> Result<i64> {
+        let mut conn = self.pool.acquire().await?;
+        Self::store_digest(&mut conn, sha256, size, v2_pieces_root).await
+    }
+
+    pub(crate) async fn begin_scan_batch(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    pub(crate) async fn store_digest(
+        conn: &mut sqlx::SqliteConnection,
+        sha256: &[u8],
+        size: i64,
+        v2_pieces_root: Option<&[u8]>,
+    ) -> Result<i64> {
         let row = sqlx::query_scalar::<_, i64>(
             "INSERT INTO managed_files (content_sha256, size, v2_pieces_root)
              VALUES (?1, ?2, ?3)
@@ -215,7 +229,7 @@ impl OwnDb {
         .bind(sha256)
         .bind(size)
         .bind(v2_pieces_root)
-        .fetch_one(&self.pool)
+        .fetch_one(conn)
         .await
         .context("upsert_managed_file_with_v2_root failed")?;
 
@@ -254,6 +268,20 @@ impl OwnDb {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .context("begin upsert_file_location tx")?;
+        let edited_paths =
+            Self::store_location(&mut tx, file_id, path, inode, device, mtime_ns).await?;
+        tx.commit().await.context("commit upsert_file_location")?;
+        Ok(edited_paths)
+    }
+
+    pub(crate) async fn store_location(
+        tx: &mut sqlx::SqliteConnection,
+        file_id: i64,
+        path: &str,
+        inode: i64,
+        device: i64,
+        mtime_ns: Option<i64>,
+    ) -> Result<Vec<String>> {
         let prior = sqlx::query_as::<_, (i64, i64, i64)>(
             "SELECT file_id, inode, device FROM file_locations WHERE path = ?1",
         )
@@ -330,8 +358,6 @@ impl OwnDb {
             .await
             .context("prune orphaned managed_file failed")?;
         }
-
-        tx.commit().await.context("commit upsert_file_location")?;
         Ok(edited_paths)
     }
 
@@ -525,6 +551,17 @@ impl OwnDb {
         size: i64,
         mtime_ns: i64,
     ) -> Result<Option<i64>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::verified_inode(&mut conn, inode, device, size, mtime_ns).await
+    }
+
+    pub(crate) async fn verified_inode(
+        conn: &mut sqlx::SqliteConnection,
+        inode: i64,
+        device: i64,
+        size: i64,
+        mtime_ns: i64,
+    ) -> Result<Option<i64>> {
         sqlx::query_scalar::<_, i64>(
             "SELECT fl.file_id
              FROM file_locations fl
@@ -537,7 +574,7 @@ impl OwnDb {
         .bind(device)
         .bind(size)
         .bind(mtime_ns)
-        .fetch_optional(&self.pool)
+        .fetch_optional(conn)
         .await
         .context("find_verified_location_by_inode failed")
     }
@@ -1470,33 +1507,32 @@ impl OwnDb {
         if seen_files.is_empty() {
             return Ok(Vec::new());
         }
-        let ids: Vec<i64> = seen_files.iter().map(|(id, _)| *id).collect();
-        let rows = sqlx::query_as::<_, (i64, i64, Option<Vec<u8>>)>(
-            "SELECT mf.id, mf.size, mf.v2_pieces_root
-             FROM managed_files mf
-             WHERE mf.paused = 0
-               AND mf.id IN (SELECT value FROM json_each(?1))",
-        )
-        .bind(sqlx::types::Json(&ids))
-        .fetch_all(&self.pool)
-        .await
-        .context("find_managed_files_for_scanned failed")?;
-
-        let meta_by_id: std::collections::HashMap<i64, (i64, Option<Vec<u8>>)> = rows
-            .into_iter()
-            .map(|(id, size, root)| (id, (size, root)))
-            .collect();
-
-        let mut result = Vec::with_capacity(meta_by_id.len());
-        for (file_id, disk_path) in seen_files {
-            if let Some((size, v2_pieces_root)) = meta_by_id.get(file_id) {
-                result.push(ScannedManagedFile {
-                    file_id: *file_id,
-                    size: *size,
-                    v2_pieces_root: v2_pieces_root.clone(),
-                    disk_path: disk_path.clone(),
-                });
-            }
+        // Commands can detach or replace a path between batch commit and
+        // reconciliation. Only return pairs still bound to that exact file.
+        let mut result = Vec::with_capacity(seen_files.len());
+        for batch in seen_files.chunks(4096) {
+            let rows = sqlx::query_as::<_, (i64, i64, Option<Vec<u8>>, String)>(
+                "SELECT mf.id, mf.size, mf.v2_pieces_root, fl.path
+                 FROM json_each(?1) seen
+                 JOIN file_locations fl ON fl.path=json_extract(seen.value,'$[1]')
+                 JOIN managed_files mf ON mf.id=fl.file_id
+                 WHERE mf.paused=0 AND mf.id=json_extract(seen.value,'$[0]')",
+            )
+            .bind(sqlx::types::Json(batch))
+            .fetch_all(&self.pool)
+            .await
+            .context("find_managed_files_for_scanned failed")?;
+            result.extend(
+                rows.into_iter()
+                    .map(
+                        |(file_id, size, v2_pieces_root, disk_path)| ScannedManagedFile {
+                            file_id,
+                            size,
+                            v2_pieces_root,
+                            disk_path,
+                        },
+                    ),
+            );
         }
         Ok(result)
     }

@@ -49,6 +49,7 @@ fn proto_scan_progress(progress: crate::storage::scan::ScanProgress) -> ScanProg
             registered,
             skipped,
             current,
+            ..
         } => ScanProgress {
             phase: "registering".into(),
             files_found: found,

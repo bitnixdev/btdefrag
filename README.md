@@ -15,16 +15,18 @@ Enter the Nix dev shell, build, and start the daemon:
 
 ```sh
 nix develop
-cargo build --workspace --locked
-./target/debug/btdefrag-server
+cargo build --workspace --locked --release
+./target/release/btdefrag-server
 ```
+
+Directory scans hash up to four files concurrently by default (limited by available CPU parallelism). Use `--scan-workers N` or `BTDEFRAG_SCAN_WORKERS=N` (1–32) on the server to tune concurrency. Start low on spinning disks; more concurrent reads can increase seeking. The dashboard reports average hashing throughput, file rate, logical bytes remaining and estimated hashing time, excluding the initial walk and final torrent matching. Unchanged files count toward progress without counting as bytes hashed.
 
 State lives in SQLite under the platform data directory (`btdefrag/btdefrag.db`; override with `--db` / `BTDEFRAG_DB`). Set `BITMAGNET_DB` to a PostgreSQL connection string for Bitmagnet search and alternative lookup.
 
 Use the CLI in another terminal (connects to `http://[::1]:50051`; override with `BTDEFRAG_SERVER`). Both processes must see the same file paths:
 
 ```sh
-export PATH="$PWD/target/debug:$PATH"
+export PATH="$PWD/target/release:$PATH"
 btdefrag health
 btdefrag scan /data/media
 btdefrag seed my-torrent.torrent

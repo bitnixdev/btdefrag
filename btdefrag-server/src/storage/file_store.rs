@@ -17,6 +17,52 @@ pub enum RegisterResult {
     AlreadyKnown(i64),
 }
 
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    size: i64,
+    inode: i64,
+    device: i64,
+    mtime: i64,
+}
+
+impl From<&std::fs::Metadata> for Stamp {
+    fn from(m: &std::fs::Metadata) -> Self {
+        Self {
+            size: m.len() as i64,
+            inode: m.ino() as i64,
+            device: m.dev() as i64,
+            mtime: metadata_mtime_ns(m),
+        }
+    }
+}
+
+enum Identity {
+    Known(i64),
+    Hashed([u8; 32], Option<[u8; 32]>),
+}
+
+pub(crate) struct PreparedFile {
+    pub(crate) path: String,
+    stamp: Stamp,
+    identity: Identity,
+}
+
+impl PreparedFile {
+    pub(crate) fn hashed_bytes(&self) -> u64 {
+        if matches!(self.identity, Identity::Hashed(..)) {
+            self.stamp.size as u64
+        } else {
+            0
+        }
+    }
+}
+
+pub(crate) struct Registration {
+    pub(crate) path: String,
+    pub(crate) result: RegisterResult,
+    pub(crate) edited: Vec<String>,
+}
+
 /// Content-addressed file store backed by the own database.
 #[derive(Clone)]
 pub struct FileStore {
@@ -41,63 +87,134 @@ impl FileStore {
         &self,
         path: &Path,
     ) -> Result<(RegisterResult, Vec<String>)> {
-        let path = tokio::fs::canonicalize(path)
+        let prepared = self.prepare(path, None).await?;
+        let mut rows = self.commit_batch(vec![prepared]).await?;
+        let row = rows.pop().context("missing file registration")??;
+        Ok((row.result, row.edited))
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        path: &Path,
+        bytes: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<PreparedFile> {
+        let canonical = tokio::fs::canonicalize(path)
             .await
             .with_context(|| format!("canonicalize failed: {}", path.display()))?;
-        let path_str = path.to_str().context("non-UTF-8 path")?.to_string();
-
-        let meta = tokio::fs::metadata(&path)
-            .await
-            .with_context(|| format!("stat failed: {}", path.display()))?;
-
-        let size = meta.len() as i64;
-        let inode = meta.ino() as i64;
-        let device = meta.dev() as i64;
-        let mtime_ns = metadata_mtime_ns(&meta);
-
-        // Fast path: only skip hashing when inode, device, size, and mtime all match.
-        if let Some(file_id) = self
+        let path = canonical.to_str().context("non-UTF-8 path")?.to_owned();
+        let meta = tokio::fs::metadata(&canonical).await?;
+        anyhow::ensure!(meta.is_file(), "not a regular file: {path}");
+        let stamp = Stamp::from(&meta);
+        let identity = if let Some(id) = self
             .db
-            .find_verified_location_by_inode(inode, device, size, mtime_ns)
+            .find_verified_location_by_inode(stamp.inode, stamp.device, stamp.size, stamp.mtime)
             .await?
         {
-            let invalidated = self
-                .db
-                .upsert_file_location_with_mtime(file_id, &path_str, inode, device, Some(mtime_ns))
-                .await?;
-            return Ok((RegisterResult::AlreadyKnown(file_id), invalidated));
+            Identity::Known(id)
+        } else {
+            let (sha, root, size, inode, device, mtime) = tokio::task::spawn_blocking(move || {
+                FileDigest::new(&canonical).hash_counted(bytes.as_deref())
+            })
+            .await
+            .context("hash worker failed")??;
+            anyhow::ensure!(
+                stamp
+                    == Stamp {
+                        size,
+                        inode,
+                        device,
+                        mtime
+                    },
+                "file changed before hashing: {path}"
+            );
+            debug!("SHA-256 {} -> {}", path, hex::encode(sha));
+            Identity::Hashed(sha, root)
+        };
+        Ok(PreparedFile {
+            path,
+            stamp,
+            identity,
+        })
+    }
+
+    pub(crate) async fn commit_batch(
+        &self,
+        files: Vec<PreparedFile>,
+    ) -> Result<Vec<Result<Registration>>> {
+        let mut rows = Vec::with_capacity(files.len());
+        if files.is_empty() {
+            return Ok(rows);
         }
-
-        // Slow path: open, fstat, hash (SHA-256 + BEP 52 Merkle root), and verify stability in one blocking unit.
-        let path_owned = path.to_path_buf();
-        let (sha256, v2_root, stable_size, stable_inode, stable_device, stable_mtime_ns) =
-            tokio::task::spawn_blocking(move || FileDigest::new(&path_owned).hashes_checked())
-                .await
-                .context("sha256 task panicked")?
-                .with_context(|| format!("sha256 failed: {}", path.display()))?;
-
-        debug!("SHA-256 {} -> {}", path.display(), hex::encode(&sha256));
-
-        let file_id = self
-            .db
-            .upsert_managed_file_with_v2_root(
-                &sha256,
-                stable_size,
-                v2_root.as_ref().map(|r| r.as_slice()),
+        // Hashes can wait behind another catalog command. Never publish stale evidence.
+        let mut tx = self.db.begin_scan_batch().await?;
+        for file in files {
+            let PreparedFile {
+                path,
+                stamp,
+                identity,
+            } = file;
+            match tokio::fs::symlink_metadata(&path).await {
+                Ok(m) if m.is_file() && Stamp::from(&m) == stamp => {}
+                Ok(_) => {
+                    rows.push(Err(anyhow::anyhow!(
+                        "file changed before registration: {path}"
+                    )));
+                    continue;
+                }
+                Err(err) => {
+                    rows.push(Err(anyhow::anyhow!("{path}: {err}")));
+                    continue;
+                }
+            }
+            let (id, result) = match identity {
+                Identity::Known(id) => {
+                    // Detach or an edit may have retired the observed identity
+                    // while this batch waited for the catalog.
+                    if OwnDb::verified_inode(
+                        &mut tx,
+                        stamp.inode,
+                        stamp.device,
+                        stamp.size,
+                        stamp.mtime,
+                    )
+                    .await?
+                        != Some(id)
+                    {
+                        rows.push(Err(anyhow::anyhow!(
+                            "cached identity changed before registration: {path}"
+                        )));
+                        continue;
+                    }
+                    (id, RegisterResult::AlreadyKnown(id))
+                }
+                Identity::Hashed(sha, root) => {
+                    let id = OwnDb::store_digest(
+                        &mut tx,
+                        &sha,
+                        stamp.size,
+                        root.as_ref().map(|r| r.as_slice()),
+                    )
+                    .await?;
+                    (id, RegisterResult::Registered(id))
+                }
+            };
+            let edited = OwnDb::store_location(
+                &mut tx,
+                id,
+                &path,
+                stamp.inode,
+                stamp.device,
+                Some(stamp.mtime),
             )
             .await?;
-        let invalidated = self
-            .db
-            .upsert_file_location_with_mtime(
-                file_id,
-                &path_str,
-                stable_inode,
-                stable_device,
-                Some(stable_mtime_ns),
-            )
-            .await?;
-
-        Ok((RegisterResult::Registered(file_id), invalidated))
+            rows.push(Ok(Registration {
+                path,
+                result,
+                edited,
+            }));
+        }
+        tx.commit().await?;
+        Ok(rows)
     }
 
     /// Count how many of the given managed file IDs are paused from sharing.
@@ -182,6 +299,13 @@ impl FileDigest<'_> {
     pub(crate) fn hashes_checked(
         &self,
     ) -> Result<([u8; 32], Option<[u8; 32]>, i64, i64, i64, i64)> {
+        self.hash_counted(None)
+    }
+
+    fn hash_counted(
+        &self,
+        bytes: Option<&std::sync::atomic::AtomicU64>,
+    ) -> Result<([u8; 32], Option<[u8; 32]>, i64, i64, i64, i64)> {
         let mut file = std::fs::File::open(self.0)
             .with_context(|| format!("open failed: {}", self.0.display()))?;
         let before = file
@@ -190,18 +314,57 @@ impl FileDigest<'_> {
         anyhow::ensure!(before.is_file(), "not a regular file: {}", self.0.display());
         let mut hasher = Sha256::new();
         let mut merkle = StreamingMerkleRoot::new();
-        let mut buf = [0u8; 64 * 1024];
         let mut total = 0u64;
-        loop {
-            let n = file
-                .read(&mut buf)
-                .with_context(|| format!("read failed: {}", self.0.display()))?;
-            if n == 0 {
-                break;
+        let mut consume = |chunk: &[u8]| {
+            hasher.update(chunk);
+            merkle.update(chunk);
+            total += chunk.len() as u64;
+            if let Some(count) = bytes {
+                count.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
-            total += n as u64;
-            hasher.update(&buf[..n]);
-            merkle.update(&buf[..n]);
+        };
+        if bytes.is_some() && before.len() >= 8 * 1024 * 1024 {
+            // Double buffer large scan reads without spawning a thread per small file.
+            std::thread::scope(|scope| -> Result<()> {
+                let (free, empty) = std::sync::mpsc::sync_channel(2);
+                let (full, ready) = std::sync::mpsc::sync_channel(2);
+                for _ in 0..2 {
+                    free.send(vec![0u8; 256 * 1024])?;
+                }
+                let file = &mut file;
+                let reader = std::thread::Builder::new().spawn_scoped(
+                    scope,
+                    move || -> std::io::Result<()> {
+                        while let Ok(mut buf) = empty.recv() {
+                            let n = file.read(&mut buf)?;
+                            if n == 0 || full.send((buf, n)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                for (buf, n) in ready {
+                    consume(&buf[..n]);
+                    let _ = free.send(buf);
+                }
+                reader
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("scan reader panicked"))??;
+                Ok(())
+            })
+            .with_context(|| format!("read failed: {}", self.0.display()))?;
+        } else {
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .with_context(|| format!("read failed: {}", self.0.display()))?;
+                if n == 0 {
+                    break;
+                }
+                consume(&buf[..n]);
+            }
         }
         let after = file
             .metadata()
@@ -239,6 +402,65 @@ impl FileDigest<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipelined_digest_matches_serial_across_buffer_and_merkle_boundaries() -> Result<()> {
+        let f = tempfile::NamedTempFile::new()?;
+        let data = (0..(8 * 1024 * 1024 + 17))
+            .map(|i| ((i * 31 + i / 16384) % 251) as u8)
+            .collect::<Vec<_>>();
+        std::fs::write(f.path(), &data)?;
+        let digest = FileDigest::new(f.path());
+        let count = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(digest.hash_counted(Some(&count))?, digest.hashes_checked()?);
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::Relaxed),
+            data.len() as u64
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detach_invalidates_queued_cache_hit_and_reconciliation_candidate() -> Result<()> {
+        let f = tempfile::NamedTempFile::new()?;
+        let db = OwnDb::connect_in_memory().await?;
+        let store = FileStore::new(db.clone());
+        let RegisterResult::Registered(id) = store.register_file(f.path()).await? else {
+            panic!("fresh file")
+        };
+        let queued = store.prepare(f.path(), None).await?;
+        let path = queued.path.clone();
+        assert!(db.delete_file_location_by_path(id, &path).await?);
+        assert!(store.commit_batch(vec![queued]).await?[0].is_err());
+        assert!(
+            db.find_managed_files_for_scanned(&[(id, path)])
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_digest_cannot_register_a_replaced_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = OwnDb::connect_in_memory().await?;
+        let store = FileStore::new(db.clone());
+        let path = dir.path().join("changed");
+        let other = dir.path().join("other");
+        std::fs::write(&path, b"old")?;
+        std::fs::write(&other, b"correct")?;
+        let files = vec![
+            store.prepare(&path, None).await?,
+            store.prepare(&other, None).await?,
+        ];
+        std::fs::write(&path, b"now changed")?;
+        let rows = store.commit_batch(files).await?;
+        assert!(rows[0].is_err());
+        assert!(rows[1].is_ok());
+        assert_eq!(db.list_managed_files().await?.len(), 1);
+        assert!(!store.is_registered(&path).await?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn register_file_rehashes_on_in_place_edit_and_prunes_orphan() -> Result<()> {

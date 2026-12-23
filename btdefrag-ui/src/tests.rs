@@ -2058,6 +2058,12 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
             files_registered: 60,
             files_skipped: 10,
             current_path: "/srv/incomplete/swiss_cheese.dat".to_owned(),
+            rates: Some(btdefrag_web_types::ScanRates {
+                bytes_hashed: 104857600,
+                bytes_processed: 104857600,
+                bytes_remaining: 3145728000,
+                elapsed_ms: 2000,
+            }),
             errors: Vec::new(),
             error: None,
         }),
@@ -2067,6 +2073,8 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
 
     let json = rt.accessibility_json().to_string();
     assert!(json.contains("Hashing files"));
+    assert!(json.contains("50.0 MiB/s · 35.0 files/s"));
+    assert!(json.contains("ETA 0h 01m"));
     assert!(json.contains("Matched Files (2)"));
     assert!(json.contains("v1-archive"));
     assert!(json.contains("v2-release"));
