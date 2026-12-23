@@ -66,6 +66,19 @@ async fn spock_bep_0030_storage() -> Result<()> {
         let have = initial.db.get_have_piece_indices(&hash).await?;
         events.push(json!({"state":{"have":have,"count":added.pieces_have}}));
         assert!(initial.active_swarms.is_empty());
+        let row = initial.db.get_torrent_info(&hash).await?.unwrap();
+        let layout = initial
+            .db
+            .get_torrent_layout(&hash, row.meta_version, row.piece_length)
+            .await?;
+        assert!(layout.files[0].disk_path.as_os_str().is_empty());
+        // `add_torrent` intentionally clears unverified provisional BEP 30 bindings
+        // (`clear_provisional_torrent_file_binding`). Bind the target path directly
+        // to stand in for a download target or re-matched file across restarts.
+        initial
+            .db
+            .update_torrent_file_disk_path(&hash, 0, path.to_str().unwrap())
+            .await?;
     }
     // Retain only one proof, lose bytes on restart, then recover a complete seed.
     for (form, proof) in [

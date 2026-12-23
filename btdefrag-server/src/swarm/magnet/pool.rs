@@ -218,6 +218,7 @@ enum PoolMessage {
 struct PeerSlot {
     conn_id: u64,
     v2: bool,
+    rejected_metadata: bool,
     advertised_size: Option<u64>,
     candidate: CandidatePeer,
     cmd_tx: mpsc::Sender<PeerCommand>,
@@ -316,18 +317,34 @@ impl MetadataPool {
         let mut known_total_pieces: Option<u32> = None;
 
         loop {
-            // Fill available dial/connection slots from the local queue.
-            while in_flight_dials + active_peers.len() < MAX_CONCURRENT_PEERS {
-                let Some(candidate) = queued.pop_front() else {
-                    break;
-                };
-                let key = candidate.key();
-                in_queue.remove(&key);
+            // Fill available dial/connection slots from the local queue,
+            // reclaiming rejected v2 slots first when queued candidates need room.
+            while let Some(candidate) = queued.front() {
                 if (require_authorized_only && !candidate.origin.is_authorized())
                     || candidate.origin.is_expired()
                 {
+                    let skipped = queued.pop_front().expect("checked front");
+                    in_queue.remove(&skipped.key());
                     continue;
                 }
+                if in_flight_dials + active_peers.len() >= MAX_CONCURRENT_PEERS {
+                    let Some(evict_id) = active_peers
+                        .iter()
+                        .find_map(|(&pid, slot)| slot.rejected_metadata.then_some(pid))
+                    else {
+                        break;
+                    };
+                    if let Some(evicted) = active_peers.remove(&evict_id)
+                        && !responsive_peers
+                            .iter()
+                            .any(|p| p.key() == evicted.candidate.key())
+                    {
+                        responsive_peers.push(evicted.candidate);
+                    }
+                }
+                let candidate = queued.pop_front().expect("checked front");
+                let key = candidate.key();
+                in_queue.remove(&key);
                 recent_dials.insert(key, Instant::now());
                 in_flight_dials += 1;
                 let conn_id = next_conn_id;
@@ -350,7 +367,7 @@ impl MetadataPool {
 
             if producers_closed
                 && in_flight_dials == 0
-                && active_peers.is_empty()
+                && active_peers.values().all(|slot| slot.rejected_metadata)
                 && queued.is_empty()
             {
                 if require_authorized_only && self.tiers.is_empty() {
@@ -414,6 +431,7 @@ impl MetadataPool {
                                 PeerSlot {
                                     conn_id,
                                     v2,
+                                    rejected_metadata: false,
                                     advertised_size: None,
                                     candidate,
                                     cmd_tx,
@@ -481,6 +499,9 @@ impl MetadataPool {
                             {
                                 if let Some(slot) = active_peers.get_mut(&peer_id) {
                                     slot.advertised_size = Some(size);
+                                    if matches!(event, MetadataEvent::PeerHasMetadata { .. }) {
+                                        slot.rejected_metadata = false;
+                                    }
                                 }
                                 let pieces = (size as usize).div_ceil(METADATA_PIECE_SIZE) as u32;
                                 if known_total_pieces.is_none() {
@@ -508,7 +529,18 @@ impl MetadataPool {
                                 MetadataEvent::PieceRejected { piece, .. }
                                     if transfer.awaiting(peer_id, *piece) =>
                                 {
-                                    pending_deadlines.remove(&(peer_id, *piece));
+                                    // `MetadataDownload` retires this peer from `offers` and drops
+                                    // all of its pending pieces; clear all deadlines immediately.
+                                    // Keep rejected v2 sockets parked while capacity permits so
+                                    // `fetch_layers` can still reuse single-connection v2 peers.
+                                    pending_deadlines.retain(|&(pid, _), _| pid != peer_id);
+                                    if let Some(slot) = active_peers.get_mut(&peer_id)
+                                        && slot.v2
+                                    {
+                                        slot.rejected_metadata = true;
+                                    } else {
+                                        active_peers.remove(&peer_id);
+                                    }
                                 }
                                 MetadataEvent::PeerDisabled { .. } => {
                                     pending_deadlines.retain(|&(pid, _), _| pid != peer_id);
@@ -570,7 +602,10 @@ impl MetadataPool {
                                         let retained_offers: Vec<([u8; 20], u64)> = active_peers
                                             .iter()
                                             .filter_map(|(&pid, slot)| {
-                                                slot.advertised_size.map(|sz| (pid, sz))
+                                                (!slot.rejected_metadata)
+                                                    .then_some(slot.advertised_size)
+                                                    .flatten()
+                                                    .map(|sz| (pid, sz))
                                             })
                                             .collect();
                                         for (pid, metadata_size) in retained_offers {
@@ -1185,14 +1220,18 @@ mod tests {
         serde_bencode::to_bytes(&Dict(dict)).unwrap()
     }
 
-    async fn serve_subset(
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_subset_coordinated(
         listener: TcpListener,
+        topic: [u8; 20],
         info: Vec<u8>,
         peer_id: [u8; 20],
         serve_pieces: Vec<u32>,
         stall_others: bool,
+        on_ready: Option<oneshot::Sender<()>>,
+        offer_gate: Option<oneshot::Receiver<()>>,
+        mut on_first_data: Option<oneshot::Sender<()>>,
     ) {
-        let hash: [u8; 20] = Sha1::digest(&info).into();
         let size = info.len();
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
@@ -1200,10 +1239,10 @@ mod tests {
         let Ok(hs) = Handshake::read(&mut stream).await else {
             return;
         };
-        if !hs.identifies(&hash) {
+        if !hs.identifies(&topic) {
             return;
         }
-        if Handshake::new(hash, peer_id)
+        if Handshake::new(topic, peer_id)
             .write(&mut stream)
             .await
             .is_err()
@@ -1213,6 +1252,12 @@ mod tests {
         let mut wire = Framed::new(stream, PeerCodec::default());
         let _ = wire.next().await; // HaveNone
         let _ = wire.next().await; // BEP 10 offer
+        if let Some(tx) = on_ready {
+            let _ = tx.send(());
+        }
+        if let Some(gate) = offer_gate {
+            let _ = gate.await;
+        }
         let _ = wire
             .send(PeerMessage::Extended {
                 ext_id: 0,
@@ -1238,6 +1283,9 @@ mod tests {
                         .encode(),
                     };
                     let _ = wire.send(reply).await;
+                    if let Some(tx) = on_first_data.take() {
+                        let _ = tx.send(());
+                    }
                 } else if !stall_others {
                     let reply = PeerMessage::Extended {
                         ext_id: UT_METADATA_ID,
@@ -1247,6 +1295,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    async fn serve_subset(
+        listener: TcpListener,
+        info: Vec<u8>,
+        peer_id: [u8; 20],
+        serve_pieces: Vec<u32>,
+        stall_others: bool,
+    ) {
+        let topic: [u8; 20] = Sha1::digest(&info).into();
+        serve_subset_coordinated(
+            listener,
+            topic,
+            info,
+            peer_id,
+            serve_pieces,
+            stall_others,
+            None,
+            None,
+            None,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1260,19 +1330,32 @@ mod tests {
         let listener_b = TcpListener::bind("127.0.0.1:0").await?;
         let addr_b = listener_b.local_addr()?;
 
-        let task_a = tokio::spawn(serve_subset(
+        // Wait until peer B finishes its handshake before peer A advertises
+        // metadata, and gate peer B's metadata offer until peer A serves piece 0
+        // so peer B cannot reject piece 0 first or miss A's piece timeout.
+        let (b_ready_tx, b_ready_rx) = oneshot::channel();
+        let (a_served_tx, a_served_rx) = oneshot::channel();
+        let task_a = tokio::spawn(serve_subset_coordinated(
             listener_a,
+            hash,
             info.clone(),
             [0x11; 20],
             vec![0],
             true,
+            None,
+            Some(b_ready_rx),
+            Some(a_served_tx),
         ));
-        let task_b = tokio::spawn(serve_subset(
+        let task_b = tokio::spawn(serve_subset_coordinated(
             listener_b,
+            hash,
             info.clone(),
             [0x22; 20],
             vec![1],
             false,
+            Some(b_ready_tx),
+            Some(a_served_rx),
+            None,
         ));
 
         let (tx, rx) = mpsc::channel(16);
@@ -1297,7 +1380,7 @@ mod tests {
             None,
             Vec::new(),
         )
-        .with_piece_timeout(Duration::from_millis(250));
+        .with_piece_timeout(Duration::from_millis(600));
         let (progress_tx, progress_rx) = watch::channel(MetadataProgress::default());
         let cancel = CancellationToken::new();
 
@@ -1849,6 +1932,277 @@ mod tests {
 
         drop(silent_listeners);
         good_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_peers_evict_immediately_and_free_slots_for_queued_peer() -> Result<()> {
+        // Exercise both v1 immediate eviction and v2 full-pool slot reclamation.
+        for v2 in [false, true] {
+            let (info, topic, expected, serve_pieces) = if v2 {
+                let root = Sha256::digest([b'v'; 16384]).to_vec();
+                let leaf = Dict(
+                    [
+                        (b"length".to_vec(), Int(16384)),
+                        (b"pieces root".to_vec(), Bytes(root)),
+                    ]
+                    .into(),
+                );
+                let mut tree = HashMap::new();
+                tree.insert(b"file.bin".to_vec(), Dict([(Vec::new(), leaf)].into()));
+                let info = serde_bencode::to_bytes(&Dict(
+                    [
+                        (b"file tree".to_vec(), Dict(tree)),
+                        (b"meta version".to_vec(), Int(2)),
+                        (b"name".to_vec(), Bytes(b"v2single".to_vec())),
+                        (b"piece length".to_vec(), Int(16384)),
+                    ]
+                    .into(),
+                ))?;
+                let v2_full: [u8; 32] = Sha256::digest(&info).into();
+                let v2_wire: [u8; 20] = *v2_full.first_chunk().unwrap();
+                (info, v2_wire, MetadataIdentity::V2(v2_full), vec![0])
+            } else {
+                let info = multi_piece_info(false);
+                let hash: [u8; 20] = Sha1::digest(&info).into();
+                (info, hash, MetadataIdentity::V1(hash), vec![0, 1])
+            };
+
+            // Fill all concurrent peer slots with peers that advertise metadata but
+            // reject piece requests, followed by one good peer queued behind them.
+            let (tx, rx) = mpsc::channel(32);
+            let mut reject_tasks = Vec::new();
+            for idx in 0..MAX_CONCURRENT_PEERS {
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                reject_tasks.push(tokio::spawn(serve_subset_coordinated(
+                    listener,
+                    topic,
+                    info.clone(),
+                    [0xa0 + idx as u8; 20],
+                    Vec::new(),
+                    false,
+                    None,
+                    None,
+                    None,
+                )));
+                tx.send(CandidatePeer {
+                    target: addr.into(),
+                    topic,
+                    origin: CandidateOrigin::Untrusted,
+                })
+                .await?;
+            }
+
+            let good_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let good_addr = good_listener.local_addr()?;
+            let good_task = tokio::spawn(serve_subset_coordinated(
+                good_listener,
+                topic,
+                info.clone(),
+                [0x5a; 20],
+                serve_pieces,
+                false,
+                None,
+                None,
+                None,
+            ));
+            tx.send(CandidatePeer {
+                target: good_addr.into(),
+                topic,
+                origin: CandidateOrigin::Untrusted,
+            })
+            .await?;
+            drop(tx);
+
+            // Default PIECE_TIMEOUT is 10s and INACTIVITY is 15s; resolving within
+            // 5s proves rejecting peers are evicted/reclaimed immediately.
+            let pool = MetadataPool::new(
+                SwarmRoutes::default(),
+                [0x01; 20],
+                expected,
+                None,
+                Vec::new(),
+            );
+            let (progress_tx, _) = watch::channel(MetadataProgress::default());
+            let cancel = CancellationToken::new();
+
+            let resolved = timeout(
+                Duration::from_secs(5),
+                pool.run(rx, &progress_tx, cancel.child_token(), cancel),
+            )
+            .await??;
+            assert_eq!(resolved.into_parts().0.info_dict_bytes, info);
+
+            for task in reject_tasks {
+                task.abort();
+            }
+            good_task.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_v2_peer_stays_open_for_single_connection_layer_fetch() -> Result<()> {
+        let data = [b'v'; 16384];
+        let layer = Sha256::digest(data).repeat(2);
+        let root = Sha256::digest(&layer).to_vec();
+        let leaf = Dict(
+            [
+                (b"length".to_vec(), Int(32768)),
+                (b"pieces root".to_vec(), Bytes(root.clone())),
+            ]
+            .into(),
+        );
+        let mut tree = HashMap::new();
+        tree.insert(b"file.bin".to_vec(), Dict([(Vec::new(), leaf)].into()));
+        let info = serde_bencode::to_bytes(&Dict(
+            [
+                (b"file tree".to_vec(), Dict(tree)),
+                (b"meta version".to_vec(), Int(2)),
+                (b"name".to_vec(), Bytes(b"v2only".to_vec())),
+                (b"piece length".to_vec(), Int(16384)),
+            ]
+            .into(),
+        ))?;
+        let v2_full: [u8; 32] = Sha256::digest(&info).into();
+        let v2_wire: [u8; 20] = *v2_full.first_chunk().unwrap();
+        let layers = PieceLayers::from_rows(16384, vec![(root, layer)]);
+
+        let (a_rejected_tx, a_rejected_rx) = oneshot::channel();
+
+        // Peer A accepts ONLY ONE TCP connection: rejects ut_metadata, serves BEP 52 HashRequest.
+        let listener_a = TcpListener::bind("127.0.0.1:0").await?;
+        let addr_a = listener_a.local_addr()?;
+        let size = info.len();
+        let peer_a = tokio::spawn(async move {
+            let (mut stream, _) = listener_a.accept().await.unwrap();
+            let hs = Handshake::read(&mut stream).await.unwrap();
+            assert!(hs.identifies(&v2_wire));
+            Handshake::new(v2_wire, [0x91; 20])
+                .write(&mut stream)
+                .await
+                .unwrap();
+            let mut wire = Framed::new(stream, PeerCodec::default());
+            let _ = wire.next().await;
+            let _ = wire.next().await;
+            wire.send(PeerMessage::Extended {
+                ext_id: 0,
+                payload: format!("d1:md11:ut_metadatai9ee13:metadata_sizei{size}ee").into_bytes(),
+            })
+            .await
+            .unwrap();
+            let mut signaled = Some(a_rejected_tx);
+            while let Some(Ok(msg)) = wire.next().await {
+                match msg {
+                    PeerMessage::Extended { ext_id: 9, payload } => {
+                        if let Ok(UtMetadataMessage::Request { piece }) =
+                            UtMetadataMessage::decode(&payload)
+                        {
+                            wire.send(PeerMessage::Extended {
+                                ext_id: UT_METADATA_ID,
+                                payload: UtMetadataMessage::Reject { piece }.encode(),
+                            })
+                            .await
+                            .unwrap();
+                            if let Some(tx) = signaled.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    PeerMessage::HashRequest(req) => {
+                        wire.send(layers.answer(req).into()).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Peer B supplies authenticated v2 metadata after Peer A rejects, but rejects HashRequest.
+        let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+        let addr_b = listener_b.local_addr()?;
+        let info_clone = info.clone();
+        let peer_b = tokio::spawn(async move {
+            let (mut stream, _) = listener_b.accept().await.unwrap();
+            let hs = Handshake::read(&mut stream).await.unwrap();
+            assert!(hs.identifies(&v2_wire));
+            Handshake::new(v2_wire, [0x92; 20])
+                .write(&mut stream)
+                .await
+                .unwrap();
+            let mut wire = Framed::new(stream, PeerCodec::default());
+            let _ = wire.next().await;
+            let _ = wire.next().await;
+            let _ = a_rejected_rx.await;
+            wire.send(PeerMessage::Extended {
+                ext_id: 0,
+                payload: format!("d1:md11:ut_metadatai9ee13:metadata_sizei{size}ee").into_bytes(),
+            })
+            .await
+            .unwrap();
+            while let Some(Ok(msg)) = wire.next().await {
+                match msg {
+                    PeerMessage::Extended { ext_id: 9, payload } => {
+                        if let Ok(UtMetadataMessage::Request { piece: 0 }) =
+                            UtMetadataMessage::decode(&payload)
+                        {
+                            wire.send(PeerMessage::Extended {
+                                ext_id: UT_METADATA_ID,
+                                payload: UtMetadataMessage::Data {
+                                    piece: 0,
+                                    total_size: size as u64,
+                                    data: info_clone.clone(),
+                                }
+                                .encode(),
+                            })
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    PeerMessage::HashRequest(req) => {
+                        wire.send(PeerMessage::HashReject(req)).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(CandidatePeer {
+            target: addr_a.into(),
+            topic: v2_wire,
+            origin: CandidateOrigin::Untrusted,
+        })
+        .await?;
+        tx.send(CandidatePeer {
+            target: addr_b.into(),
+            topic: v2_wire,
+            origin: CandidateOrigin::Untrusted,
+        })
+        .await?;
+        drop(tx);
+
+        let pool = MetadataPool::new(
+            SwarmRoutes::default(),
+            [0x01; 20],
+            MetadataIdentity::V2(v2_full),
+            None,
+            Vec::new(),
+        );
+        let (progress_tx, _) = watch::channel(MetadataProgress::default());
+        let cancel = CancellationToken::new();
+
+        let resolved = timeout(
+            Duration::from_secs(5),
+            pool.run(rx, &progress_tx, cancel.child_token(), cancel),
+        )
+        .await??;
+        let (meta, _) = resolved.into_parts();
+        assert_eq!(meta.info_dict_bytes, info);
+        assert_eq!(meta.v2().unwrap().identity_bytes(), &v2_full);
+
+        peer_a.abort();
+        peer_b.abort();
         Ok(())
     }
 }
