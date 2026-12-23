@@ -73,6 +73,36 @@ impl Registration<'_> {
 }
 
 impl OwnDb {
+    /// Publish the authenticated manifest before looking for any local data.
+    /// The web download path needs the layout, layers and negotiated topic together.
+    pub(crate) async fn register_manifest(
+        &self,
+        meta: &Metainfo,
+        peer_id: &[u8; 20],
+        listen_port: Option<std::num::NonZeroU16>,
+        preferred_topic: Option<[u8; 20]>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Registration::Seed {
+            peer_id,
+            listen_port,
+        }
+        .persist(&mut tx, meta)
+        .await?;
+        Self::persist_layout(&mut tx, meta).await?;
+        sqlx::query(
+            "UPDATE torrents SET
+            state=CASE WHEN state='discovered' THEN 'registered' ELSE state END,
+            preferred_topic=COALESCE(?2,preferred_topic) WHERE info_hash=?1",
+        )
+        .bind(meta.info_hash.as_slice())
+        .bind(preferred_topic.as_ref().map(|h| h.as_slice()))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Register the parsed torrent and its seed listener in a single transaction.
     pub async fn register_torrent(
         &self,

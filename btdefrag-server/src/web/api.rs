@@ -265,7 +265,10 @@ pub(super) async fn dashboard(
             matches_hash
                 && matches!(
                     t.state,
-                    TorrentState::Registered | TorrentState::Seeding | TorrentState::Stopped
+                    TorrentState::Registered
+                        | TorrentState::Verifying
+                        | TorrentState::Seeding
+                        | TorrentState::Stopped
                 )
         });
         if completed {
@@ -323,16 +326,14 @@ pub(super) async fn dashboard(
 
     for torrent in all_torrents {
         // Avoid emitting a duplicate row while a pending magnet is mid-registration
-        // (`discovered`/`verifying`), matching either primary hash or truncated v2 hash.
-        if matches!(
-            torrent.state,
-            TorrentState::Discovered | TorrentState::Verifying
-        ) && (shown_pending_wire_hashes.contains(&torrent.info_hash)
-            || torrent
-                .info_hash_v2
-                .as_deref()
-                .and_then(|v2| v2.get(..20))
-                .is_some_and(|w| shown_pending_wire_hashes.contains(w)))
+        // before the manifest commits, matching either primary hash or truncated v2 hash.
+        if torrent.state == TorrentState::Discovered
+            && (shown_pending_wire_hashes.contains(&torrent.info_hash)
+                || torrent
+                    .info_hash_v2
+                    .as_deref()
+                    .and_then(|v2| v2.get(..20))
+                    .is_some_and(|w| shown_pending_wire_hashes.contains(w)))
         {
             continue;
         }
@@ -471,7 +472,10 @@ pub(super) async fn torrent_detail(
         Some(torrent)
             if matches!(
                 torrent.state,
-                TorrentState::Registered | TorrentState::Seeding | TorrentState::Stopped
+                TorrentState::Registered
+                    | TorrentState::Verifying
+                    | TorrentState::Seeding
+                    | TorrentState::Stopped
             ) =>
         {
             torrent

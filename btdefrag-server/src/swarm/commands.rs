@@ -70,6 +70,10 @@ impl RegistrationGate {
             .is_ok()
     }
 
+    pub(super) fn admitted(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::REGISTERING
+    }
+
     /// Attempt to cancel before registration begins. Returns `false` if
     /// registration has already been admitted by `SeedingLoop`.
     pub fn try_cancel(&self) -> bool {

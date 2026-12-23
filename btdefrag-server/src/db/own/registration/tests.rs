@@ -165,6 +165,25 @@ async fn spock_bep_0038_registration() -> Result<()> {
 }
 
 #[tokio::test]
+async fn failed_manifest_layout_never_exposes_a_partial_torrent() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let meta = Metainfo::parse(&torrent(0, false)?)?;
+    sqlx::query("CREATE TRIGGER deny_piece BEFORE INSERT ON torrent_pieces BEGIN SELECT RAISE(ABORT,'piece rejected'); END").execute(&db.pool).await?;
+    assert!(
+        db.register_manifest(&meta, &[3; 20], None, None)
+            .await
+            .is_err()
+    );
+    assert!(db.get_torrent_info(&meta.info_hash).await?.is_none());
+    assert!(
+        db.get_torrent_inactive_files(&meta.info_hash)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_reregistration_preserves_the_previous_listener_and_mirrors() -> Result<()> {
     for format in 0..4 {
         let db = OwnDb::connect_in_memory().await?;

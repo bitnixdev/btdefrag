@@ -1932,6 +1932,60 @@ impl OwnDb {
         Ok(files)
     }
 
+    /// Store the complete download layout without changing any local bindings or credit.
+    async fn persist_layout(conn: &mut sqlx::SqliteConnection, t: &Metainfo) -> Result<()> {
+        let hash = t.info_hash.as_slice();
+        // Five parameters per file, under SQLite's traditional 999 bind limit.
+        for batch in t.file_metas.chunks(190) {
+            let mut query = QueryBuilder::new(
+                "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding) ",
+            );
+            query
+                .push_values(batch, |mut row, f| {
+                    row.push_bind(hash)
+                        .push_bind(f.file_index)
+                        .push_bind(&f.path)
+                        .push_bind(f.size)
+                        .push_bind(f.is_padding());
+                })
+                .push(" ON CONFLICT(info_hash,file_index) DO NOTHING");
+            query.build().execute(&mut *conn).await?;
+        }
+        for (index, root, layer) in t.rooted_files() {
+            sqlx::query(
+                "UPDATE torrent_files SET pieces_root = ? WHERE info_hash = ? AND file_index = ?",
+            )
+            .bind(root.as_slice())
+            .bind(hash)
+            .bind(index)
+            .execute(&mut *conn)
+            .await?;
+            if let Some(layer) = layer {
+                sqlx::query(
+                            "INSERT INTO torrent_piece_layers(info_hash, file_index, pieces_root, layer_hashes)
+                             VALUES (?,?,?,?) ON CONFLICT(info_hash, file_index) DO UPDATE SET
+                             pieces_root=excluded.pieces_root, layer_hashes=excluded.layer_hashes"
+                        ).bind(hash).bind(index).bind(root.as_slice()).bind(layer).execute(&mut *conn).await?;
+            }
+        }
+        match &t.verification {
+            Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
+                Self::insert_piece_batches(&mut *conn, hash, hashes).await?
+            }
+            Verification::V2(_) | Verification::Merkle(_) => {
+                // Availability rows use the same numbering as the seed path.
+                // No SHA-1 placeholder is ever used to verify a v2 file.
+                Self::insert_piece_batches(
+                    &mut *conn,
+                    hash,
+                    &vec![[0; 20]; t.piece_count() as usize],
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create_download(
         &self,
         target_path: &str,
@@ -1976,45 +2030,7 @@ impl OwnDb {
                     registration::Registration::Download
                         .persist(&mut tx, t)
                         .await?;
-                    for f in &t.file_metas {
-                        sqlx::query(
-                            "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding)
-                        VALUES (?,?,?,?,?) ON CONFLICT(info_hash,file_index) DO NOTHING",
-                        )
-                        .bind(hash)
-                        .bind(f.file_index)
-                        .bind(&f.path)
-                        .bind(f.size)
-                        .bind(f.is_padding())
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    for (index, root, layer) in t.rooted_files() {
-                        sqlx::query("UPDATE torrent_files SET pieces_root = ? WHERE info_hash = ? AND file_index = ?")
-                        .bind(root.as_slice()).bind(hash).bind(index).execute(&mut *tx).await?;
-                        if let Some(layer) = layer {
-                            sqlx::query(
-                            "INSERT INTO torrent_piece_layers(info_hash, file_index, pieces_root, layer_hashes)
-                             VALUES (?,?,?,?) ON CONFLICT(info_hash, file_index) DO UPDATE SET
-                             pieces_root=excluded.pieces_root, layer_hashes=excluded.layer_hashes"
-                        ).bind(hash).bind(index).bind(root.as_slice()).bind(layer).execute(&mut *tx).await?;
-                        }
-                    }
-                    match &t.verification {
-                        Verification::V1(hashes) | Verification::Hybrid { hashes, .. } => {
-                            Self::insert_piece_batches(&mut tx, hash, hashes).await?
-                        }
-                        Verification::V2(_) | Verification::Merkle(_) => {
-                            // Availability rows use the same numbering as the seed path.
-                            // No SHA-1 placeholder is ever used to verify a v2 file.
-                            Self::insert_piece_batches(
-                                &mut tx,
-                                hash,
-                                &vec![[0; 20]; t.piece_count() as usize],
-                            )
-                            .await?;
-                        }
-                    }
+                    Self::persist_layout(&mut tx, t).await?;
                 }
                 sqlx::query(
                     "INSERT INTO download_sources

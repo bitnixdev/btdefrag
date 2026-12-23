@@ -532,6 +532,122 @@ async fn mutations_handle_unavailable_and_success_and_errors() {
 }
 
 #[tokio::test]
+async fn authenticated_files_are_downloadable_while_catalog_is_busy() -> anyhow::Result<()> {
+    use crate::swarm::{
+        catalog::SeedCatalog, command_loop::SeedingLoop, commands::RegistrationGate,
+    };
+    use tokio::sync::oneshot;
+    let dir = tempfile::tempdir()?;
+    let db = OwnDb::connect_in_memory().await?;
+    db.set_setting("default_download_dir", &dir.path().to_string_lossy())
+        .await?;
+    let trackers = Arc::new(TrackerClient::new());
+    let mut state = base_state(db.clone(), None).await;
+    let (tx, rx) = mpsc::channel(8);
+    let mut events = state.events.subscribe();
+    let catalog = SeedCatalog::new(
+        db.clone(),
+        Default::default(),
+        [1; 20],
+        None,
+        trackers.clone(),
+    );
+    let actor = tokio::spawn(SeedingLoop::new(catalog, rx, state.events.clone()).run());
+    state.downloads = Some(Arc::new(Mutex::new(Downloads::new(
+        db.clone(),
+        trackers,
+        Default::default(),
+        [1; 20],
+        None,
+    ))));
+    let server = TestServer::start(state).await;
+
+    // Hold an earlier command at its first progress send. No local matching
+    // can run until the permit is released.
+    let (progress_tx, _progress) = mpsc::channel(1);
+    let held = progress_tx.clone().reserve_owned().await.unwrap();
+    let (reply, _blocked) = oneshot::channel();
+    tx.send(Command::AddTorrent {
+        torrent_path: dir.path().join("absent.torrent").display().to_string(),
+        data_directory: None,
+        progress_tx,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    let info = b"d5:filesld6:lengthi3e4:pathl1:aeed6:lengthi5e4:pathl1:beee\
+        4:name6:bundle12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrste";
+    let meta = crate::torrent::Metainfo::restore(info, vec![], vec![])?;
+    let hash = meta.info_hash;
+    let hex = hex::encode(hash);
+    db.upsert_pending_magnet(
+        &hash,
+        &format!("magnet:?xt=urn:btih:{hex}"),
+        "pending",
+        None,
+    )
+    .await?;
+    let (reply, mut matching) = oneshot::channel();
+    tx.send(Command::RegisterMetainfo {
+        meta: Box::new(meta),
+        data_directory: None,
+        preferred_topic: None,
+        gate: RegistrationGate::new(),
+        reply,
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), events.recv()).await??;
+    let path = format!("/api/torrents/{hex}");
+    for phase in [TorrentState::Registered, TorrentState::Verifying] {
+        if phase == TorrentState::Verifying {
+            db.update_torrent_state(&hash, phase).await?;
+        }
+        let detail: TorrentDetailSnapshot =
+            read_json(server.client.get(server.url(&path)).send().await?).await;
+        assert_eq!(detail.state, phase.as_str());
+        assert_eq!(
+            (detail.total_size, detail.piece_length, detail.total_pieces),
+            (8, 16384, 1)
+        );
+        assert_eq!(detail.inactive_files.len(), 2);
+        assert_eq!(detail.inactive_files[1].path_in_torrent, "b");
+        let dashboard: DashboardSnapshot = read_json(
+            server
+                .client
+                .get(server.url("/api/dashboard"))
+                .send()
+                .await?,
+        )
+        .await;
+        assert_eq!(dashboard.torrents.len(), 1);
+        assert_eq!(dashboard.torrents[0].state, phase.as_str());
+    }
+    let outcome: ActionOutcome = read_json(
+        server
+            .client
+            .post(server.url(&format!("{path}/files/1/download")))
+            .send()
+            .await?,
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.message);
+    let downloads = db.get_torrent_downloading_files(&hash).await?;
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0].file_index, 1);
+    assert!(matches!(
+        matching.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), matching).await???;
+    drop(tx);
+    actor.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn download_dir_precedence_prefers_torrent_over_default() {
     let dir = tempfile::TempDir::new().unwrap();
     let db_path = dir.path().join("test.db");

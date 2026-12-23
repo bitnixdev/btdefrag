@@ -98,6 +98,26 @@ async fn verify_v2_file<E: PieceEvidence>(
     }
 }
 
+/// The immutable part of the catalog required to admit a verified manifest.
+/// Matching and swarm mutations still belong exclusively to the actor.
+pub(super) struct ManifestAdmission {
+    db: OwnDb,
+    peer_id: [u8; 20],
+    listen_port: Option<std::num::NonZeroU16>,
+}
+
+impl ManifestAdmission {
+    pub(super) async fn publish(
+        &self,
+        meta: &Metainfo,
+        preferred_topic: Option<[u8; 20]>,
+    ) -> Result<()> {
+        self.db
+            .register_manifest(meta, &self.peer_id, self.listen_port, preferred_topic)
+            .await
+    }
+}
+
 pub struct SeedCatalog {
     http_seed: bool,
     super_seed: bool,
@@ -165,8 +185,12 @@ impl SeedCatalog {
         self.file_store.register_file(path).await
     }
 
-    pub async fn set_preferred_topic(&self, info_hash: &[u8; 20], topic: &[u8; 20]) -> Result<()> {
-        self.db.set_torrent_preferred_topic(info_hash, topic).await
+    pub(super) fn admission(&self) -> ManifestAdmission {
+        ManifestAdmission {
+            db: self.db.clone(),
+            peer_id: self.peer_id,
+            listen_port: self.listen_port,
+        }
     }
 
     pub async fn unregister(&mut self, file: FileRef) -> Result<(bool, String)> {
@@ -2435,8 +2459,6 @@ impl SeedCatalog {
             Some(tx) => tx,
             None => mpsc::channel(1).0,
         };
-        let version = meta.version();
-        let info_hash_hex = hex::encode(meta.info_hash);
         if self.active_swarms.contains_key(&meta.info_hash) {
             return Err(CatalogError::conflict("torrent already seeding").into());
         }
@@ -2446,6 +2468,22 @@ impl SeedCatalog {
                 crate::bep::bep_0027::Discovery::try_from(meta.info_dict_bytes.as_slice())?;
             self.routes.bootstrap(raw_bytes, discovery).await?;
         }
+        self.admission().publish(&meta, None).await?;
+        self.match_registered(meta, data_directory, progress_tx)
+            .await
+    }
+
+    pub(super) async fn match_registered(
+        &mut self,
+        meta: Metainfo,
+        data_directory: Option<&str>,
+        progress_tx: mpsc::Sender<AddTorrentProgress>,
+    ) -> Result<AddTorrentResult> {
+        if self.active_swarms.contains_key(&meta.info_hash) {
+            return Err(CatalogError::conflict("torrent already seeding").into());
+        }
+        let version = meta.version();
+        let info_hash_hex = hex::encode(meta.info_hash);
         let total_pieces = meta.piece_count();
         let _ = progress_tx
             .send(AddTorrentProgress {
@@ -2457,9 +2495,6 @@ impl SeedCatalog {
             })
             .await;
 
-        self.db
-            .register_torrent(&meta, &self.peer_id, self.listen_port)
-            .await?;
         let hinted = self.db.seed_candidates(&meta.info_hash).await?;
 
         // Resolve each torrent file to a disk path via content-addressed lookup.
@@ -2666,38 +2701,16 @@ impl SeedCatalog {
             })
             .await;
 
-        // Insert torrent files
-        self.db
-            .insert_torrent_files(&meta.info_hash, &torrent_files)
-            .await?;
-
-        for (index, root, layer) in meta.rooted_files() {
-            self.db
-                .update_torrent_file_pieces_root(&meta.info_hash, index, &root)
-                .await?;
-            if let Some(bytes) = layer {
+        // The layout and verification material were committed together. Do not
+        // overwrite a binding created while this manifest waited for matching.
+        for file in &torrent_files {
+            if !file.disk_path.is_empty() {
                 self.db
-                    .insert_piece_layers(&meta.info_hash, index, &root, bytes)
-                    .await?;
-            }
-        }
-        match &meta.verification {
-            Verification::V2(_) | Verification::Merkle(_) => {
-                // Insert placeholder piece records so the have-bitfield works.
-                // V2 pieces don't use SHA-1, but we need piece records for have tracking.
-                let placeholder_hashes: Vec<[u8; 20]> =
-                    (0..total_pieces).map(|_| [0u8; 20]).collect();
-                self.db
-                    .insert_torrent_pieces(&meta.info_hash, &placeholder_hashes)
-                    .await?;
-            }
-            Verification::V1(v1_pieces)
-            | Verification::Hybrid {
-                hashes: v1_pieces, ..
-            } => {
-                // The v1 swarm verifies the concatenated stream, including explicit padding.
-                self.db
-                    .insert_torrent_pieces(&meta.info_hash, v1_pieces)
+                    .update_torrent_file_disk_path(
+                        &meta.info_hash,
+                        file.file_index,
+                        &file.disk_path,
+                    )
                     .await?;
             }
         }

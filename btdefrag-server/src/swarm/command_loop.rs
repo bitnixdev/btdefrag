@@ -27,8 +27,47 @@ impl SeedingLoop {
         }
     }
 
-    /// Run the actor loop. Resumes seeding on startup, then processes commands.
+    /// Commit authenticated metadata independently of startup reconciliation,
+    /// directory scans and local piece matching. Preserve FIFO for swarm mutations.
     pub async fn run(mut self) {
+        let admission = self.catalog.admission();
+        let events = self.event_tx.clone();
+        let (forward, rx) = mpsc::channel(self.rx.max_capacity());
+        let mut incoming = std::mem::replace(&mut self.rx, rx);
+        let intake = async move {
+            while let Some(cmd) = incoming.recv().await {
+                if let Command::RegisterMetainfo {
+                    ref meta,
+                    preferred_topic,
+                    ref gate,
+                    ..
+                } = cmd
+                {
+                    let result = if !gate.try_begin_registration() {
+                        Err(
+                            crate::swarm::catalog::CatalogError::conflict("magnet cancelled")
+                                .into(),
+                        )
+                    } else {
+                        admission.publish(meta, preferred_topic).await
+                    };
+                    if let Err(e) = result {
+                        if let Command::RegisterMetainfo { reply, .. } = cmd {
+                            let _ = reply.send(Err(e));
+                        }
+                        continue;
+                    }
+                    let _ = events.send(StateEvent::DataChanged);
+                }
+                if forward.send(cmd).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::join!(intake, self.run_catalog());
+    }
+
+    async fn run_catalog(mut self) {
         // Resume seeding before entering the command loop
         if let Err(e) = self.catalog.resume_seeding().await {
             warn!("failed to resume seeding: {e}");
@@ -99,30 +138,25 @@ impl SeedingLoop {
             Command::RegisterMetainfo {
                 meta,
                 data_directory,
-                preferred_topic,
                 gate,
                 reply,
+                ..
             } => {
-                if !gate.try_begin_registration() {
+                if !gate.admitted() {
                     let _ = reply.send(Err(crate::swarm::catalog::CatalogError::conflict(
                         "magnet cancelled",
                     )
                     .into()));
                     return;
                 }
-                let info_hash = meta.info_hash;
+                // Magnets have no upload progress consumer. Drop the receiver
+                // before awaiting so a second progress send cannot block.
+                let (progress, _) = mpsc::channel(1);
                 let result = self
                     .catalog
-                    .register_metainfo(*meta, None, data_directory.as_deref(), None)
+                    .match_registered(*meta, data_directory.as_deref(), progress)
                     .await;
-                if result.is_ok() {
-                    if let Some(topic) = preferred_topic
-                        && topic != info_hash
-                    {
-                        let _ = self.catalog.set_preferred_topic(&info_hash, &topic).await;
-                    }
-                    self.emit_event();
-                }
+                self.emit_event();
                 let _ = reply.send(result);
             }
 
