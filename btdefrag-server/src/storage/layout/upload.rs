@@ -55,7 +55,7 @@ pub(crate) struct SeedPieces {
 }
 
 impl SeedPieces {
-    pub(crate) fn new(primary: Topic, evidence: Evidence) -> Self {
+    fn new(primary: Topic, evidence: Evidence) -> Self {
         Self {
             primary,
             evidence,
