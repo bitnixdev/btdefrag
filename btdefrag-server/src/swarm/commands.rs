@@ -154,7 +154,10 @@ pub enum Command {
     },
     /// Promote or refresh seeding swarms for torrents whose downloaded files
     /// were just published.
-    SeedPublished { info_hashes: Vec<[u8; 20]> },
+    SeedPublished {
+        topic: [u8; 20],
+        pieces: std::ops::RangeInclusive<u32>,
+    },
 }
 
 #[cfg(test)]

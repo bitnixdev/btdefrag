@@ -792,7 +792,8 @@ impl MultiSourceDownload {
             if let Some(ref tx) = self.seeding_tx {
                 let _ = tx
                     .send(crate::swarm::commands::Command::SeedPublished {
-                        info_hashes: vec![source.info_hash],
+                        topic: source.info_hash,
+                        pieces: source.map.pieces(),
                     })
                     .await;
             }

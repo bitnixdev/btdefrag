@@ -397,6 +397,9 @@ impl SeedCatalog {
         info_hash: [u8; 20],
         row: crate::db::own::TorrentRow,
     ) -> Result<Option<SeedSource>> {
+        if row.meta_version == TorrentVersion::V1Only {
+            self.reconcile_boundaries(&info_hash, &row, None).await?;
+        }
         if row.meta_version == TorrentVersion::Merkle {
             let layout = self
                 .db
@@ -604,66 +607,107 @@ impl SeedCatalog {
         }
     }
 
-    /// Promote or refresh seeding swarms for torrents that just gained verified
-    /// pieces from a completed download. Respects `TorrentState::Stopped`.
-    pub async fn seed_published(&mut self, info_hashes: &[[u8; 20]]) {
-        let mut seen = std::collections::HashSet::new();
-        for &topic in info_hashes {
-            if !seen.insert(topic) {
-                continue;
+    // Publication only changes the two edges of the selected file. On
+    // restore, consider every unaligned file start, never the file interiors.
+    async fn reconcile_boundaries(
+        &self,
+        topic: &[u8; 20],
+        row: &crate::db::own::TorrentRow,
+        published: Option<std::ops::RangeInclusive<u32>>,
+    ) -> Result<()> {
+        if !matches!(
+            row.meta_version,
+            TorrentVersion::V1Only | TorrentVersion::Merkle
+        ) {
+            return Ok(());
+        }
+        let layout = self
+            .db
+            .get_torrent_layout(topic, row.meta_version, row.piece_length)
+            .await?;
+        let candidates = layout.shared_pieces(published);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let have = self.db.get_have_piece_indices(topic).await?;
+        let mut missing = candidates
+            .into_iter()
+            .filter(|i| have.binary_search(&(*i as i32)).is_err())
+            .peekable();
+        if missing.peek().is_none() {
+            return Ok(());
+        }
+        let evidence = self.fill_evidence(&layout, row).await?;
+        let mut verified = Vec::new();
+        for index in missing {
+            if let Ok(bytes) = layout.read_piece(index).await
+                && evidence.matches(index, &bytes)
+            {
+                verified.push(index as i32);
             }
-            let Ok(Some(row)) = self.db.get_torrent_info(&topic).await else {
-                continue;
+        }
+        self.db.credit_boundaries(&layout, row, &verified).await
+    }
+
+    /// Refresh the live view even when only the file's interior was verified.
+    pub async fn seed_published(&mut self, topic: [u8; 20], pieces: std::ops::RangeInclusive<u32>) {
+        let Ok(Some(row)) = self.db.get_torrent_info(&topic).await else {
+            return;
+        };
+        if let Err(error) = self.reconcile_boundaries(&topic, &row, Some(pieces)).await {
+            warn!(
+                "failed to verify published boundaries for {}: {error:#}",
+                hex::encode(topic)
+            );
+        }
+        if row.state == TorrentState::Stopped {
+            return;
+        }
+        let Ok(indices) = self.db.get_have_piece_indices(&topic).await else {
+            return;
+        };
+        if indices.is_empty() {
+            return;
+        }
+        if let Some(swarm) = self.active_swarms.get(&topic) {
+            if row.meta_version == TorrentVersion::Merkle {
+                // Rebuild Merkle seed so its live MerkleTorrent reloads newly persisted proofs.
+                if let Some(old) = self.active_swarms.remove(&topic) {
+                    self.routes.unregister(&old.cancel()).await;
+                }
+                if let Err(e) = self.restore_swarm(row).await {
+                    warn!("failed to refresh Merkle seed {}: {e}", hex::encode(topic));
+                }
+            } else if let Ok(layout) = self
+                .db
+                .get_torrent_layout(&topic, row.meta_version, row.piece_length)
+                .await
+            {
+                let available = Bitfield::from_indices(layout.total_pieces, &indices);
+                if let Ok(view) = SeedView::measured(layout, available) {
+                    swarm.publish(Arc::new(view));
+                }
+            }
+        } else {
+            let seeding_row = crate::db::own::TorrentRow {
+                state: TorrentState::Seeding,
+                ..row
             };
-            if row.state == TorrentState::Stopped {
-                continue;
-            }
-            let Ok(indices) = self.db.get_have_piece_indices(&topic).await else {
-                continue;
-            };
-            if indices.is_empty() {
-                continue;
-            }
-            if let Some(swarm) = self.active_swarms.get(&topic) {
-                if row.meta_version == TorrentVersion::Merkle {
-                    // Rebuild Merkle seed so its live MerkleTorrent reloads newly persisted proofs.
-                    if let Some(old) = self.active_swarms.remove(&topic) {
-                        self.routes.unregister(&old.cancel()).await;
-                    }
-                    if let Err(e) = self.restore_swarm(row).await {
-                        warn!("failed to refresh Merkle seed {}: {e}", hex::encode(topic));
-                    }
-                } else if let Ok(layout) = self
-                    .db
-                    .get_torrent_layout(&topic, row.meta_version, row.piece_length)
-                    .await
-                {
-                    let available = Bitfield::from_indices(layout.total_pieces, &indices);
-                    if let Ok(view) = SeedView::measured(layout, available) {
-                        swarm.publish(Arc::new(view));
+            match self.restore_swarm(seeding_row).await {
+                Ok(()) => {
+                    if let Err(e) = self
+                        .db
+                        .update_torrent_state(&topic, TorrentState::Seeding)
+                        .await
+                    {
+                        warn!("failed to persist seeding state for published torrent: {e}");
                     }
                 }
-            } else {
-                let seeding_row = crate::db::own::TorrentRow {
-                    state: TorrentState::Seeding,
-                    ..row
-                };
-                match self.restore_swarm(seeding_row).await {
-                    Ok(()) => {
-                        if let Err(e) = self
-                            .db
-                            .update_torrent_state(&topic, TorrentState::Seeding)
-                            .await
-                        {
-                            warn!("failed to persist seeding state for published torrent: {e}");
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "failed to start seeding published torrent {}: {e}",
-                            hex::encode(topic)
-                        );
-                    }
+                Err(e) => {
+                    warn!(
+                        "failed to start seeding published torrent {}: {e}",
+                        hex::encode(topic)
+                    );
                 }
             }
         }
@@ -3893,6 +3937,7 @@ fn write_piece_to_file(
 
 #[cfg(test)]
 mod tests {
+    mod boundary;
     mod upload;
     use super::*;
     use sha1::{Digest, Sha1};
@@ -5125,7 +5170,7 @@ mod tests {
         );
 
         // 5. seed_published respects Stopped, and promotes Registered once eligible.
-        catalog.seed_published(&[info_hash]).await;
+        catalog.seed_published(info_hash, 0..=0).await;
         assert!(
             !catalog.active_swarms.contains_key(&info_hash),
             "seed_published must not restart a Stopped torrent"
@@ -5138,7 +5183,7 @@ mod tests {
         catalog.stop_torrent(&info_hash).await?;
         db.update_torrent_state(&info_hash, TorrentState::Registered)
             .await?;
-        catalog.seed_published(&[info_hash]).await;
+        catalog.seed_published(info_hash, 0..=0).await;
         assert!(
             catalog.active_swarms.contains_key(&info_hash),
             "seed_published must promote a Registered torrent with verified pieces to seeding"

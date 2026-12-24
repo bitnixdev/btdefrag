@@ -168,6 +168,41 @@ impl TorrentLayout {
             && self.covering(&range).eq(current.covering(&range))
     }
 
+    /// Only pieces crossing a file boundary with all their inputs mapped.
+    pub(crate) fn shared_pieces(
+        &self,
+        published: Option<std::ops::RangeInclusive<u32>>,
+    ) -> Vec<u32> {
+        if self.total_pieces == 0 {
+            return Vec::new();
+        }
+        let mut candidates = match published {
+            Some(range) if range.is_empty() => return Vec::new(),
+            Some(range) => vec![*range.start(), *range.end()],
+            None => self
+                .files
+                .iter()
+                .filter(|file| file.size > 0 && file.offset_in_torrent % self.piece_length != 0)
+                .map(|file| (file.offset_in_torrent / self.piece_length) as u32)
+                .collect(),
+        };
+        candidates.dedup();
+        candidates.retain(|&index| {
+            let Ok(range) = self.piece_range(index) else {
+                return false;
+            };
+            let mut count = 0;
+            for file in self.covering(&range).filter(|f| f.size > 0) {
+                if !file.is_padding && file.disk_path.as_os_str().is_empty() {
+                    return false;
+                }
+                count += 1;
+            }
+            count > 1
+        });
+        candidates
+    }
+
     fn covering(&self, range: &Range<i64>) -> impl Iterator<Item = &LayoutFile> {
         let first = self
             .files
@@ -258,6 +293,52 @@ mod tests {
             size: content.len() as i64,
             offset_in_torrent: offset,
             is_padding: false,
+        }
+    }
+
+    #[test]
+    fn shared_piece_edges_match_concatenated_file_owners() {
+        for a in 0..=6 {
+            for b in 1..=9 {
+                for c in 0..=6 {
+                    let sizes = [a, b, c];
+                    let layout = TorrentLayout::from_resolved(
+                        [0; 20],
+                        4,
+                        TorrentVersion::V1Only,
+                        sizes
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, size)| TorrentFile {
+                                file_index: i as i32,
+                                path: i.to_string(),
+                                size: size as i64,
+                                disk_path: i.to_string(),
+                                is_padding: false,
+                            })
+                            .collect(),
+                    );
+                    let owners = sizes
+                        .into_iter()
+                        .enumerate()
+                        .flat_map(|(i, size)| std::iter::repeat_n(i, size))
+                        .collect::<Vec<_>>();
+                    let shared = owners
+                        .chunks(4)
+                        .enumerate()
+                        .filter(|(_, chunk)| chunk.first() != chunk.last());
+                    let all = shared.clone().map(|(i, _)| i as u32).collect::<Vec<_>>();
+                    let middle = shared
+                        .filter(|(_, chunk)| chunk.contains(&1))
+                        .map(|(i, _)| i as u32)
+                        .collect::<Vec<_>>();
+                    assert_eq!(layout.shared_pieces(None), all);
+                    assert_eq!(
+                        layout.shared_pieces(Some((a / 4) as u32..=((a + b - 1) / 4) as u32)),
+                        middle
+                    );
+                }
+            }
         }
     }
 

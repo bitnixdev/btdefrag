@@ -1,0 +1,34 @@
+// Two published files can supply a piece neither owns. A restore or
+// publication checks the assembled bytes before updating the seed view.
+struct Boundary {
+    credited: Bool,
+    offered: Bool,
+}
+
+impl Boundary {
+    action init() -> Boundary {
+        Self { credited: false, offered: false }
+    }
+
+    action reconcile(self, mapped: Bool, matches: Bool) -> Boundary {
+        let credited = self.credited || (mapped && matches);
+        Self { credited, offered: credited }
+    }
+
+    action next(self) -> Boundary {
+        any mapped: Bool,
+        matches: Bool {
+            self.reconcile(mapped, matches)
+        }
+    }
+
+    fn synchronized(self) -> Bool {
+        self.credited == self.offered
+    }
+}
+
+model bep_0003_boundary {
+    init = Boundary::init;
+    next = Boundary::next;
+    invariants = [Boundary::synchronized];
+}

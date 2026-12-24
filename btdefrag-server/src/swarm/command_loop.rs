@@ -263,8 +263,8 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
 
-            Command::SeedPublished { info_hashes } => {
-                self.catalog.seed_published(&info_hashes).await;
+            Command::SeedPublished { topic, pieces } => {
+                self.catalog.seed_published(topic, pieces).await;
                 self.emit_event();
             }
         }

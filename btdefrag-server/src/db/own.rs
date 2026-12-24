@@ -1823,6 +1823,38 @@ impl OwnDb {
         Ok(())
     }
 
+    /// A concurrent publication may have changed the layout during disk I/O.
+    pub(crate) async fn credit_boundaries(
+        &self,
+        layout: &TorrentLayout,
+        row: &TorrentRow,
+        verified: &[i32],
+    ) -> Result<()> {
+        if verified.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = Self::resolved_layout(
+            &mut tx,
+            &layout.info_hash,
+            row.meta_version,
+            row.piece_length,
+        )
+        .await?;
+        for &index in verified {
+            let i = index as u32;
+            if layout.same_block(&current, i, 0, layout.piece_size(i)?) {
+                sqlx::query("UPDATE torrent_pieces SET have=1 WHERE info_hash=? AND piece_index=?")
+                    .bind(layout.info_hash.as_slice())
+                    .bind(index)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Get piece indices that we have for a torrent (for building bitfield).
     pub async fn get_have_piece_indices(&self, info_hash: &[u8]) -> Result<Vec<i32>> {
         let rows = sqlx::query_scalar::<_, i32>(
