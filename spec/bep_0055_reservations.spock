@@ -28,7 +28,7 @@ impl Reservation {
         Self {
             ..self,
             active: false,
-            retry: !self.pending,
+            retry: false,
         }
     }
 
@@ -37,13 +37,24 @@ impl Reservation {
     action finish(self, traversal: Bool, success: Bool) -> Reservation {
         require self.phase == 1;
         let active = self.active || success;
-        Self { phase: if traversal { 3 } else { 2 }, active, pending: false, retry: !active }
+        Self { phase: if traversal { 3 } else { 2 }, active, pending: false, retry: false }
+    }
+
+    // Release the reservation immediately, but do not dial again until
+    // the endpoint cooldown expires.
+    action cooled(self) -> Reservation {
+        require !self.active && !self.pending && !self.retry;
+        Self {
+            ..self,
+            retry: true,
+        }
     }
 
     action next(self) -> Reservation {
         any {
             self.inbound(),
             self.disconnect(),
+            self.cooled(),
             any traversal: Bool,
             success: Bool {
                 self.finish(traversal, success)
@@ -52,11 +63,11 @@ impl Reservation {
     }
 
     fn available(self) -> Bool {
-        self.retry == (!self.active && !self.pending)
+        self.retry ==> (!self.active && !self.pending)
     }
 
     fn released(self) -> Bool {
-        self.phase >= 2 && !self.active
+        self.phase >= 2 && !self.active && self.retry
     }
 }
 

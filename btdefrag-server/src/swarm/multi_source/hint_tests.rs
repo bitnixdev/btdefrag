@@ -624,7 +624,16 @@ async fn reciprocal() -> Result<Vec<serde_json::Value>> {
     );
     assert!(live.lock().await.cancel_download(id).await?);
     assert!(wire.next().await.is_none());
-    assert_eq!(db.get_torrent_info(&hash).await?.unwrap().uploaded, 2);
+    // Withdrawal can close the wire before the swarm finishes its final
+    // SQLite flush. The enclosing timeout bounds both operations.
+    loop {
+        let uploaded = db.get_torrent_info(&hash).await?.unwrap().uploaded;
+        if uploaded != 0 {
+            assert_eq!(uploaded, 2);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     trace.push(json!({"action":"revoke","state":{"offered":false}}));
     Ok(trace)
 }

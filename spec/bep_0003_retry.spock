@@ -1,5 +1,4 @@
-// A stalled block moves to an eligible alternative after cancellation.
-// Without another source the original peer remains usable.
+// A stalled block can move immediately, but not back to the stalled peer.
 struct Retry {
     original: Bool,
     alternate: Bool,
@@ -12,17 +11,25 @@ impl Retry {
     }
 
     action expire(self, available: Bool) -> Retry {
-        Self { original: !available, alternate: available, cancelled: true }
+        Self { original: false, alternate: available, cancelled: true }
+    }
+
+    action resume(self) -> Retry {
+        Self { original: !self.alternate, alternate: self.alternate, cancelled: false }
     }
 
     action next(self) -> Retry {
-        any available: Bool {
-            self.expire(available)
+        if self.cancelled {
+            self.resume()
+        } else {
+            any available: Bool {
+                self.expire(available)
+            }
         }
     }
 
     fn one_owner(self) -> Bool {
-        self.original != self.alternate && (self.alternate ==> self.cancelled)
+        !(self.original && self.alternate) && (self.cancelled ==> !self.original)
     }
 }
 

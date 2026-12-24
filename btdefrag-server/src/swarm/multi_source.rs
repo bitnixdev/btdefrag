@@ -462,7 +462,7 @@ impl MultiSourceDownload {
         if self.publish_ready(&mut outputs).await? {
             return Ok(DownloadOutcome::Complete);
         }
-        let mut windows = self.transfer.windows(&self.sources);
+        let mut windows = self.transfer.windows(&self.sources, &outputs.files);
         let mut progress_timer = interval(PROGRESS_INTERVAL);
         loop {
             for i in 0..windows.len() {

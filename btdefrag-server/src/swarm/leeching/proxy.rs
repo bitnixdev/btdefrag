@@ -117,6 +117,11 @@ impl ProxySwarm {
                 .await;
             run.push(json!({"action":"release","args":[],"state":self.observe()}));
             run.push(self.announce(false).await?);
+            tokio::time::pause();
+            tokio::time::advance(CONNECT_INTERVAL).await;
+            tokio::time::resume();
+            run.push(json!({"action":"cooled","args":[],"state":self.observe()}));
+            run.push(self.announce(false).await?);
             run.push(self.finish().await?);
         }
         self.swarm
@@ -137,7 +142,7 @@ impl ProxySwarm {
 async fn spock_bep_0037_targets() -> Result<()> {
     for changed in [false, true] {
         let run = tokio::time::timeout(
-            Duration::from_secs(8),
+            CONNECT_INTERVAL + Duration::from_secs(8),
             ProxySwarm::open().await?.scenario(changed),
         )
         .await??;

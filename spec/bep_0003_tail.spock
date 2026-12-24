@@ -1,0 +1,45 @@
+// A second peer may race a slow tail block. First delivery cancels the other.
+struct Tail {
+    first: Bool,
+    second: Bool,
+    delivered: Bool,
+}
+
+impl Tail {
+    action init() -> Tail {
+        Self { first: true, second: false, delivered: false }
+    }
+
+    action race(self) -> Tail {
+        Self { first: true, second: true, delivered: false }
+    }
+
+    action arrive(self, original: Bool) -> Tail {
+        Self { first: false, second: false, delivered: true }
+    }
+
+    action next(self) -> Tail {
+        if self.second {
+            any original: Bool {
+                self.arrive(original)
+            }
+        } else {
+            self.race()
+        }
+    }
+
+    fn done(self) -> Bool {
+        self.delivered
+    }
+
+    fn conserved(self) -> Bool {
+        self.delivered == !(self.first || self.second)
+    }
+}
+
+model bep_0003_tail {
+    init = Tail::init;
+    next = Tail::next;
+    terminal = Tail::done;
+    invariants = [Tail::conserved];
+}

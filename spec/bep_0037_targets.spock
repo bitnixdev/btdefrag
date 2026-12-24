@@ -6,18 +6,19 @@ struct ProxyPeers {
     admitted: Nat,
     literal: Nat,
     changed: Bool,
+    cooling: Bool,
 }
 
 impl ProxyPeers {
     action init() -> ProxyPeers {
-        Self { pending: 0, admitted: 0, literal: 0, changed: false }
+        Self { pending: 0, admitted: 0, literal: 0, changed: false, cooling: false }
     }
 
     action announce(self, changed: Bool) -> ProxyPeers {
         require !changed || self.admitted == 0 && self.pending == 2;
         Self {
             ..self,
-            pending: 2 - self.admitted,
+            pending: if self.cooling { 0 } else { 2 - self.admitted },
             changed,
         }
     }
@@ -28,6 +29,7 @@ impl ProxyPeers {
             ..self,
             pending: 0,
             admitted: if self.changed { 1 } else { 2 },
+            cooling: self.changed,
             changed: false,
         }
     }
@@ -37,11 +39,20 @@ impl ProxyPeers {
         Self {
             ..self,
             admitted: 1,
+            cooling: true,
         }
     }
 
     action switch(self) -> ProxyPeers {
-        Self { pending: 0, admitted: 0, literal: 0, changed: false }
+        Self { pending: 0, admitted: 0, literal: 0, changed: false, cooling: false }
+    }
+
+    action cooled(self) -> ProxyPeers {
+        require self.cooling;
+        Self {
+            ..self,
+            cooling: false,
+        }
     }
 
     action next(self) -> ProxyPeers {
@@ -50,12 +61,15 @@ impl ProxyPeers {
             self.announce(false),
             self.finish(),
             self.release(),
+            self.cooled(),
             self.switch(),
         }
     }
 
     fn distinct(self) -> Bool {
-        self.literal == 0 && self.pending + self.admitted <= 2
+        self.literal == 0
+        && self.pending + self.admitted <= 2
+        && (self.cooling ==> self.pending == 0)
     }
 
     fn repeat(self, next: ProxyPeers) -> Bool {

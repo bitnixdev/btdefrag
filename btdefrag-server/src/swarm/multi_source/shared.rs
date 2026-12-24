@@ -21,8 +21,11 @@ use tokio_util::sync::CancellationToken;
 
 // A many-file selection cannot open all outputs or issue all blocks at once.
 const OPEN_OUTPUTS: usize = 16;
-const PIECES_PER_OUTPUT: usize = 4;
-// Four active pieces can keep 4 MiB on the wire for a single file.
+// Target up to 8 MiB of block work per output, without allocating
+// dozens of assemblies for large pieces.
+fn piece_slots(size: u32) -> usize {
+    (8usize << 20).div_ceil(size.max(1) as usize).clamp(4, 64)
+}
 // Per-peer windows still cap dispatch, including negotiated reqq.
 const BLOCKS_PER_PIECE: usize = 64;
 const CACHE_BYTES: usize = 8 << 20;
@@ -179,6 +182,7 @@ impl SwarmPool {
         let (reports, offers) = watch::channel(Bitfield::empty(source.proof.count()));
         let (additions, contacts) = Contacts::watch(source);
         let session = Arc::new(Session {
+            demand: swarm.demand.clone(),
             staged: swarm.staged.clone(),
             merkle,
             web: self.web.as_ref().map(|access| Arc::new(access.for_swarm())),
@@ -292,6 +296,7 @@ impl ContactUpdates {
 /// Dropping the last session closes the subscription channel, which stops
 /// the swarm. Queued files hold a lease without opening a file or a socket.
 struct Session {
+    demand: watch::Sender<HashMap<i64, Bitfield>>,
     staged: super::staged::Staged,
     merkle: Option<crate::bep::bep_0030::MerkleTorrent>,
     web: Option<Arc<crate::bep::bep_0019::WebAccess>>,
@@ -315,6 +320,9 @@ impl Drop for Subscription {
         if self.file.initialized() {
             self.session.staged.revoke(self.job);
         }
+        self.session
+            .demand
+            .send_if_modified(|jobs| jobs.remove(&self.job).is_some());
         self.session.account.close(self.offset, self.job);
     }
 }
@@ -378,6 +386,9 @@ impl Transfer {
         whole: Option<Arc<Vec<u8>>>,
     ) -> Result<()> {
         let sub = &self.sessions[origin];
+        sub.session
+            .demand
+            .send_if_modified(|jobs| jobs.get_mut(&sub.job).is_some_and(|bits| bits.clear(index)));
         // Already complete at the first offer (restored or one-piece file):
         // publication owns the initial announcement. A transient HAVE here
         // would force legacy peers off unrelated in-flight file requests.
@@ -431,7 +442,11 @@ impl Transfer {
         }
         Ok(permits)
     }
-    pub(super) fn windows(&self, sources: &[Arc<DownloadSource>]) -> Vec<Window> {
+    pub(super) fn windows(
+        &self,
+        sources: &[Arc<DownloadSource>],
+        files: &[OutputFile],
+    ) -> Vec<Window> {
         self.sessions
             .iter()
             .zip(sources)
@@ -439,6 +454,15 @@ impl Transfer {
             .map(|(position, (subscription, source))| {
                 let session = &subscription.session;
                 let pieces = source.map.pieces();
+                let mut wanted = Bitfield::empty(source.proof.count());
+                for index in pieces.clone() {
+                    if !files[position].covers(source.map.file_slice(index).0) {
+                        wanted.mark(index);
+                    }
+                }
+                session.demand.send_modify(|jobs| {
+                    jobs.insert(subscription.job, wanted);
+                });
                 let (first, last) = pieces.into_inner();
                 // Preserve staggered starting positions across alternative versions.
                 let split = first
@@ -518,7 +542,8 @@ impl Window {
             self.active.retain(|(index, reply)| {
                 missing(*index) && (!reply.is_empty() || available(*index))
             });
-            let needed = PIECES_PER_OUTPUT.saturating_sub(self.active.len());
+            let needed = piece_slots(source.map.piece_size(*source.map.pieces().start()))
+                .saturating_sub(self.active.len());
             if needed == 0 {
                 Vec::new()
             } else {

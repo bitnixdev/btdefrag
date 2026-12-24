@@ -99,6 +99,7 @@ impl Race {
     ) -> Result<()> {
         let mut trace = vec![json!({"state":self.observe()})];
         let _keep_open = self.inbound(alias).await?;
+        tokio::time::pause();
         trace.push(json!({"action":"inbound","args":[],"state":self.observe()}));
         if leave_first {
             trace.push(self.disconnect().await);
@@ -119,6 +120,10 @@ impl Race {
         if !leave_first || success {
             trace.push(self.disconnect().await);
         }
+        assert!(!self.swarm.pending_addrs.contains(&self.target));
+        tokio::time::advance(CONNECT_INTERVAL).await;
+        trace.push(json!({"action":"cooled","args":[],"state":self.observe()}));
+        tokio::time::resume();
         conformance::trace_model("bep_0055_reservations", 55, trace);
         Ok(())
     }
