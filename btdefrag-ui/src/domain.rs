@@ -113,7 +113,27 @@ impl fmt::Display for FileIndex {
     }
 }
 
-/// Lowercase 40-character hexadecimal SHA-1 info hash (or raw wire value normalized on entry).
+/// A content address, not a torrent wire hash.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileHash(String);
+
+impl FileHash {
+    pub fn parse(s: &str) -> Option<Self> {
+        (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| Self(s.to_ascii_lowercase()))
+    }
+    pub fn full(&self) -> &str {
+        &self.0
+    }
+    pub fn detail_path(&self) -> String {
+        format!("/files/{}", self.0)
+    }
+    pub fn api_path(&self) -> String {
+        format!("/api/files/{}", self.0)
+    }
+}
+
+/// Lowercase 40-character hexadecimal wire info hash.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InfoHashHex(String);
 
@@ -537,6 +557,8 @@ impl TransferFilter {
 /// Client-side SPA route derived from `Cx::current_url()` or navigation actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
+    Files,
+    FileDetail(FileHash),
     Dashboard,
     TorrentDetail(InfoHashHex),
     Settings,
@@ -547,7 +569,13 @@ impl Route {
     pub fn parse(raw_url: &str) -> Self {
         let path = extract_path(raw_url);
         let normalized = path.trim_end_matches('/');
-        if normalized.is_empty() || normalized == "/" {
+        if normalized.is_empty() || normalized == "/files" {
+            return Self::Files;
+        }
+        if let Some(hash) = normalized.strip_prefix("/files/").and_then(FileHash::parse) {
+            return Self::FileDetail(hash);
+        }
+        if normalized == "/torrents" {
             return Self::Dashboard;
         }
         if normalized == "/settings" {
@@ -567,7 +595,9 @@ impl Route {
 
     pub fn canonical_path(&self) -> String {
         match self {
-            Self::Dashboard => "/".to_owned(),
+            Self::Files => "/files".to_owned(),
+            Self::FileDetail(hash) => hash.detail_path(),
+            Self::Dashboard => "/torrents".to_owned(),
             Self::TorrentDetail(hash) => hash.detail_path(),
             Self::Settings => "/settings".to_owned(),
             Self::NotFound(path) => path.clone(),
@@ -953,6 +983,7 @@ impl From<ScanStatusSummary> for ScanStatusItem {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DownloadItem {
+    pub sha256: Option<FileHash>,
     pub download_id: DownloadId,
     pub target_path: String,
     pub status: DownloadStatus,
@@ -991,7 +1022,10 @@ impl DownloadItem {
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
-        contains_ignore_ascii_case(&self.target_path, query)
+        self.sha256
+            .as_ref()
+            .is_some_and(|h| contains_ignore_ascii_case(h.full(), query))
+            || contains_ignore_ascii_case(&self.target_path, query)
             || contains_ignore_ascii_case(self.status.label(), query)
             || contains_ignore_ascii_case(&self.download_id.to_string(), query)
     }
@@ -1005,6 +1039,7 @@ impl From<DownloadSummary> for DownloadItem {
             (wire.bytes_verified as f64 / wire.target_size as f64) * 100.0
         };
         Self {
+            sha256: wire.sha256.as_deref().and_then(FileHash::parse),
             download_id: DownloadId::new(wire.download_id),
             target_path: wire.target_path,
             status: DownloadStatus::parse(&wire.state),
@@ -1120,6 +1155,8 @@ impl From<TorrentSummary> for TorrentSummaryItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TorrentRefItem {
+    pub peer_count: i64,
+    pub uploaded: ByteSize,
     pub info_hash: InfoHashHex,
     pub name: String,
     pub status: TorrentStatus,
@@ -1143,6 +1180,8 @@ impl TorrentRefItem {
 impl From<FileTorrentRef> for TorrentRefItem {
     fn from(wire: FileTorrentRef) -> Self {
         Self {
+            peer_count: wire.peer_count,
+            uploaded: ByteSize::new(wire.uploaded),
             info_hash: InfoHashHex::new(wire.info_hash),
             name: wire.name,
             status: TorrentStatus::parse(&wire.state),
@@ -1157,6 +1196,7 @@ impl From<FileTorrentRef> for TorrentRefItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedFileItem {
+    pub sha256: Option<FileHash>,
     pub id: FileId,
     pub size: ByteSize,
     pub paused: bool,
@@ -1164,13 +1204,40 @@ pub struct ManagedFileItem {
     pub torrents: Vec<TorrentRefItem>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileViewData {
+    pub file: ManagedFileItem,
+    pub locations: Vec<btdefrag_web_types::LocationSnapshot>,
+    pub size: i64,
+}
+impl From<btdefrag_web_types::FileDetailSnapshot> for FileViewData {
+    fn from(wire: btdefrag_web_types::FileDetailSnapshot) -> Self {
+        Self {
+            size: wire.file.size,
+            file: wire.file.into(),
+            locations: wire.locations,
+        }
+    }
+}
+
 impl ManagedFileItem {
+    pub fn display_name(&self) -> String {
+        self.paths
+            .first()
+            .and_then(|p| p.rsplit(['/', '\\']).next())
+            .map(str::to_owned)
+            .or_else(|| self.torrents.first().map(|t| t.path_in_torrent.clone()))
+            .unwrap_or_else(|| format!("File #{}", self.id))
+    }
     pub fn is_partial(&self) -> bool {
         !self.paused && self.torrents.iter().any(TorrentRefItem::is_partial)
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
-        contains_ignore_ascii_case(&self.id.to_string(), query)
+        self.sha256
+            .as_ref()
+            .is_some_and(|h| contains_ignore_ascii_case(h.full(), query))
+            || contains_ignore_ascii_case(&self.id.to_string(), query)
             || self
                 .paths
                 .iter()
@@ -1189,6 +1256,7 @@ impl ManagedFileItem {
 impl From<ManagedFileSummary> for ManagedFileItem {
     fn from(wire: ManagedFileSummary) -> Self {
         Self {
+            sha256: FileHash::parse(&wire.sha256),
             id: FileId::new(wire.id),
             size: ByteSize::new(wire.size),
             paused: wire.paused,
@@ -1262,6 +1330,7 @@ impl DashboardViewData {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContributingFileItem {
+    pub sha256: Option<FileHash>,
     pub file_id: FileId,
     pub file_index: FileIndex,
     pub path_in_torrent: String,
@@ -1274,6 +1343,7 @@ pub struct ContributingFileItem {
 impl From<ContributingFileDetail> for ContributingFileItem {
     fn from(wire: ContributingFileDetail) -> Self {
         Self {
+            sha256: FileHash::parse(&wire.sha256),
             file_id: FileId::new(wire.file_id),
             file_index: FileIndex::new(wire.file_index),
             path_in_torrent: wire.path_in_torrent,

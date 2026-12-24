@@ -182,12 +182,140 @@ async fn dashboard_empty_and_populated() {
     assert_eq!(populated.torrents[0].contributing_files, 1);
     assert_eq!(populated.files.len(), 1);
     assert_eq!(populated.files[0].id, mf);
+    assert_eq!(populated.files[0].sha256, "aa".repeat(32));
     assert_eq!(populated.files[0].size, 1234);
     assert!(!populated.files[0].paused);
     assert_eq!(populated.files[0].paths, vec!["/data/alpha.bin"]);
     assert_eq!(populated.files[0].torrents[0].info_hash, hex_hash);
     assert_eq!(populated.files[0].torrents[0].state, "seeding");
     assert!(populated.downloads.is_empty());
+}
+
+#[tokio::test]
+async fn file_identity_spans_locations_and_swarms_without_inferring_disk_state_from_pieces()
+-> anyhow::Result<()> {
+    use btdefrag_web_types::{FileDetailSnapshot, LocationState};
+    let db = OwnDb::connect_in_memory().await?;
+    let server = TestServer::start(base_state(db.clone(), None).await).await;
+    let dir = tempfile::tempdir()?;
+    let id = db.upsert_managed_file(&[0xab; 32], 32768).await?;
+    for (i, size) in [Some(32768), Some(512), Some(0), None]
+        .into_iter()
+        .enumerate()
+    {
+        let path = dir.path().join(format!("{i}.bin"));
+        if let Some(len) = size {
+            std::fs::write(&path, vec![1u8; len])?;
+        }
+        db.upsert_file_location(id, path.to_str().unwrap(), 100 + i as i64, 1)
+            .await?;
+    }
+    let loose = db.upsert_managed_file(&[0xcd; 32], 128).await?;
+    db.upsert_file_location(loose, "/media/unmatched.bin", 300, 1)
+        .await?;
+    for (topic, count) in [(1u8, 1usize), (2, 2)] {
+        let hash = [topic; 20];
+        db.upsert_torrent(
+            &hash,
+            &format!("release-{topic}"),
+            16384,
+            32768,
+            &[],
+            &[0; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await?;
+        db.insert_torrent_files(
+            &hash,
+            &[TorrentFile {
+                file_index: 0,
+                path: "video.bin".into(),
+                size: 32768,
+                disk_path: dir.path().join("0.bin").display().to_string(),
+                is_padding: false,
+            }],
+        )
+        .await?;
+        db.insert_torrent_membership(id, &hash, 0, "video.bin")
+            .await?;
+        db.insert_torrent_pieces(&hash, &[[1; 20], [2; 20]]).await?;
+        db.mark_pieces_have(&hash, &[0, 1][..count]).await?;
+        db.update_peer_count(&hash, i32::from(topic)).await?;
+        db.add_torrent_uploaded(&hash, u32::from(topic) * 1024)
+            .await?;
+    }
+    let library: DashboardSnapshot = read_json(
+        server
+            .client
+            .get(server.url("/api/dashboard?library=true"))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert_eq!(library.files.len(), 2);
+    assert!(
+        library
+            .files
+            .iter()
+            .any(|f| f.sha256 == "cd".repeat(32) && f.torrents.is_empty())
+    );
+    let detail: FileDetailSnapshot = read_json(
+        server
+            .client
+            .get(server.url(&format!("/api/files/{}", "AB".repeat(32))))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert_eq!(detail.file.sha256, "ab".repeat(32));
+    assert_eq!(
+        detail
+            .file
+            .torrents
+            .iter()
+            .map(|t| (
+                t.info_hash.clone(),
+                t.have_pieces,
+                t.total_pieces,
+                t.peer_count,
+                t.uploaded
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("01".repeat(20), 1, 2, 1, 1024),
+            ("02".repeat(20), 2, 2, 2, 2048)
+        ]
+    );
+    assert_eq!(detail.locations.len(), 4);
+    for expected in [
+        LocationState::Present(32768),
+        LocationState::Present(512),
+        LocationState::Present(0),
+        LocationState::Missing,
+    ] {
+        assert!(detail.locations.iter().any(|l| l.state == expected));
+    }
+    for (hash, status) in [
+        ("ab".repeat(20), StatusCode::BAD_REQUEST),
+        ("zz".repeat(32), StatusCode::BAD_REQUEST),
+        ("ef".repeat(32), StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            server
+                .client
+                .get(server.url(&format!("/api/files/{hash}")))
+                .send()
+                .await?
+                .status(),
+            status
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -823,8 +951,14 @@ async fn asset_serving_ui_dir_unbundled_and_security() {
 
     let server = TestServer::start(base_state(db, Some(ui_root)).await).await;
 
-    // SPA index fallback on / and /torrents/{hash}
-    for path in ["/", "/torrents/0123456789abcdef0123456789abcdef01234567"] {
+    // Every bookmarked page must survive a direct load.
+    for path in [
+        "/",
+        "/files",
+        "/files/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "/torrents",
+        "/torrents/0123456789abcdef0123456789abcdef01234567",
+    ] {
         let resp = server.client.get(server.url(path)).send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{path}");
         assert_eq!(

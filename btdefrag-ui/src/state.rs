@@ -65,6 +65,7 @@ pub enum AddComposer {
 #[derive(Default)]
 pub struct WorkspaceControls {
     pub filter: TransferFilter,
+    pub file_page: usize,
     pub search: TextEdit,
     pub composer: AddComposer,
     composer_gen: u64,
@@ -279,6 +280,7 @@ impl ActionTracker {
 /// Holds loaded snapshots, workspace controls, pending action keys, and the active toast banner.
 pub struct ViewStore {
     dashboard: LoadState<Arc<DashboardViewData>>,
+    file: LoadState<Arc<crate::domain::FileViewData>>,
     torrent: LoadState<Arc<TorrentDetailViewData>>,
     tracker_settings: LoadState<Arc<TrackerListSettingsViewData>>,
     actions: ActionTracker,
@@ -290,6 +292,7 @@ impl Default for ViewStore {
     fn default() -> Self {
         Self {
             dashboard: LoadState::Idle,
+            file: LoadState::Idle,
             torrent: LoadState::Idle,
             tracker_settings: LoadState::Idle,
             actions: ActionTracker::default(),
@@ -381,7 +384,11 @@ impl Transport {
             return;
         };
         match route {
-            Route::Dashboard => self.backend.fetch_dashboard(epoch, initial, sink),
+            Route::Dashboard | Route::Files => {
+                self.backend
+                    .fetch_dashboard(matches!(route, Route::Files), epoch, initial, sink)
+            }
+            Route::FileDetail(hash) => self.backend.fetch_file(hash.clone(), epoch, initial, sink),
             Route::TorrentDetail(hash) => {
                 self.backend
                     .fetch_torrent(hash.clone(), epoch, initial, sink)
@@ -432,6 +439,10 @@ impl UiState {
         &self.view.dashboard
     }
 
+    pub fn file(&self) -> &LoadState<Arc<crate::domain::FileViewData>> {
+        &self.view.file
+    }
+
     pub fn torrent(&self) -> &LoadState<Arc<TorrentDetailViewData>> {
         &self.view.torrent
     }
@@ -461,6 +472,7 @@ impl UiState {
     }
 
     pub fn search_edit_mut(&mut self) -> &mut TextEdit {
+        self.view.controls.file_page = 0;
         &mut self.view.controls.search
     }
 
@@ -476,11 +488,23 @@ impl UiState {
         self.view.actions.contains(key)
     }
 
+    pub fn hash_copied(&mut self, ok: bool) {
+        self.view.toast = Some(ToastNotice::new(
+            ok,
+            if ok {
+                "SHA-256 copied"
+            } else {
+                "Could not copy SHA-256"
+            },
+        ));
+    }
+
     pub fn dismiss_toast(&mut self) {
         self.view.toast = None;
     }
 
     pub fn set_filter(&mut self, filter: TransferFilter) {
+        self.view.controls.file_page = 0;
         self.view.controls.filter = filter;
     }
 
@@ -868,10 +892,27 @@ impl UiState {
                 initial,
                 result,
             } => {
-                if !self.refresh.finish(epoch) || self.route != Route::Dashboard {
+                if !self.refresh.finish(epoch)
+                    || !matches!(self.route, Route::Dashboard | Route::Files)
+                {
                     return false;
                 }
                 self.apply_dashboard_result(result, initial, tx);
+                self.sync_download_poll(tx);
+                if self.refresh.take_pending() {
+                    self.request_refresh(false);
+                }
+                true
+            }
+            BackendReply::File {
+                epoch,
+                initial,
+                result,
+            } => {
+                if !self.refresh.finish(epoch) || !matches!(self.route, Route::FileDetail(_)) {
+                    return false;
+                }
+                self.apply_file_result(result, initial, tx);
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
@@ -1039,6 +1080,13 @@ impl UiState {
         }
     }
 
+    pub fn file_page(&self) -> usize {
+        self.view.controls.file_page
+    }
+    pub fn set_file_page(&mut self, page: usize) {
+        self.view.controls.file_page = page;
+    }
+
     pub fn open_torrent(&mut self, hash: InfoHashHex, tx: &mut Tx) -> bool {
         self.navigate(Route::TorrentDetail(hash), true, tx)
     }
@@ -1063,7 +1111,8 @@ impl UiState {
 
     fn mark_active_loading(&mut self) {
         match self.route {
-            Route::Dashboard => self.view.dashboard = LoadState::Loading,
+            Route::Dashboard | Route::Files => self.view.dashboard = LoadState::Loading,
+            Route::FileDetail(_) => self.view.file = LoadState::Loading,
             Route::TorrentDetail(_) => self.view.torrent = LoadState::Loading,
             Route::Settings => self.view.tracker_settings = LoadState::Loading,
             Route::NotFound(_) => {}
@@ -1093,6 +1142,34 @@ impl UiState {
                     self.view.toast = Some(ToastNotice::new(false, err.to_string()));
                 } else {
                     self.view.dashboard = LoadState::from_error(err);
+                }
+            }
+        }
+    }
+
+    fn apply_file_result(
+        &mut self,
+        result: Result<Arc<crate::domain::FileViewData>, BackendError>,
+        initial: bool,
+        tx: &mut Tx,
+    ) {
+        if initial {
+            tx.instant();
+        }
+        match result {
+            Ok(data) => self.view.file = LoadState::Ready(data),
+            Err(err) => {
+                let keep_existing = matches!(self.view.file, LoadState::Ready(_))
+                    && !matches!(
+                        err,
+                        BackendError::Unavailable(_)
+                            | BackendError::NotFound(_)
+                            | BackendError::InvalidInput(_)
+                    );
+                if keep_existing {
+                    self.view.toast = Some(ToastNotice::new(false, err.to_string()));
+                } else {
+                    self.view.file = LoadState::from_error(err);
                 }
             }
         }
@@ -1156,7 +1233,8 @@ impl UiState {
 
     fn active_has_downloads(&self) -> bool {
         match self.route {
-            Route::Dashboard => self.view.dashboard.ready().is_some_and(|d| {
+            Route::FileDetail(_) => false,
+            Route::Dashboard | Route::Files => self.view.dashboard.ready().is_some_and(|d| {
                 d.has_active_downloads() || d.has_active_scan() || d.has_resolving_magnets()
             }),
             Route::TorrentDetail(_) => self

@@ -225,7 +225,107 @@ fn file_piece_bounds(
 
 // --- Read handlers ---
 
+#[derive(Deserialize)]
+pub(super) struct DashboardQuery {
+    #[serde(default)]
+    library: bool,
+}
+
+async fn memberships(
+    db: &crate::db::own::OwnDb,
+    id: i64,
+    file_sizes_cache: &mut HashMap<Vec<u8>, Vec<(i32, i64)>>,
+) -> Result<Vec<FileTorrentRef>, ApiError> {
+    let torrent_info = db.get_file_torrent_info(id).await.map_err(ApiError::db)?;
+    let mut refs = Vec::with_capacity(torrent_info.len());
+    for ti in torrent_info {
+        let sizes = match file_sizes_cache.entry(ti.info_hash.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let rows = db
+                    .get_torrent_file_sizes(&ti.info_hash)
+                    .await
+                    .map_err(ApiError::db)?;
+                e.insert(rows)
+            }
+        };
+        let (have_pieces, total_pieces) =
+            match file_piece_bounds(sizes, ti.file_index, ti.piece_length, ti.meta_version) {
+                Some((first, last)) => {
+                    let (h, t) = db
+                        .count_have_pieces_range(&ti.info_hash, first, last)
+                        .await
+                        .map_err(ApiError::db)?;
+                    (u64::from(h), u64::from(t))
+                }
+                None => (0, 0),
+            };
+        refs.push(FileTorrentRef {
+            peer_count: ti.peer_count,
+            uploaded: ti.uploaded,
+            info_hash: hex::encode(&ti.info_hash),
+            name: ti.torrent_name,
+            state: ti.state.as_str().to_string(),
+            meta_version: ti.meta_version.as_str().to_string(),
+            file_index: ti.file_index,
+            path_in_torrent: ti.path_in_torrent,
+            torrent_file_size: ti.torrent_file_size,
+            have_pieces,
+            total_pieces,
+        });
+    }
+
+    Ok(refs)
+}
+
+pub(super) async fn file_detail(
+    State(state): State<AppState>,
+    Path(raw): Path<String>,
+) -> Result<Json<btdefrag_web_types::FileDetailSnapshot>, ApiError> {
+    use btdefrag_web_types::{FileDetailSnapshot, LocationSnapshot, LocationState};
+    let mut digest = [0u8; 32];
+    hex::decode_to_slice(&raw, &mut digest)
+        .map_err(|_| ApiError::bad_request("invalid SHA-256"))?;
+    let db = &state.db;
+    let file = db
+        .find_by_sha256(&digest)
+        .await
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::not_found("File not found"))?;
+    let paths = db
+        .file_location_paths_for_id(file.id)
+        .await
+        .map_err(ApiError::db)?;
+    let mut locations = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let state = match tokio::fs::metadata(path).await {
+            Ok(meta) if meta.is_file() => LocationState::Present(meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocationState::Missing,
+            _ => LocationState::Unavailable,
+        };
+        locations.push(LocationSnapshot {
+            path: path.clone(),
+            state,
+        });
+    }
+    Ok(Json(FileDetailSnapshot {
+        locations,
+        file: ManagedFileSummary {
+            id: file.id,
+            sha256: hex::encode(digest),
+            size: file.size,
+            paused: db
+                .is_managed_file_paused(file.id)
+                .await
+                .map_err(ApiError::db)?,
+            paths,
+            torrents: memberships(db, file.id, &mut HashMap::new()).await?,
+        },
+    }))
+}
+
 pub(super) async fn dashboard(
+    Query(query): Query<DashboardQuery>,
     State(state): State<AppState>,
     Extension(scan_tracker): Extension<ScanTracker>,
 ) -> Result<Json<DashboardSnapshot>, ApiError> {
@@ -383,52 +483,28 @@ pub(super) async fn dashboard(
     let mut files = Vec::with_capacity(matched_files.len());
     let mut file_sizes_cache: HashMap<Vec<u8>, Vec<(i32, i64)>> = HashMap::new();
     for (file, paused, locations) in matched_files {
-        let torrent_info = db
-            .get_file_torrent_info(file.id)
-            .await
-            .map_err(ApiError::db)?;
-        let mut refs = Vec::with_capacity(torrent_info.len());
-        for ti in torrent_info {
-            let sizes = match file_sizes_cache.entry(ti.info_hash.clone()) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let rows = db
-                        .get_torrent_file_sizes(&ti.info_hash)
-                        .await
-                        .map_err(ApiError::db)?;
-                    e.insert(rows)
-                }
-            };
-            let (have_pieces, total_pieces) =
-                match file_piece_bounds(sizes, ti.file_index, ti.piece_length, ti.meta_version) {
-                    Some((first, last)) => {
-                        let (h, t) = db
-                            .count_have_pieces_range(&ti.info_hash, first, last)
-                            .await
-                            .map_err(ApiError::db)?;
-                        (u64::from(h), u64::from(t))
-                    }
-                    None => (0, 0),
-                };
-            refs.push(FileTorrentRef {
-                info_hash: hex::encode(&ti.info_hash),
-                name: ti.torrent_name,
-                state: ti.state.as_str().to_string(),
-                meta_version: ti.meta_version.as_str().to_string(),
-                file_index: ti.file_index,
-                path_in_torrent: ti.path_in_torrent,
-                torrent_file_size: ti.torrent_file_size,
-                have_pieces,
-                total_pieces,
-            });
-        }
+        let refs = memberships(db, file.id, &mut file_sizes_cache).await?;
         files.push(ManagedFileSummary {
+            sha256: hex::encode(file.content_sha256),
             id: file.id,
             size: file.size,
             paused,
             paths: locations.into_iter().map(|l| l.path).collect(),
             torrents: refs,
         });
+    }
+
+    if query.library {
+        for (file, paused, paths) in db.unmatched_files().await.map_err(ApiError::db)? {
+            files.push(ManagedFileSummary {
+                id: file.id,
+                sha256: hex::encode(file.content_sha256),
+                size: file.size,
+                paused,
+                paths,
+                torrents: Vec::new(),
+            });
+        }
     }
 
     let (downloads, active_downloads) =
@@ -583,6 +659,7 @@ pub(super) async fn torrent_detail(
         };
 
         tracked_files.push(ContributingFileDetail {
+            sha256: hex::encode(cf.content_sha256),
             file_id: cf.file_id,
             file_index: cf.file_index,
             path_in_torrent: cf.path_in_torrent,

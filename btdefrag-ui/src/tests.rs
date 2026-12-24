@@ -82,11 +82,14 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
         ],
         files: vec![
             ManagedFileSummary {
+                sha256: "ab".repeat(32),
                 id: 7,
                 size: 2048,
                 paused: false,
                 paths: vec!["/srv/media/linux.iso".to_owned()],
                 torrents: vec![FileTorrentRef {
+                    peer_count: 2,
+                    uploaded: 256,
                     info_hash: sample_hash().to_owned(),
                     name: "linux-iso".to_owned(),
                     state: "seeding".to_owned(),
@@ -99,6 +102,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                 }],
             },
             ManagedFileSummary {
+                sha256: "cd".repeat(32),
                 id: 8,
                 size: 512,
                 paused: true,
@@ -113,6 +117,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
 
 fn sample_download(id: i64, state: &str) -> DownloadSummary {
     DownloadSummary {
+        sha256: None,
         download_id: id,
         target_path: "/srv/downloads/ubuntu.iso".to_owned(),
         target_size: 4096,
@@ -171,6 +176,7 @@ fn sample_torrent(downloading: bool) -> Arc<TorrentDetailViewData> {
         total_size: 20480,
         trackers: vec!["https://tracker.example/announce".to_owned()],
         tracked_files: vec![ContributingFileDetail {
+            sha256: "ab".repeat(32),
             file_id: 7,
             file_index: 0,
             path_in_torrent: "iso/linux.iso".to_owned(),
@@ -285,8 +291,8 @@ fn domain_formatting_and_route_parsing() {
     assert!(!DownloadStatus::parse("cancelled").is_active());
     assert_eq!(DownloadStatus::parse("weird"), DownloadStatus::Unknown);
 
-    assert_eq!(Route::parse("http://localhost:3000/"), Route::Dashboard);
-    assert_eq!(Route::parse("/?tab=files#top"), Route::Dashboard);
+    assert_eq!(Route::parse("http://localhost:3000/"), Route::Files);
+    assert_eq!(Route::parse("/?tab=files#top"), Route::Files);
     assert_eq!(
         Route::parse(&format!(
             "http://localhost:3000/torrents/{}?x=1",
@@ -343,6 +349,152 @@ fn domain_formatting_and_route_parsing() {
 }
 
 #[test]
+fn file_library_search_spans_pages_and_published_downloads_link_by_hash() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::Files, (1100., 1200.), None);
+    assert!(matches!(
+        fake.history().as_slice(),
+        [FakeRequest::Dashboard { library: true, .. }]
+    ));
+    let mut download = sample_download(55, "complete");
+    download.sha256 = Some("ab".repeat(32));
+    let mut snapshot = sample_dashboard_with_downloads(vec![download]);
+    let data = Arc::make_mut(&mut snapshot);
+    let template = data.files[0].clone();
+    data.files = (0..43)
+        .map(|i| crate::domain::ManagedFileItem {
+            id: FileId::new(i),
+            paths: vec![format!("/archive/record-{i}.flac")],
+            ..template.clone()
+        })
+        .collect();
+    assert!(fake.reply_next_dashboard(Ok(snapshot)));
+    let _ = rt.frame(0.032);
+    assert!(
+        !rt.accessibility_json()
+            .to_string()
+            .contains("record-42.flac")
+    );
+    rt.click("files-next");
+    let _ = rt.frame(0.048);
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("record-42.flac")
+    );
+    rt.update(|s, _| s.search_edit_mut().text = "record-0.flac".into());
+    let _ = rt.frame(0.064);
+    assert_eq!(rt.state.file_page(), 0);
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("record-0.flac")
+    );
+    rt.update(|s, _| s.search_edit_mut().text = "ubuntu.iso".into());
+    let _ = rt.frame(0.080);
+    rt.click("download-file-55");
+    let _ = rt.frame(0.096);
+    assert_eq!(
+        rt.state.route().canonical_path(),
+        format!("/files/{}", "ab".repeat(32))
+    );
+}
+
+#[test]
+fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage() {
+    use btdefrag_web_types::{FileDetailSnapshot, LocationSnapshot, LocationState};
+    let hash = "ab".repeat(32);
+    assert_eq!(Route::parse("/files"), Route::Files);
+    assert!(matches!(
+        Route::parse(&format!("/files/{}", sample_hash())),
+        Route::NotFound(_)
+    ));
+    let path = format!("/files/{hash}");
+    assert_eq!(
+        Route::parse(&format!("/files/{}", hash.to_uppercase())).canonical_path(),
+        path
+    );
+    for width in [390.0, 1280.0] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(
+            &fake,
+            Route::Files,
+            (width, 1600.0),
+            Some("http://localhost:3000/"),
+        );
+        assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+        let _ = rt.frame(0.032);
+        rt.update(|s, _| s.search_edit_mut().text = "ABABABAB".into());
+        let _ = rt.frame(0.048);
+        let dump = rt.accessibility_json().to_string();
+        assert!(dump.contains("linux.iso") && !dump.contains("File #8"));
+        rt.click("file-link-7");
+        let _ = rt.frame(0.064);
+        assert_eq!(rt.state.route().canonical_path(), path);
+        let membership = FileTorrentRef {
+            info_hash: sample_hash().into(),
+            name: "Release A".into(),
+            state: "seeding".into(),
+            meta_version: "v1".into(),
+            file_index: 1,
+            path_in_torrent: "linux.iso".into(),
+            torrent_file_size: 2048,
+            have_pieces: 9,
+            total_pieces: 10,
+            peer_count: 3,
+            uploaded: 1024,
+        };
+        let file = ManagedFileSummary {
+            id: 7,
+            sha256: hash.clone(),
+            size: 2048,
+            paused: false,
+            paths: vec!["/srv/linux.iso".into()],
+            torrents: vec![
+                membership.clone(),
+                FileTorrentRef {
+                    file_index: 2,
+                    path_in_torrent: "copy.iso".into(),
+                    ..membership.clone()
+                },
+                FileTorrentRef {
+                    info_hash: other_hash().into(),
+                    name: "Release B".into(),
+                    ..membership
+                },
+            ],
+        };
+        let detail = FileDetailSnapshot {
+            file,
+            locations: vec![LocationSnapshot {
+                path: "/srv/linux.iso".into(),
+                state: LocationState::Present(2048),
+            }],
+        };
+        assert!(fake.reply_next_file(Ok(Arc::new(detail.into()))));
+        let _ = rt.frame(0.080);
+        let dump = rt.accessibility_json().to_string();
+        for expected in [
+            &hash,
+            "Full size",
+            "Swarms (2)",
+            "9/10",
+            "copy.iso",
+            "Release B",
+            other_hash(),
+        ] {
+            assert!(dump.contains(expected), "{expected}");
+        }
+        rt.click(&format!("swarm-link-{}", sample_hash()));
+        let _ = rt.frame(0.096);
+        assert_eq!(
+            rt.state.route().canonical_path(),
+            format!("/torrents/{}", sample_hash())
+        );
+    }
+}
+
+#[test]
 fn dashboard_desktop_narrow_and_empty_states() {
     // Desktop layout with populated rows + active download.
     let fake = FakeBackend::new();
@@ -350,11 +502,12 @@ fn dashboard_desktop_narrow_and_empty_states() {
         &fake,
         Route::Dashboard,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/"),
+        Some("http://localhost:3000/torrents"),
     );
     assert_eq!(
         fake.history(),
         vec![FakeRequest::Dashboard {
+            library: false,
             epoch: 1,
             initial: true,
         }]
@@ -527,7 +680,7 @@ fn magnet_and_upload_composers_submit_and_navigate() {
         &fake,
         Route::Dashboard,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/"),
+        Some("http://localhost:3000/torrents"),
     );
     assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
     let _ = rt.frame(0.032);
@@ -790,6 +943,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
         total_size: 20480,
         trackers: vec!["https://tracker.example/announce".to_owned()],
         tracked_files: vec![ContributingFileDetail {
+            sha256: "ab".repeat(32),
             file_id: 7,
             file_index: 0,
             path_in_torrent: "iso/linux.iso".to_owned(),
@@ -843,6 +997,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
             total_size: 20480,
             trackers: vec!["https://tracker.example/announce".to_owned()],
             tracked_files: vec![ContributingFileDetail {
+                sha256: "ab".repeat(32),
                 file_id: 7,
                 file_index: 0,
                 path_in_torrent: "iso/linux.iso".to_owned(),
@@ -884,8 +1039,8 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
 
     let links = find_nodes_by_role(&tree, "link");
     assert!(
-        links.iter().any(|n| node_text(n).contains("Dashboard")),
-        "expected back-to-dashboard link: {links:?}"
+        links.iter().any(|n| node_text(n).contains("Files")),
+        "expected file navigation link: {links:?}"
     );
     clear_event_subscription();
 }
@@ -897,7 +1052,7 @@ fn url_navigation_and_back_forward_history() {
         &fake,
         Route::Dashboard,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/"),
+        Some("http://localhost:3000/torrents"),
     );
     assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
     let _ = rt.frame(0.032);
@@ -917,13 +1072,13 @@ fn url_navigation_and_back_forward_history() {
     let _ = rt.frame(0.064);
     assert!(rt.accessibility_json().to_string().contains("Trackers"));
 
-    // Clicking back link pushes "/" and loads dashboard.
-    rt.click("back-dashboard");
+    // Clicking back link pushes "/torrents" and loads dashboard.
+    rt.click("nav-torrents");
     let _ = rt.frame(0.080);
     assert_eq!(
         rt.take_history_requests(),
         vec![HistoryRequest {
-            url: "http://localhost:3000/".to_owned(),
+            url: "http://localhost:3000/torrents".to_owned(),
             action: HistoryAction::Push,
         }]
     );
@@ -940,7 +1095,7 @@ fn url_navigation_and_back_forward_history() {
     assert!(rt.accessibility_json().to_string().contains("Trackers"));
 
     // Browser Back via notify_url_change -> no history push emitted.
-    assert!(rt.notify_url_change("http://localhost:3000/"));
+    assert!(rt.notify_url_change("http://localhost:3000/torrents"));
     let _ = rt.frame(0.144);
     assert!(rt.take_history_requests().is_empty());
     assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
@@ -1250,6 +1405,8 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
         status_detail: None,
     };
     let mk_ref = |hash: &str, name: &str, state: &str| FileTorrentRef {
+        peer_count: 2,
+        uploaded: 256,
         info_hash: hash.to_owned(),
         name: name.to_owned(),
         state: state.to_owned(),
@@ -1261,6 +1418,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
         total_pieces: 10,
     };
     let mk_dl = |id: i64, name: &str, state: &str| DownloadSummary {
+        sha256: None,
         download_id: id,
         target_path: format!("/srv/downloads/{name}"),
         target_size: 1000,
@@ -1273,6 +1431,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
     };
     let mk_file =
         |id: i64, name: &str, paused: bool, torrents: Vec<FileTorrentRef>| ManagedFileSummary {
+            sha256: "ab".repeat(32),
             id,
             size: 512,
             paused,
@@ -1470,7 +1629,7 @@ fn late_magnet_reply_does_not_close_switched_upload_composer() {
         &fake,
         Route::Dashboard,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/"),
+        Some("http://localhost:3000/torrents"),
     );
     assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
     let _ = rt.frame(0.032);
@@ -1533,7 +1692,7 @@ fn late_upload_reply_after_close_or_navigation_does_not_force_navigate() {
         &fake,
         Route::Dashboard,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/"),
+        Some("http://localhost:3000/torrents"),
     );
     assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
     let _ = rt.frame(0.032);
@@ -1585,7 +1744,7 @@ fn late_upload_reply_after_close_or_navigation_does_not_force_navigate() {
         &fake2,
         Route::Dashboard,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/"),
+        Some("http://localhost:3000/torrents"),
     );
     assert!(fake2.reply_next_dashboard(Ok(sample_dashboard())));
     let _ = rt2.frame(0.032);
@@ -2045,11 +2204,14 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
         ],
         files: vec![
             ManagedFileSummary {
+                sha256: "ab".repeat(32),
                 id: 101,
                 size: 163_840,
                 paused: false,
                 paths: vec!["/srv/incomplete/swiss_cheese.dat".to_owned()],
                 torrents: vec![FileTorrentRef {
+                    peer_count: 2,
+                    uploaded: 256,
                     info_hash: sample_hash().to_owned(),
                     name: "v1-archive".to_owned(),
                     state: "seeding".to_owned(),
@@ -2062,11 +2224,14 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
                 }],
             },
             ManagedFileSummary {
+                sha256: "ab".repeat(32),
                 id: 102,
                 size: 131_072,
                 paused: false,
                 paths: vec!["/srv/incomplete/renamed_v2.iso".to_owned()],
                 torrents: vec![FileTorrentRef {
+                    peer_count: 2,
+                    uploaded: 256,
                     info_hash: other_hash().to_owned(),
                     name: "v2-release".to_owned(),
                     state: "seeding".to_owned(),
@@ -2128,7 +2293,7 @@ fn pending_magnet_displays_fetching_state_polls_and_cancels() {
         &fake,
         Route::Dashboard,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/"),
+        Some("http://localhost:3000/torrents"),
     );
     let magnet_hash = "0123456789abcdef0123456789abcdef01234567";
     let dash = DashboardViewData::from_wire(DashboardSnapshot {

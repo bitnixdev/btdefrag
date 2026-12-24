@@ -53,7 +53,7 @@ fn initial_route() -> Route {
     if let Some(url) = rune::web::current_url() {
         return Route::parse(&url);
     }
-    Route::Dashboard
+    Route::Files
 }
 
 pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -> App<UiState> {
@@ -104,7 +104,10 @@ pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -
 fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
     let kit = Kit::neutral(true);
     match state.route() {
-        Route::Dashboard => {
+        Route::FileDetail(_) => {
+            WithToast::new(PageShell::new(views::FileDetailView)).element(state, cx, &kit)
+        }
+        Route::Files | Route::Dashboard => {
             WithToast::new(PageShell::new(DashboardView::new())).element(state, cx, &kit)
         }
         Route::TorrentDetail(_) => {

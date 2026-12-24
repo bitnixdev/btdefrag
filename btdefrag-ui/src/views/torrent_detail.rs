@@ -12,9 +12,9 @@ use crate::state::{LoadState, UiState};
 use crate::views::{
     ACCENT_BLUE, BG_BLUE_PILL, BG_DANGER_BTN, BG_SUBTLE, BG_WARN_BTN, DETAIL_TITLE_STYLE,
     PROGRESS_BLUE, SECTION_STYLE, TEXT_BODY, TEXT_DANGER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_WARN, View, back_dashboard_link, cancel_download_button, cancel_magnet_button, card_box,
-    completeness_badge, detail_pair, download_badge, loading_card, pause_resume_button,
-    section_heading, state_badge, status_callout, torrent_transfer_button, version_badge,
+    TEXT_WARN, View, cancel_download_button, cancel_magnet_button, card_box, completeness_badge,
+    detail_pair, download_badge, loading_card, pause_resume_button, section_heading, state_badge,
+    status_callout, torrent_transfer_button, version_badge,
 };
 
 /// Torrent detail page showing metadata, transfer controls, trackers, tracked/downloading/available files.
@@ -35,7 +35,7 @@ impl Default for TorrentDetailView {
 impl View for TorrentDetailView {
     fn element(&self, state: &UiState, cx: &mut Cx<UiState>, kit: &Kit) -> El {
         let narrow = cx.window_size().0 < 720.0;
-        let back = back_dashboard_link(kit);
+        let back = super::files::tabs(kit, state);
 
         let body = match state.torrent() {
             LoadState::Idle | LoadState::Loading => {
@@ -369,6 +369,7 @@ fn tracked_file_card(
         .child(file_header(
             kit,
             &cf.path_in_torrent,
+            cf.sha256.as_ref(),
             cf.file_index,
             header_badge,
         ))
@@ -444,6 +445,7 @@ fn downloading_file_card(kit: &Kit, state: &UiState, df: &DownloadingFileItem) -
         .child(file_header(
             kit,
             &df.path_in_torrent,
+            None,
             df.file_index,
             Some(download_badge(kit, df.status)),
         ))
@@ -526,17 +528,26 @@ fn inactive_file_card(
     card_box(16.0)
         .key(format!("inactive-file-{}", f.file_index))
         .gap(10.0)
-        .child(file_header(kit, &f.path_in_torrent, f.file_index, None))
+        .child(file_header(
+            kit,
+            &f.path_in_torrent,
+            None,
+            f.file_index,
+            None,
+        ))
         .child(detail_pair(kit, "Size", f.size.to_string()))
         .child(row().child(download_btn))
 }
 
-fn file_header(kit: &Kit, path: &str, index: crate::domain::FileIndex, badge: Option<El>) -> El {
+fn file_header(
+    kit: &Kit,
+    path: &str,
+    hash: Option<&crate::domain::FileHash>,
+    index: crate::domain::FileIndex,
+    badge: Option<El>,
+) -> El {
     let mut header = row().w_full().gap(8.0).items_center().child(
-        text(path.to_owned())
-            .font(kit.ty.body_medium)
-            .color(TEXT_PRIMARY)
-            .wrap()
+        super::files::file_link(kit, path.to_owned(), hash)
             .grow(1.0)
             .shrink()
             .min_w(0.0),

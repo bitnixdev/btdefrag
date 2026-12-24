@@ -8,8 +8,8 @@ use crate::domain::{ActionKey, TrackerListSettingsViewData, TrackerListSourceIte
 use crate::state::{LoadState, UiState};
 use crate::views::{
     ACCENT_BLUE, BG_BLUE_PILL, BG_DANGER_BTN, BG_SUBTLE, BORDER_ROW, DETAIL_TITLE_STYLE,
-    SECTION_STYLE, TEXT_BODY, TEXT_DANGER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY, View,
-    back_dashboard_link, card_box, empty_card, loading_card, section_heading, status_callout,
+    SECTION_STYLE, TEXT_BODY, TEXT_DANGER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY, View, card_box,
+    empty_card, loading_card, section_heading, status_callout,
 };
 
 /// Settings page for managing global public tracker list URLs and inspecting resolved endpoints.
@@ -29,7 +29,7 @@ impl Default for SettingsView {
 
 impl View for SettingsView {
     fn element(&self, state: &UiState, _cx: &mut Cx<UiState>, kit: &Kit) -> El {
-        let back = back_dashboard_link(kit);
+        let back = super::files::tabs(kit, state);
 
         let body = match state.tracker_settings() {
             LoadState::Idle | LoadState::Loading => {

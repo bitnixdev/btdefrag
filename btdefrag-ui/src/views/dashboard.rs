@@ -76,6 +76,7 @@ impl View for DashboardView {
             .w_full()
             .gap(20.0)
             .child(header)
+            .child(super::files::tabs(kit, state))
             .child(toolbar(kit, state, ready_data, narrow));
 
         if let Some(composer_card) = composer_section(kit, state) {
@@ -114,20 +115,41 @@ impl View for DashboardView {
                 "dashboard-error",
             )),
             LoadState::Ready(data) => {
-                let mut sections = col()
-                    .key("dashboard-ready")
-                    .w_full()
-                    .gap(28.0)
-                    .child(stats_row(kit, data, narrow));
+                let mut sections = col().key("dashboard-ready").w_full().gap(28.0).child(
+                    if narrow && matches!(state.route(), crate::domain::Route::Files) {
+                        let summary = data
+                            .stats
+                            .cards()
+                            .into_iter()
+                            .map(|(n, label, _)| format!("{n} {label}"))
+                            .collect::<Vec<_>>()
+                            .join("  ·  ");
+                        text(summary)
+                            .font(kit.ty.text_small)
+                            .color(TEXT_MUTED)
+                            .wrap()
+                            .w_full()
+                    } else {
+                        stats_row(kit, data, narrow)
+                    },
+                );
                 if let Some(ref scan) = data.scan {
                     sections = sections.child(scan_status_card(kit, scan));
+                }
+                let files = matches!(state.route(), crate::domain::Route::Files);
+                if files && state.filter() != TransferFilter::Downloading {
+                    sections = sections.child(super::files::library(kit, state, data, narrow));
                 }
                 if !data.downloads.is_empty() || state.filter() == TransferFilter::Downloading {
                     sections = sections.child(downloads_section(kit, state, data, narrow));
                 }
-                sections
-                    .child(torrents_section(kit, state, data, narrow))
-                    .child(files_section(kit, state, data, narrow))
+                if files {
+                    sections
+                } else {
+                    sections
+                        .child(torrents_section(kit, state, data, narrow))
+                        .child(files_section(kit, state, data, narrow))
+                }
             }
         };
 
@@ -192,8 +214,29 @@ fn toolbar(kit: &Kit, state: &UiState, data: Option<&DashboardViewData>, narrow:
         .items_center()
         .children(TransferFilter::ALL.into_iter().map(|filter| {
             let selected = filter == active_filter;
-            let count = data.map(|d| d.filter_count(filter)).unwrap_or(0);
-            let label = format!("{} ({count})", filter.label());
+            let count = data
+                .map(|d| {
+                    if matches!(state.route(), crate::domain::Route::Files) {
+                        d.files.iter().filter(|f| filter.matches_file(f)).count()
+                            + d.downloads
+                                .iter()
+                                .filter(|f| filter.matches_download(f))
+                                .count()
+                    } else {
+                        d.filter_count(filter)
+                    }
+                })
+                .unwrap_or(0);
+            let label = format!(
+                "{} ({count})",
+                if filter == TransferFilter::Partial
+                    && matches!(state.route(), crate::domain::Route::Files)
+                {
+                    "Partial swarm"
+                } else {
+                    filter.label()
+                }
+            );
             let skin = if selected {
                 ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
                     .fill(BG_BLUE_PILL)
@@ -217,7 +260,11 @@ fn toolbar(kit: &Kit, state: &UiState, data: Option<&DashboardViewData>, narrow:
 
     let search = TextInput::new(state.search_edit())
         .label("Filter torrents and files")
-        .placeholder("Filter torrents & files\u{2026}")
+        .placeholder(if matches!(state.route(), crate::domain::Route::Files) {
+            "Name, path or SHA-256"
+        } else {
+            "Filter torrents & files\u{2026}"
+        })
         .width(if narrow { None } else { Some(240.0) })
         .on_edit(|s: &mut UiState| s.search_edit_mut())
         .build(kit)
@@ -735,10 +782,8 @@ fn download_card(kit: &Kit, state: &UiState, d: &DownloadItem) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    text(d.display_name().to_owned())
-                        .font(kit.ty.body_medium)
-                        .color(TEXT_PRIMARY)
-                        .wrap()
+                    super::files::file_link(kit, d.display_name().to_owned(), d.sha256.as_ref())
+                        .key(format!("download-file-{}", d.download_id))
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
@@ -1105,7 +1150,7 @@ fn file_row_status_badge(kit: &Kit, f: &ManagedFileItem) -> El {
     if f.paused {
         file_status_badge(kit, true)
     } else if f.is_partial() {
-        Badge::new("Partial")
+        Badge::new("Partial swarm")
             .variant(BadgeVariant::Warning)
             .non_live()
             .build(kit)
@@ -1115,7 +1160,15 @@ fn file_row_status_badge(kit: &Kit, f: &ManagedFileItem) -> El {
 }
 
 fn file_table_row(kit: &Kit, state: &UiState, f: &ManagedFileItem, show_border: bool) -> El {
-    let paths_el = file_paths_list(kit, &f.paths);
+    let paths_el = col()
+        .w_full()
+        .gap(4.0)
+        .child(super::files::file_link(
+            kit,
+            f.display_name(),
+            f.sha256.as_ref(),
+        ))
+        .child(file_paths_list(kit, &f.paths));
     let torrents_el = torrent_pills(kit, f.id, f.paused, &f.torrents);
     let actions_el = file_action_buttons(kit, state, f);
 
@@ -1176,6 +1229,11 @@ fn file_compact_card(kit: &Kit, state: &UiState, f: &ManagedFileItem) -> El {
                 )
                 .child(file_row_status_badge(kit, f)),
         )
+        .child(super::files::file_link(
+            kit,
+            f.display_name(),
+            f.sha256.as_ref(),
+        ))
         .child(file_paths_list(kit, &f.paths))
         .child(torrent_pills(kit, f.id, f.paused, &f.torrents))
         .child(file_action_buttons(kit, state, f))
@@ -1251,7 +1309,7 @@ fn torrent_pills(
         }))
 }
 
-fn file_action_buttons(kit: &Kit, state: &UiState, f: &ManagedFileItem) -> El {
+pub(super) fn file_action_buttons(kit: &Kit, state: &UiState, f: &ManagedFileItem) -> El {
     let pause_btn = pause_resume_button(kit, state, f.id, f.paused, "file");
 
     let detach_action = ActionKind::DetachFile(f.id);

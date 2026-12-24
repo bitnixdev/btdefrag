@@ -1,11 +1,13 @@
 mod dashboard;
+mod files;
+pub use files::FileDetailView;
 mod settings;
 mod torrent_detail;
 
 use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit_core::{
     Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, Callout, CalloutVariant, ControlSize,
-    Kit, Link, LinkVariant, Loader, Toast, ToastRegion, root,
+    Kit, Link, Loader, Toast, ToastRegion, root,
 };
 
 use crate::domain::{
@@ -220,7 +222,7 @@ impl View for NotFoundView {
             .key("not-found-view")
             .w_full()
             .gap(16.0)
-            .child(back_dashboard_link(kit))
+            .child(files::tabs(kit, _state))
             .child(
                 Callout::warning()
                     .title("Page not found")
@@ -468,17 +470,6 @@ pub(crate) fn cancel_download_button(
     })
     .build(kit)
     .key(format!("cancel-{key_prefix}-{download_id}"))
-}
-
-pub(crate) fn back_dashboard_link(kit: &Kit) -> El {
-    Link::new("\u{2190} Dashboard")
-        .variant(LinkVariant::Muted)
-        .href("/")
-        .on_press(|s: &mut UiState, tx: &mut Tx| {
-            s.open_dashboard(tx);
-        })
-        .build(kit)
-        .key("back-dashboard")
 }
 
 pub(crate) fn loading_card(kit: &Kit, message: &'static str, key: &'static str) -> El {

@@ -51,6 +51,11 @@ pub enum BackendReply {
         initial: bool,
         result: Result<Arc<DashboardViewData>, BackendError>,
     },
+    File {
+        epoch: u64,
+        initial: bool,
+        result: Result<Arc<crate::domain::FileViewData>, BackendError>,
+    },
     Torrent {
         epoch: u64,
         initial: bool,
@@ -95,7 +100,14 @@ pub trait EventSubscription: 'static {}
 
 /// Abstraction over daemon HTTP/SSE endpoints so native tests run against `FakeBackend`.
 pub trait Backend: Send + Sync + 'static {
-    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink);
+    fn fetch_dashboard(&self, library: bool, epoch: u64, initial: bool, reply: BackendSink);
+    fn fetch_file(
+        &self,
+        hash: crate::domain::FileHash,
+        epoch: u64,
+        initial: bool,
+        reply: BackendSink,
+    );
     fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink);
     fn fetch_tracker_settings(&self, epoch: u64, initial: bool, reply: BackendSink);
     fn execute_action(&self, action: ActionKind, action_id: u64, reply: BackendSink);
@@ -110,7 +122,15 @@ pub trait Backend: Send + Sync + 'static {
 pub struct IdleBackend;
 
 impl Backend for IdleBackend {
-    fn fetch_dashboard(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
+    fn fetch_dashboard(&self, _library: bool, _epoch: u64, _initial: bool, _reply: BackendSink) {}
+    fn fetch_file(
+        &self,
+        _hash: crate::domain::FileHash,
+        _epoch: u64,
+        _initial: bool,
+        _reply: BackendSink,
+    ) {
+    }
     fn fetch_torrent(&self, _hash: InfoHashHex, _epoch: u64, _initial: bool, _reply: BackendSink) {}
     fn fetch_tracker_settings(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
     fn execute_action(&self, _action: ActionKind, _action_id: u64, _reply: BackendSink) {}
@@ -120,6 +140,12 @@ impl Backend for IdleBackend {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FakeRequest {
     Dashboard {
+        library: bool,
+        epoch: u64,
+        initial: bool,
+    },
+    File {
+        hash: crate::domain::FileHash,
         epoch: u64,
         initial: bool,
     },
@@ -212,8 +238,35 @@ impl FakeBackend {
         let Some(PendingRequest { request, reply }) = found else {
             return false;
         };
-        if let FakeRequest::Dashboard { epoch, initial } = request {
+        if let FakeRequest::Dashboard { epoch, initial, .. } = request {
             reply(BackendReply::Dashboard {
+                epoch,
+                initial,
+                result,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reply_next_file(
+        &self,
+        result: Result<Arc<crate::domain::FileViewData>, BackendError>,
+    ) -> bool {
+        let found = {
+            let mut inner = self.inner.lock().unwrap();
+            let pos = inner
+                .pending
+                .iter()
+                .position(|p| matches!(p.request, FakeRequest::File { .. }));
+            pos.map(|idx| inner.pending.remove(idx))
+        };
+        let Some(PendingRequest { request, reply }) = found else {
+            return false;
+        };
+        if let FakeRequest::File { epoch, initial, .. } = request {
+            reply(BackendReply::File {
                 epoch,
                 initial,
                 result,
@@ -408,8 +461,32 @@ struct FakeSubscription;
 impl EventSubscription for FakeSubscription {}
 
 impl Backend for FakeBackend {
-    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink) {
-        let req = FakeRequest::Dashboard { epoch, initial };
+    fn fetch_dashboard(&self, library: bool, epoch: u64, initial: bool, reply: BackendSink) {
+        let req = FakeRequest::Dashboard {
+            library,
+            epoch,
+            initial,
+        };
+        let mut inner = self.inner.lock().unwrap();
+        inner.history.push(req.clone());
+        inner.pending.push(PendingRequest {
+            request: req,
+            reply,
+        });
+    }
+
+    fn fetch_file(
+        &self,
+        hash: crate::domain::FileHash,
+        epoch: u64,
+        initial: bool,
+        reply: BackendSink,
+    ) {
+        let req = FakeRequest::File {
+            hash,
+            epoch,
+            initial,
+        };
         let mut inner = self.inner.lock().unwrap();
         inner.history.push(req.clone());
         inner.pending.push(PendingRequest {

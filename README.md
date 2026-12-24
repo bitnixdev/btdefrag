@@ -34,6 +34,8 @@ btdefrag files
 btdefrag torrents
 ```
 
+The web UI opens **Files** at `/` or `/files`. Search by name, path, or SHA-256, including files not matched to a torrent. Bookmark `/files/<sha256>` to see all locations and swarm memberships. “Full size” compares the current path length to the catalog, not a fresh hash check. A swarm can have fewer pieces available even when the file is complete, for example when a piece crosses into an unselected file. Peer and upload counters belong to each torrent, not to the file. The torrent dashboard is at `/torrents`.
+
 For the web UI at `http://[::1]:3000/`, run a Nix build (`nix build .#btdefrag-server`, which embeds the UI) or pass `--ui-dir` pointing to built UI assets (`nix build .#btdefrag-ui`).
 
 Run `btdefrag-server --help` and `btdefrag --help` for all flags and subcommands.

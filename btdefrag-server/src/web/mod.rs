@@ -36,6 +36,9 @@ pub struct AppState {
 pub fn routes(state: AppState) -> Router {
     Router::new()
         .route("/", get(assets::index))
+        .route("/files", get(assets::index))
+        .route("/files/{sha256}", get(assets::index))
+        .route("/torrents", get(assets::index))
         .route("/torrents/{hash}", get(assets::index))
         .route("/settings", get(assets::index))
         .route("/api/dashboard", get(api::dashboard))
@@ -61,7 +64,10 @@ pub fn routes(state: AppState) -> Router {
         .route("/api/files/{id}/detach", post(api::detach_paths))
         .route("/api/files/{id}/pause", post(api::pause_file))
         .route("/api/files/{id}/resume", post(api::resume_file))
-        .route("/api/files/{id}", delete(api::unregister_file))
+        .route(
+            "/api/files/{id}",
+            get(api::file_detail).delete(api::unregister_file),
+        )
         .route("/api/downloads/{id}/cancel", post(api::cancel_download))
         .route(
             "/api/torrents/{hash}/files/{id}/detach",

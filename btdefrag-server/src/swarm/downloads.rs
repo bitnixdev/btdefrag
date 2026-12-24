@@ -48,6 +48,7 @@ pub struct Downloads {
 
 /// Info about a download for listing.
 pub struct DownloadStatus {
+    content_sha256: Option<Vec<u8>>,
     output_paths: Vec<String>,
     download_id: i64,
     target_path: String,
@@ -121,6 +122,7 @@ impl From<DownloadStatus> for btdefrag_web_types::DownloadSummary {
     fn from(status: DownloadStatus) -> Self {
         let progress_pct = status.progress_pct();
         Self {
+            sha256: status.content_sha256.map(hex::encode),
             download_id: status.download_id,
             target_path: status.target_path,
             target_size: status.target_size,
@@ -718,6 +720,7 @@ impl Downloads {
                 })
                 .unwrap_or(0);
             result.push(DownloadStatus {
+                content_sha256: row.content_sha256,
                 output_paths,
                 download_id: row.id,
                 target_path: row.target_path,

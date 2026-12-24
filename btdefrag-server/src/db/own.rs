@@ -738,6 +738,38 @@ impl OwnDb {
         Ok(results)
     }
 
+    /// The library also includes scanned content with no swarm. Read its
+    /// paths in one pass, without per-file membership or location queries.
+    pub(crate) async fn unmatched_files(&self) -> Result<Vec<(ManagedFile, bool, Vec<String>)>> {
+        let rows = sqlx::query_as::<_, (i64, Vec<u8>, i64, bool, Option<String>)>(
+            "SELECT mf.id,mf.content_sha256,mf.size,mf.paused,fl.path
+             FROM managed_files mf LEFT JOIN file_locations fl ON fl.file_id=mf.id
+             WHERE NOT EXISTS (SELECT 1 FROM torrent_memberships tm WHERE tm.file_id=mf.id)
+             ORDER BY mf.id DESC,fl.path",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("list unmatched files")?;
+        let mut files: Vec<(ManagedFile, bool, Vec<String>)> = Vec::new();
+        for (id, content_sha256, size, paused, path) in rows {
+            if files.last().is_none_or(|(file, _, _)| file.id != id) {
+                files.push((
+                    ManagedFile {
+                        id,
+                        content_sha256,
+                        size,
+                    },
+                    paused,
+                    Vec::new(),
+                ));
+            }
+            if let Some(path) = path {
+                files.last_mut().unwrap().2.push(path);
+            }
+        }
+        Ok(files)
+    }
+
     /// Count distinct managed files currently matched to at least one torrent.
     pub async fn count_matched_managed_files(&self) -> Result<u64> {
         let count =
@@ -999,13 +1031,14 @@ impl OwnDb {
     }
 
     /// Return all registered disk paths for a managed file id.
-    #[cfg(test)]
-    pub async fn file_location_paths_for_id(&self, file_id: i64) -> Result<Vec<String>> {
-        sqlx::query_scalar::<_, String>("SELECT path FROM file_locations WHERE file_id = ?1")
-            .bind(file_id)
-            .fetch_all(&self.pool)
-            .await
-            .context("list file_locations for file_id failed")
+    pub(crate) async fn file_location_paths_for_id(&self, file_id: i64) -> Result<Vec<String>> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT path FROM file_locations WHERE file_id = ?1 ORDER BY path",
+        )
+        .bind(file_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("list file_locations for file_id failed")
     }
 
     /// Create memberships for torrent_files that have a disk_path matching a file_location.
@@ -1116,21 +1149,34 @@ impl OwnDb {
 
     /// Get torrent memberships with torrent state, version, and torrent file size for a managed file.
     pub async fn get_file_torrent_info(&self, file_id: i64) -> Result<Vec<FileTorrentRow>> {
-        let rows =
-            sqlx::query_as::<_, (Vec<u8>, i32, String, String, TorrentState, i32, i64, i64)>(
-                "SELECT tm.info_hash, tm.file_index, tm.path_in_torrent, t.name, t.state,
-                    t.meta_version, t.piece_length, COALESCE(tf.size, 0)
+        let rows = sqlx::query_as::<
+            _,
+            (
+                Vec<u8>,
+                i32,
+                String,
+                String,
+                TorrentState,
+                i32,
+                i64,
+                i64,
+                i64,
+                i64,
+            ),
+        >(
+            "SELECT tm.info_hash, tm.file_index, tm.path_in_torrent, t.name, t.state,
+                    t.meta_version, t.piece_length, COALESCE(tf.size, 0),t.peer_count,t.uploaded
              FROM torrent_memberships tm
              JOIN torrents t ON t.info_hash = tm.info_hash
              LEFT JOIN torrent_files tf
                  ON tf.info_hash = tm.info_hash AND tf.file_index = tm.file_index
              WHERE tm.file_id = ?1
              ORDER BY t.name, tm.file_index",
-            )
-            .bind(file_id)
-            .fetch_all(&self.pool)
-            .await
-            .context("get_file_torrent_info failed")?;
+        )
+        .bind(file_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("get_file_torrent_info failed")?;
 
         Ok(rows
             .into_iter()
@@ -1144,7 +1190,11 @@ impl OwnDb {
                     meta_version,
                     piece_length,
                     torrent_file_size,
+                    peer_count,
+                    uploaded,
                 )| FileTorrentRow {
+                    peer_count,
+                    uploaded,
                     info_hash,
                     file_index,
                     path_in_torrent,
@@ -1164,8 +1214,8 @@ impl OwnDb {
         &self,
         info_hash: &[u8],
     ) -> Result<Vec<ContributingFile>> {
-        let rows = sqlx::query_as::<_, (i64, i64, i64, i32, String, i64, String)>(
-            "SELECT mf.id, mf.size, COALESCE(tf.size, mf.size), tm.file_index,
+        let rows = sqlx::query_as::<_, (Vec<u8>, i64, i64, i64, i32, String, i64, String)>(
+            "SELECT mf.content_sha256,mf.id, mf.size, COALESCE(tf.size, mf.size), tm.file_index,
                     tm.path_in_torrent, mf.paused,
                     COALESCE(GROUP_CONCAT(fl.path, '\n'), '')
              FROM torrent_memberships tm
@@ -1186,6 +1236,7 @@ impl OwnDb {
             .into_iter()
             .map(
                 |(
+                    content_sha256,
                     file_id,
                     size,
                     torrent_file_size,
@@ -1195,6 +1246,7 @@ impl OwnDb {
                     disk_paths,
                 )| {
                     ContributingFile {
+                        content_sha256,
                         file_id,
                         size,
                         torrent_file_size,
@@ -2287,39 +2339,11 @@ impl OwnDb {
 
     /// Get downloads in every state, newest first.
     pub async fn get_active_downloads(&self) -> Result<Vec<DownloadRow>> {
-        let rows = sqlx::query_as::<_, (i64, Option<i64>, String, i64, DownloadState, i64, i64)>(
-            "SELECT id, file_id, target_path, target_size, state, bytes_downloaded, bytes_verified
-             FROM downloads
-             ORDER BY id DESC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("get_active_downloads failed")?;
-
-        Ok(rows
-            .into_iter()
-            .map(
-                |(
-                    id,
-                    file_id,
-                    target_path,
-                    target_size,
-                    state,
-                    bytes_downloaded,
-                    bytes_verified,
-                )| {
-                    DownloadRow {
-                        id,
-                        file_id,
-                        target_path,
-                        target_size,
-                        state,
-                        bytes_downloaded,
-                        bytes_verified,
-                    }
-                },
-            )
-            .collect())
+        sqlx::query_as::<_, DownloadRow>(
+            "SELECT d.id, d.file_id, d.target_path, d.target_size, d.state, d.bytes_downloaded, d.bytes_verified, mf.content_sha256
+             FROM downloads d LEFT JOIN managed_files mf ON mf.id = d.file_id
+             ORDER BY d.id DESC"
+        ).fetch_all(&self.pool).await.context("get_active_downloads failed")
     }
 
     /// Preserve request order across restarts. The first source owns the primary path.
@@ -2866,8 +2890,9 @@ pub struct TorrentRow {
     pub meta_version: TorrentVersion,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DownloadRow {
+    pub content_sha256: Option<Vec<u8>>,
     pub id: i64,
     pub file_id: Option<i64>,
     pub target_path: String,
@@ -2940,6 +2965,7 @@ pub struct MatchableTorrentFile {
 
 #[derive(Debug, Clone)]
 pub struct ContributingFile {
+    pub content_sha256: Vec<u8>,
     pub file_id: i64,
     pub size: i64,
     pub torrent_file_size: i64,
@@ -2951,6 +2977,8 @@ pub struct ContributingFile {
 
 #[derive(Debug, Clone)]
 pub struct FileTorrentRow {
+    pub peer_count: i64,
+    pub uploaded: i64,
     pub info_hash: Vec<u8>,
     pub file_index: i32,
     pub path_in_torrent: String,

@@ -25,6 +25,8 @@ pub struct DashboardStats {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DownloadSummary {
+    #[serde(default)]
+    pub sha256: Option<String>,
     pub download_id: i64,
     pub target_path: String,
     pub target_size: i64,
@@ -66,6 +68,8 @@ pub struct TorrentSummary {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManagedFileSummary {
+    #[serde(default)]
+    pub sha256: String,
     pub id: i64,
     pub size: i64,
     pub paused: bool,
@@ -74,7 +78,31 @@ pub struct ManagedFileSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileDetailSnapshot {
+    pub file: ManagedFileSummary,
+    pub locations: Vec<LocationSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LocationSnapshot {
+    pub path: String,
+    pub state: LocationState,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocationState {
+    Present(u64),
+    Missing,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileTorrentRef {
+    #[serde(default)]
+    pub peer_count: i64,
+    #[serde(default)]
+    pub uploaded: i64,
     pub info_hash: String,
     pub name: String,
     pub state: String,
@@ -118,6 +146,8 @@ pub struct TorrentDetailSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContributingFileDetail {
+    #[serde(default)]
+    pub sha256: String,
     pub file_id: i64,
     pub file_index: i32,
     pub path_in_torrent: String,
