@@ -2008,7 +2008,7 @@ impl OwnDb {
     ) -> Result<Option<i64>> {
         let candidates = sqlx::query_as::<_, (i64, DownloadState)>(
             "SELECT id, state FROM downloads WHERE target_path = ? AND target_size = ?
-             AND state IN ('pending','downloading','failed') ORDER BY state = 'failed', id DESC",
+             ORDER BY state IN ('pending','downloading') DESC, id DESC",
         )
         .bind(path)
         .bind(size)
@@ -2033,8 +2033,14 @@ impl OwnDb {
                     )
                 }))
             {
-                anyhow::ensure!(state == DownloadState::Failed, "download already active");
-                return Ok(Some(id));
+                // Never resurrect an older failure after a later cancellation.
+                return match state {
+                    DownloadState::Failed => Ok(Some(id)),
+                    DownloadState::Cancelled | DownloadState::Complete => Ok(None),
+                    DownloadState::Pending | DownloadState::Downloading => {
+                        anyhow::bail!("download already active")
+                    }
+                };
             }
         }
         Ok(None)
@@ -2284,7 +2290,7 @@ impl OwnDb {
         let rows = sqlx::query_as::<_, (i64, Option<i64>, String, i64, DownloadState, i64, i64)>(
             "SELECT id, file_id, target_path, target_size, state, bytes_downloaded, bytes_verified
              FROM downloads
-             ORDER BY created_at DESC",
+             ORDER BY id DESC",
         )
         .fetch_all(&self.pool)
         .await

@@ -906,6 +906,128 @@ async fn asset_serving_ui_dir_unbundled_and_security() {
 }
 
 #[tokio::test]
+async fn dashboard_and_detail_recover_superseded_downloads_on_reopen() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.db");
+    let db = OwnDb::connect(&path).await?;
+    for topic in 1..=4 {
+        let hash = [topic; 20];
+        db.upsert_torrent(
+            &hash,
+            "release",
+            16384,
+            100,
+            &[],
+            &[0; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await?;
+        db.insert_torrent_files(
+            &hash,
+            &[TorrentFile {
+                file_index: 0,
+                path: "release.iso".into(),
+                size: 100,
+                disk_path: String::new(),
+                is_padding: false,
+            }],
+        )
+        .await?;
+    }
+    // Older binaries created a fresh row on retry. Same filename and size
+    // across other sources must not hide their independent downloads.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display())).await?;
+    for (topic, state, verified) in [
+        (1u8, "failed", 0),
+        (2, "cancelled", 91),
+        (3, "downloading", 11),
+        (4, "downloading", 21),
+        (2, "downloading", 78),
+    ] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO downloads(target_path,target_size,state,bytes_verified)
+            VALUES ('/data/release.iso',100,?,?) RETURNING id",
+        )
+        .bind(state)
+        .bind(verified)
+        .fetch_one(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO download_sources(download_id,info_hash,file_index,file_offset_in_torrent)
+            VALUES (?,?,0,0)",
+        )
+        .bind(id)
+        .bind([topic; 20].as_slice())
+        .execute(&pool)
+        .await?;
+    }
+    drop(db);
+    let db = OwnDb::connect(&path).await?;
+    let mut state = base_state(db.clone(), None).await;
+    state.downloads = Some(Arc::new(Mutex::new(Downloads::new(
+        db.clone(),
+        Arc::new(TrackerClient::new()),
+        Default::default(),
+        [0; 20],
+        std::num::NonZeroU16::new(6881),
+    ))));
+    let server = TestServer::start(state).await;
+    for stale in ["cancelled", "failed"] {
+        sqlx::query("UPDATE downloads SET state=? WHERE id=2")
+            .bind(stale)
+            .execute(&pool)
+            .await?;
+        let dashboard: DashboardSnapshot = read_json(
+            server
+                .client
+                .get(server.url("/api/dashboard"))
+                .send()
+                .await?
+                .error_for_status()?,
+        )
+        .await;
+        let mut ids: Vec<_> = dashboard.downloads.iter().map(|d| d.download_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 3, 4, 5]);
+        assert_eq!(dashboard.stats.active_downloads, 3);
+        let detail: TorrentDetailSnapshot = read_json(
+            server
+                .client
+                .get(server.url(&format!("/api/torrents/{}", hex::encode([2; 20]))))
+                .send()
+                .await?
+                .error_for_status()?,
+        )
+        .await;
+        assert_eq!(detail.downloading_files.len(), 1);
+        assert_eq!(detail.downloading_files[0].download_id, 5);
+        assert_eq!(detail.downloading_files[0].bytes_verified, 78);
+        assert!(detail.inactive_files.is_empty());
+    }
+    assert_eq!(db.get_active_downloads().await?.len(), 5);
+    // Cancelling the replacement must not make the failed attempt resumable again.
+    assert!(db.cancel_resumable_download(5).await?);
+    let fresh = db
+        .create_download(
+            "/data/release.iso",
+            100,
+            &[crate::db::own::DownloadInput {
+                info_hash: [2; 20],
+                file_index: 0,
+                file_offset: 0,
+                torrent: None,
+                direct: None,
+            }],
+        )
+        .await?;
+    assert!(fresh > 5);
+    Ok(())
+}
+
+#[tokio::test]
 async fn dashboard_and_detail_report_paused_files_and_downloads() {
     let dir = tempfile::TempDir::new().unwrap();
     let db_path = dir.path().join("state.db");

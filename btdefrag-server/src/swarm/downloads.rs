@@ -8,7 +8,7 @@ use btdefrag_proto::TorrentReference;
 use log::info;
 #[cfg(test)]
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -627,13 +627,34 @@ impl Downloads {
         info!("started download {id} -> {path}");
     }
 
-    /// List all downloads with status.
+    /// List current attempts, retaining unrelated stopped transfers.
     pub async fn list_downloads(&self) -> Result<Vec<DownloadStatus>> {
         let rows = self.db.get_active_downloads().await?;
         let mut result = Vec::new();
+        let mut selections = HashSet::new();
 
         for row in rows {
             let sources = self.db.get_download_sources(row.id).await?;
+            // Legacy retries created new IDs. Walk newest first and suppress only
+            // superseded stops, never live work or completed outputs. Source order
+            // matters: the first source owns the primary path.
+            if !sources.is_empty() {
+                let selection = sources
+                    .iter()
+                    .map(|source| {
+                        (
+                            source.info_hash.clone(),
+                            source.file_index,
+                            source.file_offset_in_torrent,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if !selections.insert((row.target_path.clone(), row.target_size, selection))
+                    && matches!(row.state, DownloadState::Cancelled | DownloadState::Failed)
+                {
+                    continue;
+                }
+            }
             let mut output_paths = Vec::new();
             for path in sources
                 .iter()
