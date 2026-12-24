@@ -1249,10 +1249,12 @@ impl OwnDb {
         Ok(count as u64)
     }
 
-    /// Count files currently being downloaded for a torrent.
-    pub async fn count_torrent_downloading_files(&self, info_hash: &[u8]) -> Result<u64> {
-        let count = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(DISTINCT d.id)
+    /// Active file count and verified/target bytes across their output versions.
+    pub async fn torrent_download_progress(&self, info_hash: &[u8]) -> Result<(i64, i64, i64)> {
+        // One row per (download_id, info_hash). Match list_downloads' multi-source total.
+        sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(d.bytes_verified), 0),
+                    COALESCE(SUM(d.target_size * (SELECT COUNT(*) FROM download_sources WHERE download_id = d.id)), 0)
              FROM downloads d
              JOIN download_sources ds ON ds.download_id = d.id
              WHERE ds.info_hash = ?1 AND d.state IN ('pending', 'downloading')",
@@ -1260,8 +1262,7 @@ impl OwnDb {
         .bind(info_hash)
         .fetch_one(&self.pool)
         .await
-        .context("count_torrent_downloading_files failed")?;
-        Ok(count as u64)
+        .context("torrent_download_progress failed")
     }
 
     /// Count total managed files.
@@ -3630,7 +3631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn count_torrent_downloading_files_excludes_terminal_and_failed_states() -> Result<()> {
+    async fn torrent_download_progress_excludes_terminal_and_failed_states() -> Result<()> {
         let dir = tempfile::TempDir::new()?;
         let db_path = dir.path().join("dl-counts.db");
         let db = OwnDb::connect(&db_path).await?;
@@ -3656,7 +3657,7 @@ mod tests {
         {
             let dl_id: i64 = sqlx::query_scalar(
                 "INSERT INTO downloads (target_path, target_size, state, bytes_downloaded, bytes_verified)
-                 VALUES (?1, 100, ?2, 0, 0) RETURNING id",
+                 VALUES (?1, 100, ?2, 80, 45) RETURNING id",
             )
             .bind(format!("/tmp/file-{idx}.bin"))
             .bind(state)
@@ -3675,7 +3676,7 @@ mod tests {
         }
         pool.close().await;
 
-        assert_eq!(db.count_torrent_downloading_files(&hash).await?, 2);
+        assert_eq!(db.torrent_download_progress(&hash).await?, (2, 90, 200));
         Ok(())
     }
 }

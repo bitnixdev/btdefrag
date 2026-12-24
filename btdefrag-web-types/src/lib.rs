@@ -37,6 +37,12 @@ pub struct DownloadSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DownloadProgress {
+    pub bytes_verified: i64,
+    pub total_bytes: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TorrentSummary {
     pub info_hash: String,
     pub name: String,
@@ -49,6 +55,8 @@ pub struct TorrentSummary {
     pub peer_count: i64,
     pub contributing_files: u64,
     pub downloading_files: u64,
+    #[serde(default)]
+    pub download_progress: Option<DownloadProgress>,
     #[serde(default)]
     pub status_detail: Option<String>,
 }

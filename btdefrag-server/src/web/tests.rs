@@ -1021,6 +1021,8 @@ async fn dashboard_and_detail_report_paused_files_and_downloads() {
     assert_eq!(dash.downloads[0].state, "downloading");
     assert_eq!(dash.downloads[0].bytes_downloaded, 20);
     assert_eq!(dash.downloads[0].bytes_verified, 10);
+    let progress = dash.torrents[0].download_progress.as_ref().unwrap();
+    assert_eq!((progress.bytes_verified, progress.total_bytes), (10, 50));
     assert_eq!(dash.downloads[0].peers_connected, 0);
 
     let detail: TorrentDetailSnapshot = read_json(

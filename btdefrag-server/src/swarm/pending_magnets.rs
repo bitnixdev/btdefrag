@@ -688,7 +688,7 @@ mod tests {
         // File 0 matched and verified -> 1 contributing file, 1 inactive file, 0 downloads!
         assert_eq!(db.count_torrent_contributing_files(&hash).await?, 1);
         assert_eq!(db.get_torrent_inactive_files(&hash).await?.len(), 1);
-        assert_eq!(db.count_torrent_downloading_files(&hash).await?, 0);
+        assert_eq!(db.torrent_download_progress(&hash).await?, (0, 0, 0));
 
         // Re-submitting the same magnet now returns AlreadyTracked immediately.
         let again = pm.submit(&uri, None).await?;

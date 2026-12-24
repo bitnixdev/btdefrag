@@ -842,12 +842,12 @@ fn torrent_table_row(kit: &Kit, state: &UiState, t: &TorrentSummaryItem, show_bo
         .build(kit)
         .key(format!("torrent-link-{}", t.info_hash.full()));
 
-    let pct_text = t.pieces.percent_text();
+    let (fraction, pct_text) = t.progress();
     let progress_cell = col()
         .w_full()
         .gap(3.0)
         .child(
-            Progress::new(Some(t.pieces.fraction()))
+            Progress::new(Some(fraction))
                 .height(6.0)
                 .color(PROGRESS_BLUE)
                 .track_color(BG_SUBTLE)
@@ -962,13 +962,13 @@ fn torrent_compact_card(kit: &Kit, state: &UiState, t: &TorrentSummaryItem) -> E
     }
     card_header = card_header.child(state_badge(kit, t.status));
 
-    let pct_text = t.pieces.percent_text();
+    let (fraction, pct_text) = t.progress();
     let mut card = card_box(14.0)
         .key(format!("torrent-row-{}", t.info_hash.full()))
         .gap(8.0)
         .child(card_header)
         .child(
-            Progress::new(Some(t.pieces.fraction()))
+            Progress::new(Some(fraction))
                 .height(6.0)
                 .color(PROGRESS_BLUE)
                 .track_color(BG_SUBTLE)
@@ -982,7 +982,7 @@ fn torrent_compact_card(kit: &Kit, state: &UiState, t: &TorrentSummaryItem) -> E
                 .gap(12.0)
                 .flex_wrap()
                 .child(
-                    text(format!("Pieces {}", t.pieces))
+                    text(format!("{pct_text} · Pieces {}", t.pieces))
                         .font(kit.ty.text_small)
                         .color(TEXT_MUTED),
                 )

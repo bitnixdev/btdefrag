@@ -57,6 +57,10 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                 peer_count: 3,
                 contributing_files: 1,
                 downloading_files: 1,
+                download_progress: Some(btdefrag_web_types::DownloadProgress {
+                    bytes_verified: 1024,
+                    total_bytes: 4096,
+                }),
                 status_detail: None,
             },
             TorrentSummary {
@@ -70,6 +74,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                 peer_count: 0,
                 contributing_files: 0,
                 downloading_files: 0,
+                download_progress: None,
                 status_detail: None,
             },
         ],
@@ -369,6 +374,7 @@ fn dashboard_desktop_narrow_and_empty_states() {
         "25.0% — 1.0 KiB / 4.0 KiB",
         "linux-iso",
         "100/100",
+        "Download 25.0%",
         "5.0 MiB",
         "1 file + 1 downloading",
         "docs-pack",
@@ -1221,6 +1227,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
         peer_count: 1,
         contributing_files: 1,
         downloading_files,
+        download_progress: None,
         status_detail: None,
     };
     let mk_ref = |hash: &str, name: &str, state: &str| FileTorrentRef {
@@ -1997,6 +2004,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
                 peer_count: 1,
                 contributing_files: 1,
                 downloading_files: 0,
+                download_progress: None,
                 status_detail: None,
             },
             TorrentSummary {
@@ -2010,6 +2018,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
                 peer_count: 2,
                 contributing_files: 1,
                 downloading_files: 0,
+                download_progress: None,
                 status_detail: None,
             },
         ],
@@ -2122,6 +2131,7 @@ fn pending_magnet_displays_fetching_state_polls_and_cancels() {
             peer_count: 2,
             contributing_files: 0,
             downloading_files: 0,
+            download_progress: None,
             status_detail: Some("Fetching metadata (1/4 pieces, 2 peers)".to_owned()),
         }],
         files: Vec::new(),

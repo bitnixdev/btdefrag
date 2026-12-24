@@ -1028,10 +1028,21 @@ pub struct TorrentSummaryItem {
     pub peer_count: i64,
     contributing_files: u64,
     downloading_files: u64,
+    download_progress: Option<ProgressRatio>,
     pub status_detail: Option<String>,
 }
 
 impl TorrentSummaryItem {
+    pub fn progress(&self) -> (f32, String) {
+        match self.download_progress {
+            Some(ratio) => (
+                ratio.fraction(),
+                format!("Download {}", ratio.percent_text()),
+            ),
+            None => (self.pieces.fraction(), self.pieces.percent_text()),
+        }
+    }
+
     pub fn files_summary(&self) -> (String, bool) {
         if let Some(ref detail) = self.status_detail {
             return (detail.clone(), false);
@@ -1090,6 +1101,9 @@ impl From<TorrentSummary> for TorrentSummaryItem {
             peer_count: wire.peer_count,
             contributing_files: wire.contributing_files,
             downloading_files: wire.downloading_files,
+            download_progress: wire
+                .download_progress
+                .map(|p| ProgressRatio::new(p.bytes_verified, p.total_bytes)),
             status_detail: wire.status_detail,
         }
     }

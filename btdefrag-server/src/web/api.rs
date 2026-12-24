@@ -320,6 +320,7 @@ pub(super) async fn dashboard(
             peer_count,
             contributing_files: 0,
             downloading_files: 0,
+            download_progress: None,
             status_detail,
         });
     }
@@ -345,8 +346,8 @@ pub(super) async fn dashboard(
             .count_torrent_contributing_files(&torrent.info_hash)
             .await
             .map_err(ApiError::db)?;
-        let downloading_files = db
-            .count_torrent_downloading_files(&torrent.info_hash)
+        let (downloading_files, bytes_verified, total_bytes) = db
+            .torrent_download_progress(&torrent.info_hash)
             .await
             .map_err(ApiError::db)?;
 
@@ -360,7 +361,11 @@ pub(super) async fn dashboard(
             uploaded: torrent.uploaded,
             peer_count: i64::from(torrent.peer_count),
             contributing_files,
-            downloading_files,
+            downloading_files: downloading_files as u64,
+            download_progress: (total_bytes > 0).then_some(btdefrag_web_types::DownloadProgress {
+                bytes_verified,
+                total_bytes,
+            }),
             status_detail: None,
         });
     }
