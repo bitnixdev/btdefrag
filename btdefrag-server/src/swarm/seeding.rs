@@ -315,14 +315,12 @@ impl SeedingSwarm {
                     seed.uploaded(peer_id, index);
                 }
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
-                    handle.stats = handle.stats.uploaded(bytes);
+                    handle.stats = handle.stats.contributed(bytes);
                 }
                 self.uploaded_total += bytes as u64;
-                // Persist upload stats periodically (on each block for now)
-                let _ = self
-                    .db
-                    .update_torrent_uploaded(&self.info_hash, self.uploaded_total)
-                    .await;
+                if let Err(e) = self.db.add_torrent_uploaded(&self.info_hash, bytes).await {
+                    log::warn!("record upload: {e:#}");
+                }
             }
             PeerEvent::Holepunch { peer_id, message } => {
                 let _ = self.rendezvous.receive(

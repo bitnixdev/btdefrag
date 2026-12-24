@@ -3,6 +3,8 @@
 // Follows SeedingSwarm pattern but connects outbound to peers and
 // requests pieces rather than serving them.
 
+use super::multi_source::staged::Staged;
+use crate::bep::bep_0003::choking::{PeerStats, UploadSlots};
 use log::{debug, info, warn};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -117,6 +119,8 @@ impl Reachability {
 }
 
 struct LeechingPeerHandle {
+    stats: PeerStats,
+    serving: bool,
     named: Option<NamedPeer>,
     reachability: Reachability,
     cmd_tx: mpsc::Sender<PeerCommand>,
@@ -296,6 +300,8 @@ impl DialQueue {
 }
 
 pub struct LeechingSwarm {
+    pub(super) staged: Staged,
+    choking: UploadSlots,
     pub verified: VerifiedPieces,
     pub(super) peer_count: Arc<std::sync::atomic::AtomicUsize>,
     info_hash: [u8; 20],
@@ -369,6 +375,8 @@ impl LeechingSwarm {
             event_tx,
             event_rx,
             piece_count,
+            staged: Staged::new(piece_count),
+            choking: UploadSlots::new(4),
             verified: VerifiedPieces::new(piece_count),
             peer_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             peer_bitfields: HashMap::new(),
@@ -481,6 +489,8 @@ impl LeechingSwarm {
         // Direct peers can be reached while the tracker is still pending.
         self.connect_to_new_peers().await;
 
+        let mut choke_timer = interval(Duration::from_secs(10));
+        choke_timer.tick().await;
         let mut connect_timer = interval(CONNECT_INTERVAL);
         connect_timer.tick().await;
 
@@ -545,6 +555,7 @@ impl LeechingSwarm {
                 Some(incoming) = self.incoming_rx.recv() => {
                     self.handle_peer(incoming, Direction::Inbound).await;
                 }
+                _ = choke_timer.tick() => self.choking_round(),
                 _ = connect_timer.tick() => {
                     let pending = self.pending_requests.len();
                     self.expire_requests();
@@ -689,11 +700,14 @@ impl LeechingSwarm {
                 &self.network,
                 self.listen_port.map(std::num::NonZeroU16::get),
             )
-            .leeching(self.piece_count, self.event_tx.clone(), cmd_rx);
+            .leeching(self.piece_count, self.event_tx.clone(), cmd_rx)
+            .sharing(self.staged.subscribe(negotiated.uses_v2()));
 
         self.peers.insert(
             remote_peer_id,
             LeechingPeerHandle {
+                stats: PeerStats::connected(remote_peer_id, Instant::now().into_std()),
+                serving: false,
                 named,
                 cmd_tx: cmd_tx.clone(),
                 reachability,
@@ -746,10 +760,42 @@ impl LeechingSwarm {
             .await;
     }
 
+    fn choking_round(&mut self) {
+        self.choking = self.choking.next_round(
+            self.peers.values().map(|p| p.stats),
+            Instant::now().into_std(),
+            &mut rand::rng(),
+        );
+        for (id, p) in &mut self.peers {
+            p.stats = p.stats.next_round();
+            let serve = self.choking.serves(id);
+            if serve != p.serving
+                && p.cmd_tx
+                    .try_send(if serve {
+                        PeerCommand::Unchoke
+                    } else {
+                        PeerCommand::Choke
+                    })
+                    .is_ok()
+            {
+                p.serving = serve;
+            }
+        }
+    }
+
     async fn handle_peer_event(&mut self, event: PeerEvent) {
         match event {
             PeerEvent::Connected { .. } => {}
-            PeerEvent::Interested { .. } | PeerEvent::NotInterested { .. } => {}
+            PeerEvent::Interested { peer_id } => {
+                if let Some(peer) = self.peers.get_mut(&peer_id) {
+                    peer.stats = peer.stats.became_interested();
+                }
+            }
+            PeerEvent::NotInterested { peer_id } => {
+                if let Some(peer) = self.peers.get_mut(&peer_id) {
+                    peer.stats = peer.stats.lost_interest();
+                }
+            }
             PeerEvent::Disconnected { peer_id } => {
                 if let Some(handle) = self.peers.remove(&peer_id) {
                     info!(
@@ -775,7 +821,12 @@ impl LeechingSwarm {
                     self.handle_peer(replacement, direction).await;
                 }
             }
-            PeerEvent::BlockUploaded { .. } => {}
+            PeerEvent::BlockUploaded { bytes, .. } => {
+                self.uploaded += u64::from(bytes);
+                if let Err(e) = self.db.add_torrent_uploaded(&self.info_hash, bytes).await {
+                    log::warn!("record upload: {e:#}");
+                }
+            }
             PeerEvent::BlockDownloaded {
                 peer_id,
                 piece_index,
@@ -798,6 +849,8 @@ impl LeechingSwarm {
                     self.publish_piece(piece_index).await;
                     return;
                 }
+                // Rank reciprocal peers by their contribution to our download.
+                handle.stats = handle.stats.contributed(request.2);
                 self.account.received(data.len() as u64);
                 let _ = self
                     .swarm_event_tx
@@ -2094,6 +2147,8 @@ mod tests {
         swarm.peers.insert(
             peer_id,
             LeechingPeerHandle {
+                stats: PeerStats::connected(peer_id, Instant::now().into_std()),
+                serving: false,
                 named: None,
                 cmd_tx,
                 reachability: Reachability::from(Direction::Inbound),
@@ -2109,6 +2164,34 @@ mod tests {
             .peer_bitfields
             .insert(peer_id, Bitfield::complete(swarm.piece_count));
         cmd_rx
+    }
+
+    #[tokio::test]
+    async fn download_upload_slots_reward_contributors_and_revoke_on_lost_interest() {
+        let (mut swarm, _events, _commands) = test_swarm().await;
+        let mut receivers = Vec::new();
+        for id in 0..7u8 {
+            let peer_id = [id; 20];
+            receivers.push(add_unchoked_peer(&mut swarm, peer_id));
+            swarm
+                .handle_peer_event(PeerEvent::Interested { peer_id })
+                .await;
+            let peer = swarm.peers.get_mut(&peer_id).unwrap();
+            peer.stats = peer.stats.contributed(u32::from(id));
+        }
+        swarm.choking_round();
+        let chosen: Vec<_> = receivers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(id, rx)| matches!(rx.try_recv(), Ok(PeerCommand::Unchoke)).then_some(id))
+            .collect();
+        assert_eq!(chosen.len(), 4);
+        assert!(chosen.ends_with(&[4, 5, 6]));
+        swarm
+            .handle_peer_event(PeerEvent::NotInterested { peer_id: [6; 20] })
+            .await;
+        swarm.choking_round();
+        assert!(matches!(receivers[6].try_recv(), Ok(PeerCommand::Choke)));
     }
 
     #[tokio::test]

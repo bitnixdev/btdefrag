@@ -184,6 +184,7 @@ pub struct PeerConnection<S = TcpStream> {
     status: SeedStatus,
     framed: Framed<S, PeerCodec>,
     layout: Option<Arc<TorrentLayout>>,
+    staged: Option<crate::swarm::multi_source::staged::Subscription>,
     offers: Offers,
     seed_updates: Option<tokio::sync::watch::Receiver<Arc<SeedView>>>,
     have_bitfield: Bitfield,
@@ -257,7 +258,7 @@ impl<S> NegotiatedPeer<S> {
 }
 
 /// Apply the local swarm's transport and discovery policy to the handshake.
-/// Only a seeding connection receives upload authority.
+/// Seed layouts and authenticated download subscriptions grant upload authority separately.
 pub struct SwarmPeer<'a, S> {
     peer: NegotiatedPeer<S>,
     network: &'a SwarmNetwork,
@@ -310,6 +311,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SwarmPeer<'_, S> {
             status: SeedStatus::Downloading,
             layout: None,
             seed_updates: None,
+            staged: None,
             offers: Offers::default(),
             have_bitfield: Bitfield::default(),
             event_tx,
@@ -322,6 +324,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SwarmPeer<'_, S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
+    pub(crate) fn sharing(
+        mut self,
+        mut subscription: crate::swarm::multi_source::staged::Subscription,
+    ) -> Self {
+        self.have_bitfield = subscription.snapshot();
+        self.staged = Some(subscription);
+        self
+    }
+
+    async fn refresh_inventory(&mut self, available: &Bitfield, retire: bool) -> Result<()> {
+        for withdrawal in self.offers.withdrawals(&self.have_bitfield, available) {
+            let frame = self
+                .peer_extensions
+                .as_ref()
+                .and_then(|map| map.frame(&withdrawal))
+                .ok_or_else(|| anyhow::anyhow!("peer cannot resynchronize after losing a piece"))?;
+            self.framed.send(frame).await?;
+        }
+
+        // Withdraw revealed pieces before retiring a selective seed.
+        anyhow::ensure!(!retire, "initial distribution stopped after piece loss");
+        for added in available.withdrawals(&self.have_bitfield) {
+            self.framed
+                .send(PeerMessage::Have {
+                    piece_index: added.into(),
+                })
+                .await?;
+        }
+
+        self.have_bitfield = available.clone();
+        Ok(())
+    }
+
     pub fn distributing(self, offers: Offers, grants: AllowedFastSet) -> Self {
         let peer = self.offering(offers.grants(grants));
         Self { offers, ..peer }
@@ -342,32 +377,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         available: &Bitfield,
         status: SeedStatus,
     ) -> Result<()> {
-        for withdrawal in self.offers.withdrawals(&self.have_bitfield, available) {
-            let frame = self
-                .peer_extensions
-                .as_ref()
-                .and_then(|map| map.frame(&withdrawal))
-                .ok_or_else(|| anyhow::anyhow!("peer cannot resynchronize after losing a piece"))?;
-            self.framed.send(frame).await?;
-        }
-        // Rejoin as a normal partial seed. Revealing every remaining piece
-        // would contradict the previously advertised selective inventory.
-        anyhow::ensure!(
-            !self.offers.retire_on_loss(available, layout.total_pieces),
-            "initial distribution stopped after piece loss"
-        );
-        for added in available.withdrawals(&self.have_bitfield) {
-            self.framed
-                .send(PeerMessage::Have {
-                    piece_index: added.into(),
-                })
-                .await?;
-        }
+        self.refresh_inventory(
+            available,
+            self.offers.retire_on_loss(available, layout.total_pieces),
+        )
+        .await?;
         if self.status != status && self.peer_extensions.is_some() {
             self.framed.send(status.into()).await?;
         }
         self.layout = Some(layout);
-        self.have_bitfield = available.clone();
         self.status = status;
         Ok(())
     }
@@ -442,6 +460,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                     let Some(view)=change else {break;};
                     if let Err(e)=view.apply(&mut self).await {
                         debug!("seed availability changed for {}: {e}",self.addr);
+                        break;
+                    }
+                }
+                change=async {
+                    let Some(staged)=&mut self.staged else {return std::future::pending().await;};
+                    staged.changed().await
+                } => {
+                    let Some(bits)=change else {break;};
+                    if let Err(e)=self.refresh_inventory(&bits,false).await {
+                        debug!("staged availability changed for {}: {e}", self.addr);
                         break;
                     }
                 }
@@ -633,9 +661,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 }
                 break Ok(());
             }
-            let Some(layout) = &self.layout else {
-                break Ok(());
-            };
             if self.merkle.is_some()
                 && !self
                     .peer_extensions
@@ -647,13 +672,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 }
                 break Err(anyhow::anyhow!("peer has not negotiated Tr_hashpiece"));
             }
-            let read = match &self.upload {
-                Some(upload) => upload.read(layout, index, begin, length).await,
-                None => Err(anyhow::anyhow!("missing seed authentication")),
+            let read = match (&self.staged, &self.upload, &self.layout) {
+                (Some(staged), _, _) => staged.read(index, begin, length).await,
+                (_, Some(upload), Some(layout)) => upload.read(layout, index, begin, length).await,
+                _ => break Ok(()),
             };
             // Check both successes and failures. A replacement can restore an
             // unreadable path. A change to another block needs no extra read.
-            if let Some(rx) = &self.seed_updates
+            if let (Some(rx), Some(layout)) = (&self.seed_updates, &self.layout)
                 && (rx.has_changed().is_err()
                     || !rx.borrow().authorizes(layout, index, begin, length))
             {

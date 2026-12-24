@@ -1,0 +1,44 @@
+// A connected downloader offers only authenticated pieces. The final
+// withdrawal retires the connection; a stale disk read cannot serve bytes.
+struct Staged {
+    offered: Bool,
+    sent: Bool,
+}
+
+impl Staged {
+    action init() -> Staged {
+        Self { offered: false, sent: false }
+    }
+
+    action verify(self) -> Staged {
+        Self { offered: true, sent: false }
+    }
+
+    action request(self, intact: Bool) -> Staged {
+        Self { offered: self.offered, sent: self.offered && intact }
+    }
+
+    action revoke(self) -> Staged {
+        Self { offered: false, sent: false }
+    }
+
+    action next(self) -> Staged {
+        any {
+            self.verify(),
+            any intact: Bool {
+                self.request(intact)
+            },
+            self.revoke(),
+        }
+    }
+
+    fn authorized(self) -> Bool {
+        self.sent ==> self.offered
+    }
+}
+
+model bep_0003_staged {
+    init = Staged::init;
+    next = Staged::next;
+    invariants = [Staged::authorized];
+}

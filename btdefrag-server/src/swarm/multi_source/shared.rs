@@ -88,6 +88,7 @@ impl SwarmPool {
             .map(|source| source.borrow())
             .filter(|s| s.size > 0)
             .map(|s| Subscription {
+                file: tokio::sync::OnceCell::new(),
                 session: self.join(s),
                 offset: s.file_offset,
                 job,
@@ -162,6 +163,7 @@ impl SwarmPool {
         let (reports, offers) = watch::channel(Bitfield::empty(source.proof.count()));
         let (additions, contacts) = Contacts::watch(source);
         let session = Arc::new(Session {
+            staged: swarm.staged.clone(),
             merkle,
             web: self.web.as_ref().map(|access| Arc::new(access.for_swarm())),
             account: swarm.account.clone(),
@@ -274,6 +276,7 @@ impl ContactUpdates {
 /// Dropping the last session closes the subscription channel, which stops
 /// the swarm. Queued files hold a lease without opening a file or a socket.
 struct Session {
+    staged: super::staged::Staged,
     merkle: Option<crate::bep::bep_0030::MerkleTorrent>,
     web: Option<Arc<crate::bep::bep_0019::WebAccess>>,
     account: Account,
@@ -286,12 +289,16 @@ struct Session {
 }
 
 struct Subscription {
+    file: tokio::sync::OnceCell<Arc<std::fs::File>>,
     session: Arc<Session>,
     offset: i64,
     job: i64,
 }
 impl Drop for Subscription {
     fn drop(&mut self) {
+        if self.file.initialized() {
+            self.session.staged.revoke(self.job);
+        }
         self.session.account.close(self.offset, self.job);
     }
 }
@@ -302,6 +309,11 @@ pub(super) struct Transfer {
 }
 
 impl Transfer {
+    #[cfg(test)]
+    pub(super) fn subscriber(&self, origin: usize) -> super::staged::Subscription {
+        self.sessions[origin].session.staged.subscribe(false)
+    }
+
     /// A new selection can join a previously opened topic. Use the same
     /// proof cache that its already connected peers populate.
     pub(super) fn bind(&self, sources: Vec<DownloadSource>) -> Vec<Arc<DownloadSource>> {
@@ -341,6 +353,42 @@ impl Transfer {
     pub(super) fn web_payload(&self, origin: usize, count: u64) {
         self.sessions[origin].session.account.received(count);
     }
+    pub(super) async fn offer(
+        &self,
+        origin: usize,
+        source: &Arc<DownloadSource>,
+        index: u32,
+        output: &OutputFile,
+        whole: Option<Arc<Vec<u8>>>,
+    ) -> Result<()> {
+        let sub = &self.sessions[origin];
+        // Already complete at the first offer (restored or one-piece file):
+        // publication owns the initial announcement. A transient HAVE here
+        // would force legacy peers off unrelated in-flight file requests.
+        if output.bytes_verified == source.size as u64 && !sub.file.initialized() {
+            return Ok(());
+        }
+        let (range, _) = source.map.file_slice(index);
+        let boundary = range.end - range.start != u64::from(source.map.piece_size(index));
+        let whole = if boundary {
+            // A restored/reused fragment alone is never a complete offer.
+            let Some(bytes) = whole else {
+                return Ok(());
+            };
+            Some(bytes)
+        } else {
+            None
+        };
+        let file = sub
+            .file
+            .get_or_try_init(|| async { output.upload_file().await.map(Arc::new) })
+            .await?;
+        sub.session
+            .staged
+            .offer(sub.job, index, source.clone(), file.clone(), whole);
+        Ok(())
+    }
+
     pub(super) fn verified(&self, origin: usize, count: u64) {
         let file = &self.sessions[origin];
         file.session.account.verified(file.offset, file.job, count);
@@ -352,6 +400,11 @@ impl Transfer {
     }
     pub(super) fn published(&self, origin: usize, count: u64) {
         if let Some(file) = self.sessions.get(origin) {
+            // A sibling version may keep this job alive. Its published
+            // counterpart is now governed by the ordinary seed view.
+            if file.file.initialized() {
+                file.session.staged.revoke(file.job);
+            }
             file.session.account.published(file.offset, count);
         }
     }

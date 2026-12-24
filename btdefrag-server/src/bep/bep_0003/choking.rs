@@ -1,4 +1,4 @@
-//! BEP 3 seed-side choking. The optimistic peer counts toward the upload cap.
+//! BEP 3 choking for seeds and reciprocal downloads. The optimistic peer counts toward the upload cap.
 
 use rand::{Rng, prelude::IndexedRandom};
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ const ROTATION: Duration = Duration::from_secs(30);
 pub struct PeerStats {
     peer_id: [u8; 20],
     interested: bool,
-    uploaded: u64,
+    contributed: u64,
     connected_at: Instant,
 }
 
@@ -18,7 +18,7 @@ impl PeerStats {
         Self {
             peer_id,
             interested: false,
-            uploaded: 0,
+            contributed: 0,
             connected_at,
         }
     }
@@ -37,16 +37,16 @@ impl PeerStats {
         }
     }
 
-    pub fn uploaded(self, bytes: u32) -> Self {
+    pub fn contributed(self, bytes: u32) -> Self {
         Self {
-            uploaded: self.uploaded + u64::from(bytes),
+            contributed: self.contributed + u64::from(bytes),
             ..self
         }
     }
 
     pub fn next_round(self) -> Self {
         Self {
-            uploaded: 0,
+            contributed: 0,
             ..self
         }
     }
@@ -87,7 +87,7 @@ impl UploadSlots {
         rng: &mut impl Rng,
     ) -> Self {
         let mut ranked: Vec<_> = peers.filter(|p| p.interested).collect();
-        ranked.sort_by_key(|peer| std::cmp::Reverse(peer.uploaded));
+        ranked.sort_by_key(|peer| std::cmp::Reverse(peer.contributed));
         let mut next = Self::new(self.limit);
         if self.limit == 0 {
             return next;
@@ -137,11 +137,11 @@ mod tests {
                 let interested = (0..count).map(|id| {
                     PeerStats::connected([id; 20], now)
                         .became_interested()
-                        .uploaded(u32::from(count - id) * 16_384)
+                        .contributed(u32::from(count - id) * 16_384)
                 });
                 let idle = PeerStats::connected([255; 20], now)
                     .became_interested()
-                    .uploaded(1_000_000)
+                    .contributed(1_000_000)
                     .lost_interest();
                 let slots =
                     UploadSlots::new(limit).next_round(interested.chain([idle]), now, &mut rng);
@@ -164,7 +164,7 @@ mod tests {
         let peers = [0, 1, 2].map(|id| {
             PeerStats::connected([id; 20], now)
                 .became_interested()
-                .uploaded(100 - u32::from(id))
+                .contributed(100 - u32::from(id))
         });
         let initial = UploadSlots::new(2).next_round(peers.into_iter(), now, &mut rng);
         let early = initial.next_round(peers.into_iter(), now + Duration::from_secs(20), &mut rng);

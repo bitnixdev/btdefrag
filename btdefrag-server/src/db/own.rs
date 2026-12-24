@@ -1561,14 +1561,14 @@ impl OwnDb {
         Ok(())
     }
 
-    /// Update torrent uploaded bytes.
-    pub async fn update_torrent_uploaded(&self, info_hash: &[u8], uploaded: u64) -> Result<()> {
-        sqlx::query("UPDATE torrents SET uploaded = ?2 WHERE info_hash = ?1")
+    /// Concurrent seed and download sessions contribute independent deltas.
+    pub async fn add_torrent_uploaded(&self, info_hash: &[u8], uploaded: u32) -> Result<()> {
+        sqlx::query("UPDATE torrents SET uploaded = uploaded + ?2 WHERE info_hash = ?1")
             .bind(info_hash)
             .bind(uploaded as i64)
             .execute(&self.pool)
             .await
-            .context("update_torrent_uploaded failed")?;
+            .context("add_torrent_uploaded failed")?;
         Ok(())
     }
 

@@ -26,6 +26,7 @@ use crate::storage::output::OutputFile;
 mod hint_tests;
 mod local;
 mod shared;
+pub(crate) mod staged;
 mod web;
 use crate::bep::bep_0019::WebTorrent;
 pub(super) use shared::SwarmPool;
@@ -299,7 +300,6 @@ impl DownloadSource {
         self.map
     }
 
-    #[cfg(test)]
     pub(super) fn verifies(&self, index: u32, bytes: &[u8]) -> bool {
         self.authenticate(index, bytes).unwrap_or(false)
     }
@@ -541,7 +541,8 @@ impl MultiSourceDownload {
             source
                 .write_piece(piece.index, &piece.bytes, &mut files[origin])
                 .await?;
-            self.share_verified(origin, piece.index, files).await?;
+            self.share_verified(origin, piece.index, Some(piece.bytes), files)
+                .await?;
         }
         Ok(())
     }
@@ -552,12 +553,16 @@ impl MultiSourceDownload {
         &mut self,
         origin: usize,
         index: u32,
+        mut whole: Option<Arc<Vec<u8>>>,
         files: &mut [OutputFile],
     ) -> Result<()> {
         let mut ready = VecDeque::from([(origin, index)]);
         while let Some((donor, index)) = ready.pop_front() {
             let source = &self.sources[donor];
             self.transfer.verified(donor, files[donor].bytes_verified);
+            self.transfer
+                .offer(donor, source, index, &files[donor], whole.take())
+                .await?;
             let (changed, _) = source.piece_map().file_slice(index);
             for (dest, target) in self.sources.iter().enumerate() {
                 if dest == donor {
@@ -684,7 +689,8 @@ impl MultiSourceDownload {
             }
             for index in self.sources[i].piece_map().pieces() {
                 if outputs.files[i].covers(self.sources[i].map.file_slice(index).0) {
-                    self.share_verified(i, index, &mut outputs.files).await?;
+                    self.share_verified(i, index, None, &mut outputs.files)
+                        .await?;
                 }
             }
         }
@@ -967,6 +973,13 @@ mod tests {
             download.feed(id - 1, piece_index, data, &mut files).await?;
             assert_eq!(files[0].bytes_verified, count);
         }
+        let mut first = download.transfer.subscriber(0);
+        let mut other = download.transfer.subscriber(1);
+        assert_eq!(first.snapshot().count_ones(), 3);
+        assert_eq!(other.snapshot().count_ones(), 2);
+        assert_eq!(first.read(0, 0, 4).await?, b"xxab");
+        assert_eq!(first.read(2, 0, 4).await?, b"ghyy");
+        assert_eq!(other.read(1, 0, 4).await?, b"efgh");
         assert_eq!(files[1].read(0..8).await?, b"abcdefgh");
         cancel.cancel();
         assert_eq!(std::fs::read(path)?, b"abcdefgh");
@@ -1016,6 +1029,13 @@ mod tests {
         assert!(outputs.files[0].covers(0..4));
         assert!(!outputs.files[0].covers(4..8));
         assert!(outputs.files[0].covers(8..12));
+        let mut peer = download.transfer.subscriber(0);
+        assert_eq!(peer.snapshot().as_bytes(), &[0b1010_0000]);
+        assert_eq!(peer.read(0, 1, 2).await?, b"aa");
+        assert!(peer.read(1, 0, 4).await.is_err());
+        assert!(peer.read(2, 2, 3).await.is_err());
+        drop(download);
+        assert!(peer.read(0, 0, 4).await.is_err());
         cancel.cancel();
         Ok(())
     }

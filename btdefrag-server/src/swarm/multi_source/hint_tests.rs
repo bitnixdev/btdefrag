@@ -350,13 +350,24 @@ async fn spock_bep_0038_tree() -> Result<()> {
     Ok(())
 }
 
-async fn receive(related: bool) -> Result<serde_json::Value> {
+struct LiveDownload {
+    _dir: tempfile::TempDir,
+    db: OwnDb,
+    target: PathBuf,
+    hash: [u8; 20],
+    id: i64,
+    coordinator: crate::swarm::downloads::Downloads,
+    wire:
+        tokio_util::codec::Framed<tokio::net::TcpStream, crate::bep::bep_0003::messages::PeerCodec>,
+}
+
+async fn connected(related: bool) -> Result<LiveDownload> {
     use crate::bep::bep_0003::{
         handshake::Handshake,
         messages::{PeerCodec, PeerMessage},
     };
     use crate::swarm::downloads::{Downloads, SourceMembership};
-    use futures::{SinkExt, StreamExt};
+    use futures::SinkExt;
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -452,6 +463,31 @@ async fn receive(related: bool) -> Result<serde_json::Value> {
     let mut wire = Framed::new(stream, PeerCodec::default());
     wire.send(PeerMessage::HaveAll).await?;
     wire.send(PeerMessage::Unchoke).await?;
+    Ok(LiveDownload {
+        _dir: dir,
+        db,
+        target,
+        hash,
+        id,
+        coordinator,
+        wire,
+    })
+}
+
+async fn receive(related: bool) -> Result<serde_json::Value> {
+    use crate::bep::bep_0003::messages::PeerMessage;
+    use futures::{SinkExt, StreamExt};
+    let LiveDownload {
+        _dir,
+        db,
+        target,
+        hash,
+        id,
+        coordinator,
+        mut wire,
+    } = connected(related).await?;
+    let root = target.parent().unwrap();
+    let original = b"HEADxxxxTAIL";
     let mut requests = Vec::new();
     let mut tick = interval(Duration::from_millis(10));
     let mut eof = false;
@@ -494,6 +530,99 @@ async fn spock_bep_0038_transfer() -> Result<()> {
         trace.push(json!({"action":"receive","args":[related],"state":state}));
     }
     conformance::trace_model("bep_0038_transfer", 38, trace);
+    Ok(())
+}
+
+async fn reciprocal() -> Result<Vec<serde_json::Value>> {
+    use crate::bep::bep_0003::messages::PeerMessage::*;
+    use futures::{SinkExt, StreamExt};
+    let LiveDownload {
+        _dir,
+        db,
+        target,
+        hash,
+        id,
+        mut coordinator,
+        mut wire,
+    } = connected(false).await?;
+    assert_eq!(wire.next().await.unwrap()?, HaveNone);
+    let mut trace = vec![json!({"state":{"offered":false,"sent":false}})];
+    // Supply exactly one piece. Leave all other requests outstanding.
+    let mut supplied = None;
+    let index = loop {
+        match wire.next().await.context("peer closed before HAVE")?? {
+            Request {
+                index,
+                begin: 0,
+                length: 4,
+            } if supplied.is_none() => {
+                supplied = Some(index);
+                let start = index as usize * 4;
+                wire.send(Piece {
+                    index,
+                    begin: 0,
+                    data: WANTED[start..start + 4].to_vec(),
+                })
+                .await?;
+            }
+            Have { piece_index } => {
+                assert_eq!(supplied, Some(piece_index));
+                break piece_index;
+            }
+            _ => {}
+        }
+    };
+    trace.push(json!({"action":"verify","state":{"offered":true}}));
+    wire.send(Interested).await?;
+    loop {
+        match wire.next().await.context("peer closed before unchoke")?? {
+            Unchoke => break,
+            Have { .. } => panic!("advertised an incomplete piece"),
+            _ => {}
+        }
+    }
+    assert!(!target.exists());
+    let request = Request {
+        index,
+        begin: 1,
+        length: 2,
+    };
+    let start = index as usize * 4 + 1;
+    wire.send(request.clone()).await?;
+    assert_eq!(
+        wire.next().await.unwrap()?,
+        Piece {
+            index,
+            begin: 1,
+            data: WANTED[start..start + 2].to_vec()
+        }
+    );
+    trace.push(json!({"action":"request","args":[true],"state":{"sent":true}}));
+    // Same-length external overwrite after warming the block witness.
+    let part = OutputFile::staging_path(&target, id, &hash).unwrap();
+    fs::write(part, b"xxxxxxxxxxxx")?;
+    wire.send(request).await?;
+    assert_eq!(
+        wire.next().await.unwrap()?,
+        RejectRequest {
+            index,
+            begin: 1,
+            length: 2
+        }
+    );
+    trace.push(json!({"action":"request","args":[false],"state":{"sent":false}}));
+    assert_eq!(db.get_torrent_info(&hash).await?.unwrap().uploaded, 2);
+    assert!(coordinator.cancel_download(id).await?);
+    assert!(wire.next().await.is_none());
+    trace.push(json!({"action":"revoke","state":{"offered":false}}));
+    Ok(trace)
+}
+
+#[tokio::test]
+#[ignore = "requires spock"]
+async fn spock_bep_0003_staged() -> Result<()> {
+    let trace = tokio::time::timeout(Duration::from_secs(25), reciprocal()).await??;
+    conformance::trace_model("bep_0003_staged", 3, trace);
     Ok(())
 }
 

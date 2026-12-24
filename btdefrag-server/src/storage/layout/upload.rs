@@ -43,6 +43,7 @@ impl Evidence {
 
 struct Piece {
     index: u32,
+    full: u32,
     hashes: OnceCell<Vec<Hash>>,
 }
 
@@ -51,7 +52,7 @@ struct Piece {
 pub(crate) struct SeedPieces {
     primary: Topic,
     evidence: Evidence,
-    recent: Mutex<VecDeque<Arc<Piece>>>,
+    recent: Witnesses,
 }
 
 impl SeedPieces {
@@ -59,7 +60,7 @@ impl SeedPieces {
         Self {
             primary,
             evidence,
-            recent: Mutex::default(),
+            recent: Witnesses::default(),
         }
     }
 
@@ -82,16 +83,20 @@ impl SeedPieces {
             pieces: self.clone(),
         }
     }
-
-    fn piece(&self, index: u32) -> Arc<Piece> {
-        let mut recent = self.recent.lock().expect("piece cache poisoned");
+}
+#[derive(Default)]
+pub(crate) struct Witnesses(Mutex<VecDeque<Arc<Piece>>>);
+impl Witnesses {
+    fn piece(&self, index: u32, full: u32) -> Arc<Piece> {
+        let mut recent = self.0.lock().expect("piece cache poisoned");
         let piece = recent
             .iter()
-            .position(|p| p.index == index)
+            .position(|p| p.index == index && p.full == full)
             .and_then(|pos| recent.remove(pos))
             .unwrap_or_else(|| {
                 Arc::new(Piece {
                     index,
+                    full,
                     hashes: OnceCell::new(),
                 })
             });
@@ -129,18 +134,55 @@ impl Upload {
                 && begin.checked_add(length).is_some_and(|end| end <= size),
             "invalid request for this wire identity"
         );
-        let piece = self.pieces.piece(index);
+        let pieces = self.pieces.clone();
+        let source = layout.clone();
+        self.pieces
+            .recent
+            .read(
+                index,
+                full,
+                begin,
+                length,
+                move |start, len| source.read_range_sync(source.block_range(index, start, len)?),
+                move |bytes| pieces.evidence.accepts(index, bytes),
+            )
+            .await
+    }
+}
+
+impl Witnesses {
+    /// Cache only digests. Recheck the actual bytes on every request, including
+    /// unaligned reads and reads from an open staging descriptor.
+    pub(crate) async fn read(
+        &self,
+        index: u32,
+        full: u32,
+        begin: u32,
+        length: u32,
+        read: impl Fn(u32, u32) -> Result<Vec<u8>> + Send + Sync + 'static,
+        authentic: impl FnOnce(&[u8]) -> bool + Send + 'static,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            (1..=MAX_PIECE).contains(&full)
+                && (1..=BLOCK_SIZE).contains(&length)
+                && begin.checked_add(length).is_some_and(|end| end <= full),
+            "invalid upload range"
+        );
+        let read = Arc::new(read);
+        let piece = self.piece(index, full);
         let mut first = None;
         let hashes = piece
             .hashes
             .get_or_try_init(|| async {
                 let permit = READS.acquire_many(full.div_ceil(BLOCK_SIZE)).await?;
-                let source = layout.clone();
-                let pieces = self.pieces.clone();
+                let read = read.clone();
                 let (hashes, block) = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let bytes = source.read_range_sync(source.piece_range(index)?)?;
-                    ensure!(pieces.evidence.accepts(index, &bytes), "seed piece changed");
+                    let bytes = read(0, full)?;
+                    ensure!(
+                        bytes.len() == full as usize && authentic(&bytes),
+                        "seed piece changed"
+                    );
                     let hashes = bytes.chunks(BLOCK_SIZE as usize).map(sha256).collect();
                     Ok::<_, anyhow::Error>((
                         hashes,
@@ -159,7 +201,8 @@ impl Upload {
         // Even an unaligned request spans at most two authentication blocks.
         let start = begin / BLOCK_SIZE * BLOCK_SIZE;
         let end = (begin + length).next_multiple_of(BLOCK_SIZE).min(full);
-        let bytes = layout.read_block(index, start, end - start).await?;
+        let bytes = tokio::task::spawn_blocking(move || read(start, end - start)).await??;
+        ensure!(bytes.len() == (end - start) as usize, "short upload read");
         for (offset, block) in bytes.chunks(BLOCK_SIZE as usize).enumerate() {
             let digest: Hash = sha256(block);
             ensure!(
@@ -258,7 +301,7 @@ mod tests {
         for i in 0..bytes.len() as u32 {
             assert_eq!(reader.read(&layout, i, 0, 1).await?, [4]);
         }
-        assert_eq!(reader.pieces.recent.lock().unwrap().len(), KEPT);
+        assert_eq!(reader.pieces.recent.0.lock().unwrap().len(), KEPT);
         std::fs::write(file.path(), vec![7; bytes.len()])?;
         assert!(reader.read(&layout, 0, 0, 1).await.is_err());
         Ok(())

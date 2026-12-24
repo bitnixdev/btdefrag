@@ -36,6 +36,11 @@ pub struct OutputFile {
 }
 
 impl OutputFile {
+    /// Positional reads through this handle never move the writer's cursor.
+    pub(crate) async fn upload_file(&self) -> Result<std::fs::File> {
+        Ok(self.file.try_clone().await?.into_std().await)
+    }
+
     #[cfg(test)]
     pub async fn open(path: &Path, size: u64) -> Result<Self> {
         if let Some(parent) = path.parent() {
