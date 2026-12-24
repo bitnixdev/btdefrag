@@ -205,6 +205,10 @@ impl Fixture {
             .create_download(target.to_str().unwrap(), size, &[input])
             .await?;
         std::fs::remove_file(path)?;
+        // Prior traffic counts across restart, but a stale verified counter
+        // cannot suppress requests for bytes missing from staging.
+        let prior = 16384;
+        db.update_download_progress(id, prior, prior).await?;
         assert_eq!(coordinator.resume_downloads().await?, 1);
 
         let (mut http, _) = tracker.accept().await?;
@@ -285,6 +289,14 @@ impl Fixture {
             [self.first.as_slice(), self.tail.as_slice()].concat()
         );
         assert_eq!(db.get_have_piece_indices(&hash).await?, [1, 2]);
+        let row = db
+            .get_active_downloads()
+            .await?
+            .into_iter()
+            .find(|r| r.id == id)
+            .context("missing completed download")?;
+        assert_eq!(row.bytes_verified, size);
+        assert_eq!(row.bytes_downloaded, prior + size + self.tail.len() as i64);
         // The layer must still authenticate the immutable info dictionary on restore.
         let (root, mut layer) = db.get_all_piece_layers(&hash).await?.pop().unwrap();
         layer[0] ^= 1;

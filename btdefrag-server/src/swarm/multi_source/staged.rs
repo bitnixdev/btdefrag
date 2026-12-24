@@ -41,6 +41,13 @@ impl Staged {
             recent: Arc::default(),
         }
     }
+    pub(super) fn include_in(&self, union: &mut [u8]) {
+        let current = self.inventory.borrow();
+        for (byte, held) in union.iter_mut().zip(current.bits.as_bytes()) {
+            *byte |= held;
+        }
+    }
+
     pub(super) fn offer(
         &self,
         job: i64,

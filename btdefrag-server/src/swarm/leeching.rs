@@ -32,7 +32,9 @@ use crate::tracker::{Announcement, TrackerClient, TrackerSchedule, TrackerSessio
 const PEER_CHANNEL_SIZE: usize = 64;
 const MAX_PEERS: usize = 30;
 const CONNECT_INTERVAL: Duration = Duration::from_secs(30);
-const MAX_INFLIGHT_PER_PEER: usize = 10;
+// 512 KiB per responsive peer, further limited by its advertised reqq.
+const MAX_INFLIGHT_PER_PEER: usize = 32;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Events sent upstream from a leeching swarm to the multi-source download.
 #[derive(Debug)]
@@ -130,6 +132,7 @@ struct LeechingPeerHandle {
     allowed_fast: Option<Bitfield>,
     suggested: Option<u32>,
     request_window: usize,
+    stalled_at: Option<Instant>,
     inflight: Vec<InFlight>,
 }
 
@@ -491,6 +494,10 @@ impl LeechingSwarm {
 
         let mut choke_timer = interval(Duration::from_secs(10));
         choke_timer.tick().await;
+        let mut maintenance = interval(Duration::from_secs(1));
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        maintenance.tick().await;
+        let mut recorded = 0;
         let mut connect_timer = interval(CONNECT_INTERVAL);
         connect_timer.tick().await;
 
@@ -556,10 +563,14 @@ impl LeechingSwarm {
                     self.handle_peer(incoming, Direction::Inbound).await;
                 }
                 _ = choke_timer.tick() => self.choking_round(),
-                _ = connect_timer.tick() => {
+                _ = maintenance.tick() => {
+                    self.flush_uploads(&mut recorded).await;
                     let pending = self.pending_requests.len();
                     self.expire_requests();
                     if self.pending_requests.len() != pending {self.publish_offers().await;}
+                    self.retry_pending_requests().await;
+                }
+                _ = connect_timer.tick() => {
                     self.connect_to_new_peers().await;
                     self.retry_pending_requests().await;
                 }
@@ -580,6 +591,7 @@ impl LeechingSwarm {
             }
         }
 
+        self.flush_uploads(&mut recorded).await;
         // The last publication and cancellation may wake this actor together.
         schedule.settle(&mut self.trackers).await;
         let state = progress.observe();
@@ -599,6 +611,19 @@ impl LeechingSwarm {
         }
         self.peer_count
             .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // Tracker counters stay immediate. Coalesce SQLite writes outside the
+    // per-block path and retain the unrecorded delta on failure.
+    async fn flush_uploads(&self, recorded: &mut u64) {
+        while *recorded < self.uploaded {
+            let delta = (self.uploaded - *recorded).min(u64::from(u32::MAX)) as u32;
+            if let Err(e) = self.db.add_torrent_uploaded(&self.info_hash, delta).await {
+                log::warn!("record upload: {e:#}");
+                break;
+            }
+            *recorded += u64::from(delta);
+        }
     }
 
     fn priority(&self) -> PeerPriority {
@@ -718,6 +743,7 @@ impl LeechingSwarm {
                     .then(|| Bitfield::empty(self.piece_count)),
                 suggested: None,
                 request_window: self.network.request_window(None, MAX_INFLIGHT_PER_PEER),
+                stalled_at: None,
                 inflight: Vec::new(),
             },
         );
@@ -823,9 +849,6 @@ impl LeechingSwarm {
             }
             PeerEvent::BlockUploaded { bytes, .. } => {
                 self.uploaded += u64::from(bytes);
-                if let Err(e) = self.db.add_torrent_uploaded(&self.info_hash, bytes).await {
-                    log::warn!("record upload: {e:#}");
-                }
             }
             PeerEvent::BlockDownloaded {
                 peer_id,
@@ -850,6 +873,7 @@ impl LeechingSwarm {
                     return;
                 }
                 // Rank reciprocal peers by their contribution to our download.
+                handle.stalled_at = None;
                 handle.stats = handle.stats.contributed(request.2);
                 self.account.received(data.len() as u64);
                 let _ = self
@@ -1115,7 +1139,7 @@ impl LeechingSwarm {
     fn expire_requests(&mut self) {
         for peer in self.peers.values_mut() {
             peer.inflight.retain(|request| {
-                if request.sent.elapsed() < Duration::from_secs(60) {
+                if request.sent.elapsed() < REQUEST_TIMEOUT {
                     return true;
                 }
                 let (index, begin, length) = request.block;
@@ -1131,6 +1155,7 @@ impl LeechingSwarm {
                 ) {
                     return true;
                 }
+                peer.stalled_at = Some(Instant::now());
                 self.pending_requests.push_back(request.block);
                 false
             });
@@ -1191,7 +1216,13 @@ impl LeechingSwarm {
                     && self.peer_has_piece(pid, piece_index)
             })
             .min_by_key(|(_, handle)| {
-                (handle.inflight.len(), handle.suggested != Some(piece_index))
+                (
+                    handle
+                        .stalled_at
+                        .is_some_and(|at| at.elapsed() < REQUEST_TIMEOUT),
+                    handle.inflight.len(),
+                    handle.suggested != Some(piece_index),
+                )
             })
             .map(|(pid, _)| *pid);
 
@@ -2157,6 +2188,7 @@ mod tests {
                 allowed_fast: None,
                 suggested: None,
                 request_window: MAX_INFLIGHT_PER_PEER,
+                stalled_at: None,
                 inflight: Vec::new(),
             },
         );
@@ -2598,6 +2630,62 @@ mod tests {
             })
         ));
         assert!(second.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires spock"]
+    async fn spock_bep_0003_retry() {
+        use serde_json::json;
+        for available in [true, false] {
+            let (mut swarm, _events, _commands) = test_swarm().await;
+            tokio::time::pause();
+            let mut original = add_unchoked_peer(&mut swarm, [1; 20]);
+            swarm.dispatch_request(3, 0, 16384).await;
+            assert!(matches!(
+                original.try_recv(),
+                Ok(PeerCommand::RequestBlock { .. })
+            ));
+            let mut alternate = available.then(|| add_unchoked_peer(&mut swarm, [2; 20]));
+            tokio::time::advance(Duration::from_secs(16)).await;
+            swarm.expire_requests();
+            swarm.retry_pending_requests().await;
+            tokio::time::resume();
+            let cancelled = matches!(
+                original.try_recv(),
+                Ok(PeerCommand::CancelBlock {
+                    index: 3,
+                    begin: 0,
+                    ..
+                })
+            );
+            let retry = matches!(
+                original.try_recv(),
+                Ok(PeerCommand::RequestBlock {
+                    index: 3,
+                    begin: 0,
+                    ..
+                })
+            );
+            let moved = alternate.as_mut().is_some_and(|rx| {
+                matches!(
+                    rx.try_recv(),
+                    Ok(PeerCommand::RequestBlock {
+                        index: 3,
+                        begin: 0,
+                        ..
+                    })
+                )
+            });
+            assert_eq!((cancelled, retry, moved), (true, !available, available));
+            crate::bep::conformance::trace_model(
+                "bep_0003_retry",
+                3,
+                vec![
+                    json!({"state":{"original":true,"alternate":false,"cancelled":false}}),
+                    json!({"action":"expire","args":[available],"state":{"original":retry,"alternate":moved,"cancelled":cancelled}}),
+                ],
+            );
+        }
     }
 
     #[tokio::test]

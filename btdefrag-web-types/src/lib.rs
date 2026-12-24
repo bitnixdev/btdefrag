@@ -50,6 +50,9 @@ pub struct TorrentSummary {
     #[serde(default)]
     pub meta_version: String,
     pub have_pieces: u64,
+    /// Authenticated live offers not already counted in have_pieces.
+    #[serde(default)]
+    pub staged_pieces: u64,
     pub total_pieces: u64,
     pub uploaded: i64,
     pub peer_count: i64,
@@ -97,6 +100,9 @@ pub struct TorrentDetailSnapshot {
     #[serde(default)]
     pub meta_version: String,
     pub have_pieces: u64,
+    /// Authenticated live offers not already counted in have_pieces.
+    #[serde(default)]
+    pub staged_pieces: u64,
     pub total_pieces: u64,
     pub uploaded: i64,
     pub peer_count: i64,

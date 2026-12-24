@@ -22,7 +22,9 @@ use tokio_util::sync::CancellationToken;
 // A many-file selection cannot open all outputs or issue all blocks at once.
 const OPEN_OUTPUTS: usize = 16;
 const PIECES_PER_OUTPUT: usize = 4;
-const BLOCKS_PER_PIECE: usize = 16;
+// Four active pieces can keep 4 MiB on the wire for a single file.
+// Per-peer windows still cap dispatch, including negotiated reqq.
+const BLOCKS_PER_PIECE: usize = 64;
 const CACHE_BYTES: usize = 8 << 20;
 const CACHE_ENTRIES: usize = 32;
 
@@ -72,6 +74,20 @@ impl SwarmPool {
             web: Some(web),
             ..self
         }
+    }
+
+    pub(in crate::swarm) fn staged(&self, hash: &[u8], total: u32) -> Option<Bitfield> {
+        let mut union = None;
+        for session in self
+            .sessions
+            .iter()
+            .filter(|(scope, _)| scope.primary == hash)
+            .filter_map(|(_, session)| session.upgrade())
+        {
+            let bytes = union.get_or_insert_with(|| vec![0; total.div_ceil(8) as usize]);
+            session.staged.include_in(bytes);
+        }
+        union.map(|bytes| Bitfield::from_wire(total, bytes))
     }
 
     pub(in crate::swarm) fn reap(&mut self) {

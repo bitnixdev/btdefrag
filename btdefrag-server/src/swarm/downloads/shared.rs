@@ -470,6 +470,142 @@ async fn three_versions() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn large_piece_pipelines_out_of_order_blocks_before_publication() -> Result<()> {
+    use crate::bep::bep_0003::{metainfo::FileEntry, piece::BLOCK_SIZE};
+    use crate::torrent::Verification;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("large.bin");
+    let db = OwnDb::connect_in_memory().await?;
+    let mut client = Downloads::new(
+        db.clone(),
+        Arc::new(TrackerClient::new()),
+        Default::default(),
+        [1; 20],
+        std::num::NonZeroU16::new(6881),
+    );
+    let full = 4usize << 20;
+    let hash = [7; 20];
+    let peer = BoundaryPeer {
+        listener: TcpListener::bind("127.0.0.1:0").await?,
+        hash,
+        data: (0..full + 37)
+            .map(|i| (i / BLOCK_SIZE as usize) as u8)
+            .collect(),
+    };
+    let size = peer.data.len() as i64;
+    let meta = Metainfo {
+        local_hints: Default::default(),
+        web_seeds: Default::default(),
+        info_hash: hash,
+        name: "large.bin".into(),
+        piece_length: full as i64,
+        tracker_url_tiers: vec![],
+        info_dict_bytes: b"de".to_vec(),
+        file_metas: vec![FileEntry::new(
+            0,
+            "large.bin".into(),
+            size,
+            Default::default(),
+        )],
+        verification: Verification::V1(
+            peer.data
+                .chunks(full)
+                .map(|chunk| Sha1::digest(chunk).into())
+                .collect(),
+        ),
+    };
+    let hints = PeerHints::from((hash, vec![peer.listener.local_addr()?]));
+    let source = DownloadSource::select(&meta, 0)?.with_direct(Some(Arc::new(hints)));
+    let id = PreparedDownload {
+        inputs: vec![source.registration(0, Some(meta))],
+        sources: vec![source],
+        target_size: size,
+    }
+    .start(&mut client, path.to_str().unwrap())
+    .await?;
+    timeout(Duration::from_secs(10), async {
+        let mut wire = peer
+            .advertise(
+                peer.listener.accept().await?.0,
+                PeerMessage::Bitfield {
+                    bitfield: vec![0x80],
+                },
+            )
+            .await?;
+        let mut offsets = HashSet::new();
+        // One simulated RTT per batch. No response until 512 KiB is in flight.
+        for _ in 0..8 {
+            let mut batch = Vec::new();
+            while batch.len() < 32 {
+                if let PeerMessage::Request {
+                    index,
+                    begin,
+                    length,
+                } = wire.next().await.context("closed during pipeline")??
+                {
+                    assert_eq!((index, length), (0, BLOCK_SIZE));
+                    assert!(offsets.insert(begin));
+                    batch.push(begin);
+                }
+            }
+            for begin in batch.into_iter().rev() {
+                wire.feed(PeerMessage::Piece {
+                    index: 0,
+                    begin,
+                    data: peer.data[begin as usize..(begin + BLOCK_SIZE) as usize].to_vec(),
+                })
+                .await?;
+            }
+            wire.flush().await?;
+        }
+        while !matches!(
+            wire.next().await.context("missing HAVE")??,
+            PeerMessage::Have { piece_index: 0 }
+        ) {}
+        let live = Arc::new(tokio::sync::Mutex::new(client));
+        assert_eq!(
+            Downloads::piece_counts(&db, Some(&live), &hash).await?,
+            (0, 1, 2)
+        );
+        assert!(!path.exists());
+        // A second backing for the same piece must not advance the ratio.
+        db.mark_pieces_have(&hash, &[0]).await?;
+        assert_eq!(
+            Downloads::piece_counts(&db, Some(&live), &hash).await?,
+            (1, 0, 2)
+        );
+        db.reset_pieces_have(&hash).await?;
+        wire.send(PeerMessage::Have { piece_index: 1 }).await?;
+        loop {
+            if let PeerMessage::Request {
+                index,
+                begin,
+                length,
+            } = wire.next().await.context("missing tail request")??
+            {
+                assert_eq!((index, begin, length), (1, 0, 37));
+                wire.send(PeerMessage::Piece {
+                    index,
+                    begin,
+                    data: peer.data[full..].to_vec(),
+                })
+                .await?;
+                break;
+            }
+        }
+        let task = live.lock().await.active_downloads.remove(&id).unwrap();
+        assert!(!task.task.await?);
+        assert_eq!(
+            Downloads::piece_counts(&db, Some(&live), &hash).await?,
+            (2, 0, 2)
+        );
+        assert_eq!(std::fs::read(path)?, peer.data);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
 async fn trailing_requests(wire: &mut Wire) -> Result<usize> {
     let mut requests = 0;
     while let Some(frame) = wire.next().await {

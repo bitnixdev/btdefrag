@@ -412,6 +412,15 @@ impl MultiSourceDownload {
         self.transfer.peer_counters()
     }
 
+    // Preserve transport accounting across a process restart. Verified ranges
+    // still come only from reauthenticating the staged file in open_outputs.
+    pub(super) fn with_downloaded(self, bytes_downloaded: i64) -> Self {
+        Self {
+            bytes_downloaded,
+            ..self
+        }
+    }
+
     pub(super) fn with_seeding(
         mut self,
         seeding_tx: Option<tokio::sync::mpsc::Sender<crate::swarm::commands::Command>>,

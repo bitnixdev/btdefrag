@@ -630,19 +630,20 @@ impl BtDefrag for BtDefragRpc {
             .await
             .map_err(|e| Status::internal(format!("list failed: {e}")))?;
 
+        let downloads = self.state.read().await.downloads.clone();
         let mut infos = Vec::new();
         for row in rows {
-            let (have, total) = db
-                .count_have_pieces(&row.info_hash)
-                .await
-                .map_err(|e| Status::internal(format!("count pieces failed: {e}")))?;
+            let (have, staged, total) =
+                Downloads::piece_counts(&db, downloads.as_ref(), &row.info_hash)
+                    .await
+                    .map_err(|e| Status::internal(format!("count pieces failed: {e}")))?;
 
             infos.push(TorrentInfo {
                 info_hash: hex::encode(&row.info_hash),
                 name: row.name,
                 state: row.state.to_string(),
                 pieces_total: total,
-                pieces_have: have,
+                pieces_have: have + staged,
                 uploaded: row.uploaded as u64,
                 peers_connected: row.peer_count as u32,
                 tracker_urls: row.tracker_url_tiers.into_iter().flatten().collect(),

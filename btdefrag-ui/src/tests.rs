@@ -52,6 +52,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                 state: "seeding".to_owned(),
                 meta_version: "v1".to_owned(),
                 have_pieces: 100,
+                staged_pieces: 0,
                 total_pieces: 100,
                 uploaded: 5 * 1024 * 1024,
                 peer_count: 3,
@@ -69,6 +70,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
                 state: "registered".to_owned(),
                 meta_version: "v2".to_owned(),
                 have_pieces: 2,
+                staged_pieces: 0,
                 total_pieces: 4,
                 uploaded: 0,
                 peer_count: 0,
@@ -141,6 +143,19 @@ fn empty_dashboard() -> Arc<DashboardViewData> {
     })
 }
 
+#[test]
+fn live_pieces_display_without_enabling_seed_controls() {
+    let wire = serde_json::json!({
+        "info_hash":sample_hash(), "name":"linux-iso", "state":"registered",
+        "have_pieces":0, "staged_pieces":4344, "total_pieces":4886,
+        "uploaded":0, "peer_count":22, "contributing_files":0, "downloading_files":1
+    });
+    let summary = serde_json::from_value::<TorrentSummary>(wire).unwrap();
+    let item = crate::domain::TorrentSummaryItem::from(summary);
+    assert_eq!(item.pieces.to_string(), "4344/4886");
+    assert!(!item.can_start());
+}
+
 fn sample_torrent(downloading: bool) -> Arc<TorrentDetailViewData> {
     TorrentDetailViewData::from_wire(TorrentDetailSnapshot {
         info_hash: sample_hash().to_owned(),
@@ -148,6 +163,7 @@ fn sample_torrent(downloading: bool) -> Arc<TorrentDetailViewData> {
         state: "seeding".to_owned(),
         meta_version: "v1".to_owned(),
         have_pieces: 10,
+        staged_pieces: 0,
         total_pieces: 20,
         uploaded: 4096,
         peer_count: 2,
@@ -766,6 +782,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
         state: "stopped".to_owned(),
         meta_version: "v1".to_owned(),
         have_pieces: 10,
+        staged_pieces: 0,
         total_pieces: 20,
         uploaded: 4096,
         peer_count: 0,
@@ -818,6 +835,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
             state: "stopped".to_owned(),
             meta_version: "v1".to_owned(),
             have_pieces: 10,
+            staged_pieces: 0,
             total_pieces: 20,
             uploaded: 4096,
             peer_count: 0,
@@ -1222,6 +1240,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
         state: state.to_owned(),
         meta_version: "v1".to_owned(),
         have_pieces: 5,
+        staged_pieces: 0,
         total_pieces: 10,
         uploaded: 0,
         peer_count: 1,
@@ -1999,6 +2018,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
                 state: "seeding".to_owned(),
                 meta_version: "v1".to_owned(),
                 have_pieces: 4,
+                staged_pieces: 0,
                 total_pieces: 10,
                 uploaded: 0,
                 peer_count: 1,
@@ -2013,6 +2033,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
                 state: "seeding".to_owned(),
                 meta_version: "v2".to_owned(),
                 have_pieces: 8,
+                staged_pieces: 0,
                 total_pieces: 8,
                 uploaded: 0,
                 peer_count: 2,
@@ -2126,6 +2147,7 @@ fn pending_magnet_displays_fetching_state_polls_and_cancels() {
             state: "fetching_metadata".to_owned(),
             meta_version: String::new(),
             have_pieces: 1,
+            staged_pieces: 0,
             total_pieces: 4,
             uploaded: 0,
             peer_count: 2,

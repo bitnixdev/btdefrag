@@ -542,7 +542,7 @@ async fn reciprocal() -> Result<Vec<serde_json::Value>> {
         target,
         hash,
         id,
-        mut coordinator,
+        coordinator,
         mut wire,
     } = connected(false).await?;
     assert_eq!(wire.next().await.unwrap()?, HaveNone);
@@ -572,6 +572,13 @@ async fn reciprocal() -> Result<Vec<serde_json::Value>> {
             _ => {}
         }
     };
+    use crate::swarm::downloads::Downloads;
+    let live = Arc::new(tokio::sync::Mutex::new(coordinator));
+    assert_eq!(
+        Downloads::piece_counts(&db, Some(&live), &hash).await?,
+        (0, 1, 3)
+    );
+    assert_eq!(db.count_have_pieces(&hash).await?, (0, 3));
     trace.push(json!({"action":"verify","state":{"offered":true}}));
     wire.send(Interested).await?;
     loop {
@@ -611,9 +618,13 @@ async fn reciprocal() -> Result<Vec<serde_json::Value>> {
         }
     );
     trace.push(json!({"action":"request","args":[false],"state":{"sent":false}}));
-    assert_eq!(db.get_torrent_info(&hash).await?.unwrap().uploaded, 2);
-    assert!(coordinator.cancel_download(id).await?);
+    assert_eq!(
+        Downloads::piece_counts(&db, Some(&live), &hash).await?,
+        (0, 0, 3)
+    );
+    assert!(live.lock().await.cancel_download(id).await?);
     assert!(wire.next().await.is_none());
+    assert_eq!(db.get_torrent_info(&hash).await?.unwrap().uploaded, 2);
     trace.push(json!({"action":"revoke","state":{"offered":false}}));
     Ok(trace)
 }

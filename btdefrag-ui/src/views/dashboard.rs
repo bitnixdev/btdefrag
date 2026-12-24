@@ -901,12 +901,11 @@ fn torrent_table_row(kit: &Kit, state: &UiState, t: &TorrentSummaryItem, show_bo
         .gap(12.0)
         .items_center()
         .child(el().grow(2.5).shrink().min_w(0.0).child(name_cell))
-        .child(
-            el().grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(state_badge(kit, t.status)),
-        )
+        .child(el().grow(1.0).shrink().min_w(0.0).child(state_badge(
+            kit,
+            t.status,
+            t.has_active_downloads(),
+        )))
         .child(el().grow(1.4).shrink().min_w(0.0).child(progress_cell))
         .child(
             el().grow(0.9).shrink().min_w(0.0).child(
@@ -965,7 +964,7 @@ fn torrent_compact_card(kit: &Kit, state: &UiState, t: &TorrentSummaryItem) -> E
     if let Some(vbadge) = version_badge(kit, t.meta_version) {
         card_header = card_header.child(vbadge);
     }
-    card_header = card_header.child(state_badge(kit, t.status));
+    card_header = card_header.child(state_badge(kit, t.status, t.has_active_downloads()));
 
     let (fraction, pct_text) = t.progress();
     let mut card = card_box(14.0)

@@ -1,0 +1,33 @@
+// A stalled block moves to an eligible alternative after cancellation.
+// Without another source the original peer remains usable.
+struct Retry {
+    original: Bool,
+    alternate: Bool,
+    cancelled: Bool,
+}
+
+impl Retry {
+    action init() -> Retry {
+        Self { original: true, alternate: false, cancelled: false }
+    }
+
+    action expire(self, available: Bool) -> Retry {
+        Self { original: !available, alternate: available, cancelled: true }
+    }
+
+    action next(self) -> Retry {
+        any available: Bool {
+            self.expire(available)
+        }
+    }
+
+    fn one_owner(self) -> Bool {
+        self.original != self.alternate && (self.alternate ==> self.cancelled)
+    }
+}
+
+model bep_0003_retry {
+    init = Retry::init;
+    next = Retry::next;
+    invariants = [Retry::one_owner];
+}

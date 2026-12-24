@@ -491,7 +491,7 @@ impl TransferFilter {
         match self {
             Self::All => true,
             Self::Seeding => t.status == TorrentStatus::Seeding,
-            Self::Downloading => t.downloading_files > 0 || t.status.is_resolving(),
+            Self::Downloading => t.has_active_downloads() || t.status.is_resolving(),
             Self::Partial => {
                 !t.status.is_pending_magnet() && t.pieces.has_any() && t.pieces.is_partial()
             }
@@ -1024,6 +1024,7 @@ pub struct TorrentSummaryItem {
     pub status: TorrentStatus,
     pub meta_version: TorrentMetaVersion,
     pub pieces: PieceRatio,
+    has_published_pieces: bool,
     pub uploaded: ByteSize,
     pub peer_count: i64,
     contributing_files: u64,
@@ -1033,6 +1034,10 @@ pub struct TorrentSummaryItem {
 }
 
 impl TorrentSummaryItem {
+    pub fn has_active_downloads(&self) -> bool {
+        self.downloading_files > 0
+    }
+
     pub fn progress(&self) -> (f32, String) {
         match self.download_progress {
             Some(ratio) => (
@@ -1069,7 +1074,7 @@ impl TorrentSummaryItem {
         matches!(
             self.status,
             TorrentStatus::Stopped | TorrentStatus::Registered
-        ) && self.pieces.has_any()
+        ) && self.has_published_pieces
     }
 
     pub fn can_cancel_magnet(&self) -> bool {
@@ -1096,7 +1101,11 @@ impl From<TorrentSummary> for TorrentSummaryItem {
             name: wire.name,
             status: TorrentStatus::parse(&wire.state),
             meta_version: TorrentMetaVersion::parse(&wire.meta_version),
-            pieces: PieceRatio::new(wire.have_pieces, wire.total_pieces),
+            pieces: PieceRatio::new(
+                wire.have_pieces.saturating_add(wire.staged_pieces),
+                wire.total_pieces,
+            ),
+            has_published_pieces: wire.have_pieces > 0,
             uploaded: ByteSize::new(wire.uploaded),
             peer_count: wire.peer_count,
             contributing_files: wire.contributing_files,
@@ -1329,6 +1338,7 @@ pub struct TorrentDetailViewData {
     pub status: TorrentStatus,
     pub meta_version: TorrentMetaVersion,
     pub pieces: PieceRatio,
+    has_published_pieces: bool,
     pub uploaded: ByteSize,
     pub peer_count: i64,
     pub piece_length: ByteSize,
@@ -1347,7 +1357,11 @@ impl TorrentDetailViewData {
             name: wire.name,
             status: TorrentStatus::parse(&wire.state),
             meta_version: TorrentMetaVersion::parse(&wire.meta_version),
-            pieces: PieceRatio::new(wire.have_pieces, wire.total_pieces),
+            pieces: PieceRatio::new(
+                wire.have_pieces.saturating_add(wire.staged_pieces),
+                wire.total_pieces,
+            ),
+            has_published_pieces: wire.have_pieces > 0,
             uploaded: ByteSize::new(wire.uploaded),
             peer_count: wire.peer_count,
             piece_length: ByteSize::new(wire.piece_length),
@@ -1392,7 +1406,7 @@ impl TorrentDetailViewData {
         matches!(
             self.status,
             TorrentStatus::Stopped | TorrentStatus::Registered
-        ) && self.pieces.has_any()
+        ) && self.has_published_pieces
     }
 }
 

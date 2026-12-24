@@ -426,7 +426,7 @@ impl MagnetDownload {
         let ids = coordinator.db.create_downloads(&files, admission).await?;
         coordinator.reap();
         for (&id, (_, path, source)) in ids.iter().zip(pending) {
-            coordinator.launch(id, &path, source.file_length(), vec![source]);
+            coordinator.launch(id, &path, source.file_length(), vec![source], 0);
         }
         Ok(ids)
     }
@@ -445,7 +445,7 @@ impl PreparedDownload {
             .create_download(path, self.target_size, &self.inputs)
             .await?;
         coordinator.reap();
-        coordinator.launch(id, path, self.target_size, self.sources);
+        coordinator.launch(id, path, self.target_size, self.sources, 0);
         Ok(id)
     }
 }
@@ -528,7 +528,7 @@ impl Downloads {
             .create_download(target_path, source.file_length(), &[input])
             .await?;
         self.reap();
-        self.launch(id, target_path, source.file_length(), vec![source]);
+        self.launch(id, target_path, source.file_length(), vec![source], 0);
         Ok(id)
     }
 
@@ -573,7 +573,13 @@ impl Downloads {
                     .await?;
                 continue;
             }
-            self.launch(row.id, &row.target_path, row.target_size, sources);
+            self.launch(
+                row.id,
+                &row.target_path,
+                row.target_size,
+                sources,
+                row.bytes_downloaded,
+            );
             resumed += 1;
         }
         Ok(resumed)
@@ -587,7 +593,14 @@ impl Downloads {
         self.swarms.reap();
     }
 
-    fn launch(&mut self, id: i64, path: &str, size: i64, sources: Vec<DownloadSource>) {
+    fn launch(
+        &mut self,
+        id: i64,
+        path: &str,
+        size: i64,
+        sources: Vec<DownloadSource>,
+        downloaded: i64,
+    ) {
         let cancel = CancellationToken::new();
         let target_path = PathBuf::from(path);
         let download = MultiSourceDownload::joined(
@@ -599,6 +612,7 @@ impl Downloads {
             sources,
             &mut self.swarms,
         )
+        .with_downloaded(downloaded)
         .with_seeding(self.seeding_tx.clone());
         let peers = download.peer_counters();
         let db = self.db.clone();
@@ -625,6 +639,32 @@ impl Downloads {
             },
         );
         info!("started download {id} -> {path}");
+    }
+
+    /// Published, staged-only and total pieces. A live offer can disappear on
+    /// cancellation or failed revalidation; never grant durable seed authority here.
+    pub(crate) async fn piece_counts(
+        db: &OwnDb,
+        downloads: Option<&Arc<tokio::sync::Mutex<Self>>>,
+        hash: &[u8],
+    ) -> Result<(u32, u32, u32)> {
+        let (published, total) = db.count_have_pieces(hash).await?;
+        let Some(downloads) = downloads.filter(|_| published < total) else {
+            return Ok((published, 0, total));
+        };
+        let staged = downloads.lock().await.swarms.staged(hash, total);
+        let Some(mut staged) = staged else {
+            return Ok((published, 0, total));
+        };
+        let offered = staged.count_ones();
+        if published == 0 || offered == 0 {
+            return Ok((published, offered, total));
+        }
+        let durable = db.get_have_piece_indices(hash).await?;
+        for &index in &durable {
+            staged.clear(index as u32);
+        }
+        Ok((durable.len() as u32, staged.count_ones(), total))
     }
 
     /// List current attempts, retaining unrelated stopped transfers.

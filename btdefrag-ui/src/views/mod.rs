@@ -245,7 +245,10 @@ pub(crate) fn section_heading(title: impl Into<String>, style: TextStyle) -> El 
     text(title.into()).font(style).color(TEXT_PRIMARY)
 }
 
-pub(crate) fn state_badge(kit: &Kit, status: TorrentStatus) -> El {
+pub(crate) fn state_badge(kit: &Kit, status: TorrentStatus, downloading: bool) -> El {
+    if status == TorrentStatus::Registered && downloading {
+        return download_badge(kit, DownloadStatus::Downloading);
+    }
     Badge::new(status.label())
         .variant(status.badge_variant())
         .non_live()

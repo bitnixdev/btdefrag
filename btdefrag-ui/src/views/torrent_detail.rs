@@ -176,7 +176,11 @@ fn header(kit: &Kit, state: &UiState, data: &TorrentDetailViewData) -> El {
 
 fn info_grid(kit: &Kit, data: &TorrentDetailViewData, narrow: bool) -> El {
     let cards = [
-        info_card(kit, "State", state_badge(kit, data.status)),
+        info_card(
+            kit,
+            "State",
+            state_badge(kit, data.status, data.has_active_downloads()),
+        ),
         info_card(kit, "Pieces", info_value(kit, data.pieces.to_string())),
         info_card(kit, "Uploaded", info_value(kit, data.uploaded.to_string())),
         info_card(kit, "Peers", info_value(kit, data.peer_count.to_string())),

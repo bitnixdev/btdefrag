@@ -315,6 +315,7 @@ pub(super) async fn dashboard(
             .to_owned(),
             meta_version: String::new(),
             have_pieces,
+            staged_pieces: 0,
             total_pieces,
             uploaded: 0,
             peer_count,
@@ -338,10 +339,13 @@ pub(super) async fn dashboard(
         {
             continue;
         }
-        let (have, total) = db
-            .count_have_pieces(&torrent.info_hash)
-            .await
-            .map_err(ApiError::db)?;
+        let (have, staged, total) = crate::swarm::downloads::Downloads::piece_counts(
+            db,
+            state.downloads.as_ref(),
+            &torrent.info_hash,
+        )
+        .await
+        .map_err(ApiError::db)?;
         let contributing_files = db
             .count_torrent_contributing_files(&torrent.info_hash)
             .await
@@ -357,6 +361,7 @@ pub(super) async fn dashboard(
             state: torrent.state.as_str().to_string(),
             meta_version: torrent.meta_version.as_str().to_string(),
             have_pieces: u64::from(have),
+            staged_pieces: u64::from(staged),
             total_pieces: u64::from(total),
             uploaded: torrent.uploaded,
             peer_count: i64::from(torrent.peer_count),
@@ -527,6 +532,7 @@ pub(super) async fn torrent_detail(
                     .to_owned(),
                     meta_version: String::new(),
                     have_pieces,
+                    staged_pieces: 0,
                     total_pieces,
                     uploaded: 0,
                     peer_count,
@@ -544,10 +550,13 @@ pub(super) async fn torrent_detail(
     };
 
     let canonical_hash = torrent.info_hash.as_slice();
-    let (have, total) = db
-        .count_have_pieces(canonical_hash)
-        .await
-        .map_err(ApiError::db)?;
+    let (have, staged, total) = crate::swarm::downloads::Downloads::piece_counts(
+        db,
+        state.downloads.as_ref(),
+        canonical_hash,
+    )
+    .await
+    .map_err(ApiError::db)?;
     let contributing = db
         .get_torrent_contributing_files(canonical_hash)
         .await
@@ -645,6 +654,7 @@ pub(super) async fn torrent_detail(
         state: torrent.state.as_str().to_string(),
         meta_version: torrent.meta_version.as_str().to_string(),
         have_pieces: u64::from(have),
+        staged_pieces: u64::from(staged),
         total_pieces: u64::from(total),
         uploaded: torrent.uploaded,
         peer_count: i64::from(torrent.peer_count),
