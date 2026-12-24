@@ -93,6 +93,15 @@ struct Outputs {
     versions: HashMap<[u8; 32], (String, i64)>,
 }
 
+impl Outputs {
+    fn verified(&self) -> i64 {
+        self.files
+            .iter()
+            .map(|output| output.bytes_verified as i64)
+            .sum()
+    }
+}
+
 pub struct MultiSourceDownload {
     web: web::WebDownloads,
     download_id: i64,
@@ -467,7 +476,11 @@ impl MultiSourceDownload {
                     }
                     return self.cancelled().await;
                 }
-                _ = progress_timer.tick() => self.record_progress(&outputs.files).await?,
+                _ = progress_timer.tick() => {
+                    self.record_progress(&outputs).await?;
+                    // A busy writer can consume the whole interval. Let peers run first.
+                    progress_timer.reset();
+                }
                 response = self.web.receive() => {
                     let (origin, batch) = response?;
                     self.accept_web(origin, batch, &mut outputs.files).await?;
@@ -497,13 +510,9 @@ impl MultiSourceDownload {
         Ok(DownloadOutcome::Cancelled)
     }
 
-    async fn record_progress(&self, files: &[OutputFile]) -> Result<()> {
-        let verified = files
-            .iter()
-            .map(|output| output.bytes_verified as i64)
-            .sum();
+    async fn record_progress(&self, outputs: &Outputs) -> Result<()> {
         self.db
-            .update_download_progress(self.download_id, self.bytes_downloaded, verified)
+            .update_download_progress(self.download_id, self.bytes_downloaded, outputs.verified())
             .await
     }
 
@@ -781,16 +790,17 @@ impl MultiSourceDownload {
             info!("download {} published {}", self.download_id, path);
         }
         let complete = outputs.file_ids.iter().all(Option::is_some);
-        if published || complete {
-            self.record_progress(&outputs.files).await?;
-        }
         if complete {
             self.db
                 .complete_download(
                     self.download_id,
                     outputs.file_ids[0].context("missing primary source")?,
+                    self.bytes_downloaded,
+                    outputs.verified(),
                 )
                 .await?;
+        } else if published {
+            self.record_progress(outputs).await?;
         }
         Ok(complete)
     }

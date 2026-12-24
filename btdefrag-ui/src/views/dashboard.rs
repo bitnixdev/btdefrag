@@ -718,8 +718,13 @@ fn download_card(kit: &Kit, state: &UiState, d: &DownloadItem) -> El {
         .label(format!("Download progress for {}", d.display_name()))
         .key(format!("download-bar-{}", d.download_id));
 
-    let cancel_btn =
-        cancel_download_button(kit, state, d.download_id, d.status.is_active(), "download");
+    let cancel_btn = cancel_download_button(
+        kit,
+        state,
+        d.download_id,
+        d.status.is_active() || d.status == crate::domain::DownloadStatus::Failed,
+        "download",
+    );
 
     card_box(14.0)
         .key(format!("download-row-{}", d.download_id))

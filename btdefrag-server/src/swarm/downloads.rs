@@ -592,7 +592,7 @@ impl Downloads {
         let target_path = PathBuf::from(path);
         let download = MultiSourceDownload::joined(
             id,
-            target_path.clone(),
+            target_path,
             size,
             self.db.clone(),
             cancel.clone(),
@@ -608,18 +608,8 @@ impl Downloads {
             stop.cancel();
             if let Err(ref error) = result {
                 log::error!("download {id} failed: {error:#}");
-                if let Ok(rows) = db.get_download_sources(id).await {
-                    for source in rows {
-                        if let Ok(hash) = <[u8; 20]>::try_from(source.info_hash.as_slice()) {
-                            crate::storage::output::OutputFile::remove_staging(
-                                &target_path,
-                                id,
-                                &hash,
-                            )
-                            .await;
-                        }
-                    }
-                }
+                // Keep staging for retry. open_outputs authenticates it again;
+                // only explicit cancellation should discard unfinished work.
                 if let Err(e) = db.update_download_state(id, DownloadState::Failed).await {
                     log::error!("download {id}: {e:#}");
                 }
@@ -685,7 +675,7 @@ impl Downloads {
         Ok(result)
     }
 
-    /// Cancel an active download and clean up any persisted staging files.
+    /// Cancel an active or failed download and clean up persisted staging files.
     pub async fn cancel_download(&mut self, download_id: i64) -> Result<bool> {
         if let Some(active) = self.active_downloads.remove(&download_id)
             && !active.task.is_finished()

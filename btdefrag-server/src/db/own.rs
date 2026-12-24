@@ -1999,6 +1999,47 @@ impl OwnDb {
         Ok(ids[0])
     }
 
+    // Source order is significant: the first source owns the primary path.
+    async fn retry_candidate(
+        conn: &mut sqlx::SqliteConnection,
+        path: &str,
+        size: i64,
+        inputs: &[DownloadInput],
+    ) -> Result<Option<i64>> {
+        let candidates = sqlx::query_as::<_, (i64, DownloadState)>(
+            "SELECT id, state FROM downloads WHERE target_path = ? AND target_size = ?
+             AND state IN ('pending','downloading','failed') ORDER BY state = 'failed', id DESC",
+        )
+        .bind(path)
+        .bind(size)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (id, state) in candidates {
+            let sources = sqlx::query_as::<_, (Vec<u8>, i32, i64)>(
+                "SELECT info_hash, file_index, file_offset_in_torrent FROM download_sources
+                 WHERE download_id = ? ORDER BY id",
+            )
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await?;
+            if sources
+                .iter()
+                .map(|(hash, index, offset)| (hash.as_slice(), *index, *offset))
+                .eq(inputs.iter().map(|input| {
+                    (
+                        input.info_hash.as_slice(),
+                        input.file_index,
+                        input.file_offset,
+                    )
+                }))
+            {
+                anyhow::ensure!(state == DownloadState::Failed, "download already active");
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
     /// Persist the entire selection before exposing any of its downloads.
     /// Existing seed paths and piece availability belong to the seeder.
     pub(crate) async fn create_downloads(
@@ -2006,21 +2047,29 @@ impl OwnDb {
         files: &[(&str, i64, &[DownloadInput])],
         admission: Admission<'_>,
     ) -> Result<Vec<i64>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut ids = Vec::with_capacity(files.len());
         for &(target_path, target_size, inputs) in files {
             anyhow::ensure!(
                 !inputs.is_empty() && target_size >= 0,
                 "expected sources and a nonnegative file size"
             );
-            let id: i64 = sqlx::query_scalar(
-                "INSERT INTO downloads (target_path, target_size, state)
-             VALUES (?, ?, 'downloading') RETURNING id",
-            )
-            .bind(target_path)
-            .bind(target_size)
-            .fetch_one(&mut *tx)
-            .await?;
+            let retry = Self::retry_candidate(&mut tx, target_path, target_size, inputs).await?;
+            let id = if let Some(id) = retry {
+                // Counters are not proof of intact staging. Recheck before crediting bytes.
+                sqlx::query("UPDATE downloads SET state='downloading', bytes_downloaded=0, bytes_verified=0 WHERE id=?")
+                    .bind(id).execute(&mut *tx).await?;
+                id
+            } else {
+                sqlx::query_scalar(
+                    "INSERT INTO downloads (target_path, target_size, state)
+                     VALUES (?, ?, 'downloading') RETURNING id",
+                )
+                .bind(target_path)
+                .bind(target_size)
+                .fetch_one(&mut *tx)
+                .await?
+            };
             for input in inputs {
                 let hash = &input.info_hash[..];
                 if let Some(t) = &input.torrent {
@@ -2032,6 +2081,12 @@ impl OwnDb {
                         .persist(&mut tx, t)
                         .await?;
                     Self::persist_layout(&mut tx, t).await?;
+                }
+                if retry.is_some() {
+                    sqlx::query("UPDATE download_sources SET direct_peers=? WHERE download_id=? AND info_hash=? AND file_index=?")
+                        .bind(serde_json::to_string(&input.direct.as_deref())?)
+                        .bind(id).bind(hash).bind(input.file_index).execute(&mut *tx).await?;
+                    continue;
                 }
                 sqlx::query(
                     "INSERT INTO download_sources
@@ -2055,22 +2110,33 @@ impl OwnDb {
         Ok(ids)
     }
 
-    /// Update download progress counters.
+    /// Periodic snapshots are replaceable. SQLite already waited for the writer;
+    /// allow the next tick to catch up rather than failing the transfer.
     pub async fn update_download_progress(
         &self,
         download_id: i64,
         bytes_downloaded: i64,
         bytes_verified: i64,
     ) -> Result<()> {
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE downloads SET bytes_downloaded = ?2, bytes_verified = ?3 WHERE id = ?1",
         )
         .bind(download_id)
         .bind(bytes_downloaded)
         .bind(bytes_verified)
         .execute(&self.pool)
-        .await
-        .context("update_download_progress failed")?;
+        .await;
+        if let Err(sqlx::Error::Database(error)) = &result
+            && error
+                .code()
+                .and_then(|code| code.parse::<i32>().ok())
+                .is_some_and(|code| code & 0xff == 5)
+        // SQLITE_BUSY, including extended codes
+        {
+            log::warn!("download {download_id}: database busy; deferring progress snapshot");
+            return Ok(());
+        }
+        result.context("update_download_progress failed")?;
         Ok(())
     }
 
@@ -2164,14 +2230,22 @@ impl OwnDb {
         Ok(())
     }
 
-    /// Keep aggregate progress and link the download to its primary output.
-    pub async fn complete_download(&self, download_id: i64, file_id: i64) -> Result<()> {
+    /// Commit final counters and the primary output together, even if a snapshot was skipped.
+    pub async fn complete_download(
+        &self,
+        download_id: i64,
+        file_id: i64,
+        downloaded: i64,
+        verified: i64,
+    ) -> Result<()> {
         sqlx::query(
-            "UPDATE downloads SET state = 'complete', file_id = ?2, completed_at = datetime('now')
-             WHERE id = ?1",
+            "UPDATE downloads SET state = 'complete', file_id = ?2, completed_at = datetime('now'),
+             bytes_downloaded = ?3, bytes_verified = ?4 WHERE id = ?1",
         )
         .bind(download_id)
         .bind(file_id)
+        .bind(downloaded)
+        .bind(verified)
         .execute(&self.pool)
         .await
         .context("complete_download failed")?;
@@ -2182,7 +2256,7 @@ impl OwnDb {
     pub async fn cancel_resumable_download(&self, id: i64) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE downloads SET state = 'cancelled'
-             WHERE id = ? AND state IN ('pending', 'downloading')",
+             WHERE id = ? AND state IN ('pending', 'downloading', 'failed')",
         )
         .bind(id)
         .execute(&self.pool)
@@ -2675,7 +2749,7 @@ impl OwnDb {
                ON ds.info_hash = tf.info_hash AND ds.file_index = tf.file_index
              JOIN downloads d ON d.id = ds.download_id
              WHERE tf.info_hash = ?1 AND tf.is_padding = 0
-               AND d.state NOT IN ('complete', 'cancelled')
+               AND d.state IN ('pending', 'downloading')
              ORDER BY tf.file_index",
         )
         .bind(info_hash)
@@ -3069,6 +3143,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_retry_reclaims_only_the_same_failed_selection() -> Result<()> {
+        let fixture = TestFixture::single_file_torrent("/data/base.iso").await;
+        let db = fixture.db;
+        let inputs = [DownloadInput {
+            info_hash: fixture.info_hash,
+            file_index: 0,
+            file_offset: 0,
+            direct: None,
+            torrent: None,
+        }];
+        let start = |path: &'static str| db.create_download(path, fixture.file_size, &inputs);
+        let id = start("/downloads/base.iso").await?;
+        db.update_download_progress(id, 8192, 4096).await?;
+        db.update_download_state(id, DownloadState::Failed).await?;
+        assert!(
+            db.get_torrent_downloading_files(&fixture.info_hash)
+                .await?
+                .is_empty()
+        );
+        let other = start("/alternate/base.iso").await?;
+        assert_ne!(other, id);
+        assert!(db.cancel_resumable_download(other).await?);
+        assert_eq!(start("/downloads/base.iso").await?, id);
+        assert!(start("/downloads/base.iso").await.is_err());
+        let rows = db.get_torrent_downloading_files(&fixture.info_hash).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].download_id, id);
+        assert_eq!(rows[0].bytes_verified, 0);
+        assert_eq!(db.get_download_sources(id).await?.len(), 1);
+        db.update_download_state(id, DownloadState::Failed).await?;
+        assert!(db.cancel_resumable_download(id).await?);
+        assert_ne!(start("/downloads/base.iso").await?, id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_progress_survives_writer_contention() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = OwnDb::connect(&dir.path().join("busy.db")).await?;
+        db.execute_raw(
+            "INSERT INTO downloads(target_path,target_size) VALUES ('/downloads/base.iso', 65536)",
+        )
+        .await?;
+        let writer = db.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let snapshot = OwnDb::new(
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(dir.path().join("busy.db"))
+                        .busy_timeout(std::time::Duration::ZERO),
+                )
+                .await?,
+        );
+        snapshot.update_download_progress(1, 32768, 16384).await?;
+        assert_eq!(snapshot.get_active_downloads().await?[0].bytes_verified, 0);
+        writer.rollback().await?;
+        snapshot.update_download_progress(1, 49152, 32768).await?;
+        assert_eq!(db.get_active_downloads().await?[0].bytes_verified, 32768);
+        db.execute_raw("DROP TABLE downloads").await?;
+        assert!(
+            snapshot
+                .update_download_progress(1, 65536, 65536)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn download_outputs_preserve_primary_and_aggregate_progress() -> Result<()> {
         let fixture = TestFixture::single_file_torrent("/data/base.iso").await;
         let db = fixture.db;
@@ -3132,7 +3276,8 @@ mod tests {
             .await?;
         let pending = db.get_torrent_downloading_files(&fixture.info_hash).await?;
         assert_eq!((pending[0].size, pending[0].total_size), (size, size * 3));
-        db.complete_download(id, fixture.file_id).await?;
+        db.complete_download(id, fixture.file_id, size + 16384, size * 3)
+            .await?;
         let rows = db.get_active_downloads().await?;
         assert_eq!(rows[0].file_id, Some(fixture.file_id));
         assert_eq!(rows[0].bytes_downloaded, size + 16384);
