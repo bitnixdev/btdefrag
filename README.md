@@ -34,7 +34,13 @@ btdefrag files
 btdefrag torrents
 ```
 
-The web UI opens **Files** at `/` or `/files`. Search by name, path, or SHA-256, including files not matched to a torrent. Bookmark `/files/<sha256>` to see all locations and swarm memberships. “Full size” compares the current path length to the catalog, not a fresh hash check. A swarm can have fewer pieces available even when the file is complete, for example when a piece crosses into an unselected file. Peer and upload counters belong to each torrent, not to the file. The torrent dashboard is at `/torrents`.
+The web UI opens **Files** at `/` or `/files`. Browse indexed folders, including paths not matched to a torrent. The server returns at most 64 entries per request (`GET /api/library`); the URL preserves folder, search and cursor. No live directory walk is needed.
+
+- Enter `/media/music/` to open a folder, or `live*` for immediate children starting with `live`.
+- Enter `/media/music/live` for a literal, case-sensitive path prefix across subfolders. Plain text searches paths recursively in the current folder (ASCII case-insensitive).
+- Enter a SHA-256 or hexadecimal prefix (at least eight digits, or use `sha256:abc` for shorter prefixes) to find content globally. Folder and path results show each location; hash results group copies.
+
+Bookmark `/files/<sha256>` to see all locations and swarm memberships. “Full size” compares the current path length to the catalog, not a fresh hash check. A swarm can have fewer pieces available even when the file is complete, for example when a piece crosses into an unselected file. Peer and upload counters belong to each torrent, not to the file. The torrent dashboard is at `/torrents`.
 
 For the web UI at `http://[::1]:3000/`, run a Nix build (`nix build .#btdefrag-server`, which embeds the UI) or pass `--ui-dir` pointing to built UI assets (`nix build .#btdefrag-ui`).
 

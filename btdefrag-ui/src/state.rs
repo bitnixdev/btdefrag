@@ -65,7 +65,7 @@ pub enum AddComposer {
 #[derive(Default)]
 pub struct WorkspaceControls {
     pub filter: TransferFilter,
-    pub file_page: usize,
+    pub library_search: TextEdit,
     pub search: TextEdit,
     pub composer: AddComposer,
     composer_gen: u64,
@@ -280,6 +280,7 @@ impl ActionTracker {
 /// Holds loaded snapshots, workspace controls, pending action keys, and the active toast banner.
 pub struct ViewStore {
     dashboard: LoadState<Arc<DashboardViewData>>,
+    library: LoadState<Arc<btdefrag_web_types::LibraryPage>>,
     file: LoadState<Arc<crate::domain::FileViewData>>,
     torrent: LoadState<Arc<TorrentDetailViewData>>,
     tracker_settings: LoadState<Arc<TrackerListSettingsViewData>>,
@@ -292,6 +293,7 @@ impl Default for ViewStore {
     fn default() -> Self {
         Self {
             dashboard: LoadState::Idle,
+            library: LoadState::Idle,
             file: LoadState::Idle,
             torrent: LoadState::Idle,
             tracker_settings: LoadState::Idle,
@@ -384,9 +386,10 @@ impl Transport {
             return;
         };
         match route {
-            Route::Dashboard | Route::Files => {
+            Route::Dashboard => self.backend.fetch_dashboard(epoch, initial, sink),
+            Route::Files | Route::Browse(_) => {
                 self.backend
-                    .fetch_dashboard(matches!(route, Route::Files), epoch, initial, sink)
+                    .fetch_library(route.library_query().unwrap(), epoch, initial, sink)
             }
             Route::FileDetail(hash) => self.backend.fetch_file(hash.clone(), epoch, initial, sink),
             Route::TorrentDetail(hash) => {
@@ -472,7 +475,6 @@ impl UiState {
     }
 
     pub fn search_edit_mut(&mut self) -> &mut TextEdit {
-        self.view.controls.file_page = 0;
         &mut self.view.controls.search
     }
 
@@ -504,7 +506,6 @@ impl UiState {
     }
 
     pub fn set_filter(&mut self, filter: TransferFilter) {
-        self.view.controls.file_page = 0;
         self.view.controls.filter = filter;
     }
 
@@ -847,6 +848,7 @@ impl UiState {
             let _ = tx.push_url(&route.canonical_path());
         }
         self.route = route;
+        tx.scroll_to_instant("page-scroll", 0.0, 0.0);
         self.refresh.reset_for_route();
         self.mark_active_loading();
         tx.instant();
@@ -892,12 +894,34 @@ impl UiState {
                 initial,
                 result,
             } => {
-                if !self.refresh.finish(epoch)
-                    || !matches!(self.route, Route::Dashboard | Route::Files)
-                {
+                if !self.refresh.finish(epoch) || !matches!(self.route, Route::Dashboard) {
                     return false;
                 }
                 self.apply_dashboard_result(result, initial, tx);
+                self.sync_download_poll(tx);
+                if self.refresh.take_pending() {
+                    self.request_refresh(false);
+                }
+                true
+            }
+            BackendReply::Library {
+                epoch,
+                initial,
+                result,
+            } => {
+                if !self.refresh.finish(epoch) || self.route.library_query().is_none() {
+                    return false;
+                }
+                if initial {
+                    tx.instant();
+                }
+                match result {
+                    Ok(page) => self.view.library = LoadState::Ready(page),
+                    Err(err) if !initial && self.view.library.ready().is_some() => {
+                        self.view.toast = Some(ToastNotice::new(false, err.to_string()))
+                    }
+                    Err(err) => self.view.library = LoadState::from_error(err),
+                }
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
@@ -1080,11 +1104,29 @@ impl UiState {
         }
     }
 
-    pub fn file_page(&self) -> usize {
-        self.view.controls.file_page
+    pub fn library(&self) -> &LoadState<Arc<btdefrag_web_types::LibraryPage>> {
+        &self.view.library
     }
-    pub fn set_file_page(&mut self, page: usize) {
-        self.view.controls.file_page = page;
+    pub fn library_edit(&self) -> &TextEdit {
+        &self.view.controls.library_search
+    }
+    pub fn library_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.view.controls.library_search
+    }
+    pub fn search_library(&mut self, tx: &mut Tx) {
+        let mut q = self.route.library_query().unwrap_or_default();
+        q.q = self.library_edit().text.clone();
+        if q.q.starts_with('/') && q.q.ends_with('/') {
+            q.folder = std::mem::take(&mut q.q);
+            if q.folder == "/" {
+                q.folder.clear();
+            }
+        } else if q.q.starts_with('/') || q.hash_prefix().is_some() {
+            q.folder.clear();
+        }
+        q.after.clear();
+        q.before.clear();
+        self.navigate(Route::browse(q), true, tx);
     }
 
     pub fn open_torrent(&mut self, hash: InfoHashHex, tx: &mut Tx) -> bool {
@@ -1111,7 +1153,14 @@ impl UiState {
 
     fn mark_active_loading(&mut self) {
         match self.route {
-            Route::Dashboard | Route::Files => self.view.dashboard = LoadState::Loading,
+            Route::Dashboard => self.view.dashboard = LoadState::Loading,
+            Route::Files | Route::Browse(_) => {
+                self.view.library = LoadState::Loading;
+                let query = self.route.library_query().unwrap();
+                let edit = self.library_edit_mut();
+                *edit = TextEdit::default();
+                edit.text = query.q;
+            }
             Route::FileDetail(_) => self.view.file = LoadState::Loading,
             Route::TorrentDetail(_) => self.view.torrent = LoadState::Loading,
             Route::Settings => self.view.tracker_settings = LoadState::Loading,
@@ -1234,7 +1283,12 @@ impl UiState {
     fn active_has_downloads(&self) -> bool {
         match self.route {
             Route::FileDetail(_) => false,
-            Route::Dashboard | Route::Files => self.view.dashboard.ready().is_some_and(|d| {
+            Route::Files | Route::Browse(_) => self
+                .view
+                .library
+                .ready()
+                .is_some_and(|p| p.scan.as_ref().is_some_and(|s| s.active)),
+            Route::Dashboard => self.view.dashboard.ready().is_some_and(|d| {
                 d.has_active_downloads() || d.has_active_scan() || d.has_resolving_magnets()
             }),
             Route::TorrentDetail(_) => self

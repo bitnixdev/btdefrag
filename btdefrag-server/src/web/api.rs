@@ -225,10 +225,22 @@ fn file_piece_bounds(
 
 // --- Read handlers ---
 
-#[derive(Deserialize)]
-pub(super) struct DashboardQuery {
-    #[serde(default)]
-    library: bool,
+pub(super) async fn library(
+    Query(query): Query<btdefrag_web_types::LibraryQuery>,
+    State(state): State<AppState>,
+    Extension(scan_tracker): Extension<ScanTracker>,
+) -> Result<Json<btdefrag_web_types::LibraryPage>, ApiError> {
+    if (!query.folder.is_empty()
+        && (!query.folder.starts_with('/') || !query.folder.ends_with('/')))
+        || (!query.before.is_empty() && !query.after.is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "Expected an absolute folder ending in / and at most one cursor",
+        ));
+    }
+    let mut page = state.db.library_page(&query).await.map_err(ApiError::db)?;
+    page.scan = scan_tracker.snapshot();
+    Ok(Json(page))
 }
 
 async fn memberships(
@@ -324,8 +336,15 @@ pub(super) async fn file_detail(
     }))
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct DashboardQuery {
+    #[serde(default)]
+    compact: bool,
+}
+
 pub(super) async fn dashboard(
     Query(query): Query<DashboardQuery>,
+
     State(state): State<AppState>,
     Extension(scan_tracker): Extension<ScanTracker>,
 ) -> Result<Json<DashboardSnapshot>, ApiError> {
@@ -476,10 +495,14 @@ pub(super) async fn dashboard(
     }
 
     // Only return files that have at least one matching torrent (v1, v2, hybrid, or merkle).
-    let matched_files = db
-        .list_matched_managed_files()
-        .await
-        .map_err(ApiError::db)?;
+    // The torrent tab is not a second, unbounded file browser.
+    let matched_files = if query.compact && matched_file_count > 64 {
+        Vec::new()
+    } else {
+        db.list_matched_managed_files()
+            .await
+            .map_err(ApiError::db)?
+    };
     let mut files = Vec::with_capacity(matched_files.len());
     let mut file_sizes_cache: HashMap<Vec<u8>, Vec<(i32, i64)>> = HashMap::new();
     for (file, paused, locations) in matched_files {
@@ -492,19 +515,6 @@ pub(super) async fn dashboard(
             paths: locations.into_iter().map(|l| l.path).collect(),
             torrents: refs,
         });
-    }
-
-    if query.library {
-        for (file, paused, paths) in db.unmatched_files().await.map_err(ApiError::db)? {
-            files.push(ManagedFileSummary {
-                id: file.id,
-                sha256: hex::encode(file.content_sha256),
-                size: file.size,
-                paused,
-                paths,
-                torrents: Vec::new(),
-            });
-        }
     }
 
     let (downloads, active_downloads) =

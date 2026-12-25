@@ -189,18 +189,30 @@ pub fn pick_torrent_file(expected_gen: u64, sink: FilePickSink) {
 }
 
 impl Backend for HttpBackend {
-    fn fetch_dashboard(&self, library: bool, epoch: u64, initial: bool, reply: BackendSink) {
+    fn fetch_library(
+        &self,
+        query: btdefrag_web_types::LibraryQuery,
+        epoch: u64,
+        initial: bool,
+        reply: BackendSink,
+    ) {
         spawn_local(async move {
-            let result = request_json::<DashboardSnapshot>(
-                "GET",
-                if library {
-                    "/api/dashboard?library=true"
-                } else {
-                    "/api/dashboard"
-                },
-            )
-            .await
-            .map(DashboardViewData::from_wire);
+            let path = crate::domain::Route::library_path("/api/library", &query);
+            let result = request_json::<btdefrag_web_types::LibraryPage>("GET", &path)
+                .await
+                .map(std::sync::Arc::new);
+            reply(BackendReply::Library {
+                epoch,
+                initial,
+                result,
+            });
+        });
+    }
+    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink) {
+        spawn_local(async move {
+            let result = request_json::<DashboardSnapshot>("GET", "/api/dashboard?compact=true")
+                .await
+                .map(DashboardViewData::from_wire);
             reply(BackendReply::Dashboard {
                 epoch,
                 initial,

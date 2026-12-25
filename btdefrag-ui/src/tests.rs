@@ -348,52 +348,82 @@ fn domain_formatting_and_route_parsing() {
     );
 }
 
+fn library_page(
+    path: &str,
+    hash: String,
+    next: Option<String>,
+) -> Arc<btdefrag_web_types::LibraryPage> {
+    Arc::new(btdefrag_web_types::LibraryPage {
+        entries: vec![btdefrag_web_types::LibraryEntry::File {
+            path: path.to_owned(),
+            sha256: hash,
+            size: 2048,
+            paused: false,
+            locations: 1,
+            swarms: 0,
+        }],
+        previous: None,
+        next,
+        scan: None,
+    })
+}
+
 #[test]
-fn file_library_search_spans_pages_and_published_downloads_link_by_hash() {
+fn folder_and_cursor_navigation_drop_stale_pages_and_roundtrip_literal_paths() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(&fake, Route::Files, (1100., 1200.), None);
-    assert!(matches!(
-        fake.history().as_slice(),
-        [FakeRequest::Dashboard { library: true, .. }]
-    ));
+    let folder = "/a+b/#1 & 50%/音/".to_string();
+    let page = btdefrag_web_types::LibraryPage {
+        entries: vec![btdefrag_web_types::LibraryEntry::Folder {
+            path: folder.clone(),
+        }],
+        previous: None,
+        next: None,
+        scan: None,
+    };
+    assert!(fake.reply_next_library(Ok(Arc::new(page))));
+    let _ = rt.frame(0.032);
+    rt.click("folder-0");
+    let _ = rt.frame(0.048);
+    let cursor = format!("{folder}first.flac");
+    assert!(fake.reply_next_library(Ok(library_page(
+        &cursor,
+        "ab".repeat(32),
+        Some(cursor.clone())
+    ))));
+    let _ = rt.frame(0.064);
+    rt.click("files-next");
+    let _ = rt.frame(0.080);
+    let route = rt.state.route().clone();
+    assert_eq!(route, Route::parse(&route.canonical_path()));
+    assert!(
+        matches!(fake.history().last(),Some(FakeRequest::Library{query,..}) if query.folder==folder && query.after==cursor)
+    );
+    rt.update(|s, tx| {
+        s.library_edit_mut().text = "name+".into();
+        s.search_library(tx);
+    });
+    assert!(
+        matches!(fake.history().last(),Some(FakeRequest::Library{query,..}) if query.folder==folder && query.q=="name+" && query.after.is_empty())
+    );
+    for path in ["old.flac", "name+.flac"] {
+        assert!(fake.reply_next_library(Ok(library_page(path, "ab".repeat(32), None))));
+    }
+    let _ = rt.frame(0.096);
+    let tree = rt.accessibility_json().to_string();
+    assert!(tree.contains("name+.flac") && !tree.contains("old.flac"));
+}
+
+#[test]
+fn published_downloads_link_by_hash() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::Dashboard, (1100., 1200.), None);
     let mut download = sample_download(55, "complete");
     download.sha256 = Some("ab".repeat(32));
-    let mut snapshot = sample_dashboard_with_downloads(vec![download]);
-    let data = Arc::make_mut(&mut snapshot);
-    let template = data.files[0].clone();
-    data.files = (0..43)
-        .map(|i| crate::domain::ManagedFileItem {
-            id: FileId::new(i),
-            paths: vec![format!("/archive/record-{i}.flac")],
-            ..template.clone()
-        })
-        .collect();
-    assert!(fake.reply_next_dashboard(Ok(snapshot)));
+    assert!(fake.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![download]))));
     let _ = rt.frame(0.032);
-    assert!(
-        !rt.accessibility_json()
-            .to_string()
-            .contains("record-42.flac")
-    );
-    rt.click("files-next");
-    let _ = rt.frame(0.048);
-    assert!(
-        rt.accessibility_json()
-            .to_string()
-            .contains("record-42.flac")
-    );
-    rt.update(|s, _| s.search_edit_mut().text = "record-0.flac".into());
-    let _ = rt.frame(0.064);
-    assert_eq!(rt.state.file_page(), 0);
-    assert!(
-        rt.accessibility_json()
-            .to_string()
-            .contains("record-0.flac")
-    );
-    rt.update(|s, _| s.search_edit_mut().text = "ubuntu.iso".into());
-    let _ = rt.frame(0.080);
     rt.click("download-file-55");
-    let _ = rt.frame(0.096);
+    let _ = rt.frame(0.048);
     assert_eq!(
         rt.state.route().canonical_path(),
         format!("/files/{}", "ab".repeat(32))
@@ -422,13 +452,11 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
             (width, 1600.0),
             Some("http://localhost:3000/"),
         );
-        assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
-        let _ = rt.frame(0.032);
-        rt.update(|s, _| s.search_edit_mut().text = "ABABABAB".into());
+        assert!(fake.reply_next_library(Ok(library_page("/linux.iso", hash.clone(), None))));
         let _ = rt.frame(0.048);
         let dump = rt.accessibility_json().to_string();
         assert!(dump.contains("linux.iso") && !dump.contains("File #8"));
-        rt.click("file-link-7");
+        rt.click("file-link-0");
         let _ = rt.frame(0.064);
         assert_eq!(rt.state.route().canonical_path(), path);
         let membership = FileTorrentRef {
@@ -507,7 +535,6 @@ fn dashboard_desktop_narrow_and_empty_states() {
     assert_eq!(
         fake.history(),
         vec![FakeRequest::Dashboard {
-            library: false,
             epoch: 1,
             initial: true,
         }]

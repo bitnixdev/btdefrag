@@ -1,10 +1,8 @@
 //! File identity is independent of each swarm's piece boundaries.
 use super::*;
-use crate::domain::{
-    DashboardViewData, FileHash, FileViewData, ManagedFileItem, Route, TorrentRefItem,
-};
+use crate::domain::{ByteSize, FileHash, FileViewData, ManagedFileItem, Route, TorrentRefItem};
 use crate::state::LoadState;
-use btdefrag_web_types::LocationState;
+use btdefrag_web_types::{LibraryEntry, LibraryQuery, LocationState};
 use rune_kit_core::LinkUnderline;
 
 pub(super) fn file_link(kit: &Kit, name: String, hash: Option<&FileHash>) -> El {
@@ -39,6 +37,7 @@ pub(super) fn tabs(kit: &Kit, state: &UiState) -> El {
                 || matches!(
                     (state.route(), &route),
                     (Route::FileDetail(_), Route::Files)
+                        | (Route::Browse(_), Route::Files)
                         | (Route::TorrentDetail(_), Route::Dashboard)
                 );
             Link::new(title)
@@ -62,115 +61,230 @@ fn swarm_count(file: &ManagedFileItem) -> usize {
         .len()
 }
 
-pub(super) fn library(kit: &Kit, state: &UiState, data: &DashboardViewData, narrow: bool) -> El {
-    const PER_PAGE: usize = 40;
-    let visible: Vec<_> = data
-        .files
-        .iter()
-        .filter(|f| state.filter().matches_file(f) && f.matches_query(state.search_query()))
-        .collect();
-    let pages = visible.len().div_ceil(PER_PAGE).max(1);
-    let page = state.file_page().min(pages - 1);
-    let mut header = row()
-        .w_full()
-        .justify_between()
+fn browse_link(kit: &Kit, label: String, route: Route) -> El {
+    Link::new(label.clone())
+        .font(kit.ty.text_small_medium)
+        .color(ACCENT_BLUE)
+        .underline(LinkUnderline::None)
+        .truncate()
+        .href(route.canonical_path())
+        .on_press(move |s: &mut UiState, tx: &mut Tx| {
+            s.navigate(route.clone(), true, tx);
+        })
+        .build(kit)
+        .label(label)
+}
+
+fn directory(path: &str) -> Route {
+    Route::browse(LibraryQuery {
+        folder: path.to_owned(),
+        ..Default::default()
+    })
+}
+
+pub(super) fn library(kit: &Kit, state: &UiState, query: LibraryQuery, narrow: bool) -> El {
+    let mut crumbs = row()
         .items_center()
-        .flex_wrap()
         .gap(8.0)
-        .child(section_heading(
-            format!("Files ({})", visible.len()),
-            SECTION_STYLE,
-        ));
-    if pages > 1 {
-        let mut pager = row().gap(12.0).items_center();
-        if page > 0 {
-            pager = pager.child(
-                Button::new("Previous")
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| s.set_file_page(page - 1))
-                    .build(kit)
-                    .key("files-prev"),
+        .flex_wrap()
+        .min_w(0.0)
+        .shrink()
+        .child(browse_link(kit, "Root".into(), Route::Files).key("files-root"));
+    let mut path = String::from("/");
+    for part in query.folder.split('/').filter(|p| !p.is_empty()) {
+        path.push_str(part);
+        path.push('/');
+        crumbs = crumbs
+            .child(text("/").font(kit.ty.text_small).color(TEXT_FAINT))
+            .child(
+                browse_link(kit, part.to_owned(), directory(&path)).max_w(if narrow {
+                    195.0
+                } else {
+                    400.0
+                }),
             );
-        }
-        pager = pager.child(
-            text(format!("{} / {pages}", page + 1))
-                .font(kit.ty.text_small)
-                .color(TEXT_MUTED),
+    }
+    if !query.q.is_empty() {
+        crumbs = crumbs.child(
+            browse_link(kit, "Clear search".into(), directory(&query.folder)).key("library-clear"),
         );
-        if page + 1 < pages {
-            pager = pager.child(
-                Button::new("Next")
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| s.set_file_page(page + 1))
-                    .build(kit)
-                    .key("files-next"),
-            );
+    }
+    let mut list = col().w_full().gap(6.0).key("library");
+    let page = match state.library() {
+        LoadState::Ready(p) => p,
+        LoadState::Idle | LoadState::Loading => {
+            return list.child(crumbs).child(loading_card(
+                kit,
+                "Loading files…",
+                "library-loading",
+            ));
         }
-        header = header.child(pager);
+        LoadState::Unavailable(msg) | LoadState::Error(msg) | LoadState::NotFound(msg) => {
+            return list.child(crumbs).child(status_callout(
+                kit,
+                CalloutVariant::Danger,
+                "Failed to load files",
+                msg,
+                "library-error",
+            ));
+        }
+    };
+    let pager = |suffix: &str| {
+        let mut pager = row().items_center().gap(12.0);
+        for (label, cursor, prev, key) in [
+            ("Previous", &page.previous, true, "files-prev"),
+            ("Next", &page.next, false, "files-next"),
+        ] {
+            if let Some(cursor) = cursor {
+                let mut q = query.clone();
+                q.before.clear();
+                q.after.clear();
+                if prev {
+                    q.before = cursor.clone()
+                } else {
+                    q.after = cursor.clone()
+                }
+                pager = pager.child(
+                    browse_link(kit, label.into(), Route::browse(q)).key(format!("{key}{suffix}")),
+                );
+            }
+        }
+        pager
+    };
+    list = list.child(
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap(8.0)
+            .flex_wrap()
+            .child(crumbs)
+            .child(pager("")),
+    );
+    if page.entries.is_empty() {
+        let message = if !query.q.is_empty() {
+            "No matching files."
+        } else if query.folder.is_empty() {
+            "No files indexed. Scan a directory to get started."
+        } else {
+            "No indexed files in this folder."
+        };
+        return list.child(text(message).font(kit.ty.body).color(TEXT_MUTED).wrap());
     }
-    let list = col().key("library").w_full().gap(10.0).child(header);
-    if visible.is_empty() {
-        return list.child(empty_card(
-            kit,
-            if data.files.is_empty() {
-                "Scan a directory or download a file to get started."
+    let heading = |label: &str| {
+        text(label.to_owned())
+            .font(kit.ty.text_small_medium)
+            .color(TEXT_MUTED)
+    };
+    let line = || {
+        row()
+            .w_full()
+            .px(10.0)
+            .gap(12.0)
+            .items_center()
+            .border_sides([0.0, 0.0, 1.0, 0.0], BORDER_ROW)
+    };
+    let mut head = line()
+        .py(5.0)
+        .fill(BG_SUBTLE)
+        .child(
+            heading(if query.q.is_empty() {
+                "Name"
             } else {
-                "No files match this search or filter."
-            },
-            "library-empty",
-        ));
+                "Matching path"
+            })
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(heading("Size").w(82.0));
+    if !narrow {
+        head = head
+            .child(heading("Paths").w(50.0))
+            .child(heading("Swarms").w(65.0))
+            .child(heading("SHA-256").w(110.0));
     }
-    let rows = visible
-        .into_iter()
-        .skip(page * PER_PAGE)
-        .take(PER_PAGE)
-        .map(|f| {
-            let mut identity = col().gap(4.0).min_w(0.0).shrink().grow(1.0).child(
-                file_link(kit, f.display_name(), f.sha256.as_ref())
-                    .key(format!("file-link-{}", f.id)),
-            );
-            if let Some(path) = f.paths.first() {
-                identity = identity.child(
-                    text(path.clone())
-                        .font(kit.ty.text_small)
-                        .color(TEXT_MUTED)
-                        .truncate()
-                        .w_full(),
-                );
-            }
-            let mut facts = row()
-                .gap(14.0)
-                .items_center()
-                .flex_wrap()
+    let rows = page.entries.iter().enumerate().map(|(i, entry)| {
+        let mut row = line()
+            .py(if narrow { 8.0 } else { 3.0 })
+            .key(format!("library-row-{i}"));
+        let name = col().min_w(0.0).shrink().grow(1.0);
+        let cell = |s: String| text(s).font(kit.ty.text_small).color(TEXT_BODY);
+        match entry {
+            LibraryEntry::Folder { path } => {
+                let label = path
+                    .strip_prefix(if query.folder.is_empty() {
+                        "/"
+                    } else {
+                        &query.folder
+                    })
+                    .unwrap_or(path);
+                row.child(name.child(
+                    browse_link(kit, label.to_owned(), directory(path)).key(format!("folder-{i}")),
+                ))
                 .child(
-                    text(f.size.to_string())
-                        .font(kit.ty.text_small_medium)
-                        .color(TEXT_BODY),
+                    cell("Folder".into())
+                        .w(if narrow { 82.0 } else { 343.0 })
+                        .color(TEXT_MUTED),
                 )
-                .child(detail_pair(kit, "Paths", f.paths.len().to_string()))
-                .child(detail_pair(kit, "Swarms", swarm_count(f).to_string()));
-            if f.paused {
-                facts = facts.child(file_status_badge(kit, true));
             }
-            if let Some(hash) = &f.sha256 {
-                facts = facts.child(
-                    text(hash.full()[..12].to_owned())
-                        .font(kit.ty.text_small.mono())
-                        .color(TEXT_FAINT),
-                );
+            LibraryEntry::File {
+                path,
+                sha256,
+                size,
+                paused,
+                locations,
+                swarms,
+            } => {
+                let label = if query.q.is_empty() {
+                    path.rsplit('/').next().unwrap_or(path)
+                } else {
+                    path
+                };
+                let hash = FileHash::parse(sha256);
+                let title = match hash {
+                    Some(hash) => browse_link(kit, label.into(), Route::FileDetail(hash))
+                        .key(format!("file-link-{i}")),
+                    None => cell(label.into()).truncate(),
+                };
+                row = row.child(name.child(title));
+                if *paused {
+                    row = row.child(cell("Paused".into()).color(TEXT_WARN));
+                }
+                row = row.child(cell(ByteSize::new(*size).to_string()).w(82.0));
+                if !narrow {
+                    row = row
+                        .child(cell(locations.to_string()).w(50.0))
+                        .child(cell(swarms.to_string()).w(65.0))
+                        .child(
+                            text(sha256.chars().take(12).collect::<String>())
+                                .font(kit.ty.text_small.mono())
+                                .color(TEXT_MUTED)
+                                .w(110.0),
+                        );
+                }
+                row
             }
-            let layout = if narrow { col() } else { row().items_center() };
-            layout
-                .key(format!("library-row-{}", f.id))
+        }
+    });
+    list = list.child(
+        col()
+            .w_full()
+            .fill(BG_CARD)
+            .radius(6.0)
+            .child(head)
+            .children(rows),
+    );
+    if page.entries.len() > 12 && (page.previous.is_some() || page.next.is_some()) {
+        list = list.child(
+            row()
                 .w_full()
-                .px(16.0)
-                .py(12.0)
-                .gap(10.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], BORDER_ROW)
-                .child(identity)
-                .child(facts)
-        });
-    list.child(col().w_full().fill(BG_CARD).radius(8.0).children(rows))
+                .justify_between()
+                .items_center()
+                .child(heading(&format!("{} entries", page.entries.len())))
+                .child(pager("-bottom")),
+        );
+    }
+    list
 }
 
 pub struct FileDetailView;

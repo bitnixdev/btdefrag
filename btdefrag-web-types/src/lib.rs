@@ -1,5 +1,47 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibraryQuery {
+    pub folder: String,
+    pub q: String,
+    pub after: String,
+    pub before: String,
+}
+
+impl LibraryQuery {
+    /// A short hexadecimal filename is still searchable without a qualifier.
+    pub fn hash_prefix(&self) -> Option<&str> {
+        let q = self.q.as_str();
+        q.strip_prefix("sha256:")
+            .or_else(|| (q.len() >= 8 && q.bytes().all(|b| b.is_ascii_hexdigit())).then_some(q))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LibraryPage {
+    pub entries: Vec<LibraryEntry>,
+    pub previous: Option<String>,
+    pub next: Option<String>,
+    pub scan: Option<ScanStatusSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LibraryEntry {
+    Folder {
+        path: String,
+    },
+    File {
+        path: String,
+        sha256: String,
+        size: i64,
+        paused: bool,
+        locations: i64,
+        swarms: i64,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
     pub stats: DashboardStats,

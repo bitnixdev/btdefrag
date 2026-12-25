@@ -107,7 +107,7 @@ fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
         Route::FileDetail(_) => {
             WithToast::new(PageShell::new(views::FileDetailView)).element(state, cx, &kit)
         }
-        Route::Files | Route::Dashboard => {
+        Route::Files | Route::Browse(_) | Route::Dashboard => {
             WithToast::new(PageShell::new(DashboardView::new())).element(state, cx, &kit)
         }
         Route::TorrentDetail(_) => {

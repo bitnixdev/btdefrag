@@ -51,6 +51,38 @@ impl View for DashboardView {
             .build(kit)
             .key("open-settings");
 
+        if let Some(query) = state.route().library_query() {
+            let nav = row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    text("btdefrag")
+                        .font(kit.ty.body_medium)
+                        .color(TEXT_PRIMARY),
+                )
+                .child(super::files::tabs(kit, state))
+                .child(settings_btn);
+            let mut page = col()
+                .key("dashboard-view")
+                .w_full()
+                .gap(10.0)
+                .child(nav)
+                .child(toolbar(kit, state, None, narrow));
+            if let Some(composer) = composer_section(kit, state) {
+                page = page.child(composer);
+            }
+            if let Some(scan) = state
+                .library()
+                .ready()
+                .and_then(|p| p.scan.as_ref())
+                .filter(|s| s.active || s.error.is_some())
+            {
+                page = page.child(scan_status_card(kit, &scan.clone().into()));
+            }
+            return page.child(super::files::library(kit, state, query, narrow));
+        }
         let header = row()
             .key("dashboard-header")
             .w_full()
@@ -115,41 +147,21 @@ impl View for DashboardView {
                 "dashboard-error",
             )),
             LoadState::Ready(data) => {
-                let mut sections = col().key("dashboard-ready").w_full().gap(28.0).child(
-                    if narrow && matches!(state.route(), crate::domain::Route::Files) {
-                        let summary = data
-                            .stats
-                            .cards()
-                            .into_iter()
-                            .map(|(n, label, _)| format!("{n} {label}"))
-                            .collect::<Vec<_>>()
-                            .join("  ·  ");
-                        text(summary)
-                            .font(kit.ty.text_small)
-                            .color(TEXT_MUTED)
-                            .wrap()
-                            .w_full()
-                    } else {
-                        stats_row(kit, data, narrow)
-                    },
-                );
+                let mut sections = col()
+                    .key("dashboard-ready")
+                    .w_full()
+                    .gap(28.0)
+                    .child(stats_row(kit, data, narrow));
                 if let Some(ref scan) = data.scan {
                     sections = sections.child(scan_status_card(kit, scan));
                 }
-                let files = matches!(state.route(), crate::domain::Route::Files);
-                if files && state.filter() != TransferFilter::Downloading {
-                    sections = sections.child(super::files::library(kit, state, data, narrow));
-                }
+
                 if !data.downloads.is_empty() || state.filter() == TransferFilter::Downloading {
                     sections = sections.child(downloads_section(kit, state, data, narrow));
                 }
-                if files {
-                    sections
-                } else {
-                    sections
-                        .child(torrents_section(kit, state, data, narrow))
-                        .child(files_section(kit, state, data, narrow))
-                }
+                sections
+                    .child(torrents_section(kit, state, data, narrow))
+                    .child(files_section(kit, state, data, narrow))
             }
         };
 
@@ -206,6 +218,44 @@ fn toolbar(kit: &Kit, state: &UiState, data: Option<&DashboardViewData>, narrow:
                 .key("open-scan-composer"),
         );
 
+    if state.route().library_query().is_some() {
+        let search = row()
+            .gap(6.0)
+            .items_center()
+            .child(
+                col().grow(1.0).min_w(0.0).shrink().child(
+                    TextInput::new(state.library_edit())
+                        .width(None)
+                        .label("Search files")
+                        .placeholder("Name, prefix*, /path or SHA-256")
+                        .on_edit(|s: &mut UiState| s.library_edit_mut())
+                        .on_submit(|s: &mut UiState, tx: &mut Tx| s.search_library(tx))
+                        .build(kit)
+                        .key("library-query"),
+                ),
+            )
+            .child(
+                Button::new("Search")
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut UiState, tx: &mut Tx| s.search_library(tx))
+                    .build(kit)
+                    .key("library-search"),
+            );
+        return if narrow {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(add_buttons)
+                .child(search.w_full())
+        } else {
+            row()
+                .w_full()
+                .items_center()
+                .gap(14.0)
+                .child(add_buttons)
+                .child(search.grow(1.0).min_w(0.0).shrink())
+        };
+    }
     let active_filter = state.filter();
     let chips = row()
         .key("filter-chips")
@@ -214,29 +264,8 @@ fn toolbar(kit: &Kit, state: &UiState, data: Option<&DashboardViewData>, narrow:
         .items_center()
         .children(TransferFilter::ALL.into_iter().map(|filter| {
             let selected = filter == active_filter;
-            let count = data
-                .map(|d| {
-                    if matches!(state.route(), crate::domain::Route::Files) {
-                        d.files.iter().filter(|f| filter.matches_file(f)).count()
-                            + d.downloads
-                                .iter()
-                                .filter(|f| filter.matches_download(f))
-                                .count()
-                    } else {
-                        d.filter_count(filter)
-                    }
-                })
-                .unwrap_or(0);
-            let label = format!(
-                "{} ({count})",
-                if filter == TransferFilter::Partial
-                    && matches!(state.route(), crate::domain::Route::Files)
-                {
-                    "Partial swarm"
-                } else {
-                    filter.label()
-                }
-            );
+            let count = data.map(|d| d.filter_count(filter)).unwrap_or_default();
+            let label = format!("{} ({count})", filter.label());
             let skin = if selected {
                 ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
                     .fill(BG_BLUE_PILL)
@@ -260,11 +289,7 @@ fn toolbar(kit: &Kit, state: &UiState, data: Option<&DashboardViewData>, narrow:
 
     let search = TextInput::new(state.search_edit())
         .label("Filter torrents and files")
-        .placeholder(if matches!(state.route(), crate::domain::Route::Files) {
-            "Name, path or SHA-256"
-        } else {
-            "Filter torrents & files\u{2026}"
-        })
+        .placeholder("Filter torrents & files…")
         .width(if narrow { None } else { Some(240.0) })
         .on_edit(|s: &mut UiState| s.search_edit_mut())
         .build(kit)
@@ -1073,6 +1098,17 @@ fn torrent_compact_card(kit: &Kit, state: &UiState, t: &TorrentSummaryItem) -> E
 }
 
 fn files_section(kit: &Kit, state: &UiState, data: &DashboardViewData, narrow: bool) -> El {
+    if data.files.is_empty() && data.stats.matched_files() > 0 {
+        return Link::new(format!(
+            "Browse files · {} matched",
+            data.stats.matched_files()
+        ))
+        .href("/files")
+        .on_press(|s: &mut UiState, tx: &mut Tx| {
+            s.navigate(crate::domain::Route::Files, true, tx);
+        })
+        .build(kit);
+    }
     let filter = state.filter();
     let query = state.search_query();
     let visible: Vec<&ManagedFileItem> = data

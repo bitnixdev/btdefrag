@@ -558,6 +558,7 @@ impl TransferFilter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     Files,
+    Browse(btdefrag_web_types::LibraryQuery),
     FileDetail(FileHash),
     Dashboard,
     TorrentDetail(InfoHashHex),
@@ -570,7 +571,24 @@ impl Route {
         let path = extract_path(raw_url);
         let normalized = path.trim_end_matches('/');
         if normalized.is_empty() || normalized == "/files" {
-            return Self::Files;
+            let mut query = btdefrag_web_types::LibraryQuery::default();
+            if let Some((_, params)) = raw_url
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .split_once('?')
+            {
+                for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
+                    match &*key {
+                        "folder" => query.folder = value.into_owned(),
+                        "q" => query.q = value.into_owned(),
+                        "after" => query.after = value.into_owned(),
+                        "before" => query.before = value.into_owned(),
+                        _ => {}
+                    }
+                }
+            }
+            return Self::browse(query);
         }
         if let Some(hash) = normalized.strip_prefix("/files/").and_then(FileHash::parse) {
             return Self::FileDetail(hash);
@@ -593,9 +611,43 @@ impl Route {
         })
     }
 
+    pub fn browse(query: btdefrag_web_types::LibraryQuery) -> Self {
+        if query == Default::default() {
+            Self::Files
+        } else {
+            Self::Browse(query)
+        }
+    }
+    pub fn library_query(&self) -> Option<btdefrag_web_types::LibraryQuery> {
+        match self {
+            Self::Files => Some(Default::default()),
+            Self::Browse(q) => Some(q.clone()),
+            _ => None,
+        }
+    }
+    pub fn library_path(base: &str, q: &btdefrag_web_types::LibraryQuery) -> String {
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in [
+            ("folder", &q.folder),
+            ("q", &q.q),
+            ("after", &q.after),
+            ("before", &q.before),
+        ] {
+            if !value.is_empty() {
+                form.append_pair(key, value);
+            }
+        }
+        let params = form.finish();
+        if params.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}?{params}")
+        }
+    }
     pub fn canonical_path(&self) -> String {
         match self {
-            Self::Files => "/files".to_owned(),
+            Self::Files => "/files".into(),
+            Self::Browse(q) => Self::library_path("/files", q),
             Self::FileDetail(hash) => hash.detail_path(),
             Self::Dashboard => "/torrents".to_owned(),
             Self::TorrentDetail(hash) => hash.detail_path(),
@@ -844,6 +896,9 @@ impl DashboardStatsData {
         }
     }
 
+    pub fn matched_files(&self) -> u64 {
+        self.matched_files
+    }
     pub fn files_note(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.matched_files > 0 {

@@ -105,7 +105,11 @@ impl<V: View> View for PageShell<V> {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .pt(32.0 + top)
+            .pt(if state.route().library_query().is_some() {
+                14.0 + top
+            } else {
+                32.0 + top
+            })
             .pb(40.0 + bottom)
             .pl(pad_x + left)
             .pr(pad_x + right)

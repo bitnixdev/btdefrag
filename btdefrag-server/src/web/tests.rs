@@ -247,21 +247,17 @@ async fn file_identity_spans_locations_and_swarms_without_inferring_disk_state_f
         db.add_torrent_uploaded(&hash, u32::from(topic) * 1024)
             .await?;
     }
-    let library: DashboardSnapshot = read_json(
+    let library: btdefrag_web_types::LibraryPage = read_json(
         server
             .client
-            .get(server.url("/api/dashboard?library=true"))
+            .get(server.url("/api/library?folder=/media/"))
             .send()
             .await?
             .error_for_status()?,
     )
     .await;
-    assert_eq!(library.files.len(), 2);
     assert!(
-        library
-            .files
-            .iter()
-            .any(|f| f.sha256 == "cd".repeat(32) && f.torrents.is_empty())
+        matches!(&library.entries[..],[btdefrag_web_types::LibraryEntry::File{sha256,swarms:0,..}] if sha256==&"cd".repeat(32))
     );
     let detail: FileDetailSnapshot = read_json(
         server

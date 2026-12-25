@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+url.workspace = true
 btdefrag-web-types = { path = "../btdefrag-web-types" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "848d8363d83deb81a276be375e70da88650f9851", default-features = false, features = [
     "a11y-tree",

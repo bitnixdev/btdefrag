@@ -42,6 +42,7 @@ pub fn routes(state: AppState) -> Router {
         .route("/torrents/{hash}", get(assets::index))
         .route("/settings", get(assets::index))
         .route("/api/dashboard", get(api::dashboard))
+        .route("/api/library", get(api::library))
         .route("/api/scan", post(api::scan_directory))
         .route(
             "/api/settings/trackers",

@@ -1,4 +1,5 @@
 mod detach;
+mod library;
 pub(crate) use detach::{ResumeTorrentUpdate, UnregisterTarget};
 pub(crate) mod hints;
 mod magnets;
@@ -736,38 +737,6 @@ impl OwnDb {
             ));
         }
         Ok(results)
-    }
-
-    /// The library also includes scanned content with no swarm. Read its
-    /// paths in one pass, without per-file membership or location queries.
-    pub(crate) async fn unmatched_files(&self) -> Result<Vec<(ManagedFile, bool, Vec<String>)>> {
-        let rows = sqlx::query_as::<_, (i64, Vec<u8>, i64, bool, Option<String>)>(
-            "SELECT mf.id,mf.content_sha256,mf.size,mf.paused,fl.path
-             FROM managed_files mf LEFT JOIN file_locations fl ON fl.file_id=mf.id
-             WHERE NOT EXISTS (SELECT 1 FROM torrent_memberships tm WHERE tm.file_id=mf.id)
-             ORDER BY mf.id DESC,fl.path",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("list unmatched files")?;
-        let mut files: Vec<(ManagedFile, bool, Vec<String>)> = Vec::new();
-        for (id, content_sha256, size, paused, path) in rows {
-            if files.last().is_none_or(|(file, _, _)| file.id != id) {
-                files.push((
-                    ManagedFile {
-                        id,
-                        content_sha256,
-                        size,
-                    },
-                    paused,
-                    Vec::new(),
-                ));
-            }
-            if let Some(path) = path {
-                files.last_mut().unwrap().2.push(path);
-            }
-        }
-        Ok(files)
     }
 
     /// Count distinct managed files currently matched to at least one torrent.

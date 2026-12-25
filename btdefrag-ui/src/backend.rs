@@ -51,6 +51,11 @@ pub enum BackendReply {
         initial: bool,
         result: Result<Arc<DashboardViewData>, BackendError>,
     },
+    Library {
+        epoch: u64,
+        initial: bool,
+        result: Result<Arc<btdefrag_web_types::LibraryPage>, BackendError>,
+    },
     File {
         epoch: u64,
         initial: bool,
@@ -100,7 +105,13 @@ pub trait EventSubscription: 'static {}
 
 /// Abstraction over daemon HTTP/SSE endpoints so native tests run against `FakeBackend`.
 pub trait Backend: Send + Sync + 'static {
-    fn fetch_dashboard(&self, library: bool, epoch: u64, initial: bool, reply: BackendSink);
+    fn fetch_library(
+        &self,
+        query: btdefrag_web_types::LibraryQuery,
+        epoch: u64,
+        initial: bool,
+        reply: BackendSink,
+    );
     fn fetch_file(
         &self,
         hash: crate::domain::FileHash,
@@ -108,6 +119,7 @@ pub trait Backend: Send + Sync + 'static {
         initial: bool,
         reply: BackendSink,
     );
+    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink);
     fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink);
     fn fetch_tracker_settings(&self, epoch: u64, initial: bool, reply: BackendSink);
     fn execute_action(&self, action: ActionKind, action_id: u64, reply: BackendSink);
@@ -122,7 +134,15 @@ pub trait Backend: Send + Sync + 'static {
 pub struct IdleBackend;
 
 impl Backend for IdleBackend {
-    fn fetch_dashboard(&self, _library: bool, _epoch: u64, _initial: bool, _reply: BackendSink) {}
+    fn fetch_dashboard(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
+    fn fetch_library(
+        &self,
+        _query: btdefrag_web_types::LibraryQuery,
+        _epoch: u64,
+        _initial: bool,
+        _reply: BackendSink,
+    ) {
+    }
     fn fetch_file(
         &self,
         _hash: crate::domain::FileHash,
@@ -140,7 +160,11 @@ impl Backend for IdleBackend {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FakeRequest {
     Dashboard {
-        library: bool,
+        epoch: u64,
+        initial: bool,
+    },
+    Library {
+        query: btdefrag_web_types::LibraryQuery,
         epoch: u64,
         initial: bool,
     },
@@ -250,6 +274,32 @@ impl FakeBackend {
         }
     }
 
+    pub fn reply_next_library(
+        &self,
+        result: Result<Arc<btdefrag_web_types::LibraryPage>, BackendError>,
+    ) -> bool {
+        let found = {
+            let mut inner = self.inner.lock().unwrap();
+            let pos = inner
+                .pending
+                .iter()
+                .position(|p| matches!(p.request, FakeRequest::Library { .. }));
+            pos.map(|idx| inner.pending.remove(idx))
+        };
+        let Some(PendingRequest { request, reply }) = found else {
+            return false;
+        };
+        if let FakeRequest::Library { epoch, initial, .. } = request {
+            reply(BackendReply::Library {
+                epoch,
+                initial,
+                result,
+            });
+            true
+        } else {
+            false
+        }
+    }
     pub fn reply_next_file(
         &self,
         result: Result<Arc<crate::domain::FileViewData>, BackendError>,
@@ -461,9 +511,25 @@ struct FakeSubscription;
 impl EventSubscription for FakeSubscription {}
 
 impl Backend for FakeBackend {
-    fn fetch_dashboard(&self, library: bool, epoch: u64, initial: bool, reply: BackendSink) {
-        let req = FakeRequest::Dashboard {
-            library,
+    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink) {
+        let req = FakeRequest::Dashboard { epoch, initial };
+        let mut inner = self.inner.lock().unwrap();
+        inner.history.push(req.clone());
+        inner.pending.push(PendingRequest {
+            request: req,
+            reply,
+        });
+    }
+
+    fn fetch_library(
+        &self,
+        query: btdefrag_web_types::LibraryQuery,
+        epoch: u64,
+        initial: bool,
+        reply: BackendSink,
+    ) {
+        let req = FakeRequest::Library {
+            query,
             epoch,
             initial,
         };
@@ -474,7 +540,6 @@ impl Backend for FakeBackend {
             reply,
         });
     }
-
     fn fetch_file(
         &self,
         hash: crate::domain::FileHash,
