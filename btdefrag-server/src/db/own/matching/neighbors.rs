@@ -477,18 +477,37 @@ impl Rechecked {
         Ok(credit.state)
     }
 
+    pub(crate) async fn confirm(self) -> Result<Confirmed> {
+        self.evidence.check().await?;
+        Ok(Confirmed(self))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn publish_for(
         self,
         db: &OwnDb,
         refresh: &crate::db::own::discovery::Refresh,
     ) -> Result<CheckedCredit> {
-        ensure!(self.topic == refresh.topic, "wrong verification topic");
-        self.evidence.check().await?;
+        self.confirm().await?.publish_for(db, refresh).await
+    }
+}
+
+/// Only evidence whose backing paths survived the final stamp pass
+/// can enter the writer. Recheck the lease and database state there.
+pub(crate) struct Confirmed(Rechecked);
+impl Confirmed {
+    pub(crate) async fn publish_for(
+        self,
+        db: &OwnDb,
+        refresh: &crate::db::own::discovery::Refresh,
+    ) -> Result<CheckedCredit> {
+        let Self(checked) = self;
+        ensure!(checked.topic == refresh.topic, "wrong verification topic");
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
         refresh.check(&mut tx).await?;
-        let topic = self.topic.as_slice();
-        let count = 1 + (self.size - 1) / self.length;
+        let topic = checked.topic.as_slice();
+        let count = 1 + (checked.size - 1) / checked.length;
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM torrents t WHERE info_hash=?1 AND state=?2
              AND meta_version=?3 AND piece_length=?4 AND total_size=?5
@@ -498,23 +517,23 @@ impl Rechecked {
              AND NOT EXISTS(SELECT 1 FROM manifest_matches WHERE info_hash=?1 AND recoverable=1))"
         )
         .bind(topic)
-        .bind(self.state.as_str())
+        .bind(checked.state.as_str())
         .bind(TorrentVersion::V1Only.to_db_int())
-        .bind(self.length)
-        .bind(self.size)
+        .bind(checked.length)
+        .bind(checked.size)
         .bind(count)
         .fetch_one(&mut *tx)
         .await?;
         ensure!(current, "verified layout superseded");
-        self.evidence.replace(&mut tx, topic, count).await?;
-        let state = if self.state == TorrentState::Stopped {
+        checked.evidence.replace(&mut tx, topic, count).await?;
+        let state = if checked.state == TorrentState::Stopped {
             TorrentState::Stopped
-        } else if self.evidence.have.contains(&1) {
+        } else if checked.evidence.have.contains(&1) {
             TorrentState::Seeding
         } else {
             TorrentState::Registered
         };
-        if state != self.state {
+        if state != checked.state {
             sqlx::query("UPDATE torrents SET state=? WHERE info_hash=?")
                 .bind(state.as_str())
                 .bind(topic)
@@ -524,7 +543,7 @@ impl Rechecked {
         tx.commit().await?;
         Ok(CheckedCredit {
             state,
-            failures: self.evidence.failures,
+            failures: checked.evidence.failures,
         })
     }
 }

@@ -88,7 +88,8 @@ async fn interrupted_read(exhaust: bool) -> anyhow::Result<()> {
             },
         )
         .await?;
-        let outcome = catalog.publish_check(&check.refresh, checked).await;
+        let confirmed = checked.unwrap().confirm().await?;
+        let outcome = catalog.publish_check(&check.refresh, Some(confirmed)).await;
         assert_eq!(outcome.as_ref().unwrap(), &VerificationRead::Interrupted);
         start = tokio::time::Instant::now();
         pending.record(check, outcome).await?;
@@ -667,82 +668,102 @@ async fn interrupted_search_retains_run_but_a_disappeared_candidate_does_not() -
 /// clear persisted credit early, and stop must not queue behind piece reads.
 #[test]
 fn final_verification_serves_controls_and_never_reopens_a_stopped_view() -> anyhow::Result<()> {
-    use crate::db::own::TorrentState;
-    use sha1::{Digest, Sha1};
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
-        .build()?
-        .block_on(async {
-            let dir = tempfile::tempdir()?;
-            let path = dir.path().join("renamed");
-            std::fs::write(&path, [7; 32768])?;
-            let mut raw =
-                b"d4:infod6:lengthi32768e4:name1:x12:piece lengthi16384e6:pieces40:".to_vec();
-            raw.extend(Sha1::digest([7; 16384]).repeat(2));
-            raw.extend(b"ee");
-            let meta = crate::torrent::Metainfo::parse(&raw)?;
-            let topic = meta.info_hash;
-            let db = OwnDb::connect_in_memory().await?;
-            let routes = SwarmRoutes::default();
-            let mut catalog = SeedCatalog::new(
-                db.clone(),
-                routes.clone(),
-                [1; 20],
-                None,
-                Arc::new(TrackerClient::new()),
-            )
-            .http_seeding(true);
-            catalog.register_file(&path).await?;
-            catalog.register_metainfo(meta, None, None, None).await?;
-            assert!(routes.http_seed(&topic).await.is_some());
-            let (tx, rx) = CommandQueue::channel(2);
-            let (events, _) = tokio::sync::broadcast::channel(8);
-            let mut actor = SeedingLoop::new(catalog, rx, events);
-            let (release, held) = oneshot::channel::<()>();
-            let (ready, started) = oneshot::channel();
-            let block = tokio::task::spawn_blocking(move || {
-                let _ = ready.send(());
-                let _ = held.blocking_recv();
-            });
-            timeout(LIMIT, started).await??;
-            let task = tokio::spawn(async move {
+        .build()?;
+    for before_stamps in [false, true] {
+        runtime.block_on(stop_during_verification(before_stamps))?;
+    }
+    Ok(())
+}
+async fn stop_during_verification(before_stamps: bool) -> anyhow::Result<()> {
+    use crate::db::own::TorrentState;
+    use sha1::{Digest, Sha1};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("renamed");
+    std::fs::write(&path, [7; 32768])?;
+    let mut raw = b"d4:infod6:lengthi32768e4:name1:x12:piece lengthi16384e6:pieces40:".to_vec();
+    raw.extend(Sha1::digest([7; 16384]).repeat(2));
+    raw.extend(b"ee");
+    let meta = crate::torrent::Metainfo::parse(&raw)?;
+    let topic = meta.info_hash;
+    let db = OwnDb::connect_in_memory().await?;
+    let routes = SwarmRoutes::default();
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        routes.clone(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    )
+    .http_seeding(true);
+    catalog.register_file(&path).await?;
+    catalog.register_metainfo(meta, None, None, None).await?;
+    assert!(routes.http_seed(&topic).await.is_some());
+    let (tx, rx) = CommandQueue::channel(2);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let prepared = if before_stamps {
+        Some(
+            actor
+                .catalog
+                .final_check(topic)
+                .await?
+                .expect("eligible proof"),
+        )
+    } else {
+        None
+    };
+    let (release, held) = oneshot::channel::<()>();
+    let (ready, started) = oneshot::channel();
+    let block = tokio::task::spawn_blocking(move || {
+        let _ = ready.send(());
+        let _ = held.blocking_recv();
+    });
+    timeout(LIMIT, started).await??;
+    let task = tokio::spawn(async move {
+        let ticket = Refresh::inline(topic);
+        match prepared {
+            Some(evidence) => {
                 actor
-                    .refresh_scan_topic(&Check::from(Refresh::inline(topic)))
+                    .finish_verification(&ticket, Some(evidence), Overlap::default())
                     .await
-            });
-            let (reply, removed) = oneshot::channel();
-            tx.send(Command::UnregisterFile {
-                file: FileRef::Id(i64::MAX),
-                reply,
-            })
-            .await
-            .unwrap();
-            assert!(!timeout(LIMIT, removed).await???.0);
-            assert_eq!(db.count_have_pieces(&topic).await?.0, 2);
-            assert!(routes.http_seed(&topic).await.is_some());
-            let (reply, stopped) = oneshot::channel();
-            tx.send(Command::StopTorrent {
-                info_hash: topic,
-                reply,
-            })
-            .await
-            .unwrap();
-            timeout(LIMIT, stopped).await???;
-            assert!(!task.is_finished());
-            assert!(routes.http_seed(&topic).await.is_none());
-            std::fs::write(&path, [7; 16384])?;
-            release.send(()).unwrap();
-            block.await?;
-            timeout(LIMIT, task).await???;
-            assert!(routes.http_seed(&topic).await.is_none());
-            assert_eq!(
-                db.get_torrent_info(&topic).await?.unwrap().state,
-                TorrentState::Stopped
-            );
-            assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0]);
-            Ok(())
-        })
+            }
+            None => actor.refresh_scan_topic(&Check::from(ticket)).await,
+        }
+    });
+    let (reply, removed) = oneshot::channel();
+    tx.send(Command::UnregisterFile {
+        file: FileRef::Id(i64::MAX),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert!(!timeout(LIMIT, removed).await???.0);
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 2);
+    assert!(routes.http_seed(&topic).await.is_some());
+    let (reply, stopped) = oneshot::channel();
+    tx.send(Command::StopTorrent {
+        info_hash: topic,
+        reply,
+    })
+    .await
+    .unwrap();
+    timeout(LIMIT, stopped).await???;
+    assert!(!task.is_finished());
+    assert!(routes.http_seed(&topic).await.is_none());
+    std::fs::write(&path, [7; 16384])?;
+    release.send(()).unwrap();
+    block.await?;
+    timeout(LIMIT, task).await???;
+    assert!(routes.http_seed(&topic).await.is_none());
+    assert_eq!(
+        db.get_torrent_info(&topic).await?.unwrap().state,
+        TorrentState::Stopped
+    );
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0]);
+    Ok(())
 }
 
 /// Freeze only the blocking pool after registration. A command can finish

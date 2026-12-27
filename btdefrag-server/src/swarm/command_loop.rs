@@ -8,7 +8,11 @@
 use log::{info, warn};
 use tokio::sync::mpsc;
 
-use crate::db::own::{OwnDb, discovery::PendingScan, matching::VerificationRead};
+use crate::db::own::{
+    OwnDb,
+    discovery::{PendingScan, Refresh},
+    matching::{Rechecked, VerificationRead},
+};
 use crate::storage::scan::{ScanProgress, ScanResult, observe_ingest};
 use crate::swarm::catalog::{
     SeedCatalog,
@@ -352,20 +356,52 @@ impl SeedingLoop {
 
     async fn refresh_scan_topic(&mut self, check: &Check) -> anyhow::Result<VerificationRead> {
         let refresh = &check.refresh;
-        let topic = refresh.topic;
         let (checked, overlap) = self.scan_work(check.evaluate(&self.catalog), None).await?;
-        match self.catalog.publish_check(refresh, checked).await {
-            Err(error) if overlap.library || overlap.topics.contains(&topic) => {
-                // A control may have changed only part of this layout. Give
-                // surviving paths one fresh pass, never spin on a hot topic.
-                log::debug!("retrying overlapping scan verification: {error:#}");
-                let (fresh, _) = self
-                    .scan_work(self.catalog.final_check(topic), None)
+        self.finish_verification(refresh, checked, overlap).await
+    }
+
+    async fn finish_verification(
+        &mut self,
+        refresh: &Refresh,
+        checked: Option<Rechecked>,
+        overlap: Overlap,
+    ) -> anyhow::Result<VerificationRead> {
+        let topic = refresh.topic;
+        // Start the stamp pass only once the actor has accepted the read
+        // result. A long command may have run since the last piece read.
+        let (attempt, late) = match checked {
+            Some(checked) => {
+                let (confirmed, late) = self
+                    .scan_work(async move { Ok(checked.confirm().await) }, None)
                     .await?;
-                self.catalog.publish_check(refresh, fresh).await
+                let result = match confirmed {
+                    Ok(proof) => self.catalog.publish_check(refresh, Some(proof)).await,
+                    Err(error) => Err(error),
+                };
+                (result, late)
             }
-            result => result,
+            None => (
+                self.catalog.publish_check(refresh, None).await,
+                Overlap::default(),
+            ),
+        };
+        if let Err(error) = &attempt
+            && (overlap.library
+                || late.library
+                || overlap.topics.contains(&topic)
+                || late.topics.contains(&topic))
+        {
+            log::debug!("retrying overlapping scan verification: {error:#}");
+            let (fresh, _) = self
+                .scan_work(self.catalog.final_check(topic), None)
+                .await?;
+            let replacement = match fresh {
+                Some(fresh) => Some(self.scan_work(fresh.confirm(), None).await?.0),
+                None => None,
+            };
+            return self.catalog.publish_check(refresh, replacement).await;
         }
+        attempt
     }
 
     async fn scan_work<T: Send + 'static>(

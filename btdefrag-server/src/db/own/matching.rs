@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use sqlx::{SqliteConnection, types::Json};
 use std::os::unix::fs::MetadataExt;
 mod neighbors;
-pub(crate) use neighbors::{Neighbors, Rechecked, VerificationRead};
+pub(crate) use neighbors::{Confirmed, Neighbors, Rechecked, VerificationRead};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChangeTime(i64, i64);

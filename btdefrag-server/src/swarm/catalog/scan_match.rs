@@ -5,7 +5,8 @@ use crate::db::own::{
     MatchableTorrentFile,
     discovery::Refresh,
     matching::{
-        ChangeTime, Neighbors, Rechecked, Relocation, ScanCandidate, VerificationRead, WholeFile,
+        ChangeTime, Confirmed, Neighbors, Rechecked, Relocation, ScanCandidate, VerificationRead,
+        WholeFile,
     },
 };
 use std::collections::HashSet;
@@ -720,7 +721,7 @@ impl SeedCatalog {
     pub(in crate::swarm) async fn publish_check(
         &mut self,
         refresh: &Refresh,
-        checked: Option<Rechecked>,
+        checked: Option<Confirmed>,
     ) -> Result<VerificationRead> {
         let topic = refresh.topic;
         let Some(verified) = checked else {
@@ -750,7 +751,10 @@ impl SeedCatalog {
         let mut pending = self.apply_scan(pass, search, repairs);
         while let Some(check) = pending.next().await? {
             let outcome = async {
-                let checked = check.evaluate(self).await?;
+                let checked = match check.evaluate(self).await? {
+                    Some(proof) => Some(proof.confirm().await?),
+                    None => None,
+                };
                 self.publish_check(&check.refresh, checked).await
             }
             .await;
