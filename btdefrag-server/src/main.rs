@@ -614,7 +614,7 @@ async fn main() -> Result<()> {
                 extra_trackers: Some(extra_trackers.clone()),
                 ui_dir: args.ui_dir.clone(),
             };
-            let web_app = web::routes_with_scans(web_state, scans);
+            let web_app = web::routes_with_scans(web_state, scans.clone());
             let web_addr: std::net::SocketAddr = args
                 .web_listen
                 .parse()
@@ -632,6 +632,7 @@ async fn main() -> Result<()> {
     }
 
     let state = Arc::new(RwLock::new(ServerState {
+        scans: (scans, event_tx),
         dht,
         tracker_client,
         bitmagnet,

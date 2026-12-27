@@ -552,6 +552,7 @@ fn service(
         std::num::NonZeroU16::new(6881),
     );
     let state = ServerState {
+        scans: (Default::default(), tokio::sync::broadcast::channel(16).0),
         dht,
         tracker_client: tracker,
         bitmagnet: None,

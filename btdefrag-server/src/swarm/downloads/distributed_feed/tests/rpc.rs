@@ -54,6 +54,7 @@ async fn inspect() -> Result<()> {
     assert!(writer.put_mutable(&publication.0, None).await? > 0);
     let server = BtDefragRpc {
         state: Arc::new(RwLock::new(ServerState {
+            scans: (Default::default(), tokio::sync::broadcast::channel(16).0),
             dht: Some(reader),
             tracker_client: Arc::new(TrackerClient::new()),
             bitmagnet: None,

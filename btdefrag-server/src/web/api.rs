@@ -1526,29 +1526,8 @@ fn launch_scan(
         )));
     }
     let events = state.events.clone();
-    let _ = events.send(StateEvent::DataChanged);
     tokio::spawn(async move {
-        let (progress_tx, progress_rx) = mpsc::channel(64);
-        let fwd = tokio::spawn(tracker.clone().follow(progress_rx, events.clone()));
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let result = match command_tx.send(command(progress_tx, reply_tx)).await {
-            Err(send_err) => {
-                // Explicitly drop SendError<Command> so progress_tx closes and `fwd` terminates.
-                drop(send_err);
-                Err(anyhow::anyhow!("seeding loop unavailable"))
-            }
-            Ok(()) => match reply_rx.await {
-                Ok(res) => res,
-                Err(_) => Err(anyhow::anyhow!("seeding loop dropped reply")),
-            },
-        };
-
-        let _ = fwd.await;
-        match result {
-            Ok(scan_result) => tracker.finish_ok(scan_result),
-            Err(err) => tracker.interrupted(err),
-        }
-        let _ = events.send(StateEvent::DataChanged);
+        let _ = tracker.drive(command_tx, events, command, |_| {}).await;
     });
 
     Ok(ok_outcome(format!("Scanning {dir_str}")))

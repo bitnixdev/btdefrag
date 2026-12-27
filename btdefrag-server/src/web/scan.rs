@@ -12,7 +12,7 @@ mod tests;
 
 const MAX_REPORTED_ERRORS: usize = 20;
 
-/// Shared status for web-triggered and automatically resumed scans.
+/// Shared admission and status for HTTP, gRPC and recovered scans.
 #[derive(Clone, Default)]
 pub struct ScanTracker {
     inner: Arc<Mutex<Option<Tracked>>>,
@@ -154,10 +154,49 @@ impl ScanTracker {
         }
     }
 
-    pub(crate) async fn follow(
+    /// Drain progress independently of the initiating client. Only the
+    /// terminal result owns the full path list; the tracker keeps a summary.
+    pub(crate) async fn drive(
         self,
+        queue: crate::swarm::commands::CommandQueue,
+        events: EventTx,
+        command: impl FnOnce(
+            mpsc::Sender<ScanProgress>,
+            tokio::sync::oneshot::Sender<anyhow::Result<ScanResult>>,
+        ) -> crate::swarm::commands::Command,
+        observe: impl FnMut(&ScanProgress),
+    ) -> anyhow::Result<ScanResult> {
+        let _ = events.send(StateEvent::DataChanged);
+        let (progress, rx) = mpsc::channel(64);
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let request = command(progress, reply);
+        let submit = async move {
+            queue
+                .send(request)
+                .await
+                .map_err(|_| anyhow::anyhow!("seeding loop unavailable"))?;
+            result
+                .await
+                .map_err(|_| anyhow::anyhow!("seeding loop dropped reply"))?
+        };
+        let (result, ()) = tokio::join!(submit, self.observe(rx, events.clone(), observe));
+        match &result {
+            Ok(scan) => self.finish_ok(scan),
+            Err(error) => self.interrupted(error),
+        }
+        let _ = events.send(StateEvent::DataChanged);
+        result
+    }
+
+    pub(crate) async fn follow(self, progress_rx: mpsc::Receiver<ScanProgress>, events: EventTx) {
+        self.observe(progress_rx, events, |_| {}).await;
+    }
+
+    async fn observe(
+        &self,
         mut progress_rx: mpsc::Receiver<ScanProgress>,
         events: EventTx,
+        mut observe: impl FnMut(&ScanProgress),
     ) {
         const PROGRESS_EVENT_MIN_INTERVAL: std::time::Duration =
             std::time::Duration::from_millis(500);
@@ -181,6 +220,7 @@ impl ScanTracker {
                 crate::storage::scan::ScanProgress::Registering { .. } => 1,
                 crate::storage::scan::ScanProgress::Reconciling { .. } => 2,
             };
+            observe(&progress);
             self.record_progress(progress);
             let now = tokio::time::Instant::now();
             let phase_changed = last_phase != Some(phase_id);
@@ -299,7 +339,7 @@ impl ScanTracker {
         }
     }
 
-    pub(crate) fn finish_ok(&self, result: ScanResult) {
+    pub(crate) fn finish_ok(&self, result: &ScanResult) {
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
         if let Some(tracked) = guard.as_mut() {
             tracked.status = tracked.snapshot();
@@ -320,14 +360,15 @@ impl ScanTracker {
             status.current_path.clear();
             status.errors = result
                 .errors
-                .into_iter()
+                .iter()
                 .take(MAX_REPORTED_ERRORS)
+                .cloned()
                 .collect();
             status.error = None;
         }
     }
 
-    pub(crate) fn interrupted(&self, error: anyhow::Error) {
+    pub(crate) fn interrupted(&self, error: &anyhow::Error) {
         if error.is::<crate::storage::scan::PausedScan>() {
             self.finish_interrupted(None);
         } else {

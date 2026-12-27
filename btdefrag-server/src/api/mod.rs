@@ -12,8 +12,12 @@ use crate::storage::file_store::FileStore;
 use crate::swarm::commands::{Command, CommandQueue, FileRef};
 use crate::swarm::downloads::Downloads;
 
+#[cfg(test)]
+mod scan_tests;
+
 /// Shared server state accessible to all API handlers.
 pub struct ServerState {
+    pub scans: (crate::web::ScanTracker, crate::web::events::EventTx),
     pub dht: Option<crate::bep::bep_0005::node::DhtHandle>,
     pub tracker_client: Arc<crate::tracker::TrackerClient>,
     pub bitmagnet: Option<BitmagnetDb>,
@@ -35,7 +39,7 @@ async fn get_command_tx(state: &tokio::sync::RwLock<ServerState>) -> Result<Comm
     })
 }
 
-fn proto_scan_progress(progress: crate::storage::scan::ScanProgress) -> ScanProgress {
+fn proto_scan_progress(progress: &crate::storage::scan::ScanProgress) -> ScanProgress {
     use crate::storage::scan::ScanProgress as Domain;
     match progress {
         Domain::Walking => ScanProgress {
@@ -50,10 +54,10 @@ fn proto_scan_progress(progress: crate::storage::scan::ScanProgress) -> ScanProg
             ..
         } => ScanProgress {
             phase: "registering".into(),
-            files_found: found,
-            files_registered: registered,
-            files_skipped: skipped,
-            files_total: found,
+            files_found: *found,
+            files_registered: *registered,
+            files_skipped: *skipped,
+            files_total: *found,
             current_path: current.display().to_string(),
             ..Default::default()
         },
@@ -64,10 +68,10 @@ fn proto_scan_progress(progress: crate::storage::scan::ScanProgress) -> ScanProg
             ..
         } => ScanProgress {
             phase: "reconciling".into(),
-            files_found: found,
-            files_registered: registered,
-            files_skipped: skipped,
-            files_total: found,
+            files_found: *found,
+            files_registered: *registered,
+            files_skipped: *skipped,
+            files_total: *found,
             ..Default::default()
         },
     }
@@ -231,44 +235,42 @@ impl BtDefrag for BtDefragRpc {
 
         let command_tx = get_command_tx(&self.state).await?;
 
+        let (tracker, events) = self.state.read().await.scans.clone();
         let (resp_tx, resp_rx) = mpsc::channel(64);
-
+        if tracker.try_run(req.directories.join(", "), None).is_err() {
+            let _ = resp_tx.try_send(Ok(ScanProgress {
+                phase: "error".into(),
+                error: "directory scan already running".into(),
+                ..Default::default()
+            }));
+            return Ok(Response::new(ReceiverStream::new(resp_rx)));
+        }
         tokio::spawn(async move {
-            let (progress_tx, mut progress_rx) =
-                mpsc::channel::<crate::storage::scan::ScanProgress>(64);
-
-            // Forward progress updates to the gRPC stream
-            let resp_tx2 = resp_tx.clone();
-            let fwd = tokio::spawn(async move {
-                while let Some(p) = progress_rx.recv().await {
-                    if resp_tx2.send(Ok(proto_scan_progress(p))).await.is_err() {
-                        break; // client disconnected
-                    }
-                }
-            });
-
-            let (reply_tx, reply_rx) = oneshot::channel();
-            let send_result = command_tx
-                .send(Command::Scan {
-                    paths: req.directories,
-                    include_dotfiles: req.include_dotfiles,
-                    include_paths: true,
-                    progress_tx,
-                    reply: reply_tx,
-                })
+            let result = tracker
+                .drive(
+                    command_tx,
+                    events,
+                    move |progress_tx, reply| Command::Scan {
+                        paths: req.directories,
+                        include_dotfiles: req.include_dotfiles,
+                        include_paths: true,
+                        progress_tx,
+                        reply,
+                    },
+                    |progress| {
+                        // A slow reader can miss intermediate counters, never the
+                        // reconciliation transition or the terminal paths and errors.
+                        if resp_tx.capacity() > 2
+                            || matches!(
+                                progress,
+                                crate::storage::scan::ScanProgress::Reconciling { .. }
+                            )
+                        {
+                            let _ = resp_tx.try_send(Ok(proto_scan_progress(progress)));
+                        }
+                    },
+                )
                 .await;
-
-            let result = if send_result.is_err() {
-                Err(anyhow::anyhow!("seeding loop unavailable"))
-            } else {
-                match reply_rx.await {
-                    Ok(r) => r,
-                    Err(_) => Err(anyhow::anyhow!("seeding loop dropped reply")),
-                }
-            };
-
-            // Wait for progress forwarder to drain
-            let _ = fwd.await;
 
             // Send final message
             let final_msg = match result {

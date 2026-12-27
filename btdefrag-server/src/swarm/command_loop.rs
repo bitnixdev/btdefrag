@@ -174,7 +174,7 @@ impl SeedingLoop {
                 if let Some((_, next)) = requests.peek() {
                     tracker.advance(next.label(), next.run_id());
                 } else {
-                    match result {
+                    match &result {
                         Ok(scan) => tracker.finish_ok(scan),
                         Err(err) => tracker.interrupted(err),
                     }

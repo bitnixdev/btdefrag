@@ -282,6 +282,7 @@ impl Fixture {
         let tracker = TcpListener::bind("127.0.0.1:0").await?;
         let server = BtDefragRpc {
             state: Arc::new(RwLock::new(ServerState {
+                scans: (Default::default(), tokio::sync::broadcast::channel(16).0),
                 dht: Some(network.handle.clone()),
                 tracker_client: Arc::new(TrackerClient::new()),
                 own_db: Some(db.clone()),

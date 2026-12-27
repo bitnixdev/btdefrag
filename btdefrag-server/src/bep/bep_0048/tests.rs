@@ -134,6 +134,7 @@ struct TrackerFixture {
 impl TrackerFixture {
     async fn bind() -> Result<Self> {
         let state = ServerState {
+            scans: (Default::default(), tokio::sync::broadcast::channel(16).0),
             dht: None,
             tracker_client: Arc::new(TrackerClient::new()),
             bitmagnet: None,
