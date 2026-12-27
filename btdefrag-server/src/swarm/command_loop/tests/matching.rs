@@ -1,4 +1,5 @@
 use super::*;
+use crate::db::own::discovery::Refresh;
 use crate::swarm::commands::FileRef;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -11,6 +12,15 @@ const LIMIT: Duration = Duration::from_secs(5);
 #[tokio::test]
 async fn interrupted_piece_read_withdraws_only_that_piece_and_replays_on_reopen()
 -> anyhow::Result<()> {
+    interrupted_read(true).await
+}
+
+#[tokio::test]
+async fn transient_read_retries_in_process_and_serves_inbox_during_backoff() -> anyhow::Result<()> {
+    interrupted_read(false).await
+}
+
+async fn interrupted_read(exhaust: bool) -> anyhow::Result<()> {
     use crate::db::own::matching::Rechecked;
     use crate::storage::file_store::RegisterResult;
     use sha1::{Digest, Sha1};
@@ -63,23 +73,51 @@ async fn interrupted_piece_read_withdraws_only_that_piece_and_replays_on_reopen(
         )
         .await?;
     let mut pending = catalog.apply_scan(pass, Ok(None)).await;
-    let refresh = pending.next().await?.unwrap();
-    let checked = Rechecked::evaluate_with(db.clone(), topic, |layout, i, extent| {
-        if i == 1 {
-            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-        }
-        layout.read_available_piece(i, extent)
-    })
-    .await?;
-    let outcome = catalog.publish_check(&refresh, checked).await;
-    assert!(
-        outcome
-            .as_ref()
-            .unwrap_err()
-            .to_string()
-            .contains("transient")
-    );
-    pending.record(refresh, outcome).await?;
+    let mut start = tokio::time::Instant::now();
+    for _ in 0..if exhaust { 2 } else { 1 } {
+        let check = pending.next().await?.unwrap();
+        let checked = Rechecked::evaluate_with(db.clone(), topic, |layout, i, extent| {
+            if i == 1 {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+            layout.read_available_piece(i, extent)
+        })
+        .await?;
+        let outcome = catalog.publish_check(&check.refresh, checked).await;
+        assert_eq!(outcome.as_ref().unwrap(), &VerificationRead::Interrupted);
+        start = tokio::time::Instant::now();
+        pending.record(check, outcome).await?;
+    }
+    if !exhaust {
+        let check = pending.next().await?.unwrap();
+        let (tx, rx) = CommandQueue::channel(1);
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let mut actor = SeedingLoop::new(catalog, rx, events);
+        let (reply, mut busy) = oneshot::channel();
+        tx.send(Command::Scan {
+            paths: roots.to_vec(),
+            include_dotfiles: false,
+            include_paths: false,
+            progress_tx: progress,
+            reply,
+        })
+        .await
+        .unwrap();
+        let mut retry = Box::pin(actor.refresh_scan_topic(&check));
+        assert!(futures::poll!(&mut retry).is_pending());
+        assert!(busy.try_recv()?.is_err());
+        drop(tx);
+        let outcome = timeout(LIMIT, retry).await?;
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        assert_eq!(outcome.as_ref().unwrap(), &VerificationRead::Complete);
+        pending.record(check, outcome).await?;
+        assert!(pending.next().await?.is_none());
+        let done = pending.finish()?.reconciled().await?;
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 1]);
+        assert!(db.interrupted_scans().await?.is_empty());
+        return Ok(());
+    }
     assert!(pending.next().await?.is_none());
     assert!(pending.finish()?.reconciled().await.is_err());
     assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0]);
@@ -622,10 +660,11 @@ fn final_verification_serves_controls_and_never_reopens_a_stopped_view() -> anyh
                 let _ = held.blocking_recv();
             });
             timeout(LIMIT, started).await??;
-            let task =
-                tokio::spawn(
-                    async move { actor.refresh_scan_topic(&Refresh::inline(topic)).await },
-                );
+            let task = tokio::spawn(async move {
+                actor
+                    .refresh_scan_topic(&Check::from(Refresh::inline(topic)))
+                    .await
+            });
             let (reply, removed) = oneshot::channel();
             tx.send(Command::UnregisterFile {
                 file: FileRef::Id(i64::MAX),

@@ -8,14 +8,11 @@
 use log::{info, warn};
 use tokio::sync::mpsc;
 
-use crate::db::own::{
-    OwnDb,
-    discovery::{PendingScan, Refresh},
-};
+use crate::db::own::{OwnDb, discovery::PendingScan, matching::VerificationRead};
 use crate::storage::scan::{ScanProgress, ScanResult, observe_ingest};
 use crate::swarm::catalog::{
     SeedCatalog,
-    scan_match::{Evidence, Reconciliation},
+    scan_match::{Check, Evidence, Reconciliation},
 };
 use crate::swarm::commands::Command;
 use crate::web::ScanTracker;
@@ -354,11 +351,10 @@ impl SeedingLoop {
         }
     }
 
-    async fn refresh_scan_topic(&mut self, refresh: &Refresh) -> anyhow::Result<()> {
+    async fn refresh_scan_topic(&mut self, check: &Check) -> anyhow::Result<VerificationRead> {
+        let refresh = &check.refresh;
         let topic = refresh.topic;
-        let (checked, overlap) = self
-            .scan_work(self.catalog.final_check(topic), None)
-            .await?;
+        let (checked, overlap) = self.scan_work(check.evaluate(&self.catalog), None).await?;
         match self.catalog.publish_check(refresh, checked).await {
             Err(error) if overlap.library || overlap.topics.contains(&topic) => {
                 // A control may have changed only part of this layout. Give

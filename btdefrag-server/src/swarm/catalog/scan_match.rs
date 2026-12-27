@@ -4,7 +4,7 @@ use super::*;
 use crate::db::own::{
     MatchableTorrentFile,
     discovery::Refresh,
-    matching::{ChangeTime, Neighbors, Rechecked, ScanCandidate, WholeFile},
+    matching::{ChangeTime, Neighbors, Rechecked, ScanCandidate, VerificationRead, WholeFile},
 };
 use std::collections::HashSet;
 
@@ -1028,11 +1028,12 @@ impl SeedCatalog {
         &mut self,
         refresh: &Refresh,
         checked: Option<Rechecked>,
-    ) -> Result<()> {
+    ) -> Result<VerificationRead> {
         let topic = refresh.topic;
         let Some(verified) = checked else {
             refresh.before_fallback().await?;
-            return self.refresh_verified_torrent(topic).await;
+            self.refresh_verified_torrent(topic).await?;
+            return Ok(VerificationRead::Complete);
         };
         let credit = verified.publish_for(&self.db, refresh).await?;
         if credit.seeding() {
@@ -1040,7 +1041,7 @@ impl SeedCatalog {
         } else if let Some(old) = self.active_swarms.remove(&topic) {
             self.routes.unregister(&old.cancel()).await;
         }
-        credit.complete()
+        Ok(credit.completion())
     }
 
     pub(in crate::swarm) async fn finish_scan(
@@ -1049,13 +1050,13 @@ impl SeedCatalog {
         search: Result<Option<Evidence>>,
     ) -> Result<ScanResult> {
         let mut pending = self.apply_scan(pass, search).await;
-        while let Some(refresh) = pending.next().await? {
+        while let Some(check) = pending.next().await? {
             let outcome = async {
-                let checked = self.final_check(refresh.topic).await?;
-                self.publish_check(&refresh, checked).await
+                let checked = check.evaluate(self).await?;
+                self.publish_check(&check.refresh, checked).await
             }
             .await;
-            pending.record(refresh, outcome).await?;
+            pending.record(check, outcome).await?;
         }
         pending.finish()
     }
@@ -1101,6 +1102,8 @@ impl SeedCatalog {
             interrupted,
             result,
             topics: topics.into_iter(),
+            retries: Default::default(),
+            exhausted: false,
             started: std::time::Instant::now(),
             count: 0,
             after: None,
@@ -1108,7 +1111,95 @@ impl SeedCatalog {
     }
 }
 
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn final_retry_queue_bounds_waiting_topics_and_drains_each_once() -> Result<()> {
+    let mut pending = FinalScan {
+        retries: Default::default(),
+        exhausted: false,
+        interrupted: Interruption::default(),
+        result: ScanResult::default(),
+        topics: (0..71)
+            .map(|i| Refresh::inline([i; 20]))
+            .collect::<Vec<_>>()
+            .into_iter(),
+        after: None,
+        started: std::time::Instant::now(),
+        count: 0,
+    };
+    let mut attempts = [0u8; 71];
+    let start = tokio::time::Instant::now();
+    let mut first = Vec::new();
+    while let Some(check) = pending.next().await? {
+        let i = check.refresh.topic[0] as usize;
+        attempts[i] += 1;
+        if let Some(when) = check.deadline {
+            assert_eq!(attempts[i], 2);
+            if i == 0 {
+                assert_eq!(first, (0..33).collect::<Vec<_>>());
+                assert_eq!(when - start, std::time::Duration::from_millis(250));
+            }
+            tokio::time::sleep_until(when).await;
+        } else {
+            assert_eq!(attempts[i], 1);
+            first.push(i);
+        }
+        // One healthy first pass, one exhausted retry, everyone else
+        // fails exactly once. No failed topic can starve its siblings.
+        let outcome = if i == 1 || (attempts[i] == 2 && i != 70) {
+            VerificationRead::Complete
+        } else {
+            VerificationRead::Interrupted
+        };
+        pending.record(check, Ok(outcome)).await?;
+        assert!(pending.retries.len() <= 32);
+    }
+    assert_eq!(first, (0..71).collect::<Vec<_>>());
+    assert!(
+        attempts
+            .iter()
+            .enumerate()
+            .all(|(i, n)| *n == if i == 1 { 1 } else { 2 })
+    );
+    assert_eq!(pending.count, 71);
+    let done = pending.finish()?;
+    assert_eq!(done.errors.len(), 1);
+    assert!(done.errors[0].contains("failed twice"));
+    Ok(())
+}
+
+pub(in crate::swarm) struct Check {
+    pub(in crate::swarm) refresh: Refresh,
+    deadline: Option<tokio::time::Instant>,
+}
+impl From<Refresh> for Check {
+    fn from(refresh: Refresh) -> Self {
+        Self {
+            refresh,
+            deadline: None,
+        }
+    }
+}
+impl Check {
+    // Delay inside the worker, before any checkout or blocking read.
+    pub(in crate::swarm) fn evaluate(
+        &self,
+        catalog: &SeedCatalog,
+    ) -> impl Future<Output = Result<Option<Rechecked>>> + Send + 'static + use<> {
+        let deadline = self.deadline;
+        let read = catalog.final_check(self.refresh.topic);
+        async move {
+            if let Some(when) = deadline {
+                tokio::time::sleep_until(when).await;
+            }
+            read.await
+        }
+    }
+}
+
 pub(in crate::swarm) struct FinalScan {
+    retries: std::collections::VecDeque<(tokio::time::Instant, Refresh)>,
+    exhausted: bool,
     interrupted: Interruption,
     result: ScanResult,
     topics: std::vec::IntoIter<Refresh>,
@@ -1118,30 +1209,63 @@ pub(in crate::swarm) struct FinalScan {
 }
 
 impl FinalScan {
-    pub(in crate::swarm) async fn next(&mut self) -> Result<Option<Refresh>> {
+    // First passes continue through receipt pages during backoff. At
+    // capacity, wait for the oldest retry rather than growing the queue.
+    pub(in crate::swarm) async fn next(&mut self) -> Result<Option<Check>> {
+        if self.retries.len() == 32
+            || self
+                .retries
+                .front()
+                .is_some_and(|(when, _)| *when <= tokio::time::Instant::now())
+        {
+            return Ok(self.retry());
+        }
         if self.topics.len() == 0
+            && !self.exhausted
             && let Some(run) = &self.result.pending
         {
             let (after, page) = run.refresh_page(self.after).await?;
+            self.exhausted = page.is_empty();
             self.after = after;
             self.topics = page.into_iter();
         }
-        Ok(self.topics.next())
+        Ok(self.topics.next().map(Check::from).or_else(|| self.retry()))
+    }
+
+    fn retry(&mut self) -> Option<Check> {
+        self.retries.pop_front().map(|(deadline, refresh)| Check {
+            refresh,
+            deadline: Some(deadline),
+        })
     }
 
     pub(in crate::swarm) async fn record(
         &mut self,
-        refresh: Refresh,
-        outcome: Result<()>,
+        check: Check,
+        outcome: Result<VerificationRead>,
     ) -> Result<()> {
-        self.count += 1;
+        let Check { refresh, deadline } = check;
         let topic = refresh.topic;
-        if let Err(e) = outcome {
+        let error = match outcome {
+            Ok(VerificationRead::Complete) => {
+                refresh.acknowledge().await?;
+                None
+            }
+            Ok(VerificationRead::Interrupted) if deadline.is_none() => {
+                let retry_at = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+                self.retries.push_back((retry_at, refresh));
+                return Ok(());
+            }
+            Ok(VerificationRead::Interrupted) => Some(anyhow::anyhow!(
+                "transient verification read failed twice; retry scan or restart"
+            )),
+            Err(error) => Some(error),
+        };
+        self.count += 1;
+        if let Some(e) = error {
             let error = format!("refresh failed for {}: {e:#}", hex::encode(topic));
             warn!("post-scan {error}");
             self.result.errors.push(error);
-        } else {
-            refresh.acknowledge().await?;
         }
         Ok(())
     }

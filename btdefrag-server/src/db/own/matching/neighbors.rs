@@ -255,17 +255,23 @@ pub(crate) struct CheckedCredit {
     failures: Arc<ReadFailures>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VerificationRead {
+    Complete,
+    Interrupted,
+}
+
 impl CheckedCredit {
     pub(crate) fn seeding(&self) -> bool {
         self.state == TorrentState::Seeding
     }
 
-    pub(crate) fn complete(&self) -> Result<()> {
-        ensure!(
-            !self.failures.needs_retry(),
-            "transient verification read failure; retry scan or restart"
-        );
-        Ok(())
+    pub(crate) fn completion(&self) -> VerificationRead {
+        if self.failures.needs_retry() {
+            VerificationRead::Interrupted
+        } else {
+            VerificationRead::Complete
+        }
     }
 }
 
@@ -323,7 +329,10 @@ impl Rechecked {
     pub(crate) async fn publish(self, db: &OwnDb) -> Result<TorrentState> {
         let refresh = crate::db::own::discovery::Refresh::inline(self.topic);
         let credit = self.publish_for(db, &refresh).await?;
-        credit.complete()?;
+        ensure!(
+            credit.completion() == VerificationRead::Complete,
+            "transient verification read failure"
+        );
         Ok(credit.state)
     }
 
