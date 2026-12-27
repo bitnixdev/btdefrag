@@ -16,16 +16,20 @@ async fn missing_first_path_releases_only_slot_and_returns_with_new_bytes() -> R
     let (progress, _) = mpsc::channel(1);
     let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
     let catalog = async {
-        let first = rx.recv().await.context("no independent progress")?;
+        timeout(Duration::from_secs(3), async {
+            while db.count_managed_files().await? == 0 {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
         let pending: (String, i64) = sqlx::query_as(
             "SELECT path,failures FROM scan_observations WHERE failures>0 AND terminal_error IS NULL",
         )
         .fetch_one(&db.pool)
         .await?;
         assert_eq!(pending, (paths[0].display().to_string(), 1));
-        assert_eq!(first.files.len(), 1);
         fs::write(&paths[0], b"replaced while scanning")?;
-        let _ = first.reply.send(store.commit_batch(first.files).await);
         while let Some(batch) = rx.recv().await {
             let _ = batch.reply.send(store.commit_batch(batch.files).await);
         }

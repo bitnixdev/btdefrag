@@ -28,6 +28,95 @@ async fn boot(db: &OwnDb) -> Result<btdefrag_web_types::ScanStatusSummary> {
 }
 
 #[tokio::test]
+async fn crash_after_registration_keeps_reconciliation_pending_without_receipts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let database = tmp.path().join("index.db");
+    let root = tmp.path().join("library");
+    fs::create_dir(&root)?;
+    fs::write(root.join("file"), [19; 32768])?;
+    let db = OwnDb::connect(&database).await?;
+    let scan = DirectoryScan::new(FileStore::new(db.clone()));
+    let (progress, _) = mpsc::channel(1);
+    let (tx, _) = mpsc::channel(1);
+    let result = scan
+        .run(
+            &[root.display().to_string()],
+            false,
+            &progress,
+            Some(tx),
+            false,
+        )
+        .await?;
+    assert_eq!(result.files_registered, 1);
+    drop(result); // no reconciliation acknowledgement
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scan_ready")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    db.pool.close().await;
+    let db = OwnDb::connect(&database).await?;
+    let status = boot(&db).await?;
+    assert_eq!(status.phase, "done", "{status:?}");
+    assert_eq!(status.files_found, 1);
+    assert_eq!(status.rates.unwrap().bytes_hashed, 0);
+    assert_eq!(db.count_managed_files().await?, 1);
+    assert!(db.interrupted_scans().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_addition_rolls_back_receipt_and_restarts_without_rehash() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let database = tmp.path().join("index.db");
+    let root = tmp.path().join("library");
+    fs::create_dir(&root)?;
+    fs::write(root.join("file"), [7; 8192])?;
+    let db = OwnDb::connect(&database).await?;
+    sqlx::query(
+        "CREATE TRIGGER fail_location BEFORE INSERT ON file_locations
+                 BEGIN SELECT RAISE(ABORT,'location fault'); END",
+    )
+    .execute(&db.pool)
+    .await?;
+    let scan = DirectoryScan::new(FileStore::new(db.clone()));
+    let (progress, _) = mpsc::channel(1);
+    let (tx, _) = mpsc::channel(1);
+    let Err(error) = scan
+        .run(
+            &[root.display().to_string()],
+            false,
+            &progress,
+            Some(tx),
+            false,
+        )
+        .await
+    else {
+        panic!("injected fault was ignored");
+    };
+    assert!(format!("{error:#}").contains("location fault"), "{error:#}");
+    db.pool.close().await;
+    let db = OwnDb::connect(&database).await?;
+    assert_eq!(db.count_managed_files().await?, 0);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM scan_ready JOIN scan_inputs USING(path) WHERE sha256 IS NOT NULL",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(count, 1);
+    sqlx::query("DROP TRIGGER fail_location")
+        .execute(&db.pool)
+        .await?;
+    let status = boot(&db).await?;
+    assert_eq!(status.phase, "done", "{status:?}");
+    assert_eq!(status.files_registered, 1);
+    assert_eq!(status.rates.unwrap().bytes_hashed, 0);
+    assert_eq!(db.count_managed_files().await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_resumes_unwalked_and_prepared_runs_without_a_command() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let database = tmp.path().join("index.db");

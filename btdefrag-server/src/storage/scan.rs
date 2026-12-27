@@ -84,6 +84,18 @@ pub struct ScanResult {
     pub edited_paths: Vec<String>,
     /// Scanned `(file_id, canonical_disk_path)` pairs observed during this scan.
     pub seen_files: Vec<(i64, String)>,
+    pending: Option<Discovery>,
+}
+
+impl ScanResult {
+    /// While the catalog is occupied, the run itself remains durable evidence
+    /// of pending reconciliation, even after all additive receipts are gone.
+    pub(crate) async fn reconciled(mut self) -> Result<Self> {
+        if let Some(run) = self.pending.take() {
+            self.errors.extend(run.finish().await?);
+        }
+        Ok(self)
+    }
 }
 
 /// A directory scan that walks paths and registers files via FileStore.
@@ -241,7 +253,7 @@ impl DirectoryScan {
         let mut exhausted = false;
         loop {
             if let (Some(run), Some(tx)) = (&discovery, &batches) {
-                registration.dispatch(run, tx);
+                registration.dispatch(run, &self.file_store, tx);
             }
             let done = exhausted && registration.is_empty();
             let rows = if done {
@@ -331,9 +343,6 @@ impl DirectoryScan {
         }
 
         let files_found = totals.borrow().files;
-        if let Some(run) = discovery {
-            errors.extend(run.finish().await?);
-        }
         let ids: Vec<i64> = seen_files_map.keys().copied().collect();
         let seen_files: Vec<(i64, String)> = seen_files_map.into_iter().collect();
         match self.file_store.count_paused(&ids).await {
@@ -350,7 +359,7 @@ impl DirectoryScan {
         }
 
         info!(
-            "scan complete: {} found, {} registered, {} skipped, {} errors",
+            "scan registration complete: {} found, {} registered, {} skipped, {} errors",
             files_found,
             files_registered,
             files_skipped,
@@ -365,6 +374,7 @@ impl DirectoryScan {
             file_paths,
             edited_paths,
             seen_files,
+            pending: discovery,
         })
     }
 }

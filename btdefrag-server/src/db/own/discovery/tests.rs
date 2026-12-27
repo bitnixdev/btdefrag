@@ -212,14 +212,19 @@ async fn hardlinks_share_hash_work_but_every_location_is_verified() -> Result<()
 }
 
 #[tokio::test]
-async fn discovery_and_hashing_commit_while_catalog_holds_first_registration() -> Result<()> {
+async fn additions_keep_registering_while_catalog_holds_first_edit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let count = PAGE * 3;
-    for i in 0..count {
-        fs::write(dir.path().join(i.to_string()), i.to_le_bytes())?;
-    }
     let db = OwnDb::connect_in_memory().await?;
     let store = FileStore::new(db.clone());
+    for i in 0..count {
+        let path = dir.path().join(i.to_string());
+        if i % 2 == 0 {
+            fs::write(&path, b"old")?;
+            store.register_file(&path).await?;
+        }
+        fs::write(path, i.to_le_bytes())?;
+    }
     let scan = DirectoryScan::new(store.clone());
     let paths = [dir.path().display().to_string()];
     let (progress, _) = mpsc::channel(1);
@@ -231,17 +236,20 @@ async fn discovery_and_hashing_commit_while_catalog_holds_first_registration() -
                 "SELECT (SELECT count(*) FROM scan_observations), (SELECT count(*) FROM scan_frontier WHERE complete=0),
                 (SELECT count(*) FROM scan_ready JOIN scan_inputs USING(path) WHERE sha256 IS NOT NULL)"
             ).fetch_one(&db.pool).await?;
-            if pending == 0 && ready == count as i64 {
+            if pending == 0
+                && ready == count as i64 / 2
+                && db.count_managed_files().await? == count as u64 / 2 + 1
+            {
                 assert_eq!(found, count as i64);
                 break;
             }
             tokio::task::yield_now().await;
         }
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM managed_files")
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM file_locations")
                 .fetch_one(&db.pool)
                 .await?,
-            0
+            count as i64
         );
         let mut next = Some(batch);
         while let Some(batch) = next {

@@ -130,7 +130,7 @@ impl FileStore {
         self.prepare_observed(path, scan, None).await
     }
 
-    pub(super) async fn prepare_observed(
+    pub(crate) async fn prepare_observed(
         &self,
         path: &Path,
         scan: Option<std::sync::Arc<ScanHashes>>,
@@ -177,7 +177,7 @@ impl FileStore {
 
     /// Mark each registration ready in the same transaction as its digest.
     /// Downstream latency must not occupy a hash slot.
-    pub(super) async fn stage(
+    pub(crate) async fn stage(
         &self,
         files: &[PreparedFile],
     ) -> Result<std::ops::RangeInclusive<i64>> {
@@ -210,17 +210,60 @@ impl FileStore {
         Ok(range)
     }
 
+    /// Return a sparse range of edits for the catalog. An unrelated addition
+    /// never waits for a live withdrawal or a torrent match.
+    pub(super) async fn commit_additions(
+        &self,
+        page: Vec<Receipt>,
+    ) -> Result<(
+        Vec<Result<Registration>>,
+        Option<std::ops::RangeInclusive<i64>>,
+    )> {
+        let mut tx = self.db.begin_scan_batch().await?;
+        let taken = Receipt::take_additions(&mut tx, &page).await?;
+        let mut deferred = None;
+        let mut rows = Vec::new();
+        let mut files = Vec::with_capacity(taken.len());
+        for receipt in page {
+            if !taken.contains(&receipt.id) {
+                let range = deferred.get_or_insert(receipt.id..=receipt.id);
+                *range = *range.start()..=receipt.id;
+                continue;
+            }
+            match PreparedFile::from_receipt(receipt) {
+                Ok(file) => files.push(file),
+                Err(error) => rows.push(Err(error)),
+            }
+        }
+        rows.extend(Self::register(&mut tx, files).await?);
+        anyhow::ensure!(
+            rows.iter().flatten().all(|row| row.edited.is_empty()),
+            "registration requires catalog withdrawal"
+        );
+        tx.commit().await?;
+        Ok((rows, deferred))
+    }
+
     pub(crate) async fn commit_batch(
         &self,
         files: Vec<PreparedFile>,
     ) -> Result<Vec<Result<Registration>>> {
-        let mut rows = Vec::with_capacity(files.len());
         if files.is_empty() {
-            return Ok(rows);
+            return Ok(Vec::new());
         }
         // Hashes can wait behind another catalog command. Never publish stale evidence.
         use crate::storage::scan::observe_ingest;
         let mut tx = observe_ingest("registration.begin", self.db.begin_scan_batch()).await?;
+        let rows = Self::register(&mut tx, files).await?;
+        observe_ingest("registration.commit", tx.commit()).await?;
+        Ok(rows)
+    }
+
+    async fn register(
+        tx: &mut sqlx::SqliteConnection,
+        files: Vec<PreparedFile>,
+    ) -> Result<Vec<Result<Registration>>> {
+        let mut rows = Vec::with_capacity(files.len());
         let started = std::time::Instant::now();
         for file in files {
             let PreparedFile {
@@ -230,7 +273,7 @@ impl FileStore {
                 claim,
             } = file;
             if let Some(claim) = claim
-                && !claim.current(&mut tx, &path).await?
+                && !claim.current(tx, &path).await?
             {
                 rows.push(Err(anyhow::anyhow!(
                     "scan observation superseded or detached: {path}"
@@ -254,14 +297,8 @@ impl FileStore {
                 Identity::Known(id) => {
                     // Detach or an edit may have retired the observed identity
                     // while this batch waited for the catalog.
-                    if OwnDb::verified_inode(
-                        &mut tx,
-                        stamp.inode,
-                        stamp.device,
-                        stamp.size,
-                        stamp.mtime,
-                    )
-                    .await?
+                    if OwnDb::verified_inode(tx, stamp.inode, stamp.device, stamp.size, stamp.mtime)
+                        .await?
                         != Some(id)
                     {
                         rows.push(Err(anyhow::anyhow!(
@@ -275,7 +312,7 @@ impl FileStore {
                 | Identity::Shared(ScanDigest { sha, root })
                 | Identity::Restored(ScanDigest { sha, root }) => {
                     let id = OwnDb::store_digest(
-                        &mut tx,
+                        tx,
                         &sha,
                         stamp.size,
                         root.as_ref().map(|r| r.as_slice()),
@@ -284,22 +321,15 @@ impl FileStore {
                     (id, RegisterResult::Registered(id))
                 }
             };
-            let edited = OwnDb::store_location(
-                &mut tx,
-                id,
-                &path,
-                stamp.inode,
-                stamp.device,
-                Some(stamp.mtime),
-            )
-            .await?;
+            let edited =
+                OwnDb::store_location(tx, id, &path, stamp.inode, stamp.device, Some(stamp.mtime))
+                    .await?;
             rows.push(Ok(Registration {
                 path,
                 result,
                 edited,
             }));
         }
-        observe_ingest("registration.commit", tx.commit()).await?;
         log::debug!(
             "ingest registration rows={} transaction_us={}",
             rows.len(),

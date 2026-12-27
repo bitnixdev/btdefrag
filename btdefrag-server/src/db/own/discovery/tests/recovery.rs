@@ -86,25 +86,16 @@ async fn failed_cleanup_cannot_resume_retired_work() -> Result<()> {
     Ok(())
 }
 
-/// Stop at the real catalog boundary, after hashing but before any identity or
-/// location can be published. The interrupted run must remain resumable.
+/// Stop after durable staging, before the independent consumer takes the receipt.
 async fn interrupt(db: &OwnDb, root: &Path, hidden: bool) -> Result<PreparedFile> {
-    let scan = DirectoryScan::new(FileStore::new(db.clone()));
-    let roots = [root.display().to_string()];
-    let (progress, _) = mpsc::channel(1);
-    let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
-    let (result, batch) = tokio::join!(
-        scan.run(&roots, hidden, &progress, Some(tx), false),
-        async {
-            let ScanBatch { files, reply } = rx.recv().await.context("no catalog batch")?;
-            drop(reply);
-            Ok::<_, anyhow::Error>(files)
-        }
-    );
-    assert!(result.is_err());
-    let mut files = batch?;
+    let store = FileStore::new(db.clone());
+    let run = db.discovery(&[root.display().to_string()], hidden).await?;
+    let mut files: Vec<_> = run.start().1.try_collect().await?;
     assert_eq!(files.len(), 1);
-    Ok(files.pop().unwrap())
+    let (path, _, row) = files.pop().unwrap();
+    let prepared = store.prepare_observed(&path, None, row).await?;
+    store.stage(std::slice::from_ref(&prepared)).await?;
+    Ok(prepared)
 }
 
 #[tokio::test]
@@ -204,7 +195,7 @@ async fn unregister_fences_a_queued_new_digest_and_replay_but_not_a_new_scan() -
             let _ = batch.reply.send(store.commit_batch(batch.files).await);
         }
     });
-    let result = result?;
+    let result = result?.reconciled().await?;
     assert_eq!(result.files_registered, 0);
     assert!(result.errors.iter().any(|e| e.contains("detached")));
     assert_eq!(db.count_managed_files().await?, 0);

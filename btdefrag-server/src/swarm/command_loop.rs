@@ -180,8 +180,8 @@ impl SeedingLoop {
                 ScanRequest::Resume(pending) => scan.resume(pending, &progress, tx).await,
             }
         });
-        // Hash and stage while the catalog restores live swarms. Only publication
-        // is serialized with that work, exactly as for a new scan.
+        // Additions can register while the catalog restores live swarms.
+        // Only content changes require serialized withdrawal.
         if startup {
             self.resume_seeding().await;
         }
@@ -189,21 +189,25 @@ impl SeedingLoop {
             tokio::select! {
                 Some(result) = work.join_next() => break result??,
                 Some(batch) = batches.recv() => {
-                    let result = observe_ingest("catalog.registration", self.catalog.commit_scan_batch(batch.files)).await;
+                    let result = observe_ingest("catalog.scan_edits", self.catalog.commit_scan_batch(batch.files)).await;
                     let _ = batch.reply.send(result);
                 }
                 Some(other) = self.rx.recv() => {
                     let stage = match &other {
-                        Command::AddTorrent { .. } => "registration.blocked_by_add_torrent",
-                        Command::RegisterMetainfo { .. } => "registration.blocked_by_registration",
-                        Command::AttachPaths { .. } => "registration.blocked_by_attach",
-                        _ => "registration.blocked_by_catalog_command",
+                        Command::AddTorrent { .. } => "catalog.scan_edits.blocked_by_add_torrent",
+                        Command::RegisterMetainfo { .. } => "catalog.scan_edits.blocked_by_registration",
+                        Command::AttachPaths { .. } => "catalog.scan_edits.blocked_by_attach",
+                        _ => "catalog.scan_edits.blocked_by_catalog_command",
                     };
                     observe_ingest(stage, self.handle_command(other)).await;
                 }
             }
         };
-        self.catalog.finish_scan(result, &progress_tx).await
+        self.catalog
+            .finish_scan(result, &progress_tx)
+            .await?
+            .reconciled()
+            .await
     }
 
     fn emit_event(&self) {
@@ -440,13 +444,13 @@ mod tests {
                     ..
                 } = event
                     && rates.hashed == COUNT * 32768
+                    && registered == COUNT
                 {
                     assert_eq!(found, COUNT);
-                    assert_eq!(registered, 0);
                     return;
                 }
             }
-            panic!("scan closed before hashing the backlog");
+            panic!("scan closed before registering the backlog");
         })
         .await?;
         assert!(matches!(

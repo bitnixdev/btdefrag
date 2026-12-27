@@ -24,6 +24,35 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
+    /// Remove only additive receipts, inside the same writer transaction as
+    /// location registration. Leave potential content changes for the live
+    /// catalog. The scan_inputs digest survives until run retirement.
+    pub(crate) async fn take_additions(
+        tx: &mut SqliteConnection,
+        page: &[Self],
+    ) -> Result<Vec<i64>> {
+        let first = page.first().context("empty registration page")?;
+        let last = page.last().context("missing registration boundary")?;
+        super::ensure_lease(tx, first.claim.run_id, first.claim.lease).await?;
+        Ok(sqlx::query_scalar(
+            "DELETE FROM scan_ready AS r
+             WHERE r.run_id=? AND r.lease=? AND r.id BETWEEN ? AND ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM file_locations fl JOIN managed_files mf ON mf.id=fl.file_id
+                 WHERE fl.path=r.canonical AND CASE WHEN r.known_id IS NOT NULL
+                   THEN fl.file_id<>r.known_id
+                   ELSE mf.content_sha256 IS NOT (SELECT sha256 FROM scan_inputs WHERE path=r.path)
+                 END
+               ) RETURNING id",
+        )
+        .bind(first.claim.run_id)
+        .bind(first.claim.lease)
+        .bind(first.id)
+        .bind(last.id)
+        .fetch_all(tx)
+        .await?)
+    }
+
     pub(crate) fn digest(&mut self) -> Result<Digest> {
         anyhow::ensure!(
             self.claim.generation == self.current_generation,
