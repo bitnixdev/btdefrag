@@ -333,6 +333,19 @@ pub enum ScanRootIssue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DiscoveryStep {
+    Restoring,
+    Frontier,
+    Enumerating,
+    WaitingForWriter,
+    OpeningTransaction,
+    Saving,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AdditionStep {
     Loading,
     WaitingForWriter,
@@ -413,6 +426,9 @@ pub struct ScanPipeline {
     pub reconciliation_ms: u64,
     pub matching: Option<ScanMatching>,
     pub discovery_complete: bool,
+    pub discovery_step: Option<DiscoveryStep>,
+    #[serde(default)]
+    pub discovery_pages: u64,
     pub preparation_complete: bool,
     pub registration_complete: bool,
     pub reconciliation_complete: bool,

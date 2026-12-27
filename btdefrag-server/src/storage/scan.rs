@@ -105,6 +105,8 @@ pub struct ScanActivity {
     pub lease: Option<i64>,
     pub run_id: Option<i64>,
     pub discovery_complete: bool,
+    pub discovery_step: Option<btdefrag_web_types::DiscoveryStep>,
+    pub discovery_pages: u64,
     pub preparation_complete: bool,
     pub registration_complete: bool,
     pub prepared: u64,
@@ -442,6 +444,11 @@ impl DirectoryScan {
                         run_id,
                         matched_pages: matched_pages.unwrap_or_default(),
                         discovery_complete: snapshot.complete,
+                        discovery_step: discovery
+                            .as_ref()
+                            .filter(|_| !snapshot.complete)
+                            .map(Discovery::walk_step),
+                        discovery_pages: snapshot.pages,
                         preparation_complete: exhausted,
                         registration_complete: done,
                         active,

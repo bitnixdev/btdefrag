@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use btdefrag_web_types::DiscoveryStep;
 use futures::Stream;
 use sqlx::QueryBuilder;
 use tokio::sync::{mpsc, watch};
@@ -40,12 +41,16 @@ pub(crate) struct Discovery {
     id: i64,
     lease: i64,
     include_dotfiles: bool,
+    // Independent from the work watch: observing a writer wait should not
+    // wake the job scheduler or publish an uncommitted page.
+    walk_step: std::sync::Arc<std::sync::Mutex<DiscoveryStep>>,
     matched_pages: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Totals {
     pub walk_errors: u64,
+    pub pages: u64,
     pub files: u64,
     pub bytes: u64,
     pub(crate) latest: Option<i64>,
@@ -182,6 +187,7 @@ impl OwnDb {
             id,
             lease,
             matched_pages: Default::default(),
+            walk_step: std::sync::Mutex::new(DiscoveryStep::Restoring).into(),
             include_dotfiles,
         })
     }
@@ -257,6 +263,13 @@ impl Discovery {
         Ok(changed.rows_affected() == 1)
     }
 
+    pub(crate) fn walk_step(&self) -> DiscoveryStep {
+        *self.walk_step.lock().expect("discovery step poisoned")
+    }
+    fn walking(&self, step: DiscoveryStep) {
+        *self.walk_step.lock().expect("discovery step poisoned") = step;
+    }
+
     pub(crate) fn progress(&self) -> (i64, u64) {
         (
             self.id,
@@ -306,8 +319,11 @@ impl Discovery {
     }
 
     async fn persist(&self, batch: Batch, finished: Option<i64>) -> Result<Totals> {
+        self.walking(DiscoveryStep::WaitingForWriter);
         let mut writer = self.db.scan_writer().await?;
+        self.walking(DiscoveryStep::OpeningTransaction);
         let mut tx = writer.begin().await?;
+        self.walking(DiscoveryStep::Saving);
         ensure_lease(&mut tx, self.id, self.lease).await?;
         let mut added = Totals::default();
         if !batch.files.is_empty() {
@@ -366,6 +382,7 @@ impl Discovery {
 
     async fn walk(&self, tx: &watch::Sender<Totals>) -> Result<()> {
         // No jobs are visible until the initial totals are published.
+        self.walking(DiscoveryStep::Restoring);
         self.prepare_retries().await?;
         let (files, bytes, latest, walk_errors): (i64, i64, Option<i64>, i64) = sqlx::query_as(
             "SELECT count(*), coalesce(sum(size),0), max(id),
@@ -377,20 +394,25 @@ impl Discovery {
         .await?;
         let mut totals = Totals {
             walk_errors: walk_errors as u64,
+            pages: 0,
             latest,
             complete: false,
             files: files as u64,
             bytes: bytes as u64,
         };
         tx.send_replace(totals);
+        self.walking(DiscoveryStep::Frontier);
         while let Some((dir, path, root)) = sqlx::query_as::<_,(i64,String,bool)>(
             "SELECT id,path,is_root FROM scan_frontier WHERE run_id=? AND complete=0 ORDER BY id LIMIT 1"
         ).bind(self.id).fetch_optional(&self.db.pool).await? {
+            self.walking(DiscoveryStep::Enumerating);
             let (sender, mut batches) = mpsc::channel(2);
             let hidden = self.include_dotfiles;
             let task = tokio::task::spawn_blocking(move || Batch::enumerate(path, root, hidden, sender));
             while let Some((batch,last)) = batches.recv().await {
                 let added = self.persist(batch, last.then_some(dir)).await?;
+                totals.pages+=1;
+                self.walking(DiscoveryStep::Enumerating);
                 totals.latest = totals.latest.max(added.latest);
                 totals.walk_errors+=added.walk_errors;
                 totals.files += added.files;
@@ -398,6 +420,7 @@ impl Discovery {
                 tx.send_replace(totals);
             }
             task.await?;
+            self.walking(DiscoveryStep::Frontier);
         }
         totals.complete = true;
         tx.send_replace(totals);

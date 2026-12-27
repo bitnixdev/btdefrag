@@ -991,6 +991,21 @@ impl ScanStatusItem {
         } else {
             "Searching"
         };
+        let mut discovery = format!("{discovery} · {} found", self.files_found);
+        if !p.discovery_complete
+            && let Some(step) = p.discovery_step
+        {
+            use btdefrag_web_types::DiscoveryStep;
+            discovery.push_str(match step {
+                DiscoveryStep::Restoring => " · loading checkpoint",
+                DiscoveryStep::Frontier => " · loading next directory",
+                DiscoveryStep::Enumerating => " · reading directory",
+                DiscoveryStep::WaitingForWriter => " · waiting for database writer",
+                DiscoveryStep::OpeningTransaction => " · opening write transaction",
+                DiscoveryStep::Saving => " · saving discoveries",
+                DiscoveryStep::Unknown => "",
+            });
+        }
         let pending = self.files_found.saturating_sub(p.prepared);
         let mut preparation = if p.preparation_complete {
             "Complete".to_owned()
@@ -1096,13 +1111,7 @@ impl ScanStatusItem {
             "Waiting for matches".to_owned()
         };
         vec![
-            (
-                "Discovery",
-                with_age(
-                    format!("{discovery} · {} found", self.files_found),
-                    p.discovery_idle_ms,
-                ),
-            ),
+            ("Discovery", with_age(discovery, p.discovery_idle_ms)),
             ("Hashing", with_age(preparation, p.preparation_idle_ms)),
             (
                 "Registration",

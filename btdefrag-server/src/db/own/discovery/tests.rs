@@ -133,6 +133,38 @@ async fn failed_directory_checkpoint_keeps_committed_pages_available_for_retry()
 }
 
 #[tokio::test]
+async fn empty_directory_pages_advance_only_after_writer_admission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for i in 0..PAGE + 1 {
+        fs::create_dir(dir.path().join(i.to_string()))?;
+    }
+    let roots = [dir.path().display().to_string()];
+    let db = OwnDb::connect_in_memory().await?;
+    let run = db.discovery(&roots, false).await?;
+    let guard = db.scan_writes.lock().await;
+    let (totals, paths) = run.start();
+    timeout(Duration::from_secs(5), async {
+        while run.walk_step() != DiscoveryStep::WaitingForWriter {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(totals.borrow().pages, 0);
+    assert!(!totals.borrow().complete);
+    drop(guard);
+    assert!(paths.try_collect::<Vec<_>>().await?.is_empty());
+    assert_eq!(totals.borrow().files, 0);
+    assert_eq!(totals.borrow().pages, PAGE as u64 + 3);
+    assert!(totals.borrow().complete);
+    let resumed = db.discovery(&roots, false).await?;
+    let (new, paths) = resumed.start();
+    assert!(paths.try_collect::<Vec<_>>().await?.is_empty());
+    assert_eq!(new.borrow().pages, 0);
+    assert!(new.borrow().complete);
+    Ok(())
+}
+
+#[tokio::test]
 async fn overlapping_roots_preserve_hidden_policy_links_and_walk_errors() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

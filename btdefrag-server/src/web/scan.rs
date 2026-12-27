@@ -286,6 +286,8 @@ impl ScanTracker {
                     run_id: a.run_id,
                     lease: a.lease,
                     discovery_complete: a.discovery_complete,
+                    discovery_step: a.discovery_step,
+                    discovery_pages: a.discovery_pages,
                     preparation_complete: a.preparation_complete,
                     registration_complete: a.registration_complete,
                     prepared: a.prepared,
@@ -335,7 +337,9 @@ impl ScanTracker {
                 status.current_path.clear();
             }
         }
-        let discovered = previous_found != status.files_found;
+        let discovered = previous_found != status.files_found
+            || previous.as_ref().map(|p| p.discovery_pages)
+                != status.pipeline.as_ref().map(|p| p.discovery_pages);
         let registered = previous_registered != (status.files_registered, status.files_skipped);
         let hashed = previous_hashed != status.rates.as_ref().map(|r| r.bytes_hashed);
         if discovered {

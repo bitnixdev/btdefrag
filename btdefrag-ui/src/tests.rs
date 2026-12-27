@@ -2475,6 +2475,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
                 active_jobs: 12,
                 capacity_waiters: 3,
                 oldest_job_ms: Some(15999),
+                discovery_step: Some(btdefrag_web_types::DiscoveryStep::Enumerating),
                 failures: Some(btdefrag_web_types::ScanFailures {
                     discovery: 1,
                     exhausted_reads: 2,
@@ -2506,7 +2507,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
             "/offline/media",
             "Pending: discovery, verification",
             "Restore the original mount",
-            "Searching · 10500 found",
+            "Searching · 10500 found · reading directory",
             "12 active · 300 unfinished · 1.0 GiB",
             "64.0 MiB · oldest 92s",
             "additions waiting for database writer",

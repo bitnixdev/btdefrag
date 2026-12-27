@@ -75,6 +75,38 @@ async fn new_input_does_not_hide_stalled_consumers() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn writer_wait_is_not_discovery_progress_but_an_empty_page_is() {
+    use btdefrag_web_types::DiscoveryStep;
+    let tracker = ScanTracker::new();
+    tracker.try_start("root".into()).unwrap();
+    let report = |pages, step| {
+        let mut event = sample(0, 0, 0);
+        let ScanProgress::Registering { activity, .. } = &mut event else {
+            unreachable!()
+        };
+        activity.discovery_pages = pages;
+        activity.discovery_step = Some(step);
+        tracker.record_progress(event);
+    };
+    report(0, DiscoveryStep::Enumerating);
+    tokio::time::advance(Duration::from_secs(7)).await;
+    report(0, DiscoveryStep::WaitingForWriter);
+    let p = tracker.snapshot().unwrap().pipeline.unwrap();
+    assert_eq!(p.discovery_idle_ms, 7000);
+    assert_eq!(p.discovery_step, Some(DiscoveryStep::WaitingForWriter));
+    report(1, DiscoveryStep::Enumerating);
+    assert_eq!(
+        tracker
+            .snapshot()
+            .unwrap()
+            .pipeline
+            .unwrap()
+            .discovery_idle_ms,
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn dispatch_age_is_not_output_or_idle_time() {
     let tracker = ScanTracker::new();
     tracker.try_start("root".into()).unwrap();
