@@ -23,7 +23,7 @@ use crate::swarm::downloads::Downloads;
 use crate::tracker::TrackerClient;
 
 use super::events::{EventTx, StateEvent};
-use super::{AppState, routes};
+use super::{AppState, ScanTracker, routes_with_scans};
 
 struct TestServer {
     addr: std::net::SocketAddr,
@@ -34,10 +34,14 @@ struct TestServer {
 
 impl TestServer {
     async fn start(state: AppState) -> Self {
+        Self::with_scans(state, ScanTracker::default()).await
+    }
+
+    async fn with_scans(state: AppState, tracker: ScanTracker) -> Self {
         let events = state.events.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = routes(state);
+        let app = routes_with_scans(state, tracker);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });

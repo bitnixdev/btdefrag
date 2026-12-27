@@ -2,16 +2,34 @@ use super::*;
 use crate::swarm::{catalog::SeedCatalog, command_loop::SeedingLoop, inbound::SwarmRoutes};
 use std::{path::Path, time::Instant};
 
-/// Time the same command as a web scan, including SQLite staging, registration,
-/// cleanup and reconciliation. Probe a warmed HTTP connection throughout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Load {
+    Bare,
+    Tracked,
+    Invalidations,
+    Poll,
+    Baseline,
+}
+
+struct Samples {
+    elapsed: Duration,
+    dashboard: Vec<Duration>,
+    controls: Vec<Duration>,
+    live: usize,
+}
+
+/// Keep the original throughput comparison (untracked + aggressive polling)
+/// comparable. Other cases also issue no-op catalog controls throughout.
 async fn catalog_scan(
     db: OwnDb,
     root: &Path,
     workers: u8,
     count: usize,
-) -> anyhow::Result<(Duration, Vec<Duration>)> {
+    load: Load,
+) -> anyhow::Result<Samples> {
     let state = base_state(db.clone(), None).await;
-    let (tx, rx) = mpsc::channel(4);
+    let tracker = ScanTracker::default();
+    let (tx, rx) = CommandQueue::channel(4);
     let catalog = SeedCatalog::new(
         db,
         SwarmRoutes::default(),
@@ -20,8 +38,9 @@ async fn catalog_scan(
         Arc::new(TrackerClient::new()),
     )
     .with_scan_workers(Some(workers));
-    let actor = tokio::spawn(SeedingLoop::new(catalog, rx, state.events.clone()).run());
-    let server = TestServer::start(state).await;
+    let events = state.events.clone();
+    let actor = tokio::spawn(SeedingLoop::new(catalog, rx, events.clone()).run());
+    let server = TestServer::with_scans(state, tracker.clone()).await;
     let read = || async {
         server
             .client
@@ -33,35 +52,149 @@ async fn catalog_scan(
             .await
     };
     read().await?;
-    let (progress_tx, _) = mpsc::channel(1);
-    let (reply, mut result) = tokio::sync::oneshot::channel();
-    let start = Instant::now();
-    tx.send(Command::Scan {
-        paths: vec![root.display().to_string()],
+    let mut changed = events.subscribe();
+    let path = root.display().to_string();
+    let mut dashboard = Vec::new();
+    let mut controls = Vec::new();
+    let mut live = 0;
+    let command = |progress_tx, reply| Command::Scan {
+        paths: vec![path.clone()],
         include_dotfiles: false,
         include_paths: false,
         progress_tx,
         reply,
-    })
-    .await
-    .unwrap();
-    let mut samples = Vec::new();
-    let probe = async {
-        loop {
-            let now = Instant::now();
-            read().await.unwrap();
-            samples.push(now.elapsed());
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
     };
-    let result = tokio::select! { result=&mut result=>result??, _=probe=>unreachable!() };
-    let elapsed = start.elapsed();
-    assert!(result.errors.is_empty(), "{:?}", result.errors);
-    assert_eq!(result.files_registered, count as u64);
-    assert_eq!(result.seen_files.len(), count);
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let mut done = stopped.clone();
+    let run = async {
+        let start = Instant::now();
+        let result = if matches!(load, Load::Bare | Load::Baseline) {
+            let (progress, _) = mpsc::channel(1);
+            let (reply, result) = tokio::sync::oneshot::channel();
+            tx.send(command(progress, reply)).await.unwrap();
+            result.await??
+        } else {
+            tracker.try_run(path.clone(), None).unwrap();
+            tracker
+                .clone()
+                .drive(tx.clone(), events, command, |_| {})
+                .await?
+        };
+        let elapsed = start.elapsed();
+        stop.send_replace(true);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.files_registered, count as u64);
+        assert_eq!(result.seen_files.len(), count);
+        Ok::<_, anyhow::Error>(elapsed)
+    };
+    let probe = async {
+        if matches!(load, Load::Tracked | Load::Bare) {
+            return Ok(());
+        }
+        loop {
+            if load == Load::Invalidations {
+                tokio::select! {
+                    biased;
+                    _=stopped.changed()=>break,
+                    event=changed.recv()=>{event?;}
+                }
+            }
+            let now = Instant::now();
+            let bytes = read().await?;
+            dashboard.push(now.elapsed());
+            if load != Load::Baseline {
+                let snapshot: DashboardSnapshot = serde_json::from_slice(&bytes)?;
+                if snapshot
+                    .scan
+                    .is_some_and(|s| s.active && s.pipeline.is_some_and(|p| p.run_id.is_some()))
+                {
+                    live += 1;
+                }
+            }
+            if load != Load::Invalidations {
+                tokio::select! {_=stopped.changed()=>break,_=tokio::time::sleep(Duration::from_millis(5))=>{}}
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let control = async {
+        if load != Load::Baseline {
+            loop {
+                tokio::select! {_=done.changed()=>break,_=tokio::time::sleep(Duration::from_millis(10))=>{}}
+                let (reply, result) = tokio::sync::oneshot::channel();
+                let now = Instant::now();
+                tx.send(Command::UnregisterFile {
+                    file: FileRef::Id(i64::MAX),
+                    reply,
+                })
+                .await
+                .unwrap();
+                assert!(!result.await??.0);
+                controls.push(now.elapsed());
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    // Include any in-flight response in the tail, not in scan elapsed time.
+    let (elapsed, (), ()) = tokio::try_join!(run, probe, control)?;
     drop(tx);
     actor.await?;
-    Ok((elapsed, samples))
+    Ok(Samples {
+        elapsed,
+        dashboard,
+        controls,
+        live,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual release status overhead: 128 MiB warm files, fresh WAL per trial"]
+async fn scan_status_overhead() -> anyhow::Result<()> {
+    use rand::{RngCore, SeedableRng};
+    fn latency(mut values: Vec<Duration>) -> String {
+        if values.is_empty() {
+            return "n=0".into();
+        }
+        values.sort_unstable();
+        let n = values.len();
+        format!(
+            "n={n},p95_ms={:.2},max_ms={:.2}",
+            values[(95 * n).div_ceil(100) - 1].as_secs_f64() * 1000.,
+            values[n - 1].as_secs_f64() * 1000.
+        )
+    }
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("input");
+    std::fs::create_dir(&root)?;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x5ca6);
+    let count = 8192;
+    let mut bytes = vec![0; 16 * 1024];
+    for i in 0..count {
+        rng.fill_bytes(&mut bytes);
+        std::fs::write(root.join(i.to_string()), &bytes)?;
+    }
+    // Balance position and adjacent pairs across rounds.
+    let modes = [Load::Bare, Load::Tracked, Load::Poll, Load::Invalidations];
+    for round in 0..4 {
+        for offset in [0, 1, 3, 2] {
+            let mode = modes[(round + offset) % 4];
+            let trial = tempfile::tempdir()?;
+            let db = OwnDb::connect(&trial.path().join("scan.db")).await?;
+            let sample = catalog_scan(db, &root, 20, count, mode).await?;
+            if matches!(mode, Load::Invalidations | Load::Poll) {
+                assert!(sample.live > 0);
+            }
+            assert!(!sample.controls.is_empty());
+            eprintln!(
+                "status round={round} mode={mode:?} MiB_s={:.2} live={} dashboard={} controls={}",
+                128. / sample.elapsed.as_secs_f64(),
+                sample.live,
+                latency(sample.dashboard),
+                latency(sample.controls)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Compare the same warm files with and without discovery and SQLite registration.
@@ -129,7 +262,11 @@ async fn scan_throughput() -> anyhow::Result<()> {
             assert_eq!(result.seen_files.len(), count);
             let mib = total as f64 / 1048576.0;
             let durable_db = OwnDb::connect(&dir.path().join(format!("catalog-{n}.db"))).await?;
-            let (durable, mut latency) = catalog_scan(durable_db, &root, n as u8, count).await?;
+            let Samples {
+                elapsed: durable,
+                dashboard: mut latency,
+                ..
+            } = catalog_scan(durable_db, &root, n as u8, count, Load::Baseline).await?;
             latency.sort_unstable();
             let p95 = latency[(latency.len() * 95).div_ceil(100) - 1];
             eprintln!(
