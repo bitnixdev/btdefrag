@@ -1,3 +1,5 @@
+mod queue;
+
 use std::{
     path::PathBuf,
     sync::{
@@ -209,39 +211,52 @@ impl DirectoryScan {
         tokio::pin!(chunks);
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut registration = queue::RegistrationQueue::default();
+        let mut exhausted = false;
         loop {
-            let chunk = tokio::select! {
-                biased;
-                _ = timer.tick() => None,
-                chunk = chunks.next() => Some(chunk),
-            };
-            if let Some(Some(chunk)) = chunk {
-                let mut files = Vec::with_capacity(chunk.len());
-                for item in chunk {
-                    let (path, len, result) = item?;
-                    if include_paths {
-                        file_paths.push(path.display().to_string());
-                    }
-                    current = path;
-                    accounted = accounted.saturating_add(len);
-                    match result {
-                        Ok(file) => {
-                            hashed_done += file.hashed_bytes();
-                            files.push(file);
+            if let (Some(run), Some(tx)) = (&discovery, &batches) {
+                registration.dispatch(run, tx);
+            }
+            let done = exhausted && registration.is_empty();
+            let rows = if done {
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = timer.tick() => None,
+                    result = registration.receive(), if !registration.is_empty() => Some(result?),
+                    next = chunks.next(), if !exhausted => {
+                        let Some(chunk) = next else {
+                            exhausted = true;
+                            continue;
+                        };
+                        let mut files = Vec::with_capacity(chunk.len());
+                        for item in chunk {
+                            let (path, len, result) = item?;
+                            if include_paths {
+                                file_paths.push(path.display().to_string());
+                            }
+                            current = path;
+                            accounted = accounted.saturating_add(len);
+                            match result {
+                                Ok(file) => {
+                                    hashed_done += file.hashed_bytes();
+                                    files.push(file);
+                                }
+                                Err(e) => errors.push(format!("{}: {e:#}", current.display())),
+                            }
                         }
-                        Err(e) => errors.push(format!("{}: {e:#}", current.display())),
+
+                        if files.is_empty() { continue; }
+                        if batches.is_some() {
+                            registration.extend(self.file_store.stage(&files).await?);
+                            continue;
+                        }
+                        Some(self.file_store.commit_batch(files).await?)
                     }
                 }
-                let rows = if let Some(tx) = &batches {
-                    self.file_store.stage(&files).await?;
-                    let (reply, rx) = oneshot::channel();
-                    tx.send(ScanBatch { files, reply })
-                        .await
-                        .map_err(|_| anyhow::anyhow!("scan catalog stopped"))?;
-                    rx.await??
-                } else {
-                    self.file_store.commit_batch(files).await?
-                };
+            };
+            if let Some(rows) = rows {
                 for row in rows {
                     match row {
                         Ok(row) => {
@@ -284,7 +299,7 @@ impl DirectoryScan {
                     },
                 })
                 .await;
-            if chunk.is_some() {
+            if done {
                 break;
             }
         }

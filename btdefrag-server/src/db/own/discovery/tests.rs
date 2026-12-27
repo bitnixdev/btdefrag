@@ -161,7 +161,7 @@ async fn overlapping_roots_preserve_hidden_policy_links_and_walk_errors() -> Res
 }
 
 #[tokio::test]
-async fn discovery_commits_while_catalog_holds_first_registration() -> Result<()> {
+async fn discovery_and_hashing_commit_while_catalog_holds_first_registration() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let count = PAGE * 3;
     for i in 0..count {
@@ -176,10 +176,11 @@ async fn discovery_commits_while_catalog_holds_first_registration() -> Result<()
     let catalog = async {
         let batch = rx.recv().await.context("no registration batch")?;
         loop {
-            let (found, pending): (i64,i64) = sqlx::query_as(
-                "SELECT (SELECT count(*) FROM scan_observations), (SELECT count(*) FROM scan_frontier WHERE complete=0)"
+            let (found, pending, ready): (i64,i64,i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM scan_observations), (SELECT count(*) FROM scan_frontier WHERE complete=0),
+                (SELECT count(*) FROM scan_ready JOIN scan_inputs USING(path) WHERE sha256 IS NOT NULL)"
             ).fetch_one(&db.pool).await?;
-            if pending == 0 {
+            if pending == 0 && ready == count as i64 {
                 assert_eq!(found, count as i64);
                 break;
             }

@@ -86,17 +86,17 @@ impl SeedingLoop {
                 let scan = self.catalog.directory_scan();
                 let (tx, mut batches) = mpsc::channel(1);
                 let result = {
-                    let work = scan.run(
-                        &paths,
-                        include_dotfiles,
-                        &progress_tx,
-                        Some(tx),
-                        include_paths,
-                    );
-                    tokio::pin!(work);
+                    // A catalog command may hold this actor for minutes. Only
+                    // publishing registrations requires the actor, not hashing.
+                    let progress = progress_tx.clone();
+                    let mut work = tokio::task::JoinSet::new();
+                    work.spawn(async move {
+                        scan.run(&paths, include_dotfiles, &progress, Some(tx), include_paths)
+                            .await
+                    });
                     loop {
                         tokio::select! {
-                            result = &mut work => break result,
+                            Some(result) = work.join_next() => break result.unwrap_or_else(|err| Err(err.into())),
                             Some(batch) = batches.recv() => {
                                 let result = observe_ingest("catalog.registration", self.catalog.commit_scan_batch(batch.files)).await;
                                 let _ = batch.reply.send(result);
@@ -298,9 +298,9 @@ mod tests {
     use crate::tracker::TrackerClient;
 
     /// Hold a real catalog command at its progress send, not with a slow disk
-    /// or a timing-dependent large torrent. Compare before/after scheduling changes.
+    /// or a timing-dependent large torrent. Several batches must finish hashing
+    /// before the first registration can be acknowledged.
     #[tokio::test]
-    #[ignore = "manual catalog starvation baseline"]
     async fn scan_during_blocked_catalog_command() -> anyhow::Result<()> {
         use crate::storage::scan::ScanProgress;
         use std::time::Duration;
@@ -309,7 +309,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("library");
         std::fs::create_dir(&root)?;
-        std::fs::write(root.join("new.bin"), [17; 32768])?;
+        const COUNT: u64 = 97;
+        for n in 0..COUNT {
+            std::fs::write(root.join(n.to_string()), [n as u8; 32768])?;
+        }
         let torrent = dir.path().join("example.torrent");
         std::fs::write(
             &torrent,
@@ -351,18 +354,31 @@ mod tests {
         let limit = Duration::from_secs(5);
         drop(timeout(limit, tx.reserve_many(2)).await?.unwrap());
         drop(gate);
-        let first = timeout(Duration::from_millis(250), progress.recv()).await;
-        eprintln!(
-            "scan advanced during blocked command: {}",
-            matches!(first, Ok(Some(ScanProgress::Walking)))
-        );
+        timeout(limit, async {
+            while let Some(event) = progress.recv().await {
+                if let ScanProgress::Registering {
+                    found,
+                    registered,
+                    rates,
+                    ..
+                } = event
+                    && rates.hashed == COUNT * 32768
+                {
+                    assert_eq!(found, COUNT);
+                    assert_eq!(registered, 0);
+                    return;
+                }
+            }
+            panic!("scan closed before hashing the backlog");
+        })
+        .await?;
         assert!(matches!(
             added.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
         drop(add_rx);
         timeout(limit, added).await???;
-        assert_eq!(timeout(limit, scan).await???.files_registered, 1);
+        assert_eq!(timeout(limit, scan).await???.files_registered, COUNT);
         drop(tx);
         timeout(limit, actor).await??;
         Ok(())

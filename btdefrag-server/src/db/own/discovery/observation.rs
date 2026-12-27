@@ -20,9 +20,9 @@ pub(crate) struct Observation {
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct Claim {
-    run_id: i64,
+    pub(super) run_id: i64,
     pub(super) path: String,
-    generation: i64,
+    pub(super) generation: i64,
 }
 
 pub(crate) struct Digest {
@@ -57,18 +57,23 @@ impl Observation {
         let Some(sha) = self.sha256 else {
             return Ok((claim, None));
         };
+        Ok((claim, Some(Digest::decode(sha, self.pieces_root)?)))
+    }
+}
+
+impl Digest {
+    pub(super) fn decode(sha: Vec<u8>, pieces_root: Option<Vec<u8>>) -> Result<Self> {
         let sha = sha
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid staged SHA-256"))?;
-        let root = self
-            .pieces_root
+        let root = pieces_root
             .map(|bytes| {
                 bytes
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("invalid staged Merkle root"))
             })
             .transpose()?;
-        Ok((claim, Some(Digest { sha, root })))
+        Ok(Digest { sha, root })
     }
 }
 

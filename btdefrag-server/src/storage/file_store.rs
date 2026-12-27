@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::bep::bep_0052::merkle::StreamingMerkleRoot;
 use crate::db::own::{
     DedupGroup, OwnDb,
-    discovery::{Claim, Digest as ScanDigest, Observation},
+    discovery::{Claim, Digest as ScanDigest, Observation, Receipt},
 };
 
 /// Result of registering a single file.
@@ -53,6 +53,20 @@ pub(crate) struct PreparedFile {
 }
 
 impl PreparedFile {
+    pub(super) fn from_receipt(mut receipt: Receipt) -> Result<Self> {
+        let identity = match receipt.known_id {
+            Some(id) => Identity::Known(id),
+            None if receipt.hashed => Identity::Hashed(receipt.digest()?),
+            None => Identity::Restored(receipt.digest()?),
+        };
+        Ok(Self {
+            path: receipt.canonical,
+            stamp: receipt.stamp,
+            identity,
+            claim: Some(receipt.claim),
+        })
+    }
+
     pub(crate) fn hashed_bytes(&self) -> u64 {
         if matches!(self.identity, Identity::Hashed(..)) {
             self.stamp.size as u64
@@ -175,25 +189,37 @@ impl FileStore {
         })
     }
 
-    /// Publish completed digests before waiting for the catalog. Cached identities
-    /// already have durable evidence in file_locations and need no write.
-    pub(super) async fn stage(&self, files: &[PreparedFile]) -> Result<()> {
-        let pending: Vec<_> = files
-            .iter()
-            .filter_map(|file| match (&file.claim, &file.identity) {
-                (Some(claim), Identity::Hashed(digest)) => Some((claim, &file.path, digest)),
-                _ => None,
-            })
-            .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
+    /// Mark each registration ready in the same transaction as its digest.
+    /// Downstream latency must not occupy a hash slot.
+    pub(super) async fn stage(
+        &self,
+        files: &[PreparedFile],
+    ) -> Result<std::ops::RangeInclusive<i64>> {
         let mut tx = self.db.begin_scan_batch().await?;
-        for (claim, path, digest) in pending {
-            claim.stage(&mut tx, path, digest).await?;
+        let mut receipts = Vec::with_capacity(files.len());
+        for file in files {
+            let claim = file
+                .claim
+                .as_ref()
+                .context("scan file without observation")?;
+            let known = match &file.identity {
+                Identity::Hashed(digest) => {
+                    claim.stage(&mut tx, &file.path, digest).await?;
+                    None
+                }
+                Identity::Restored(_) => None,
+                Identity::Known(id) => Some(*id),
+            };
+            receipts.push((
+                claim,
+                file.path.as_str(),
+                known,
+                matches!(file.identity, Identity::Hashed(_)),
+            ));
         }
+        let range = Receipt::publish(&mut tx, &receipts).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(range)
     }
 
     pub(crate) async fn commit_batch(

@@ -1,0 +1,85 @@
+use std::ops::RangeInclusive;
+
+use anyhow::{Context, Result};
+use sqlx::{QueryBuilder, SqliteConnection};
+
+use super::{Claim, Digest, Discovery};
+use crate::storage::file_store::Stamp;
+
+/// A receipt records which generation was prepared, not a second copy of
+/// its digest. Only commit_batch can turn that evidence into a location.
+#[derive(sqlx::FromRow)]
+pub(crate) struct Receipt {
+    pub id: i64,
+    #[sqlx(flatten)]
+    pub claim: Claim,
+    #[sqlx(flatten)]
+    pub stamp: Stamp,
+    pub canonical: String,
+    pub known_id: Option<i64>,
+    pub hashed: bool,
+    sha256: Option<Vec<u8>>,
+    pieces_root: Option<Vec<u8>>,
+    current_generation: i64,
+}
+
+impl Receipt {
+    pub(crate) fn digest(&mut self) -> Result<Digest> {
+        anyhow::ensure!(
+            self.claim.generation == self.current_generation,
+            "scan generation superseded: {}",
+            self.canonical
+        );
+        Digest::decode(
+            self.sha256.take().context("missing prepared digest")?,
+            self.pieces_root.take(),
+        )
+    }
+
+    pub(crate) async fn publish(
+        tx: &mut SqliteConnection,
+        rows: &[(&Claim, &str, Option<i64>, bool)],
+    ) -> Result<RangeInclusive<i64>> {
+        let mut query = QueryBuilder::new(
+            "INSERT INTO scan_ready(run_id,path,generation,canonical,known_id,hashed) ",
+        );
+        query.push_values(rows, |mut row, (claim, path, known, hashed)| {
+            row.push_bind(claim.run_id)
+                .push_bind(&claim.path)
+                .push_bind(claim.generation)
+                .push_bind(*path)
+                .push_bind(*known)
+                .push_bind(*hashed);
+        });
+        // An interrupted request may have receipts from before the restart.
+        // Move validated ones to fresh ids; never drain an old receipt blindly.
+        let ids: Vec<i64> = query
+            .push(
+                " ON CONFLICT(run_id,path) DO UPDATE SET id=excluded.id,
+             generation=excluded.generation, canonical=excluded.canonical,
+             known_id=excluded.known_id, hashed=excluded.hashed RETURNING id",
+            )
+            .build_query_scalar()
+            .fetch_all(tx)
+            .await?;
+        Ok(*ids.iter().min().context("no published receipts")?
+            ..=*ids.iter().max().context("no published receipts")?)
+    }
+}
+
+impl Discovery {
+    pub(crate) async fn receipts(&self, range: RangeInclusive<i64>) -> Result<Vec<Receipt>> {
+        Ok(sqlx::query_as(
+            "SELECT r.id,r.run_id,r.path,r.generation,r.canonical,r.known_id,r.hashed,
+                    i.generation AS current_generation,i.device,i.inode,i.size,i.mtime_ns AS mtime,
+                    i.sha256,i.pieces_root
+             FROM scan_ready r JOIN scan_inputs i USING(path)
+             WHERE r.run_id=? AND r.id BETWEEN ? AND ? ORDER BY r.id LIMIT 32",
+        )
+        .bind(self.id)
+        .bind(*range.start())
+        .bind(*range.end())
+        .fetch_all(&self.db.pool)
+        .await?)
+    }
+}

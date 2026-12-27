@@ -16,7 +16,9 @@ use super::OwnDb;
 use crate::storage::file_store::metadata_mtime_ns;
 
 mod observation;
+mod ready;
 pub(crate) use observation::{Claim, Digest, Observation};
+pub(crate) use ready::Receipt;
 
 #[cfg(test)]
 mod tests;
