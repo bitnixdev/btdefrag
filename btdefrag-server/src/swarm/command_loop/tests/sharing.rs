@@ -1,5 +1,6 @@
 //! Manual paired experiment. Both arms pay for durable registration and the
 //! outbox. Only consumption during registration differs.
+mod arrival;
 use super::*;
 use crate::storage::file_store::FileStore;
 use crate::swarm::commands::FileRef;

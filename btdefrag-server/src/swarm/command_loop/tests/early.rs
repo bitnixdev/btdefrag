@@ -2,7 +2,7 @@ use super::*;
 use crate::torrent::Metainfo;
 use sha1::{Digest, Sha1};
 
-fn target(name: u8, byte: u8) -> anyhow::Result<Metainfo> {
+pub(super) fn target(name: u8, byte: u8) -> anyhow::Result<Metainfo> {
     let mut raw = b"d4:infod6:lengthi32768e4:name1:".to_vec();
     raw.push(name);
     raw.extend(b"12:piece lengthi16384e6:pieces40:");
