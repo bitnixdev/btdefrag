@@ -327,6 +327,128 @@ async fn same_size_alternate_changed_after_verification_loses_piece_credit() -> 
 }
 
 #[tokio::test]
+async fn attachment_rolls_back_identity_and_invalidations_together() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut catalog = test_catalog().await;
+    let original = dir.path().join("original");
+    let alias = dir.path().join("alias");
+    let addition = dir.path().join("new");
+    let topic = seed(&mut catalog, &original, b"old bytes").await?;
+    fs::hard_link(&original, &alias)?;
+    catalog.register_file(&alias).await?;
+    let live = catalog.active_swarms[&topic].subscribe();
+    fs::write(&alias, b"edited hardlink bytes")?;
+    fs::write(&addition, b"new")?;
+    let db = catalog.db.clone();
+    db.execute_raw(
+        "CREATE TRIGGER fail_attachment BEFORE UPDATE OF have ON torrent_pieces
+        WHEN NEW.have=0 BEGIN SELECT RAISE(ABORT,'attachment fault'); END",
+    )
+    .await?;
+    for fault in [true, false] {
+        let files = vec![
+            catalog.file_store.prepare(&addition, None).await?,
+            catalog.file_store.prepare(&alias, None).await?,
+        ];
+        let result = catalog.commit_import(files).await;
+        assert!(!live.borrow().serves(0));
+        assert!(db.interrupted_scans().await?.is_empty());
+        if fault {
+            let err = result.unwrap_err();
+            assert!(format!("{err:#}").contains("attachment fault"), "{err:#}");
+            assert_eq!(db.find_managed_files_by_size(9).await?.len(), 2);
+            assert_eq!(db.count_managed_files().await?, 1);
+            assert_eq!(db.count_have_pieces(&topic).await?.0, 1);
+            db.execute_raw("DROP TRIGGER fail_attachment").await?;
+        } else {
+            result?;
+            assert_eq!(db.find_managed_files_by_size(21).await?.len(), 2);
+            assert_eq!(db.find_managed_files_by_size(3).await?.len(), 1);
+            assert_eq!(db.count_have_pieces(&topic).await?.0, 0);
+            assert!(!catalog.active_swarms.contains_key(&topic));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_import_sibling_only_allows_a_purely_additive_page() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut catalog = test_catalog().await;
+    let original = dir.path().join("original");
+    let transient = dir.path().join("gone");
+    let addition = dir.path().join("added");
+    let topic = seed(&mut catalog, &original, b"initial").await?;
+    fs::write(&original, b"replacement")?;
+    fs::write(&addition, b"new")?;
+    for edit in [true, false] {
+        fs::write(&transient, b"transient")?;
+        let mut page = vec![
+            catalog.file_store.prepare(&addition, None).await?,
+            catalog.file_store.prepare(&transient, None).await?,
+        ];
+        if edit {
+            page.push(catalog.file_store.prepare(&original, None).await?);
+        }
+        fs::remove_file(&transient)?;
+        let result = catalog.commit_import(page).await;
+        if edit {
+            assert!(format!("{:#}", result.unwrap_err()).contains("gone"));
+            assert!(!catalog.active_swarms[&topic].current_view().serves(0));
+            assert_eq!(catalog.db.count_managed_files().await?, 1);
+        } else {
+            result?;
+            assert_eq!(catalog.db.find_managed_files_by_size(3).await?.len(), 1);
+        }
+        assert_eq!(catalog.db.count_have_pieces(&topic).await?.0, 1);
+        assert_eq!(catalog.db.find_managed_files_by_size(7).await?.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn attachment_keeps_same_page_alternate_and_rejects_unmasked_replacement() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut catalog = test_catalog().await;
+    let original = dir.path().join("original");
+    let alternate = dir.path().join("alternate");
+    let data = b"still good";
+    let topic = seed(&mut catalog, &original, data).await?;
+    fs::write(&alternate, data)?;
+    catalog.register_file(&alternate).await?;
+    fs::write(&original, b"edited bytes")?;
+    let prepare = || async {
+        Ok::<_, anyhow::Error>(vec![
+            catalog.file_store.prepare(&alternate, None).await?,
+            catalog.file_store.prepare(&original, None).await?,
+        ])
+    };
+    let files = prepare().await?;
+    let guarded = catalog.file_store.import_edits(&files).await?;
+    assert_eq!(
+        guarded,
+        std::collections::HashSet::from([original.canonicalize()?.display().to_string()])
+    );
+    assert!(
+        catalog
+            .file_store
+            .commit_import(files, &Default::default())
+            .await
+            .is_err()
+    );
+    assert_eq!(catalog.db.count_managed_files().await?, 1);
+    catalog.commit_import(prepare().await?).await?;
+    let view = catalog.active_swarms[&topic].current_view();
+    assert!(view.reads(0, data).await);
+    assert_eq!(
+        view.source_for(0).unwrap().files[0].disk_path,
+        alternate.canonicalize()?
+    );
+    assert_eq!(catalog.db.count_have_pieces(&topic).await?.0, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn edited_path_reopens_only_on_a_verified_alternate() -> Result<()> {
     let dir = TempDir::new()?;
     let mut catalog = test_catalog().await;

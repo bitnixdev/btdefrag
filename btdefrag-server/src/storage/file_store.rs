@@ -42,6 +42,12 @@ impl From<&std::fs::Metadata> for Stamp {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EditSource {
+    Receipt,
+    Attachment,
+}
+
 enum Identity {
     Known(i64),
     Hashed(ScanDigest),
@@ -319,18 +325,53 @@ impl FileStore {
         Ok((rows, deferred))
     }
 
+    /// Avoid withdrawing unchanged active paths or treating them as
+    /// unavailable alternate copies during an explicit directory import.
+    pub(crate) async fn import_edits(
+        &self,
+        files: &[PreparedFile],
+    ) -> Result<std::collections::HashSet<String>> {
+        let paths = files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>();
+        let current = self.db.import_identities(&paths).await?;
+        let mut guarded = std::collections::HashSet::new();
+        for file in files {
+            let Some((id, digest)) = current.get(&file.path) else {
+                continue;
+            };
+            let same = match &file.identity {
+                Identity::Known(expected) => id == expected,
+                Identity::Hashed(d) | Identity::Shared(d) | Identity::Restored(d) => {
+                    digest.as_slice() == d.sha
+                }
+            };
+            if !same {
+                self.guard_edit(file, &mut guarded).await?;
+            }
+        }
+        Ok(guarded)
+    }
+
+    async fn guard_edit(
+        &self,
+        file: &PreparedFile,
+        paths: &mut std::collections::HashSet<String>,
+    ) -> Result<()> {
+        paths.insert(file.path.clone());
+        paths.extend(
+            self.db
+                .edit_aliases(&file.path, file.stamp.inode, file.stamp.device)
+                .await?,
+        );
+        Ok(())
+    }
+
     pub(crate) async fn edit_paths(
         &self,
         files: &[PreparedFile],
     ) -> Result<std::collections::HashSet<String>> {
         let mut paths = std::collections::HashSet::new();
         for file in files {
-            paths.insert(file.path.clone());
-            paths.extend(
-                self.db
-                    .edit_aliases(&file.path, file.stamp.inode, file.stamp.device)
-                    .await?,
-            );
+            self.guard_edit(file, &mut paths).await?;
         }
         Ok(paths)
     }
@@ -343,8 +384,30 @@ impl FileStore {
         files: Vec<PreparedFile>,
         guarded: &std::collections::HashSet<String>,
     ) -> Result<(Vec<Result<Registration>>, Vec<[u8; 20]>)> {
+        self.commit_guarded(files, guarded, EditSource::Receipt)
+            .await
+    }
+
+    pub(crate) async fn commit_import(
+        &self,
+        files: Vec<PreparedFile>,
+        guarded: &std::collections::HashSet<String>,
+    ) -> Result<(Vec<Result<Registration>>, Vec<[u8; 20]>)> {
+        self.commit_guarded(files, guarded, EditSource::Attachment)
+            .await
+    }
+
+    async fn commit_guarded(
+        &self,
+        files: Vec<PreparedFile>,
+        guarded: &std::collections::HashSet<String>,
+        source: EditSource,
+    ) -> Result<(Vec<Result<Registration>>, Vec<[u8; 20]>)> {
         let timing_page = timing::Page::new(
-            "edits",
+            match source {
+                EditSource::Receipt => "edits",
+                EditSource::Attachment => "attachment",
+            },
             files.len(),
             files
                 .iter()
@@ -356,22 +419,30 @@ impl FileStore {
         let mut conn = self.db.scan_writer().await?;
         let (mut tx, write) = timing_page.begin(&mut conn).await?;
         for file in &files {
-            file.claim
-                .as_ref()
-                .context("missing scan edit claim")?
-                .consume_edit(&mut tx)
-                .await?;
+            match (source, &file.claim) {
+                (EditSource::Receipt, Some(claim)) => claim.consume_edit(&mut tx).await?,
+                (EditSource::Attachment, None) => {}
+                _ => anyhow::bail!("edit claim does not match registration source"),
+            }
         }
         // A rejected edit must not consume its receipt or leave old piece
         // credit behind an apparently successful registration.
-        let mut rows = Self::register(&mut tx, files)
-            .await?
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        let edited = rows
-            .iter_mut()
-            .flat_map(|row| std::mem::take(&mut row.edited))
-            .collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(files.len());
+        let mut edited = Vec::new();
+        for result in Self::register(&mut tx, files).await? {
+            match result {
+                Ok(mut row) => {
+                    edited.append(&mut row.edited);
+                    rows.push(Ok(row));
+                }
+                // A stale page containing an edit cannot reopen a masked
+                // alias. Only additive imports may skip a missing sibling.
+                Err(error) if matches!(source, EditSource::Attachment) && guarded.is_empty() => {
+                    rows.push(Err(error));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         anyhow::ensure!(
             edited.iter().all(|path| guarded.contains(path)),
             "hardlink set changed during scan edit"
@@ -388,7 +459,7 @@ impl FileStore {
         let sample = write.commit(tx).await?;
         drop(conn);
         (self.report)(sample);
-        Ok((rows.into_iter().map(Ok).collect(), topics))
+        Ok((rows, topics))
     }
 
     pub(crate) async fn commit_batch(

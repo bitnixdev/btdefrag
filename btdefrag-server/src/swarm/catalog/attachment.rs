@@ -118,14 +118,18 @@ impl SeedCatalog {
         &mut self,
         files: Vec<crate::storage::file_store::PreparedFile>,
     ) -> Result<()> {
-        let mut edited = Vec::new();
-        for row in self.file_store.commit_batch(files).await? {
-            match row {
-                Ok(row) => edited.extend(row.edited),
-                Err(error) => warn!("attachment registration failed: {error:#}"),
+        let guarded = self.file_store.import_edits(&files).await?;
+        if !guarded.is_empty() {
+            self.live.withdraw(&guarded);
+        }
+        let (rows, topics) = self.file_store.commit_import(files, &guarded).await?;
+        self.sync_invalidated_swarms(&topics).await;
+        for row in rows {
+            if let Err(error) = row {
+                warn!("attachment registration failed: {error:#}");
             }
         }
-        self.invalidate_scan_edits(&edited).await
+        Ok(())
     }
 
     pub(in crate::swarm) async fn prepare_attach(

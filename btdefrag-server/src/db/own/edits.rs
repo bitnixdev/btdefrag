@@ -143,6 +143,27 @@ impl OwnDb {
     }
 
     /// Include siblings only for an in-place overwrite, not a path replacement.
+    /// Read only the requested path identities. This is a preflight for
+    /// masking live offers, not authorization: publication checks the full
+    /// set of edited paths again inside the write transaction.
+    pub(crate) async fn import_identities(
+        &self,
+        paths: &[&str],
+    ) -> Result<HashMap<String, (i64, Vec<u8>)>> {
+        let rows = sqlx::query_as::<_, (String, i64, Vec<u8>)>(
+            "SELECT fl.path, fl.file_id, mf.content_sha256
+             FROM json_each(?1) p CROSS JOIN file_locations fl ON fl.path=p.value
+             CROSS JOIN managed_files mf ON mf.id=fl.file_id",
+        )
+        .bind(sqlx::types::Json(paths))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(path, id, digest)| (path, (id, digest)))
+            .collect())
+    }
+
     pub(crate) async fn edit_aliases(
         &self,
         path: &str,
