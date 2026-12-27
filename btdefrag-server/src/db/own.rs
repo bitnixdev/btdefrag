@@ -1,3 +1,4 @@
+pub(crate) mod candidates;
 mod detach;
 pub(crate) mod discovery;
 mod edits;

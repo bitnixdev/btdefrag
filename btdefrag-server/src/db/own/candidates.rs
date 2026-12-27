@@ -1,0 +1,100 @@
+use super::OwnDb;
+use anyhow::Result;
+
+#[derive(sqlx::FromRow, Debug)]
+pub(crate) struct Candidate {
+    pub size: i64,
+    pub file_id: i64,
+    pub location_id: i64,
+    pub path: String,
+    pub verified_at: String,
+    pub v2_pieces_root: Option<Vec<u8>>,
+}
+
+pub(crate) struct Range {
+    after: (i64, i64, i64),
+    max_size: i64,
+    last_location: i64,
+}
+
+impl OwnDb {
+    /// Fence new locations without keeping a WAL snapshot open across disk reads.
+    pub(crate) async fn candidate_range(
+        &self,
+        min_size: i64,
+        max_size: i64,
+    ) -> Result<Option<Range>> {
+        let last: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM file_locations")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(last.map(|last_location| Range {
+            after: (min_size, i64::MIN, i64::MIN),
+            max_size,
+            last_location,
+        }))
+    }
+}
+
+impl Range {
+    /// Resume inside a hardlink group separately so both halves seek into the
+    /// size and location indexes rather than revisiting all earlier aliases.
+    pub(crate) async fn page(&self, db: &OwnDb) -> Result<Vec<Candidate>> {
+        let (size, file, location) = self.after;
+        Ok(sqlx::query_as("SELECT mf.size, mf.id AS file_id, fl.id AS location_id, fl.path, fl.verified_at, mf.v2_pieces_root
+            FROM managed_files mf JOIN file_locations fl ON fl.file_id=mf.id
+            WHERE mf.id=?2 AND mf.size=?1 AND fl.id>?3 AND fl.id<=?4 AND mf.paused=0
+            UNION ALL
+            SELECT mf.size, mf.id, fl.id, fl.path, fl.verified_at, mf.v2_pieces_root
+            FROM managed_files mf JOIN file_locations fl ON fl.file_id=mf.id
+            WHERE (mf.size,mf.id)>(?1,?2) AND mf.size<=?5 AND fl.id<=?4 AND mf.paused=0
+            ORDER BY 1,2,3 LIMIT ?6")
+        .bind(size).bind(file).bind(location).bind(self.last_location).bind(self.max_size).bind(64)
+        .fetch_all(&db.pool).await?)
+    }
+
+    pub(crate) fn after(self, last: &Candidate) -> Self {
+        Self {
+            after: (last.size, last.file_id, last.location_id),
+            ..self
+        }
+    }
+}
+
+#[tokio::test]
+async fn candidate_pages_cover_exactly_the_original_unpaused_range() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    for i in 0..185i64 {
+        let id = db.upsert_managed_file(&[i as u8; 32], 100 + i % 5).await?;
+        let copies = if i == 2 { 145 } else { 1 };
+        for n in 0..copies {
+            db.upsert_file_location(id, &format!("/{i}/{n}"), i + 1, 1)
+                .await?;
+        }
+    }
+    sqlx::query("UPDATE managed_files SET paused=1 WHERE id%7=0")
+        .execute(&db.pool)
+        .await?;
+    let mut expected = db
+        .find_managed_files_in_size_range(101, 103)
+        .await?
+        .into_iter()
+        .map(|c| (c.file_id, c.disk_path))
+        .collect::<Vec<_>>();
+    let mut range = db.candidate_range(101, 103).await?.unwrap();
+    let mut actual = Vec::new();
+    loop {
+        let page = range.page(&db).await?;
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= 64);
+        range = range.after(last);
+        // New locations inside and beyond the current group must not extend this pass.
+        db.upsert_file_location(last.file_id, &format!("/new/{}", actual.len()), 9999, 1)
+            .await?;
+        actual.extend(page.into_iter().map(|c| (c.file_id, c.path)));
+        assert!(actual.len() <= expected.len());
+    }
+    expected.sort();
+    actual.sort();
+    assert_eq!(actual, expected);
+    Ok(())
+}

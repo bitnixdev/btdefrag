@@ -28,6 +28,7 @@ use crate::tracker::TrackerClient;
 
 use merkle::PieceEvidence;
 
+mod candidates;
 mod merkle;
 
 /// Expected transfer-control failures distinct from unexpected I/O or DB errors.
@@ -1631,8 +1632,7 @@ impl SeedCatalog {
     /// Resolve a single torrent file against managed_files by:
     /// 1. Exact BEP 52 v2 Merkle root (O(1) indexed),
     /// 2. Exact file size (complete or sparse swiss-cheese),
-    /// 3. Optional non-exact-size hash-indexed scan (`allow_size_range = true` on
-    ///    `add_torrent` / `attach_paths`, false on bulk inactive checks).
+    /// 3. Hinted unverifiable fallback. Non-exact matching runs once per torrent.
     async fn resolve_managed_candidate(
         &self,
         proof: &Arc<CandidateProof>,
@@ -1640,7 +1640,6 @@ impl SeedCatalog {
         file_offset: i64,
         file_size: i64,
         hinted: Option<(&crate::db::own::hints::SeedCandidates, &str)>,
-        allow_size_range: bool,
     ) -> Result<Option<(i64, String, MatchOutcome)>> {
         // 1. Exact BEP 52 v2 Merkle root (O(1) lookup, filename-independent).
         if let Some(root) = proof.v2_root(file_index) {
@@ -1669,78 +1668,16 @@ impl SeedCatalog {
             Some((h, path_in_torrent)) => h.ordered(path_in_torrent, &exact_candidates),
             None => exact_candidates.iter().collect(),
         };
-        let mut best: Option<(i64, String, MatchOutcome)> = proof
+        let best: Option<(i64, String, MatchOutcome)> = proof
             .select_candidate_with_outcome(file_index, file_offset, file_size, &ordered, false)
             .await?
             .map(|((id, path), outcome)| (*id, path.clone(), outcome));
-
-        if best.as_ref().is_some_and(|(_, _, o)| o.is_complete()) {
-            return Ok(best);
-        }
-
-        // 3. Non-exact-size candidates (truncated or boundary-modified files) via PieceIndex.
-        if allow_size_range
-            && let Some(min_size) = proof.min_verifiable_size(file_index, file_offset, file_size)
-        {
-            let max_size = max_partial_candidate_size(file_size, proof.piece_length());
-            let ranged = self
-                .db
-                .find_managed_files_in_size_range(min_size, max_size)
-                .await?;
-            let non_exact: Vec<_> = ranged.into_iter().filter(|c| c.size != file_size).collect();
-            if !non_exact.is_empty() {
-                let target = IndexedTarget {
-                    target_id: 0,
-                    file_index,
-                    file_offset,
-                    file_size,
-                    proof: Arc::clone(proof),
-                };
-                let index = PieceIndex::build(&[target]);
-                let check_proof = Arc::clone(proof);
-                let partial_best = tokio::task::spawn_blocking(move || {
-                    let mut winner: Option<(i64, String, MatchOutcome)> = None;
-                    for cand in non_exact {
-                        let path = PathBuf::from(&cand.disk_path);
-                        if index
-                            .match_candidate_sync(&path, cand.size, cand.v2_pieces_root.as_deref())
-                            .is_empty()
-                        {
-                            continue;
-                        }
-                        let outcome =
-                            check_proof.verify_path_sync(file_index, file_offset, file_size, &path);
-                        let Some(rank) = outcome.rank() else {
-                            continue;
-                        };
-                        let replace = winner
-                            .as_ref()
-                            .and_then(|(_, _, prev)| prev.rank())
-                            .is_none_or(|prev_rank| rank > prev_rank);
-                        if replace {
-                            winner = Some((cand.file_id, cand.disk_path, outcome));
-                        }
-                    }
-                    winner
-                })
-                .await?;
-                if let Some((id, path, outcome)) = partial_best {
-                    let replace = best
-                        .as_ref()
-                        .and_then(|(_, _, prev)| prev.rank())
-                        .is_none_or(|prev_rank| outcome.rank().is_some_and(|r| r > prev_rank));
-                    if replace {
-                        best = Some((id, path, outcome));
-                    }
-                }
-            }
-        }
 
         if best.is_some() {
             return Ok(best);
         }
 
-        // 4. Hinted unverifiable fallback (tiny multi-file v1 entry sharing a boundary piece).
+        // 3. Hinted unverifiable fallback (tiny multi-file v1 entry sharing a boundary piece).
         if let Some((h, _)) = hinted {
             let hinted_only: Vec<&(i64, String)> =
                 ordered.into_iter().filter(|c| h.is_hinted(c)).collect();
@@ -1769,80 +1706,15 @@ impl SeedCatalog {
         proof: &Arc<CandidateProof>,
         targets: &[(i32, i64, i64)],
     ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
-        let mut indexed = Vec::new();
-        let mut specs = Vec::new();
-        let mut global_min = i64::MAX;
-        let mut global_max = 0i64;
-
-        for &(file_index, file_offset, file_size) in targets {
-            let Some(min_size) = proof.min_verifiable_size(file_index, file_offset, file_size)
-            else {
-                continue;
-            };
-            let max_size = max_partial_candidate_size(file_size, proof.piece_length());
-            global_min = global_min.min(min_size);
-            global_max = global_max.max(max_size);
-            let target_id = specs.len();
-            indexed.push(IndexedTarget {
-                target_id,
-                file_index,
-                file_offset,
-                file_size,
-                proof: Arc::clone(proof),
-            });
-            specs.push((file_index, file_offset, file_size));
-        }
-        if indexed.is_empty() || global_min > global_max {
-            return Ok(HashMap::new());
-        }
-
-        let ranged = self
-            .db
-            .find_managed_files_in_size_range(global_min, global_max)
-            .await?;
-        if ranged.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let index = PieceIndex::build(&indexed);
-        if index.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let check_proof = Arc::clone(proof);
-        log::debug!(
-            "ingest non_exact targets={} candidates={}",
-            indexed.len(),
-            ranged.len()
-        );
-        let matching = tokio::task::spawn_blocking(move || {
-            let mut winners: HashMap<i32, (i64, String, MatchOutcome)> = HashMap::new();
-            for cand in ranged {
-                let path = PathBuf::from(&cand.disk_path);
-                let hits =
-                    index.match_candidate_sync(&path, cand.size, cand.v2_pieces_root.as_deref());
-                for target_id in hits {
-                    let (file_index, file_offset, file_size) = specs[target_id];
-                    if cand.size == file_size {
-                        continue;
-                    }
-                    let outcome =
-                        check_proof.verify_path_sync(file_index, file_offset, file_size, &path);
-                    let Some(rank) = outcome.rank() else {
-                        continue;
-                    };
-                    let replace = winners
-                        .get(&file_index)
-                        .and_then(|(_, _, prev)| prev.rank())
-                        .is_none_or(|prev_rank| rank > prev_rank);
-                    if replace {
-                        winners.insert(file_index, (cand.file_id, cand.disk_path.clone(), outcome));
-                    }
-                }
-            }
-            winners
-        });
-        let matches = crate::storage::scan::observe_ingest("matching.non_exact", matching).await?;
-        Ok(matches)
+        // Until matching and hashing share permits, cap concurrent candidate
+        // buffers (individual pieces can be 64 MiB). Respect single-worker scans.
+        let workers = self
+            .scan_workers
+            .map(usize::from)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+            .clamp(1, 2);
+        let matching = candidates::resolve(&self.db, proof, targets, workers);
+        crate::storage::scan::observe_ingest("matching.non_exact", matching).await
     }
 
     /// Reconcile memberships for all torrents:
@@ -2045,14 +1917,7 @@ impl SeedCatalog {
             }
 
             if let Some((_file_id, disk_path, _outcome)) = self
-                .resolve_managed_candidate(
-                    &proof,
-                    f.file_index,
-                    f.offset_in_torrent,
-                    f.size,
-                    None,
-                    false,
-                )
+                .resolve_managed_candidate(&proof, f.file_index, f.offset_in_torrent, f.size, None)
                 .await?
                 && let Some(actual_id) = self.refresh_candidate_identity(&disk_path).await?
             {
@@ -2251,14 +2116,7 @@ impl SeedCatalog {
             }
             eligible_indices.push(f.file_index);
             let matched = self
-                .resolve_managed_candidate(
-                    &proof,
-                    f.file_index,
-                    f.offset_in_torrent,
-                    f.size,
-                    None,
-                    false,
-                )
+                .resolve_managed_candidate(&proof, f.file_index, f.offset_in_torrent, f.size, None)
                 .await?;
             let is_complete = matched.as_ref().is_some_and(|(_, _, o)| o.is_complete());
             if let Some(m) = matched {
@@ -2570,7 +2428,6 @@ impl SeedCatalog {
                     current_offset,
                     fm.size,
                     Some((&hinted, &fm.path)),
-                    false,
                 )
                 .await?;
             let is_complete = matched.as_ref().is_some_and(|(_, _, o)| o.is_complete());
@@ -3947,6 +3804,7 @@ fn write_piece_to_file(
 #[cfg(test)]
 mod tests {
     mod boundary;
+    mod candidates;
     mod edits;
     mod upload;
     use super::*;
