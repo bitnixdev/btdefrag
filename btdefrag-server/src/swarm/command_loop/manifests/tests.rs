@@ -5,6 +5,106 @@ use crate::tracker::TrackerClient;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
+async fn finish_turns(actor: &mut SeedingLoop) -> Result<()> {
+    for confirming in [false, true] {
+        let turn = actor.manifests.completed().await?;
+        assert_eq!(matches!(turn, Turn::Confirmed(_)), confirming);
+        actor.complete_manifest(Ok(turn)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn manifest_confirmation_serves_controls_and_rechecks_after_progress() -> Result<()> {
+    use crate::swarm::commands::{Command, FileRef};
+    for case in ["unchanged", "edited", "removed", "explicit"] {
+        let tmp = tempfile::tempdir()?;
+        let db = OwnDb::connect_in_memory().await?;
+        let catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::default(),
+            [1; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let path = tmp.path().canonicalize()?.join("managed");
+        let other = path.with_file_name("other");
+        std::fs::write(&path, [7; 16384])?;
+        std::fs::write(&other, [8; 16384])?;
+        catalog.register_file(&path).await?;
+        catalog.register_file(&other).await?;
+        let meta = single(7)?;
+        let topic = meta.info_hash;
+        catalog.admission().publish(&meta, None).await?;
+        let (tx, rx) = CommandQueue::channel(1);
+        let (events, _) = broadcast::channel(8);
+        let mut actor = SeedingLoop::new(catalog, rx, events);
+        let (reply, mut client) = tx.manifest_reply().await;
+        let (progress, mut blocked) = mpsc::channel(1);
+        actor
+            .schedule_manifest(
+                meta,
+                (case == "explicit").then(|| tmp.path().display().to_string()),
+                progress,
+                reply,
+            )
+            .await;
+        let turn = actor.manifests.completed().await?;
+        actor.complete_manifest(Ok(turn)).await;
+        assert!(actor.manifests.running());
+        assert_eq!(blocked.len(), 1);
+        let task = tokio::spawn(actor.serve_commands());
+        let file = match case {
+            "removed" => FileRef::Path(path.clone()),
+            "explicit" => FileRef::Path(other),
+            _ => FileRef::Id(i64::MAX),
+        };
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        tx.send(Command::UnregisterFile { file, reply })
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), rx).await??;
+        if matches!(case, "removed" | "explicit") {
+            result?;
+        }
+        assert!(matches!(
+            client.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        if case == "edited" {
+            std::fs::write(&path, [8; 1])?;
+        }
+        assert_eq!(blocked.recv().await.unwrap().phase, "resolving");
+        drop(blocked);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), client).await??;
+        match case {
+            "unchanged" => assert_eq!(outcome?.pieces_have, 1),
+            "edited" => assert!(
+                outcome
+                    .err()
+                    .expect("changed stamp must fail")
+                    .to_string()
+                    .contains("candidate changed")
+            ),
+            "explicit" => assert!(
+                outcome
+                    .err()
+                    .expect("import must be revoked")
+                    .to_string()
+                    .contains("library changed")
+            ),
+            _ => assert!(outcome.is_err()),
+        }
+        assert_eq!(
+            db.count_have_pieces(&topic).await?.0,
+            u32::from(case == "unchanged")
+        );
+        drop(tx);
+        task.await?;
+    }
+    Ok(())
+}
+
 fn metadata(n: u8) -> Result<Metainfo> {
     let bytes = format!(
         "d4:infod6:lengthi1e4:name2:{n:02}12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee"
@@ -49,8 +149,7 @@ async fn continuous_live_submissions_alternate_with_recovery() -> Result<()> {
             actor.manifests.active.as_ref().unwrap().topic,
             metadata(expected)?.info_hash
         );
-        let result = actor.manifests.completed().await?;
-        actor.complete_manifest(Ok(result)).await;
+        finish_turns(&mut actor).await?;
         if expected >= 10 {
             let outcome = callers.pop_front().unwrap().await??;
             assert_eq!(outcome.name, format!("{expected:02}"));
@@ -102,9 +201,8 @@ async fn retry_restores_managed_bytes_without_occupying_a_worker_or_second_reply
         actor.schedule_manifest(meta, None, progress, reply).await;
         clients.push_back(client);
     }
-    let resolved = actor.manifests.completed().await?;
     let start = Instant::now();
-    actor.complete_manifest(Ok(resolved)).await;
+    finish_turns(&mut actor).await?;
     assert_eq!(clients.pop_front().unwrap().await??.pieces_have, 0);
     assert_eq!(actor.manifests.delayed.len(), 1);
     assert!(actor.manifests.delayed[0].0 >= start + RETRY_DELAY);
@@ -113,8 +211,7 @@ async fn retry_restores_managed_bytes_without_occupying_a_worker_or_second_reply
         single(8)?.info_hash
     );
     std::fs::rename(&parked, &path)?;
-    let resolved = actor.manifests.completed().await?;
-    actor.complete_manifest(Ok(resolved)).await;
+    finish_turns(&mut actor).await?;
     assert_eq!(clients.pop_front().unwrap().await??.pieces_have, 1);
     let mut updates = events.subscribe();
     let task = tokio::spawn(actor.serve_commands());
@@ -155,8 +252,7 @@ async fn delayed_failure_keeps_the_original_ceiling_and_reserves_only_one_restar
     let mut actor = SeedingLoop::new(catalog, rx, events);
     actor.manifests.recover_through = db.interrupted_matches().await?;
     actor.resume_manifest().await;
-    let result = actor.manifests.completed().await?;
-    actor.complete_manifest(Ok(result)).await;
+    finish_turns(&mut actor).await?;
     assert!(actor.manifests.waiting());
     let before = db.interrupted_matches().await?.unwrap();
     let later = tmp.path().join("new");
@@ -164,8 +260,7 @@ async fn delayed_failure_keeps_the_original_ceiling_and_reserves_only_one_restar
     actor.catalog.register_file(&later).await?;
     actor.manifests.wakeup().await;
     actor.resume_manifest().await;
-    let result = actor.manifests.completed().await?;
-    actor.complete_manifest(Ok(result)).await;
+    finish_turns(&mut actor).await?;
     assert!(!actor.manifests.running() && !actor.manifests.waiting());
     assert!(db.interrupted_matches().await?.unwrap() > before);
     assert_eq!(db.count_have_pieces(&topic).await?.0, 0);

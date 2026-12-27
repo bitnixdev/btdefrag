@@ -2,7 +2,47 @@
 //! The catalog remains the only owner of binding and swarm mutations.
 use super::*;
 mod exact;
-use crate::db::own::matching::Attempt;
+use crate::db::own::matching::{Attempt, Binding, CheckedBindings};
+
+pub(in crate::swarm) struct PreparedManifest {
+    pub(super) layout: ManifestLayout,
+    pub(super) bindings: Vec<Binding>,
+}
+
+pub(in crate::swarm) struct ManifestLayout {
+    pub(super) meta: Metainfo,
+    pub(super) torrent_files: Vec<TorrentFile>,
+    pub(super) provisional_merkle_indices: Vec<i32>,
+    pub(super) progress_tx: mpsc::Sender<AddTorrentProgress>,
+    pub(super) attempt: Attempt,
+    pub(super) retry: bool,
+}
+
+pub(in crate::swarm) struct ConfirmedManifest {
+    pub(super) layout: ManifestLayout,
+    pub(super) bindings: CheckedBindings,
+}
+
+impl PreparedManifest {
+    pub(in crate::swarm) async fn confirm(self) -> Result<ConfirmedManifest> {
+        let Self { layout, bindings } = self;
+        let meta = &layout.meta;
+        let _ = layout
+            .progress_tx
+            .send(AddTorrentProgress {
+                phase: "inserting".into(),
+                pieces_total: meta.piece_count(),
+                info_hash: hex::encode(meta.info_hash),
+                name: meta.name.clone(),
+                ..Default::default()
+            })
+            .await;
+        Ok(ConfirmedManifest {
+            layout,
+            bindings: CheckedBindings::confirm(bindings).await?,
+        })
+    }
+}
 use crate::storage::resolve::ReadFailures;
 
 pub(in crate::swarm) struct ManifestSearch {

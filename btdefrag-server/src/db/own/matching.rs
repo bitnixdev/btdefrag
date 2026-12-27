@@ -634,6 +634,32 @@ impl Binding {
     }
 }
 
+pub(crate) struct CheckedBindings(Vec<Binding>);
+
+impl CheckedBindings {
+    pub(crate) async fn confirm(bindings: Vec<Binding>) -> Result<Self> {
+        Self::check(&bindings).await?;
+        Ok(Self(bindings))
+    }
+
+    async fn check(bindings: &[Binding]) -> Result<()> {
+        // Recheck after progress backpressure. Never hold the writer across
+        // filesystem I/O. Piece verification still authenticates the layout.
+        for b in bindings {
+            let meta = tokio::fs::symlink_metadata(&b.path).await?;
+            ensure!(
+                meta.is_file() && Stamp::from(&meta) == b.stamp,
+                "candidate changed before publication"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn publish(self, attempt: Attempt, db: &OwnDb) -> Result<()> {
+        attempt.publish_bindings(db, &self.0, false).await
+    }
+}
+
 impl Attempt {
     pub(crate) fn attachment_scope(&self) -> super::candidates::Scope {
         super::candidates::Scope::Attachment(self.last_location)
@@ -705,24 +731,18 @@ impl Attempt {
         Ok(changed.rows_affected() == 1)
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish(self, db: &OwnDb, bindings: &[Binding]) -> Result<()> {
+        CheckedBindings::check(bindings).await?;
         self.publish_bindings(db, bindings, false).await
     }
 
     pub(crate) async fn attach(&self, db: &OwnDb, bindings: &[Binding]) -> Result<()> {
+        CheckedBindings::check(bindings).await?;
         self.publish_bindings(db, bindings, true).await
     }
 
     async fn publish_bindings(&self, db: &OwnDb, bindings: &[Binding], attach: bool) -> Result<()> {
-        // Recheck after progress backpressure. Never hold the writer across
-        // filesystem I/O. Piece verification still authenticates the layout.
-        for b in bindings {
-            let meta = tokio::fs::symlink_metadata(&b.path).await?;
-            ensure!(
-                meta.is_file() && Stamp::from(&meta) == b.stamp,
-                "candidate changed before publication"
-            );
-        }
         let topic = self.topic.as_slice();
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;

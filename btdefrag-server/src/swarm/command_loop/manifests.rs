@@ -8,7 +8,7 @@ const RETRY_LIMIT: usize = 32;
 use super::SeedingLoop;
 use crate::swarm::catalog::{
     CatalogError,
-    manifest::{ManifestSearch, ReadTurn, Recovery, ResolvedManifest},
+    manifest::{ConfirmedManifest, ManifestSearch, ReadTurn, Recovery, ResolvedManifest},
 };
 use crate::torrent::Metainfo;
 use anyhow::Result;
@@ -20,6 +20,11 @@ use crate::swarm::commands::ManifestReply;
 
 #[cfg(test)]
 mod tests;
+
+pub(super) enum Turn {
+    Search(ResolvedManifest),
+    Confirmed(ConfirmedManifest),
+}
 
 struct Request {
     topic: [u8; 20],
@@ -36,7 +41,7 @@ pub(super) struct Manifests {
     pub(super) recover_through: Option<i64>,
     queued: VecDeque<(ManifestSearch, Request)>,
     active: Option<Request>,
-    work: JoinSet<Result<ResolvedManifest>>,
+    work: JoinSet<Result<Turn>>,
     delayed: VecDeque<(Instant, Attempt)>,
     prefer_delayed: bool,
 }
@@ -73,11 +78,12 @@ impl Manifests {
             && let Some((search, request)) = self.queued.pop_front()
         {
             self.active = Some(request);
-            self.work.spawn(search.evaluate());
+            self.work
+                .spawn(async move { search.evaluate().await.map(Turn::Search) });
         }
     }
 
-    pub(super) async fn completed(&mut self) -> Result<ResolvedManifest> {
+    pub(super) async fn completed(&mut self) -> Result<Turn> {
         self.work.join_next().await.expect("active manifest task")?
     }
 
@@ -144,7 +150,9 @@ impl SeedingLoop {
                         reply: None,
                         turn,
                     });
-                    self.manifests.work.spawn(job.evaluate());
+                    self.manifests
+                        .work
+                        .spawn(async move { job.evaluate().await.map(Turn::Search) });
                     return;
                 }
                 result => {
@@ -200,16 +208,33 @@ impl SeedingLoop {
         }
     }
 
-    pub(super) async fn complete_manifest(&mut self, evidence: Result<ResolvedManifest>) {
+    pub(super) async fn complete_manifest(&mut self, evidence: Result<Turn>) {
         let request = self
             .manifests
             .active
             .take()
             .expect("active manifest request");
-        let result = match (evidence, request.directory) {
-            (Ok(evidence), Ok(directory)) => self
+        let result = match (evidence, &request.directory) {
+            (_, Err(_)) => Err(request.directory.unwrap_err()),
+            (Ok(Turn::Search(evidence)), Ok(directory)) => {
+                match self
+                    .catalog
+                    .prepare_manifest(evidence, directory.as_deref())
+                    .await
+                {
+                    Ok(prepared) => {
+                        self.manifests.active = Some(request);
+                        self.manifests
+                            .work
+                            .spawn(async move { prepared.confirm().await.map(Turn::Confirmed) });
+                        return;
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            (Ok(Turn::Confirmed(confirmed)), Ok(_)) => self
                 .catalog
-                .finish_manifest(evidence, directory.as_deref(), request.turn)
+                .finish_manifest(confirmed, request.turn)
                 .await
                 .map(|(result, deferred)| {
                     if let Some(attempt) = deferred {
@@ -217,7 +242,7 @@ impl SeedingLoop {
                     }
                     result
                 }),
-            (Err(err), _) | (_, Err(err)) => Err(err),
+            (Err(error), _) => Err(error),
         };
         self.emit_event();
         let foreground = request.reply.is_some();

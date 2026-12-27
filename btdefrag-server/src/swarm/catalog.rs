@@ -1260,17 +1260,17 @@ impl SeedCatalog {
             .await?
             .evaluate()
             .await?;
-        self.finish_manifest(evidence, data_directory, manifest::ReadTurn::Initial)
+        let prepared = self.prepare_manifest(evidence, data_directory).await?;
+        self.finish_manifest(prepared.confirm().await?, manifest::ReadTurn::Initial)
             .await
             .map(|(result, _)| result)
     }
 
-    pub(super) async fn finish_manifest(
+    pub(super) async fn prepare_manifest(
         &mut self,
         evidence: manifest::ResolvedManifest,
         data_directory: Option<&str>,
-        turn: manifest::ReadTurn,
-    ) -> Result<(AddTorrentResult, Option<crate::db::own::matching::Attempt>)> {
+    ) -> Result<manifest::PreparedManifest> {
         let manifest::ResolvedManifest {
             search,
             proof,
@@ -1282,10 +1282,6 @@ impl SeedCatalog {
             return Err(CatalogError::conflict("torrent already seeding").into());
         }
         let data_dir = data_directory.map(PathBuf::from);
-        let version = meta.version();
-        let info_hash_hex = hex::encode(meta.info_hash);
-        let total_pieces = meta.piece_count();
-
         let mut torrent_files = Vec::new();
         let mut bindings = Vec::new();
         let mut provisional_merkle_indices: Vec<i32> = Vec::new();
@@ -1447,17 +1443,41 @@ impl SeedCatalog {
             });
         }
 
-        let _ = progress_tx
-            .send(AddTorrentProgress {
-                phase: "inserting".into(),
-                pieces_total: total_pieces,
-                info_hash: info_hash_hex.clone(),
-                name: meta.name.clone(),
-                ..Default::default()
-            })
-            .await;
+        let retry = bindings.is_empty() && failures.needs_retry();
+        Ok(manifest::PreparedManifest {
+            layout: manifest::ManifestLayout {
+                meta,
+                torrent_files,
+                provisional_merkle_indices,
+                progress_tx,
+                attempt,
+                retry,
+            },
+            bindings,
+        })
+    }
 
-        if bindings.is_empty() && failures.needs_retry() {
+    pub(super) async fn finish_manifest(
+        &mut self,
+        confirmed: manifest::ConfirmedManifest,
+        turn: manifest::ReadTurn,
+    ) -> Result<(AddTorrentResult, Option<crate::db::own::matching::Attempt>)> {
+        let manifest::ConfirmedManifest { layout, bindings } = confirmed;
+        let manifest::ManifestLayout {
+            meta,
+            torrent_files,
+            provisional_merkle_indices,
+            progress_tx,
+            attempt,
+            retry,
+        } = layout;
+        if self.active_swarms.contains_key(&meta.info_hash) {
+            return Err(CatalogError::conflict("torrent already seeding").into());
+        }
+        let version = meta.version();
+        let info_hash_hex = hex::encode(meta.info_hash);
+        let total_pieces = meta.piece_count();
+        if retry {
             // A delayed pass already has a durable retry reservation. If
             // it fails too, leave the remaining restart budget untouched.
             if turn == manifest::ReadTurn::Delayed || attempt.defer_read_failure(&self.db).await? {
@@ -1475,20 +1495,7 @@ impl SeedCatalog {
             }
             warn!("local match read retry limit reached for {info_hash_hex}");
         }
-        attempt.publish(&self.db, &bindings).await?;
-
-        // Warn about files that have a disk_path set but the file is missing on disk
-        for tf in &torrent_files {
-            if tf.is_padding || tf.disk_path.is_empty() {
-                continue;
-            }
-            if !std::path::Path::new(&tf.disk_path).exists() {
-                warn!(
-                    "disk path missing for [{}] {:?}: {:?}",
-                    tf.file_index, tf.path, tf.disk_path
-                );
-            }
-        }
+        bindings.publish(attempt, &self.db).await?;
 
         // Check if any files were resolved — skip verification if nothing to verify
         let has_any_files = torrent_files.iter().any(|f| !f.disk_path.is_empty());
