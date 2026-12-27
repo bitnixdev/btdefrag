@@ -2,7 +2,10 @@
 //! managed-only and can run without a mutable borrow of the catalog.
 use super::manifest::ManagedCandidates;
 use super::*;
-use crate::db::own::{TorrentRow, matching::Attempt};
+use crate::db::own::{
+    TorrentRow,
+    matching::{Attempt, Binding, CheckedBindings},
+};
 
 pub(in crate::swarm) struct Attachment {
     attempt: Attempt,
@@ -99,7 +102,10 @@ impl SeedCatalog {
             self.commit_import(page?).await?;
         }
         let (intent, search) = self.prepare_attach(info_hash).await?;
-        self.finish_attach(intent, search.evaluate().await).await
+        let result = self
+            .confirm_attachment(&intent, search.evaluate().await)
+            .await;
+        self.finish_attach(intent, result).await
     }
 
     pub(in crate::swarm) async fn attachment_import(
@@ -205,10 +211,57 @@ impl SeedCatalog {
         ))
     }
 
+    pub(in crate::swarm) async fn attachment_bindings(
+        &mut self,
+        intent: &Attachment,
+        matches: Matches,
+    ) -> Result<Vec<Binding>> {
+        let Matches {
+            layout,
+            proof,
+            mut selected,
+        } = matches;
+        let mut bindings = Vec::new();
+        for file in layout.files.iter() {
+            let Some((expected, path, outcome)) = selected.remove(&file.file_index) else {
+                continue;
+            };
+            let (binding, edited) = self
+                .file_store
+                .refresh_match(&intent.attempt, file.file_index, &path, Some(expected))
+                .await?;
+            self.invalidate_scan_edits(&edited).await?;
+            if binding.resolved_path().is_empty() {
+                continue;
+            }
+            if binding.needs_recheck(Some(expected)) {
+                let proof = proof.clone();
+                let (index, offset, size) = (file.file_index, file.offset_in_torrent, file.size);
+                let refreshed = tokio::task::spawn_blocking(move || {
+                    proof.try_verify_path_sync(index, offset, size, std::path::Path::new(&path))
+                })
+                .await??;
+                anyhow::ensure!(refreshed == outcome, "attachment candidate changed; retry");
+            }
+            bindings.push(binding);
+        }
+
+        Ok(bindings)
+    }
+
+    async fn confirm_attachment(
+        &mut self,
+        intent: &Attachment,
+        result: Result<Matches>,
+    ) -> Result<CheckedBindings> {
+        let bindings = self.attachment_bindings(intent, result?).await?;
+        CheckedBindings::confirm(bindings).await
+    }
+
     pub(in crate::swarm) async fn finish_attach(
         &mut self,
         intent: Attachment,
-        result: Result<Matches>,
+        result: Result<CheckedBindings>,
     ) -> Result<AttachResult> {
         let Attachment {
             attempt,
@@ -218,41 +271,10 @@ impl SeedCatalog {
             effective_version,
         } = intent;
         let info_hash = &topic;
-        let publication = async {
-            let Matches {
-                layout,
-                proof,
-                mut selected,
-            } = result?;
-            let mut bindings = Vec::new();
-            for file in layout.files.iter() {
-                let Some((expected, path, outcome)) = selected.remove(&file.file_index) else {
-                    continue;
-                };
-                let (binding, edited) = self
-                    .file_store
-                    .refresh_match(&attempt, file.file_index, &path, Some(expected))
-                    .await?;
-                self.invalidate_scan_edits(&edited).await?;
-                if binding.resolved_path().is_empty() {
-                    continue;
-                }
-                if binding.needs_recheck(Some(expected)) {
-                    let proof = proof.clone();
-                    let (index, offset, size) =
-                        (file.file_index, file.offset_in_torrent, file.size);
-                    let refreshed = tokio::task::spawn_blocking(move || {
-                        proof.try_verify_path_sync(index, offset, size, std::path::Path::new(&path))
-                    })
-                    .await??;
-                    anyhow::ensure!(refreshed == outcome, "attachment candidate changed; retry");
-                }
-                bindings.push(binding);
-            }
-            attempt.attach(&self.db, &bindings).await?;
-            Ok::<_, anyhow::Error>(bindings.len() as u32)
-        }
-        .await;
+        let publication = match result {
+            Ok(bindings) => bindings.attach(&attempt, &self.db).await,
+            Err(error) => Err(error),
+        };
         let files_resolved = match publication {
             Ok(count) => count,
             Err(error) => {

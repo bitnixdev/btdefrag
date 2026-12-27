@@ -1,6 +1,7 @@
-//! The actor owns the reply across both phases. Only completed preparation
+//! The actor owns the reply through confirmation. Only completed preparation
 //! pages enter a writer turn; dropping an import cannot publish more paths.
 use super::SeedingLoop;
+use crate::db::own::matching::{Binding, CheckedBindings};
 use crate::{
     storage::{file_store::PreparedFile, scan::Import},
     swarm::{
@@ -26,7 +27,7 @@ pub(super) enum Attachments {
     },
     Searching {
         intent: Box<Attachment>,
-        work: JoinSet<Result<Matches>>,
+        work: JoinSet<Result<Evidence>>,
         reply: AttachmentReply,
         revoked: bool,
     },
@@ -34,7 +35,12 @@ pub(super) enum Attachments {
 
 pub(super) enum Turn {
     Page(Option<Result<Vec<PreparedFile>>>),
-    Search(Result<Matches>),
+    Search(Result<Evidence>),
+}
+
+pub(super) enum Evidence {
+    Matches(Matches),
+    Checked(CheckedBindings),
 }
 
 fn conflict() -> anyhow::Error {
@@ -49,7 +55,7 @@ impl Attachments {
         reply: AttachmentReply,
     ) {
         let mut work = JoinSet::new();
-        work.spawn(search.evaluate());
+        work.spawn(async move { search.evaluate().await.map(Evidence::Matches) });
         *self = Self::Searching {
             intent: Box::new(intent),
             work,
@@ -57,6 +63,26 @@ impl Attachments {
             revoked: false,
         };
     }
+    pub(super) fn confirm(
+        &mut self,
+        intent: Box<Attachment>,
+        bindings: Vec<Binding>,
+        reply: AttachmentReply,
+    ) {
+        let mut work = JoinSet::new();
+        work.spawn(async move {
+            CheckedBindings::confirm(bindings)
+                .await
+                .map(Evidence::Checked)
+        });
+        *self = Self::Searching {
+            intent,
+            work,
+            reply,
+            revoked: false,
+        };
+    }
+
     pub(super) fn running(&self) -> bool {
         !matches!(self, Self::Idle)
     }
@@ -157,7 +183,20 @@ impl SeedingLoop {
                 },
                 Turn::Search(result),
             ) => {
-                let evidence = if revoked { Err(conflict()) } else { result };
+                let evidence = match result {
+                    _ if revoked => Err(conflict()),
+                    Ok(Evidence::Matches(matches)) => {
+                        match self.catalog.attachment_bindings(&intent, matches).await {
+                            Ok(bindings) => {
+                                self.attachments.confirm(intent, bindings, reply);
+                                return;
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Ok(Evidence::Checked(checked)) => Ok(checked),
+                    Err(error) => Err(error),
+                };
                 let result = self.catalog.finish_attach(*intent, evidence).await;
                 let _ = reply.send(result);
             }

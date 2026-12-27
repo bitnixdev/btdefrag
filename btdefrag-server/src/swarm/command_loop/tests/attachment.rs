@@ -106,7 +106,9 @@ fn blocked_attachment_preserves_live_routes_and_services_controls() -> anyhow::R
         .max_blocking_threads(1)
         .build()?
         .block_on(async {
-            for control in ["stop", "detach", "remove", "absent"] {
+            for (confirming, control) in [false, true].into_iter().flat_map(|confirming| {
+                ["stop", "detach", "remove", "absent"].map(|control| (confirming, control))
+            }) {
                 let dir = tempfile::tempdir()?;
                 let root = dir.path().canonicalize()?;
                 let partial = root.join("renamed");
@@ -142,7 +144,12 @@ fn blocked_attachment_preserves_live_routes_and_services_controls() -> anyhow::R
                     std::fs::rename(&partial, &hidden)?;
                     let result = search.evaluate().await;
                     assert!(result.is_err());
-                    assert!(catalog.finish_attach(intent, result).await.is_err());
+                    assert!(
+                        catalog
+                            .finish_attach(intent, Err(result.err().unwrap()))
+                            .await
+                            .is_err()
+                    );
                     std::fs::rename(hidden, &partial)?;
                 }
                 let (intent, search) = catalog.prepare_attach(&topic).await?;
@@ -150,6 +157,17 @@ fn blocked_attachment_preserves_live_routes_and_services_controls() -> anyhow::R
                 let (events, _) = tokio::sync::broadcast::channel(8);
                 let mut actor = SeedingLoop::new(catalog, rx, events);
                 let (reply, mut result) = tx.attachment_reply().await;
+                let mut search = Some(search);
+                let bindings = if confirming {
+                    let bindings = actor
+                        .catalog
+                        .attachment_bindings(&intent, search.take().unwrap().evaluate().await?)
+                        .await?;
+                    assert_eq!(bindings.len(), 1);
+                    Some(bindings)
+                } else {
+                    None
+                };
                 let (release, held) = oneshot::channel::<()>();
                 let (ready, started) = oneshot::channel();
                 let block = tokio::task::spawn_blocking(move || {
@@ -157,7 +175,10 @@ fn blocked_attachment_preserves_live_routes_and_services_controls() -> anyhow::R
                     let _ = held.blocking_recv();
                 });
                 timeout(LIMIT, started).await??;
-                actor.attachments.start(intent, search, reply);
+                match bindings {
+                    None => actor.attachments.start(intent, search.unwrap(), reply),
+                    Some(bindings) => actor.attachments.confirm(Box::new(intent), bindings, reply),
+                }
                 let task = tokio::spawn(actor.serve_commands());
                 assert!(routes.http_seed(&topic).await.is_some());
                 assert_eq!(db.count_have_pieces(&topic).await?.0, 1);

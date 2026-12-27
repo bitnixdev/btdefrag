@@ -655,6 +655,11 @@ impl CheckedBindings {
         Ok(())
     }
 
+    pub(crate) async fn attach(self, attempt: &Attempt, db: &OwnDb) -> Result<u32> {
+        attempt.publish_bindings(db, &self.0, true).await?;
+        Ok(self.0.len() as u32)
+    }
+
     pub(crate) async fn publish(self, attempt: Attempt, db: &OwnDb) -> Result<()> {
         attempt.publish_bindings(db, &self.0, false).await
     }
@@ -737,6 +742,7 @@ impl Attempt {
         self.publish_bindings(db, bindings, false).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn attach(&self, db: &OwnDb, bindings: &[Binding]) -> Result<()> {
         CheckedBindings::check(bindings).await?;
         self.publish_bindings(db, bindings, true).await
