@@ -110,6 +110,10 @@ impl ReadFailures {
     }
 
     pub(crate) fn record(&self, path: &Path, error: &std::io::Error) {
+        self.record_at(path.display(), error);
+    }
+
+    pub(crate) fn record_at(&self, location: impl std::fmt::Display, error: &std::io::Error) {
         let retryable = super::transient_read(error.kind())
             || error.kind() == std::io::ErrorKind::UnexpectedEof;
         let count = if retryable {
@@ -118,10 +122,7 @@ impl ReadFailures {
             &self.permanent
         };
         if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-            log::warn!(
-                "candidate read failed (retryable={retryable}) {}: {error}",
-                path.display()
-            );
+            log::warn!("verification read failed (retryable={retryable}) {location}: {error}");
         }
     }
 

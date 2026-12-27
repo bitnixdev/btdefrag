@@ -5,7 +5,7 @@ use crate::bep::{bep_0003::piece::PieceHash, bep_0052::metainfo::TorrentVersion}
 use crate::db::own::TorrentState;
 use crate::storage::{
     layout::{TorrentFile, TorrentLayout},
-    resolve::CandidateProof,
+    resolve::{CandidateProof, ReadFailures},
 };
 use anyhow::{Context, Result, ensure};
 use sqlx::SqliteConnection;
@@ -41,28 +41,44 @@ impl Slot {
              .bind(topic).fetch_all(conn).await?)
     }
 
-    fn stamp(&self, allow_missing: bool) -> Result<Option<(Stamp, ChangeTime)>> {
+    fn stamp(&self, failures: Option<&ReadFailures>) -> Result<Option<(Stamp, ChangeTime)>> {
         if self.disk_path.is_empty() || self.size == 0 {
             return Ok(None);
         }
         let meta = match std::fs::symlink_metadata(&self.disk_path) {
             // Final verification can credit healthy siblings without this
             // extent. Never open a replacement directory, FIFO or symlink.
-            Ok(meta) if allow_missing && !meta.is_file() => return Ok(None),
-            Err(error) if allow_missing => {
+            Ok(meta) if failures.is_some() && !meta.is_file() => return Ok(None),
+            Err(error) => {
+                let Some(failures) = failures else {
+                    return Err(error.into());
+                };
+                // An absent slot at measurement is a known hole, not a
+                // failed read inside an extent we just observed.
                 if error.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!("cannot measure slot {}: {error}", self.file_index);
+                    failures.record(std::path::Path::new(&self.disk_path), &error);
                 }
                 return Ok(None);
             }
-            other => other?,
+            Ok(meta) => meta,
         };
         ensure!(meta.is_file(), "neighbor is not a regular file");
         Ok(Some((Stamp::from(&meta), ChangeTime::from(&meta))))
     }
 }
 
+type PieceRead = fn(&TorrentLayout, u32, &dyn Fn(i32) -> Option<i64>) -> Result<Option<Vec<u8>>>;
+
+fn available(
+    layout: &TorrentLayout,
+    index: u32,
+    extent: &dyn Fn(i32) -> Option<i64>,
+) -> Result<Option<Vec<u8>>> {
+    layout.read_available_piece(index, extent)
+}
+
 pub(crate) struct Neighbors {
+    failures: Arc<ReadFailures>,
     slots: Arc<[Slot]>,
     stamps: Vec<Option<(Stamp, ChangeTime)>>,
     hashes: Vec<[u8; 20]>,
@@ -77,7 +93,7 @@ impl Neighbors {
         length: i64,
         proof: Arc<CandidateProof>,
     ) -> Result<Option<Self>> {
-        Self::read(db, topic, length, proof, false).await
+        Self::read(db, topic, length, proof, false, available).await
     }
 
     async fn read(
@@ -86,6 +102,7 @@ impl Neighbors {
         length: i64,
         proof: Arc<CandidateProof>,
         allow_missing: bool,
+        read: PieceRead,
     ) -> Result<Option<Self>> {
         let slots = {
             let mut conn = db.pool.acquire().await?;
@@ -135,31 +152,26 @@ impl Neighbors {
                     })
                     .collect::<Result<_>>()?,
             );
+            let failures = Arc::new(ReadFailures::default());
             let stamps = slots
                 .iter()
-                .map(|s| s.stamp(allow_missing))
+                .map(|s| s.stamp(allow_missing.then_some(&failures)))
                 .collect::<Result<Vec<_>>>()?;
             let mut hashes = Vec::new();
             let mut have = Vec::new();
-            let mut reported = false;
+            let extent = |file: i32| stamps[file as usize].map(|(s, _)| s.size);
             for index in 0..layout.total_pieces {
                 let expected = proof
                     .v1_or_merkle_piece_hash(index)
                     .context("missing neighbor digest")?;
                 hashes.push(expected);
-                let bytes = match layout
-                    .read_available_piece(index, |file| stamps[file as usize].map(|(s, _)| s.size))
-                {
-                    // Keep read failures out of the mismatch cache. As in
-                    // the general refresh, withdraw only unavailable pieces.
-                    Err(error) if allow_missing && error.is::<std::io::Error>() => {
-                        if !reported {
-                            log::warn!(
-                                "verification read failed for {} piece {index}: {error:#}",
-                                hex::encode(topic)
-                            );
-                            reported = true;
-                        }
+                let bytes = match read(&layout, index, &extent) {
+                    Err(error) if allow_missing => {
+                        let Some(io) = error.downcast_ref::<std::io::Error>() else {
+                            return Err(error);
+                        };
+                        failures
+                            .record_at(format_args!("{} piece {index}", hex::encode(topic)), io);
                         None
                     }
                     other => other?,
@@ -169,6 +181,7 @@ impl Neighbors {
                 ));
             }
             Ok(Some(Self {
+                failures,
                 slots: slots.into(),
                 stamps,
                 previous,
@@ -181,10 +194,11 @@ impl Neighbors {
 
     pub(super) async fn check(&self) -> Result<()> {
         let slots = self.slots.clone();
+        let failures = self.failures.clone();
         let current = tokio::task::spawn_blocking(move || {
             slots
                 .iter()
-                .map(|s| s.stamp(true))
+                .map(|s| s.stamp(Some(&failures)))
                 .collect::<Result<Vec<_>>>()
         })
         .await??;
@@ -234,8 +248,37 @@ pub(crate) struct Rechecked {
     evidence: Neighbors,
 }
 
+// Even incomplete reads must withdraw unavailable pieces. Only the
+// receipt, not publication of healthy ranges, waits for a complete pass.
+pub(crate) struct CheckedCredit {
+    state: TorrentState,
+    failures: Arc<ReadFailures>,
+}
+
+impl CheckedCredit {
+    pub(crate) fn seeding(&self) -> bool {
+        self.state == TorrentState::Seeding
+    }
+
+    pub(crate) fn complete(&self) -> Result<()> {
+        ensure!(
+            !self.failures.needs_retry(),
+            "transient verification read failure; retry scan or restart"
+        );
+        Ok(())
+    }
+}
+
 impl Rechecked {
     pub(crate) async fn evaluate(db: OwnDb, topic: [u8; 20]) -> Result<Option<Self>> {
+        Self::evaluate_with(db, topic, available).await
+    }
+
+    pub(crate) async fn evaluate_with(
+        db: OwnDb,
+        topic: [u8; 20],
+        read: PieceRead,
+    ) -> Result<Option<Self>> {
         let Some(row) = db.get_torrent_info(&topic).await? else {
             return Ok(None);
         };
@@ -260,7 +303,7 @@ impl Rechecked {
             return Ok(None);
         }
         let proof = Arc::new(CandidateProof::v1(length, size, hashes));
-        let Some(evidence) = Neighbors::read(&db, topic, length, proof, true).await? else {
+        let Some(evidence) = Neighbors::read(&db, topic, length, proof, true, read).await? else {
             return Ok(None);
         };
         ensure!(
@@ -279,14 +322,16 @@ impl Rechecked {
     #[cfg(test)]
     pub(crate) async fn publish(self, db: &OwnDb) -> Result<TorrentState> {
         let refresh = crate::db::own::discovery::Refresh::inline(self.topic);
-        self.publish_for(db, &refresh).await
+        let credit = self.publish_for(db, &refresh).await?;
+        credit.complete()?;
+        Ok(credit.state)
     }
 
     pub(crate) async fn publish_for(
         self,
         db: &OwnDb,
         refresh: &crate::db::own::discovery::Refresh,
-    ) -> Result<TorrentState> {
+    ) -> Result<CheckedCredit> {
         ensure!(self.topic == refresh.topic, "wrong verification topic");
         self.evidence.check().await?;
         let mut writer = db.scan_writer().await?;
@@ -327,6 +372,9 @@ impl Rechecked {
                 .await?;
         }
         tx.commit().await?;
-        Ok(state)
+        Ok(CheckedCredit {
+            state,
+            failures: self.evidence.failures,
+        })
     }
 }

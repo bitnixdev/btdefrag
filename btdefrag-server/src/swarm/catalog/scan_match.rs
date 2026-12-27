@@ -1034,12 +1034,13 @@ impl SeedCatalog {
             refresh.before_fallback().await?;
             return self.refresh_verified_torrent(topic).await;
         };
-        if verified.publish_for(&self.db, refresh).await? == TorrentState::Seeding {
+        let credit = verified.publish_for(&self.db, refresh).await?;
+        if credit.seeding() {
             self.publish_credit(topic).await?;
         } else if let Some(old) = self.active_swarms.remove(&topic) {
             self.routes.unregister(&old.cancel()).await;
         }
-        Ok(())
+        credit.complete()
     }
 
     pub(in crate::swarm) async fn finish_scan(

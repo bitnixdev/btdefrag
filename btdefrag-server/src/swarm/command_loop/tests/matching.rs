@@ -5,6 +5,121 @@ use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+/// A read error inside a measured piece is not evidence of bad content.
+/// Publish healthy pieces now, but only consume the receipt after a
+/// complete pass. Recovery must work without another candidate match.
+#[tokio::test]
+async fn interrupted_piece_read_withdraws_only_that_piece_and_replays_on_reopen()
+-> anyhow::Result<()> {
+    use crate::db::own::matching::Rechecked;
+    use crate::storage::file_store::RegisterResult;
+    use sha1::{Digest, Sha1};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let wal = root.join("catalog.db");
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty)?;
+    let roots = [empty.display().to_string()];
+    let db = OwnDb::connect(&wal).await?;
+    let routes = SwarmRoutes::default();
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        routes.clone(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    )
+    .http_seeding(true);
+    let mut raw = b"d4:infod6:lengthi49152e4:name1:x12:piece lengthi16384e6:pieces60:".to_vec();
+    raw.extend(Sha1::digest([7; 16384]).repeat(3));
+    raw.extend(b"ee");
+    let meta = crate::torrent::Metainfo::parse(&raw)?;
+    let topic = meta.info_hash;
+    catalog.register_metainfo(meta, None, None, None).await?;
+    let path = root.join("partial");
+    let mut bytes = vec![7; 49152];
+    bytes[32768] = 1; // deterministic mismatch even after recovery
+    std::fs::write(&path, bytes)?;
+    let RegisterResult::Registered(id) = catalog.register_file(&path).await? else {
+        panic!()
+    };
+    let candidate = db
+        .find_managed_files_for_scanned(&[(id, path.display().to_string())])
+        .await?
+        .pop()
+        .unwrap();
+    let run = db.discovery(&roots, false).await?;
+    let slot = db.list_matchable_torrent_files().await?.remove(0);
+    candidate.bind(&db, &slot, Some(&run)).await?;
+    db.mark_pieces_have(&topic, &[0, 1, 2]).await?;
+    let (progress, _) = mpsc::channel(1);
+    let pass = catalog
+        .begin_reconciliation(
+            ScanResult {
+                pending: Some(run),
+                ..Default::default()
+            },
+            &progress,
+        )
+        .await?;
+    let mut pending = catalog.apply_scan(pass, Ok(None)).await;
+    let refresh = pending.next().await?.unwrap();
+    let checked = Rechecked::evaluate_with(db.clone(), topic, |layout, i, extent| {
+        if i == 1 {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
+        layout.read_available_piece(i, extent)
+    })
+    .await?;
+    let outcome = catalog.publish_check(&refresh, checked).await;
+    assert!(
+        outcome
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("transient")
+    );
+    pending.record(refresh, outcome).await?;
+    assert!(pending.next().await?.is_none());
+    assert!(pending.finish()?.reconciled().await.is_err());
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0]);
+    assert!(routes.http_seed(&topic).await.is_some());
+    assert_eq!(db.interrupted_scans().await?.len(), 1);
+    catalog.stop_torrent(&topic).await?;
+    drop(catalog);
+    drop(db);
+
+    let db = OwnDb::connect(&wal).await?;
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        routes.clone(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    )
+    .http_seeding(true);
+    let run = db.discovery(&roots, false).await?;
+    let pass = catalog
+        .begin_reconciliation(
+            ScanResult {
+                pending: Some(run),
+                ..Default::default()
+            },
+            &progress,
+        )
+        .await?;
+    let done = catalog
+        .finish_scan(pass, Ok(None))
+        .await?
+        .reconciled()
+        .await?;
+    assert!(done.errors.is_empty(), "{:?}", done.errors);
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 1]);
+    assert!(db.interrupted_scans().await?.is_empty());
+    assert!(routes.http_seed(&topic).await.is_none());
+    Ok(())
+}
+
 /// A complete leading file and zero-length middle slot are absent from
 /// the probe list. Recheck by file index, not compressed probe position.
 #[tokio::test]
