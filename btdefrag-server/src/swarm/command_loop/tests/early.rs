@@ -43,6 +43,103 @@ async fn only_confirmed_absent_removals_keep_scan_evidence() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn blocked_early_lookup_serves_controls_and_discards_an_invalidated_empty_snapshot()
+-> anyhow::Result<()> {
+    use crate::db::own::TorrentState;
+    use crate::swarm::commands::FileRef;
+    use tokio::time::{Duration, timeout};
+    let limit = Duration::from_secs(5);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    let db = OwnDb::new(pool.clone());
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let tmp = tempfile::tempdir()?;
+    let roots = [tmp.path().display().to_string()];
+    std::fs::write(tmp.path().join("renamed"), [7; 32768])?;
+    let meta = target(b'a', 7)?;
+    let topic = meta.info_hash;
+    catalog.register_metainfo(meta, None, None, None).await?;
+    let (progress, _) = mpsc::channel(1);
+    let (edits, _) = mpsc::channel(1);
+    let run = catalog
+        .directory_scan()
+        .run(&roots, false, &progress, Some(edits), false)
+        .await?
+        .pending
+        .unwrap();
+    assert!(run.match_page().await?.is_some());
+    db.update_torrent_state(&topic, TorrentState::Stopped)
+        .await?;
+    let orphan = db.upsert_managed_file(&[1; 32], 1).await?;
+    let (_, rx) = CommandQueue::channel(2);
+    let (events, _) = tokio::sync::broadcast::channel(4);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let mut early = super::super::early::Early::default();
+    early.start(run.clone());
+    let mut detached = Vec::new();
+    let held = pool.acquire().await?;
+    early.schedule(&actor.catalog);
+    let (reply, busy) = oneshot::channel();
+    actor
+        .scan_command(
+            Command::Scan {
+                paths: roots.to_vec(),
+                include_dotfiles: false,
+                include_paths: false,
+                progress_tx: progress,
+                reply,
+            },
+            &mut early,
+            &mut detached,
+        )
+        .await;
+    let Err(e) = timeout(limit, busy).await?? else {
+        panic!("second scan admitted")
+    };
+    assert!(e.to_string().contains("already running"));
+    assert!(futures::poll!(Box::pin(early.completed())).is_pending());
+    drop(held);
+    let empty = timeout(limit, early.completed()).await?;
+    db.update_torrent_state(&topic, TorrentState::Registered)
+        .await?;
+    let (reply, removed) = oneshot::channel();
+    actor
+        .scan_command(
+            Command::UnregisterFile {
+                file: FileRef::Id(orphan),
+                reply,
+            },
+            &mut early,
+            &mut detached,
+        )
+        .await;
+    assert!(removed.await??.0);
+    actor.publish_turn(&mut early, empty, &mut detached).await;
+    assert!(early.ready() && run.match_page().await?.is_some());
+    early.schedule(&actor.catalog);
+    for _ in 0..2 {
+        let done = timeout(limit, early.completed()).await?;
+        actor.publish_turn(&mut early, done, &mut detached).await;
+    }
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 1]);
+    assert!(early.ready() && run.match_page().await?.is_none());
+    early.schedule(&actor.catalog);
+    let idle = timeout(limit, early.completed()).await?;
+    actor.publish_turn(&mut early, idle, &mut detached).await;
+    assert!(early.ready());
+    Ok(())
+}
+
+#[tokio::test]
 async fn topic_turns_service_controls_and_resume_only_unpublished_matches() -> anyhow::Result<()> {
     use crate::swarm::commands::FileRef;
     let tmp = tempfile::tempdir()?;
@@ -75,7 +172,9 @@ async fn topic_turns_service_controls_and_resume_only_unpublished_matches() -> a
         .unwrap();
     let mut early = super::super::early::Early::default();
     early.start(run.clone());
-    early.schedule(&catalog, &[]).await?;
+    early.schedule(&catalog);
+    let inputs = early.completed().await;
+    assert!(!early.publish(&mut catalog, inputs, &[]).await?);
     let (tx, rx) = CommandQueue::channel(4);
     let (events, mut updates) = tokio::sync::broadcast::channel(8);
     let mut actor = SeedingLoop::new(catalog, rx, events);
@@ -122,20 +221,24 @@ async fn topic_turns_service_controls_and_resume_only_unpublished_matches() -> a
     assert_eq!(db.get_seeding_torrents().await?.len(), 2);
     assert!(run.match_page().await?.is_some());
 
-    early.schedule(&actor.catalog, &[]).await?;
+    early.schedule(&actor.catalog);
+    let inputs = early.completed().await;
+    assert!(!early.publish(&mut actor.catalog, inputs, &[]).await?);
     let done = early.completed().await;
     actor.publish_turn(&mut early, done, &mut detached).await;
     assert_eq!(db.get_seeding_torrents().await?.len(), 3);
     // Losing the lease between turns must fence the last binding and ack.
     let successor = db.discovery(&roots, false).await?;
     let done = early.completed().await;
-    assert!(early.publish(&mut actor.catalog, done).await.is_err());
+    assert!(early.publish(&mut actor.catalog, done, &[]).await.is_err());
     assert_eq!(db.get_seeding_torrents().await?.len(), 3);
     assert!(successor.match_page().await?.is_some());
     early.start(successor.clone());
-    early.schedule(&actor.catalog, &[]).await?;
+    early.schedule(&actor.catalog);
+    let inputs = early.completed().await;
+    assert!(!early.publish(&mut actor.catalog, inputs, &[]).await?);
     let done = early.completed().await;
-    assert!(early.publish(&mut actor.catalog, done).await?);
+    assert!(early.publish(&mut actor.catalog, done, &[]).await?);
     assert!(!early.busy());
     assert_eq!(db.get_seeding_torrents().await?.len(), 4);
     assert!(successor.match_page().await?.is_none());

@@ -54,6 +54,14 @@ impl Interruption {
     }
 }
 
+pub(in crate::swarm) struct EarlyInput {
+    pub(in crate::swarm) page: crate::db::own::discovery::MatchPage,
+    pub(in crate::swarm) pass: Reconciliation,
+    pub(in crate::swarm) snapshot: Snapshot,
+    pub(in crate::swarm) paths: usize,
+    pub(in crate::swarm) started: std::time::Instant,
+}
+
 pub(in crate::swarm) struct Reconciliation {
     seen: Arc<Vec<(i64, String)>>,
     interrupted: Interruption,
@@ -232,7 +240,7 @@ impl SeedCatalog {
         while let Some(check) = snapshot.next_relocation(pass) {
             self.publish_relocation(pass, check.await?).await;
         }
-        self.prepare_snapshot(pass, snapshot).await
+        self.prepare_snapshot(pass, snapshot)
     }
 
     pub(in crate::swarm) async fn publish_relocation(
@@ -255,6 +263,29 @@ impl SeedCatalog {
         }
     }
 
+    pub(in crate::swarm) fn early_input(
+        &self,
+        run: crate::db::own::discovery::Discovery,
+    ) -> impl Future<Output = Result<Option<EarlyInput>>> + Send + 'static + use<> {
+        let db = self.db.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let Some(mut page) = run.match_page().await? else {
+                return Ok(None);
+            };
+            let pass = Reconciliation::early(run, std::mem::take(&mut page.files)).await?;
+            let snapshot = Snapshot::load(&db, &pass.seen, true).await?;
+            let paths = pass.seen.len();
+            Ok(Some(EarlyInput {
+                page,
+                pass,
+                snapshot,
+                paths,
+                started,
+            }))
+        }
+    }
+
     pub(in crate::swarm) fn scan_snapshot(
         &self,
         pass: &Reconciliation,
@@ -265,7 +296,7 @@ impl SeedCatalog {
         async move { Snapshot::load(&db, &seen, early).await }
     }
 
-    pub(in crate::swarm) async fn prepare_snapshot(
+    pub(in crate::swarm) fn prepare_snapshot(
         &self,
         pass: &mut Reconciliation,
         snapshot: Snapshot,

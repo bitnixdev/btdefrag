@@ -269,9 +269,7 @@ impl SeedingLoop {
                     early.start(run);
                 }
                 _=tick.tick(),if early.ready() && registration.is_none()=>{
-                    if let Err(e)=early.schedule(&self.catalog,&detached).await{
-                        early.defer(e);
-                    }
+                    early.schedule(&self.catalog);
                 }
                 done=early.completed(),if early.busy()=>{
                     self.publish_turn(&mut early,done,&mut detached).await;
@@ -316,7 +314,7 @@ impl SeedingLoop {
         done: anyhow::Result<early::Completed>,
         detached: &mut Vec<([u8; 20], Vec<String>)>,
     ) {
-        match early.publish(&mut self.catalog, done).await {
+        match early.publish(&mut self.catalog, done, detached).await {
             Ok(true) => self.emit_event(),
             Ok(false) => {}
             Err(e) => early.defer(e),
@@ -418,7 +416,7 @@ impl SeedingLoop {
             if !self.relocate_scan(pass, &mut snapshot).await? {
                 continue;
             }
-            let Some(search) = self.catalog.prepare_snapshot(pass, snapshot).await? else {
+            let Some(search) = self.catalog.prepare_snapshot(pass, snapshot)? else {
                 return Ok(());
             };
             let (evidence, overlap) = self.scan_work(search.evaluate(), Some(pass)).await?;

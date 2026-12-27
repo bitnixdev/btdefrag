@@ -2,17 +2,24 @@
 //! publication, not probing. Any intervening mutation leaves the page queued.
 use super::{Evidence, Reconciliation, SeedCatalog};
 use crate::db::own::discovery::{Discovery, MatchPage};
+use crate::swarm::catalog::scan_match::EarlyInput;
 use anyhow::Result;
 use tokio::task::JoinSet;
 
-pub(super) type Completed = (MatchPage, Reconciliation, Evidence);
+type Probed = (MatchPage, Reconciliation, Evidence);
+
+pub(super) enum Completed {
+    Idle,
+    Prepared(Box<EarlyInput>),
+    Probed(Box<Probed>),
+}
 
 #[derive(Default)]
 pub(super) struct Early {
     run: Option<Discovery>,
     work: JoinSet<Result<Completed>>,
     invalidated: bool,
-    pending: Option<Box<Completed>>,
+    pending: Option<Box<Probed>>,
 }
 
 impl Early {
@@ -33,42 +40,24 @@ impl Early {
         self.run = None;
     }
 
-    pub(super) async fn schedule(
-        &mut self,
-        catalog: &SeedCatalog,
-        detached: &[([u8; 20], Vec<String>)],
-    ) -> Result<()> {
-        let Some(run) = &self.run else { return Ok(()) };
-        let Some(mut page) = run.match_page().await? else {
-            return Ok(());
+    pub(super) fn schedule(&mut self, catalog: &SeedCatalog) {
+        let Some(run) = self.run.clone() else {
+            return;
         };
-        let prepared = std::time::Instant::now();
-        let paths = page.files.len();
-        let mut pass = Reconciliation::early(run.clone(), std::mem::take(&mut page.files)).await?;
-        for (topic, paths) in detached {
-            pass.detached(*topic, paths.iter().cloned());
-        }
-        let Some(search) = catalog.prepare_scan_search(&mut pass).await? else {
-            return page.acknowledge().await;
-        };
+        debug_assert!(!self.busy());
         self.invalidated = false;
-        let preparation = prepared.elapsed();
-        let started = std::time::Instant::now();
+        let input = catalog.early_input(run);
         self.work.spawn(async move {
-            let evidence = search.evaluate().await?;
-            log::debug!(
-                "early paths={paths} prepare_us={} probe_us={}",
-                preparation.as_micros(),
-                started.elapsed().as_micros()
-            );
-            Ok((page, pass, evidence))
+            Ok(match input.await? {
+                None => Completed::Idle,
+                Some(input) => Completed::Prepared(Box::new(input)),
+            })
         });
-        Ok(())
     }
 
     pub(super) async fn completed(&mut self) -> Result<Completed> {
         if let Some(next) = self.pending.take() {
-            return Ok(*next);
+            return Ok(Completed::Probed(next));
         }
         self.work.join_next().await.expect("active scan match")?
     }
@@ -76,12 +65,47 @@ impl Early {
         &mut self,
         catalog: &mut SeedCatalog,
         done: Result<Completed>,
+        detached: &[([u8; 20], Vec<String>)],
     ) -> Result<bool> {
-        let (page, mut pass, mut evidence) = done?;
+        let done = done?;
         if self.invalidated {
             log::debug!("early invalidated");
             return Ok(false);
         }
+        let (page, mut pass, mut evidence) = match done {
+            Completed::Idle => return Ok(false),
+            Completed::Prepared(input) => {
+                let EarlyInput {
+                    page,
+                    mut pass,
+                    snapshot,
+                    paths,
+                    started,
+                } = *input;
+                for (topic, paths) in detached {
+                    pass.detached(*topic, paths.iter().cloned());
+                }
+                // Early snapshots contain unbound slots only. The actor
+                // supplies live swarm state after validating the read turn.
+                let Some(search) = catalog.prepare_snapshot(&mut pass, snapshot)? else {
+                    page.acknowledge().await?;
+                    return Ok(false);
+                };
+                let preparation = started.elapsed();
+                self.work.spawn(async move {
+                    let started = std::time::Instant::now();
+                    let evidence = search.evaluate().await?;
+                    log::debug!(
+                        "early paths={paths} prepare_us={} probe_us={}",
+                        preparation.as_micros(),
+                        started.elapsed().as_micros()
+                    );
+                    Ok(Completed::Probed(Box::new((page, pass, evidence))))
+                });
+                return Ok(false);
+            }
+            Completed::Probed(done) => *done,
+        };
         let changed = catalog.publish_early(&mut pass, &mut evidence).await?;
         if evidence.has_winners() {
             self.pending = Some(Box::new((page, pass, evidence)));

@@ -441,8 +441,7 @@ async fn revalidation_keeps_unrelated_seeding_controls_but_rejects_removal() -> 
     assert!(snapshot.affected(&[next.info_hash].into_iter().collect()));
     let search = actor
         .catalog
-        .prepare_snapshot(&mut pass, snapshot)
-        .await?
+        .prepare_snapshot(&mut pass, snapshot)?
         .unwrap();
     let mut evidence = search.evaluate().await?;
     for turn in 0..8 {
