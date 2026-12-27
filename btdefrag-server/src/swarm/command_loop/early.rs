@@ -41,6 +41,8 @@ impl Early {
         let Some(mut page) = run.match_page().await? else {
             return Ok(());
         };
+        let prepared = std::time::Instant::now();
+        let paths = page.files.len();
         let mut pass = Reconciliation::early(run.clone(), std::mem::take(&mut page.files)).await?;
         for (topic, paths) in detached {
             pass.detached(*topic, paths.iter().cloned());
@@ -49,8 +51,15 @@ impl Early {
             return page.acknowledge().await;
         };
         self.invalidated = false;
+        let preparation = prepared.elapsed();
+        let started = std::time::Instant::now();
         self.work.spawn(async move {
             let evidence = search.evaluate().await?;
+            log::debug!(
+                "early paths={paths} prepare_us={} probe_us={}",
+                preparation.as_micros(),
+                started.elapsed().as_micros()
+            );
             Ok((page, pass, evidence))
         });
         Ok(())
@@ -66,6 +75,7 @@ impl Early {
     ) -> Result<bool> {
         let (page, pass, evidence) = done?;
         if self.invalidated {
+            log::debug!("early invalidated");
             return Ok(false);
         }
         let changed = catalog.publish_early(pass, evidence).await?;

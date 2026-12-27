@@ -12,6 +12,37 @@ fn target(name: u8, byte: u8) -> anyhow::Result<Metainfo> {
 }
 
 #[tokio::test]
+async fn only_confirmed_absent_removals_keep_scan_evidence() -> anyhow::Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let id = db.upsert_managed_file(&[5; 32], 1).await?;
+    let catalog = SeedCatalog::new(
+        db,
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let (_, rx) = CommandQueue::channel(1);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    for expected in [true, false] {
+        let (reply, result) = oneshot::channel();
+        let effect = actor
+            .dispatch(Command::UnregisterFile {
+                file: crate::swarm::commands::FileRef::Id(id),
+                reply,
+            })
+            .await;
+        assert_eq!(result.await??.0, expected);
+        assert!(matches!(
+            (effect, expected),
+            (ScanEffect::Recheck, true) | (ScanEffect::Unchanged, false)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn complete_matches_seed_while_scan_delivery_is_blocked() -> anyhow::Result<()> {
     use std::time::Duration;
     use tokio::time::timeout;

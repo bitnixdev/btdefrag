@@ -265,7 +265,8 @@ impl OwnDb {
             !paths.is_empty() && paths.iter().all(|p| !p.is_empty()),
             "detach requires a nonempty path"
         );
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut writer = self.scan_writer().await?;
+        let mut tx = writer.begin().await?;
         if let Some(topic) = scope {
             // A shared location may survive this detach. Exclude its subtree
             // from this topic only, for every outstanding scan (including
@@ -396,7 +397,8 @@ impl OwnDb {
         prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
     ) -> Result<Detached<T>> {
         ensure!(!disk_path.is_empty(), "pause requires a nonempty path");
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut writer = self.scan_writer().await?;
+        let mut tx = writer.begin().await?;
         let file_id =
             sqlx::query_scalar::<_, i64>("SELECT file_id FROM file_locations WHERE path = ?1")
                 .bind(disk_path)
@@ -542,7 +544,8 @@ impl OwnDb {
         updates: &[ResumeTorrentUpdate],
         mut prepare: impl FnMut(TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
     ) -> Result<BTreeMap<Topic, T>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut writer = self.scan_writer().await?;
+        let mut tx = writer.begin().await?;
         let location = RegisteredFile {
             path: &plan.verified_path,
             size: plan.size,
@@ -675,7 +678,10 @@ impl OwnDb {
         target: UnregisterTarget<'_>,
         prepare: impl FnMut(u32, TorrentLayout, Vec<i32>, TorrentState) -> Result<T>,
     ) -> Result<(bool, Detached<T>)> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let waiting = std::time::Instant::now();
+        let mut writer = self.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        log::debug!("unregister acquire_us={}", waiting.elapsed().as_micros());
         let matching: Vec<(i64, String)> = match target {
             UnregisterTarget::Id(file_id) => {
                 let rows = sqlx::query_as::<_, (i64, String)>(

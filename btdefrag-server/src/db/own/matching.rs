@@ -44,7 +44,8 @@ impl ScanCandidate {
     ) -> Result<()> {
         let meta = tokio::fs::symlink_metadata(&self.disk_path).await?;
         self.check_metadata(&meta)?;
-        let mut tx = db.begin_scan_batch().await?;
+        let mut writer = db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
         if let Some(run) = run {
             run.ensure_binding(&mut tx, &slot.info_hash, &self.disk_path)
                 .await?;

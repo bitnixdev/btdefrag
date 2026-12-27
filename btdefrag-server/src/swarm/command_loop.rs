@@ -21,6 +21,14 @@ use crate::web::events::{EventTx, StateEvent};
 mod early;
 mod manifests;
 
+// Only proven no-ops may keep speculative evidence. Even a failed command
+// may already have committed some changes before returning an error.
+enum ScanEffect {
+    Unchanged,
+    Recheck,
+    Detached([u8; 20], Vec<String>),
+}
+
 enum ScanRequest {
     New {
         paths: Vec<String>,
@@ -31,6 +39,8 @@ enum ScanRequest {
 }
 
 pub struct SeedingLoop {
+    #[cfg(test)]
+    final_only: bool,
     manifests: manifests::Manifests,
     recovery: Option<(ScanTracker, Vec<PendingScan>)>,
     catalog: SeedCatalog,
@@ -41,6 +51,8 @@ pub struct SeedingLoop {
 impl SeedingLoop {
     pub fn new(catalog: SeedCatalog, rx: mpsc::Receiver<Command>, event_tx: EventTx) -> Self {
         Self {
+            #[cfg(test)]
+            final_only: false,
             manifests: Default::default(),
             recovery: None,
             catalog,
@@ -221,7 +233,11 @@ impl SeedingLoop {
             }
             tokio::select! {
                 Some(result) = work.join_next() => registration=Some(result??),
-                Some(run)=lease.recv()=>early.start(run),
+                Some(run)=lease.recv()=>{
+                    #[cfg(test)]
+                    if self.final_only {continue;}
+                    early.start(run);
+                }
                 _=tick.tick(),if early.ready() && registration.is_none()=>{
                     if let Err(e)=early.schedule(&self.catalog,&detached).await{
                         early.defer(e);
@@ -244,15 +260,19 @@ impl SeedingLoop {
                     self.complete_manifest(result).await;
                 }
                 Some(other) = self.rx.recv() => {
-                    if !matches!(other,Command::Scan{..}){early.invalidate();}
                     let stage = match &other {
                         Command::AddTorrent { .. } => "catalog.scan_edits.blocked_by_add_torrent",
                         Command::RegisterMetainfo { .. } => "catalog.scan_edits.blocked_by_registration",
                         Command::AttachPaths { .. } => "catalog.scan_edits.blocked_by_attach",
                         _ => "catalog.scan_edits.blocked_by_catalog_command",
                     };
-                    if let Some(scope)=observe_ingest(stage,self.dispatch(other)).await{
-                        detached.push(scope);
+                    match observe_ingest(stage,self.dispatch(other)).await{
+                        ScanEffect::Unchanged=>{},
+                        ScanEffect::Recheck=>early.invalidate(),
+                        ScanEffect::Detached(topic,paths)=>{
+                            early.invalidate();
+                            detached.push((topic,paths));
+                        }
                     }
                 }
             }
@@ -287,8 +307,14 @@ impl SeedingLoop {
                         overlap=true;
                     }
                     Some(command)=self.rx.recv()=>{
-                        overlap|=!matches!(command,Command::Scan{..});
-                        if let Some((topic,paths))=self.dispatch(command).await{pass.detached(topic,paths);}
+                        match self.dispatch(command).await {
+                            ScanEffect::Unchanged=>{},
+                            ScanEffect::Recheck=>overlap=true,
+                            ScanEffect::Detached(topic,paths)=>{
+                                overlap=true;
+                                pass.detached(topic,paths);
+                            }
+                        }
                     }
                 }
             };
@@ -309,7 +335,7 @@ impl SeedingLoop {
 
     /// Return successful topic-local withdrawals so an overlapping scan
     /// cannot rediscover a path still registered for another torrent.
-    async fn dispatch(&mut self, cmd: Command) -> Option<([u8; 20], Vec<String>)> {
+    async fn dispatch(&mut self, cmd: Command) -> ScanEffect {
         match cmd {
             Command::AddTorrent {
                 torrent_path,
@@ -338,7 +364,7 @@ impl SeedingLoop {
                         "magnet cancelled",
                     )
                     .into()));
-                    return None;
+                    return ScanEffect::Unchanged;
                 }
                 // Magnets have no upload progress consumer. Drop the receiver
                 // before awaiting so a second progress send cannot block.
@@ -372,7 +398,9 @@ impl SeedingLoop {
                     self.manifests.revoke_imports();
                     self.emit_event();
                     let _ = reply.send(result);
-                    return info_hash.map(|topic| (topic, paths));
+                    return info_hash.map_or(ScanEffect::Recheck, |topic| {
+                        ScanEffect::Detached(topic, paths)
+                    });
                 }
                 let _ = reply.send(result);
             }
@@ -428,6 +456,10 @@ impl SeedingLoop {
 
             Command::UnregisterFile { file, reply } => {
                 let result = self.catalog.unregister(file).await;
+                if matches!(&result, Ok((false, _))) {
+                    let _ = reply.send(result);
+                    return ScanEffect::Unchanged;
+                }
                 if matches!(&result, Ok((true, _))) {
                     self.manifests.revoke_imports();
                     self.emit_event();
@@ -437,6 +469,7 @@ impl SeedingLoop {
 
             Command::Scan { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("directory scan already running")));
+                return ScanEffect::Unchanged;
             }
 
             Command::FillFile {
@@ -460,7 +493,7 @@ impl SeedingLoop {
                 self.emit_event();
             }
         }
-        None
+        ScanEffect::Recheck
     }
 }
 
@@ -468,6 +501,7 @@ impl SeedingLoop {
 mod tests {
     mod early;
     mod matching;
+    mod sharing;
     use super::*;
     use crate::swarm::commands::CommandQueue;
     use std::sync::Arc;

@@ -183,6 +183,7 @@ async fn sweep(count: usize, hold: Option<Duration>, contend: bool) -> Result<Sw
 async fn queued_writers_yield_to_readers_and_survive_cancellation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = OwnDb::connect(&dir.path().join("writer.db")).await?;
+    let id = db.upsert_managed_file(&[8; 32], 1).await?;
     let clone = db.clone();
     let mut active = db.scan_writer().await?;
     let mut tx = active.begin().await?;
@@ -192,9 +193,11 @@ async fn queued_writers_yield_to_readers_and_survive_cancellation() -> Result<()
 
     let mut first = Box::pin(clone.scan_writer());
     let mut cancelled = Box::pin(db.scan_writer());
+    let mut control = Box::pin(db.unregister_file_by_id(id));
     let mut last = Box::pin(db.scan_writer());
     assert!(futures::poll!(&mut first).is_pending());
     assert!(futures::poll!(&mut cancelled).is_pending());
+    assert!(futures::poll!(&mut control).is_pending());
     assert!(futures::poll!(&mut last).is_pending());
     drop(cancelled);
 
@@ -217,6 +220,10 @@ async fn queued_writers_yield_to_readers_and_survive_cancellation() -> Result<()
     assert_eq!(visible, 0);
     tx.commit().await?;
     drop(next);
+    // Deliberately don't poll the queued control: the following scan page
+    // must not leapfrog it even though SQLite and the pool are available.
+    assert!(timeout(Duration::from_millis(50), &mut last).await.is_err());
+    assert!(timeout(Duration::from_secs(2), control).await??);
     let mut final_writer = timeout(Duration::from_secs(2), last).await??;
     final_writer.begin().await?.commit().await?;
     Ok(())

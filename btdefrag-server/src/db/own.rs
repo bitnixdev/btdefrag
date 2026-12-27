@@ -224,7 +224,9 @@ impl OwnDb {
     }
 
     /// SQLite busy timeouts do not order competing writers. Queue only
-    /// scan work here; reads and other database clients remain independent.
+    /// scan, file control and reconciliation writes here. Without a turn,
+    /// BEGIN from the catalog can starve behind successive scan batches.
+    /// Reads and external clients remain independent.
     pub(crate) async fn scan_writer(&self) -> Result<ScanWriter<'_>> {
         let waiting = std::time::Instant::now();
         let turn = self.scan_writes.lock().await;
@@ -1502,7 +1504,7 @@ impl OwnDb {
         sqlx::query("UPDATE torrents SET state = ?2 WHERE info_hash = ?1")
             .bind(info_hash)
             .bind(state)
-            .execute(&self.pool)
+            .execute(&mut *self.scan_writer().await?.conn)
             .await
             .context("update_torrent_state failed")?;
         Ok(())
@@ -1600,7 +1602,7 @@ impl OwnDb {
     pub async fn reset_pieces_have(&self, info_hash: &[u8]) -> Result<()> {
         sqlx::query("UPDATE torrent_pieces SET have = 0 WHERE info_hash = ?1")
             .bind(info_hash)
-            .execute(&self.pool)
+            .execute(&mut *self.scan_writer().await?.conn)
             .await
             .context("reset_pieces_have failed")?;
         Ok(())
@@ -1712,7 +1714,7 @@ impl OwnDb {
         builder.push(")");
         builder
             .build()
-            .execute(&self.pool)
+            .execute(&mut *self.scan_writer().await?.conn)
             .await
             .context("mark_pieces_have failed")?;
         Ok(())

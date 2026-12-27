@@ -896,13 +896,21 @@ impl SeedCatalog {
         mut pass: Reconciliation,
         evidence: Evidence,
     ) -> Result<bool> {
+        let binding = std::time::Instant::now();
         self.apply_search(&mut pass, evidence).await;
+        log::debug!("early binding_us={}", binding.elapsed().as_micros());
         for error in pass.result.errors {
             warn!("early scan match deferred to final reconciliation: {error}");
         }
+        let started = std::time::Instant::now();
         for topic in &pass.changed {
             self.refresh_verified_torrent(*topic).await?;
         }
+        log::debug!(
+            "early topics={} refresh_us={}",
+            pass.changed.len(),
+            started.elapsed().as_micros()
+        );
         Ok(!pass.changed.is_empty())
     }
 
@@ -931,6 +939,7 @@ impl SeedCatalog {
                 .push(format!("membership reconciliation failed: {e:#}"));
         }
 
+        let started = std::time::Instant::now();
         let mut refreshed = std::collections::HashSet::new();
         for topic in affected_topics {
             if refreshed.insert(topic)
@@ -946,6 +955,11 @@ impl SeedCatalog {
             }
         }
 
+        log::debug!(
+            "final topics={} refresh_us={}",
+            refreshed.len(),
+            started.elapsed().as_micros()
+        );
         Ok(result)
     }
 }
