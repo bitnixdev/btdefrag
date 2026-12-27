@@ -77,6 +77,8 @@ pub struct ScanActivity {
     pub registration_complete: bool,
     pub prepared: u64,
     pub active: usize,
+    pub oldest_job: Option<tokio::time::Instant>,
+    pub capacity_waiters: u64,
     pub waiting: u64,
     pub retries: u64,
     pub pending_registration: u64,
@@ -375,7 +377,7 @@ impl DirectoryScan {
             let processed = accounted
                 .saturating_add(hashed.saturating_sub(hashed_done))
                 .min(total);
-            let (active, waiting, retries) = activity.sample();
+            let (active, oldest_job, waiting, retries) = activity.sample();
             let (run_id, matched_pages) = discovery.as_ref().map(Discovery::progress).unzip();
             let _ = progress_tx
                 .send(ScanProgress::Registering {
@@ -387,6 +389,8 @@ impl DirectoryScan {
                         preparation_complete: exhausted,
                         registration_complete: done,
                         active,
+                        oldest_job,
+                        capacity_waiters: hashes.waiting_for_capacity().min(active as u64),
                         waiting,
                         retries,
                         prepared,

@@ -19,16 +19,20 @@ fn transient(error: &anyhow::Error) -> bool {
 
 #[derive(Default)]
 pub(super) struct Activity {
-    active: std::sync::atomic::AtomicUsize,
+    // Dispatch order, including completed jobs not yet collected. Bounded by
+    // the worker limit. Task IDs distinguish aliases and same-tick launches.
+    active: std::sync::Mutex<Vec<(tokio::task::Id, tokio::time::Instant)>>,
     waiting: std::sync::atomic::AtomicU64,
     retries: std::sync::atomic::AtomicU64,
 }
 
 use std::sync::atomic::Ordering::Relaxed;
 impl Activity {
-    pub(super) fn sample(&self) -> (usize, u64, u64) {
+    pub(super) fn sample(&self) -> (usize, Option<tokio::time::Instant>, u64, u64) {
+        let jobs = self.active.lock().expect("scan jobs poisoned");
         (
-            self.active.load(Relaxed),
+            jobs.len(),
+            jobs.first().map(|&(_, at)| at),
             self.waiting.load(Relaxed),
             self.retries.load(Relaxed),
         )
@@ -74,9 +78,9 @@ async fn run(
         let slot = workers.len() < concurrency;
         let entry = tokio::select! {
             biased;
-            Some(completed) = workers.join_next(), if !workers.is_empty() => {
-                activity.active.store(workers.len(),Relaxed);
-                let (attempt,mut item):(_,Completed) = completed.context("scan worker failed")?;
+            Some(completed) = workers.join_next_with_id(), if !workers.is_empty() => {
+                let (id,(attempt,mut item)):(_,(_,Completed)) = completed.context("scan worker failed")?;
+                activity.active.lock().expect("scan jobs poisoned").retain(|(job,_)|*job!=id);
                 if let (Some(queue),Some(attempt),Err(error))=(&mut retries,attempt,&item.2)
                     && transient(error) {
                     if queue.failed(attempt,error).await? {activity.waiting.fetch_add(1,Relaxed);continue;}
@@ -123,13 +127,18 @@ async fn run(
         };
         let store = store.clone();
         let hashes = hashes.clone();
-        workers.spawn(async move {
+        let started = tokio::time::Instant::now();
+        let job = workers.spawn(async move {
             let file = store
                 .prepare_observed(&path, Some(hashes), observation)
                 .await;
             (attempt, (path, len, file))
         });
-        activity.active.store(workers.len(), Relaxed);
+        activity
+            .active
+            .lock()
+            .expect("scan jobs poisoned")
+            .push((job.id(), started));
     }
     Ok(())
 }

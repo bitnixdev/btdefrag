@@ -350,6 +350,10 @@ pub struct ScanPipeline {
     pub reconciliation_complete: bool,
     pub prepared: u64,
     pub active_jobs: u64,
+    /// Age since dispatch, including capacity waits and uncollected results.
+    pub oldest_job_ms: Option<u64>,
+    #[serde(default)]
+    pub capacity_waiters: u64,
     pub pending_retries: u64,
     pub retries: u64,
     pub pending_registration: u64,

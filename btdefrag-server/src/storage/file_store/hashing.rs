@@ -26,6 +26,7 @@ struct Link {
 pub(crate) struct ScanHashes {
     capacity: IngestCapacity,
     bytes: AtomicU64,
+    waiting: AtomicU64,
     links: Mutex<HashMap<Link, Arc<OnceCell<ScanDigest>>>>,
 }
 
@@ -34,12 +35,29 @@ impl ScanHashes {
         Self {
             capacity,
             bytes: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
             links: Mutex::default(),
         }
     }
 
     pub(crate) fn counted_bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn waiting_for_capacity(&self) -> u64 {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    async fn admission(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        struct Waiting<'a>(&'a AtomicU64);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting(&self.waiting);
+        self.capacity.hash().await
     }
 
     fn link(&self, stamp: Stamp, meta: &Metadata) -> Arc<OnceCell<ScanDigest>> {
@@ -75,7 +93,7 @@ impl Identity {
             // Only the digest owner competes for CPU. Waiting aliases,
             // persisted hits and delayed retries occupy no permit.
             let permit = match &scan {
-                Some(scan) => Some(scan.capacity.hash().await?),
+                Some(scan) => Some(scan.admission().await?),
                 None => None,
             };
             tokio::task::spawn_blocking(move || {

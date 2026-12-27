@@ -214,6 +214,47 @@ async fn hardlinks_share_hash_work_but_every_location_is_verified() -> Result<()
 }
 
 #[tokio::test]
+async fn only_digest_owner_waits_for_capacity_while_both_links_age() -> Result<()> {
+    use crate::storage::{capacity::IngestCapacity, scan::ScanProgress};
+    let root = tempfile::tempdir()?;
+    let first = root.path().join("original");
+    fs::write(&first, b"content")?;
+    fs::hard_link(first, root.path().join("alias"))?;
+    let capacity = IngestCapacity::configured(Some(2));
+    let held = [capacity.hash().await?, capacity.hash().await?];
+    let db = OwnDb::connect_in_memory().await?;
+    let scan = DirectoryScan::using(FileStore::new(db), capacity);
+    let roots = [root.path().display().to_string()];
+    let (progress, mut events) = mpsc::channel(8);
+    let (tx, _rx) = mpsc::channel(1);
+    let observe = async {
+        let mut held = Some(held);
+        loop {
+            if let ScanProgress::Registering { activity: a, .. } =
+                events.recv().await.context("lost progress")?
+            {
+                if a.active == 2 && a.capacity_waiters == 1 {
+                    assert!(a.oldest_job.is_some());
+                    drop(held.take());
+                }
+                if a.registration_complete {
+                    assert!(held.is_none());
+                    assert_eq!((a.active, a.capacity_waiters, a.oldest_job), (0, 0, None));
+                    break;
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(scan.run(&roots, false, &progress, Some(tx), false), observe)
+    })
+    .await??;
+    assert_eq!(result.files_registered, 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn additions_keep_registering_while_catalog_holds_first_edit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let count = PAGE * 3;

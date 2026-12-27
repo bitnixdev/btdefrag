@@ -74,6 +74,38 @@ async fn new_input_does_not_hide_stalled_consumers() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn dispatch_age_is_not_output_or_idle_time() {
+    let tracker = ScanTracker::new();
+    tracker.try_start("root".into()).unwrap();
+    let start = Instant::now();
+    let report = |prepared| {
+        let mut event = sample(12, prepared, 1);
+        let ScanProgress::Registering { activity, .. } = &mut event else {
+            unreachable!()
+        };
+        activity.oldest_job = Some(start);
+        activity.capacity_waiters = 1;
+        tracker.record_progress(event);
+    };
+    report(2);
+    tokio::time::advance(Duration::from_secs(7)).await;
+    report(5);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    report(5);
+    let p = tracker.snapshot().unwrap().pipeline.unwrap();
+    assert_eq!((p.oldest_job_ms, p.capacity_waiters), (Some(10000), 1));
+    assert_eq!(
+        (p.last_progress_ms_ago, p.preparation_idle_ms),
+        (3000, 3000)
+    );
+    tracker.record_progress(sample(12, 6, 1));
+    assert_eq!(
+        tracker.snapshot().unwrap().pipeline.unwrap().oldest_job_ms,
+        None
+    );
+}
+
 #[test]
 fn paused_is_not_failure_or_success() {
     let tracker = ScanTracker::new();

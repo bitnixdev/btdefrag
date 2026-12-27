@@ -25,6 +25,7 @@ struct Tracked {
     sampled: Instant,
     discovered: Instant,
     prepared: Instant,
+    oldest_job: Option<Instant>,
     registered: Instant,
     reconciling: Option<Instant>,
 }
@@ -37,6 +38,7 @@ impl Tracked {
             if let Some(p) = &mut status.pipeline {
                 let age = |at: Instant| (now - at).as_millis() as u64;
                 p.elapsed_ms = age(self.started);
+                p.oldest_job_ms = self.oldest_job.map(age);
                 if !p.discovery_complete {
                     p.discovery_idle_ms = age(self.discovered);
                 }
@@ -123,6 +125,7 @@ impl ScanTracker {
             sampled: now,
             discovered: now,
             prepared: now,
+            oldest_job: None,
             registered: now,
             reconciling: None,
             status: ScanStatusSummary {
@@ -208,6 +211,7 @@ impl ScanTracker {
                 rates,
                 activity: a,
             } => {
+                tracked.oldest_job = a.oldest_job;
                 status.pipeline = Some(ScanPipeline {
                     run_id: a.run_id,
                     lease: a.lease,
@@ -216,6 +220,7 @@ impl ScanTracker {
                     registration_complete: a.registration_complete,
                     prepared: a.prepared,
                     active_jobs: a.active as u64,
+                    capacity_waiters: a.capacity_waiters,
                     pending_retries: a.waiting,
                     retries: a.retries,
                     pending_registration: a.pending_registration,

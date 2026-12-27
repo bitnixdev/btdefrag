@@ -1002,6 +1002,17 @@ impl ScanStatusItem {
         if p.preparation_bytes > 0 {
             preparation.push_str(&format!(" · {}", ByteSize::new(p.preparation_bytes as i64)));
         }
+        if p.capacity_waiters > 0 {
+            preparation.push_str(&format!(
+                " · {} waiting for hash capacity",
+                p.capacity_waiters
+            ));
+        }
+        if let Some(age) = p.oldest_job_ms
+            && age >= 1000
+        {
+            preparation.push_str(&format!(" · oldest job {}s", age / 1000));
+        }
         let mut registration = if p.registration_complete {
             "Complete".to_owned()
         } else if p.pending_edits {
