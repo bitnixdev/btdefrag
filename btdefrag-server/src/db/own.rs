@@ -1,4 +1,5 @@
 pub(crate) mod candidates;
+mod coverage;
 mod detach;
 pub(crate) mod discovery;
 mod edits;
@@ -773,6 +774,7 @@ impl OwnDb {
             .await
             .context("list_matchable_torrent_files: query files failed")?;
 
+            let start = results.len();
             let mut offset = 0i64;
             for (
                 file_index,
@@ -804,25 +806,6 @@ impl OwnDb {
                 {
                     continue;
                 }
-                let (have_pieces, total_pieces) = if current_disk_path.is_some()
-                    && bound_file_id.is_some()
-                    && size > 0
-                    && piece_length > 0
-                {
-                    let first = (file_offset / piece_length) as u32;
-                    let last = ((file_offset + size - 1) / piece_length) as u32;
-                    self.count_have_pieces_range(&info_hash, first, last)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "list_matchable_torrent_files: count pieces for {}:{}",
-                                hex::encode(&info_hash),
-                                file_index
-                            )
-                        })?
-                } else {
-                    (0, 0)
-                };
                 results.push(MatchableTorrentFile {
                     info_hash: info_hash.clone(),
                     file_index,
@@ -837,10 +820,18 @@ impl OwnDb {
                     bound_file_id,
                     bound_file_size,
                     bound_paused: bound_paused != 0,
-                    have_pieces,
-                    total_pieces,
+                    have_pieces: 0,
+                    total_pieces: 0,
                 });
             }
+            self.count_slot_pieces(&info_hash, &mut results[start..])
+                .await
+                .with_context(|| {
+                    format!(
+                        "list_matchable_torrent_files: count pieces for {}",
+                        hex::encode(&info_hash)
+                    )
+                })?;
         }
         Ok(results)
     }
