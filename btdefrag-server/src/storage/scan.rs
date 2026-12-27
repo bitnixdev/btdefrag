@@ -85,6 +85,8 @@ pub struct ScanActivity {
     pub preparation_bytes: u64,
     pub registration_bytes: u64,
     pub pending_edits: bool,
+    pub additions: Option<btdefrag_web_types::AdditionStep>,
+    pub edits: Option<btdefrag_web_types::EditStep>,
     pub matched_pages: u64,
     pub errors: u64,
 }
@@ -97,8 +99,16 @@ pub struct ScanRates {
 }
 
 pub(crate) struct ScanBatch {
+    step: tokio::sync::watch::Sender<btdefrag_web_types::EditStep>,
     pub(crate) files: Vec<PreparedFile>,
     pub(crate) reply: oneshot::Sender<Result<Vec<Result<Registration>>>>,
+}
+
+impl ScanBatch {
+    pub(crate) fn applying(&self) {
+        self.step
+            .send_replace(btdefrag_web_types::EditStep::Applying);
+    }
 }
 
 #[derive(Debug)]
@@ -398,6 +408,8 @@ impl DirectoryScan {
                         preparation_bytes: total.saturating_sub(accounted),
                         registration_bytes,
                         pending_edits: registration.has_edits(),
+                        additions: registration.addition_step(),
+                        edits: registration.edit_step(),
                         errors: errors.len() as u64,
                     },
                     found: files_found,

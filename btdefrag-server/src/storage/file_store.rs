@@ -288,6 +288,7 @@ impl FileStore {
     pub(super) async fn commit_additions(
         &self,
         page: Vec<Receipt>,
+        step: &tokio::sync::watch::Sender<btdefrag_web_types::AdditionStep>,
     ) -> Result<(
         Vec<Result<Registration>>,
         Option<std::ops::RangeInclusive<i64>>,
@@ -298,8 +299,12 @@ impl FileStore {
             page.len(),
             page.iter().filter_map(|r| r.claim.staged_at_us).min(),
         );
+        use btdefrag_web_types::AdditionStep;
+        step.send_replace(AdditionStep::WaitingForWriter);
         let mut conn = self.db.scan_writer().await?;
+        step.send_replace(AdditionStep::OpeningTransaction);
         let (mut tx, write) = timing_page.begin(&mut conn).await?;
+        step.send_replace(AdditionStep::Registering);
         let taken = Receipt::take_additions(&mut tx, &page).await?;
         let mut deferred = None;
         let mut rows = Vec::new();
@@ -784,6 +789,39 @@ mod tests {
             count.load(std::sync::atomic::Ordering::Relaxed),
             data.len() as u64
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn addition_reports_writer_wait_before_opening_transaction() -> Result<()> {
+        use btdefrag_web_types::AdditionStep;
+        use futures::TryStreamExt;
+        let f = tempfile::NamedTempFile::new()?;
+        let db = OwnDb::connect_in_memory().await?;
+        let store = FileStore::new(db.clone());
+        let run = db
+            .discovery(&[f.path().display().to_string()], false)
+            .await?;
+        let mut input: Vec<_> = run.start().1.try_collect().await?;
+        let file = store
+            .prepare_observed(f.path(), None, input.pop().unwrap().2)
+            .await?;
+        let page = run.receipts(store.stage(&[file]).await?).await?;
+        let writer = db.scan_writer().await?;
+        let (step, mut observed) = tokio::sync::watch::channel(AdditionStep::Loading);
+        let commit = store.commit_additions(page, &step);
+        tokio::pin!(commit);
+        // Poll to the blocked writer, not just the first notification.
+        assert!(futures::poll!(&mut commit).is_pending());
+        assert_eq!(
+            *observed.borrow_and_update(),
+            AdditionStep::WaitingForWriter
+        );
+        drop(writer);
+        let (mut rows, edits, bytes) = commit.await?;
+        rows.remove(0)?;
+        assert!(edits.is_none() && bytes == 0);
+        assert_eq!(*observed.borrow(), AdditionStep::Registering);
         Ok(())
     }
 

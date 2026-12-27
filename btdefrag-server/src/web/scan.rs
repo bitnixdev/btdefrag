@@ -227,6 +227,8 @@ impl ScanTracker {
                     preparation_bytes: a.preparation_bytes,
                     registration_bytes: a.registration_bytes,
                     pending_edits: a.pending_edits,
+                    additions: a.additions,
+                    edits: a.edits,
                     early_pages: a.matched_pages,
                     errors: a.errors,
                     ..Default::default()

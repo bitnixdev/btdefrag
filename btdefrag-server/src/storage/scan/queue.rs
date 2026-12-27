@@ -1,8 +1,9 @@
 use std::ops::RangeInclusive;
 
 use anyhow::{Context, Result};
+use btdefrag_web_types::{AdditionStep, EditStep};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
 
@@ -18,6 +19,8 @@ type Settled = (Rows, u64);
 /// consumer is blocked; the next page always comes from SQLite.
 #[derive(Default)]
 pub(super) struct RegistrationQueue {
+    addition_step: Option<watch::Receiver<AdditionStep>>,
+    edit_step: Option<watch::Receiver<EditStep>>,
     ready: Option<Range>,
     edits: Option<Range>,
     additions: JoinSet<Result<(i64, Settled, Option<Range>)>>,
@@ -42,6 +45,13 @@ impl RegistrationQueue {
         extend(&mut self.ready, batch)
     }
 
+    pub(super) fn addition_step(&self) -> Option<AdditionStep> {
+        self.addition_step.as_ref().map(|s| *s.borrow())
+    }
+    pub(super) fn edit_step(&self) -> Option<EditStep> {
+        self.edit_step.as_ref().map(|s| *s.borrow())
+    }
+
     pub(super) fn has_edits(&self) -> bool {
         self.edits.is_some()
     }
@@ -61,12 +71,16 @@ impl RegistrationQueue {
         {
             let run = discovery.clone();
             let store = store.clone();
+            let (step, sample) = watch::channel(AdditionStep::Loading);
+            self.addition_step = Some(sample);
             self.additions.spawn(async move {
                 let receipts = run.receipts(range).await?;
                 let last = receipts.last().context("missing registration receipts")?.id;
-                let (rows, edits, bytes) =
-                    observe_ingest("registration.additions", store.commit_additions(receipts))
-                        .await?;
+                let (rows, edits, bytes) = observe_ingest(
+                    "registration.additions",
+                    store.commit_additions(receipts, &step),
+                )
+                .await?;
                 Ok((last, (rows, bytes), edits))
             });
         }
@@ -78,6 +92,8 @@ impl RegistrationQueue {
         };
         let run = discovery.clone();
         let catalog = catalog.clone();
+        let (step, sample) = watch::channel(EditStep::Loading);
+        self.edit_step = Some(sample);
         self.withdrawals.spawn(async move {
             let receipts = run.receipts(range).await?;
             let last = receipts.last().context("missing edit receipts")?.id;
@@ -93,10 +109,15 @@ impl RegistrationQueue {
             }
             if !files.is_empty() {
                 let (reply, rx) = oneshot::channel();
-                catalog
-                    .send(ScanBatch { files, reply })
+                step.send_replace(EditStep::Sending);
+                let slot = catalog
+                    .reserve()
                     .await
                     .map_err(|_| anyhow::anyhow!("scan catalog stopped"))?;
+                // Publish before handing off so an immediate pickup cannot
+                // be overwritten by the producer.
+                step.send_replace(EditStep::Queued);
+                slot.send(ScanBatch { files, reply, step });
                 rows.extend(rx.await??);
             }
             Ok((last, (rows, bytes)))
@@ -107,12 +128,14 @@ impl RegistrationQueue {
         tokio::select! {
             Some(done)=self.additions.join_next(),if !self.additions.is_empty()=>{
                 let (last,rows,edits)=done??;
+                self.addition_step=None;
                 advance(&mut self.ready,last)?;
                 if let Some(range)=edits {extend(&mut self.edits,range);}
                 Ok(rows)
             }
             Some(done)=self.withdrawals.join_next(),if !self.withdrawals.is_empty()=>{
                 let (last,rows)=done??;
+                self.edit_step=None;
                 advance(&mut self.edits,last)?;
                 Ok(rows)
             }

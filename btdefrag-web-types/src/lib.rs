@@ -331,6 +331,24 @@ pub enum ScanRootIssue {
     Incomplete,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdditionStep {
+    Loading,
+    WaitingForWriter,
+    OpeningTransaction,
+    Registering,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditStep {
+    Loading,
+    Sending,
+    Queued,
+    Applying,
+}
+
 /// Current scan attempt, not cumulative across restarts. Preparation includes
 /// cached identities and terminal failures. Pending counts include in-flight work.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +382,8 @@ pub struct ScanPipeline {
     pub registration_bytes: u64,
     pub oldest_receipt_ms: Option<u64>,
     pub pending_edits: bool,
+    pub additions: Option<AdditionStep>,
+    pub edits: Option<EditStep>,
     pub early_pages: u64,
     pub errors: u64,
 }

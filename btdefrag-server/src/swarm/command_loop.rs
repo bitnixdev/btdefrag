@@ -301,6 +301,7 @@ impl SeedingLoop {
                     self.publish_turn(&mut early,done,&mut detached).await;
                 }
                 Some(batch) = batches.recv() => {
+                    batch.applying();
                     early.invalidate();
                     let result = observe_ingest("catalog.scan_edits", self.catalog.commit_scan_batch(batch.files)).await;
                     let _ = batch.reply.send(result);

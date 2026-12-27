@@ -1015,7 +1015,7 @@ impl ScanStatusItem {
         }
         let mut registration = if p.registration_complete {
             "Complete".to_owned()
-        } else if p.pending_edits {
+        } else if p.pending_edits && p.edits.is_none() {
             format!("{} pending · edits queued", p.pending_registration)
         } else if p.pending_registration > 0 {
             format!("{} pending", p.pending_registration)
@@ -1034,6 +1034,23 @@ impl ScanStatusItem {
             && age >= 1000
         {
             registration.push_str(&format!(" · oldest {}s", age / 1000));
+        }
+        use btdefrag_web_types::{AdditionStep, EditStep};
+        if let Some(step) = p.additions {
+            registration.push_str(match step {
+                AdditionStep::Loading => " · loading additions",
+                AdditionStep::WaitingForWriter => " · additions waiting for database writer",
+                AdditionStep::OpeningTransaction => " · opening write transaction",
+                AdditionStep::Registering => " · saving additions",
+            });
+        }
+        if let Some(step) = p.edits {
+            registration.push_str(match step {
+                EditStep::Loading => " · loading edits",
+                EditStep::Sending => " · waiting to send edits",
+                EditStep::Queued => " · edits waiting for catalog",
+                EditStep::Applying => " · catalog applying edits",
+            });
         }
         let matching = if self.phase == "reconciling" {
             format!("Checking torrent matches · {}s", p.reconciliation_ms / 1000)

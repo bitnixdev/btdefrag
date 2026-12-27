@@ -272,8 +272,33 @@ async fn additions_keep_registering_while_catalog_holds_first_edit() -> Result<(
     let paths = [dir.path().display().to_string()];
     let (progress, mut events) = mpsc::channel(16);
     let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
+    let slot = tx
+        .clone()
+        .reserve_owned()
+        .await
+        .map_err(|_| anyhow::anyhow!("closed catalog"))?;
     let catalog = async {
+        use crate::storage::scan::ScanProgress;
+        use btdefrag_web_types::EditStep;
+        loop {
+            if let ScanProgress::Registering { activity, .. } =
+                events.recv().await.context("no delivery sample")?
+                && activity.edits == Some(EditStep::Sending)
+            {
+                break;
+            }
+        }
+        drop(slot);
+        loop {
+            if let ScanProgress::Registering { activity, .. } =
+                events.recv().await.context("no queued sample")?
+                && activity.edits == Some(EditStep::Queued)
+            {
+                break;
+            }
+        }
         let batch = rx.recv().await.context("no registration batch")?;
+        batch.applying();
         loop {
             let (found, pending, ready): (i64,i64,i64) = sqlx::query_as(
                 "SELECT (SELECT count(*) FROM scan_observations), (SELECT count(*) FROM scan_frontier WHERE complete=0),
@@ -303,6 +328,7 @@ async fn additions_keep_registering_while_catalog_holds_first_edit() -> Result<(
                 .context("no blocked registration sample")?;
             if let crate::storage::scan::ScanProgress::Registering { activity, .. } = event
                 && activity.preparation_complete
+                && activity.edits == Some(EditStep::Applying)
                 && activity.pending_registration == count as u64 / 2
             {
                 assert_eq!(activity.preparation_bytes, 0);
@@ -355,6 +381,7 @@ async fn additions_keep_registering_while_catalog_holds_first_edit() -> Result<(
                     .await?,
                 None
             );
+            assert_eq!((activity.additions, activity.edits), (None, None));
             drained = true;
         }
     }
