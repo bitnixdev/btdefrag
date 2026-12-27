@@ -323,7 +323,7 @@ impl SeedingLoop {
             Ok(false) => {}
             Err(e) => early.defer(e),
         }
-        // A pending topic is immediately ready. Don't leave a queued command
+        // A confirmation can complete immediately. Don't leave a queued command
         // competing with every topic in select!, or drain a hot queue forever.
         if early.busy()
             && let Ok(command) = self.rx.try_recv()

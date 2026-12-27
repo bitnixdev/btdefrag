@@ -310,7 +310,7 @@ async fn active_ranges_recheck_shared_edges_and_fence_late_changes() -> Result<(
             sqlx::raw_sql(sql).execute(&db.pool).await?;
         }
         let old = db.get_have_piece_indices(&topic).await?;
-        let published = WholeFile::publish(&db, None, &[file], Some(&prior)).await;
+        let published = WholeFile::publish(&db, None, &[file], Some(prior)).await;
         let expected = match change {
             "intact" => vec![0, 1, 2, 3, 4],
             "edge mismatch" => vec![0, 2, 3, 4],

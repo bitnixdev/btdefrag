@@ -126,7 +126,7 @@ async fn blocked_early_lookup_serves_controls_and_discards_an_invalidated_empty_
     actor.publish_turn(&mut early, empty, &mut detached).await;
     assert!(early.ready() && run.match_page().await?.is_some());
     early.schedule(&actor.catalog);
-    for _ in 0..2 {
+    for _ in 0..3 {
         let done = timeout(limit, early.completed()).await?;
         actor.publish_turn(&mut early, done, &mut detached).await;
     }
@@ -136,6 +136,97 @@ async fn blocked_early_lookup_serves_controls_and_discards_an_invalidated_empty_
     let idle = timeout(limit, early.completed()).await?;
     actor.publish_turn(&mut early, idle, &mut detached).await;
     assert!(early.ready());
+    Ok(())
+}
+
+#[test]
+fn blocked_early_confirmation_services_controls_and_preserves_the_outbox() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(early_confirmation())
+}
+
+async fn early_confirmation() -> anyhow::Result<()> {
+    use crate::swarm::commands::FileRef;
+    use tokio::time::{Duration, timeout};
+    let limit = Duration::from_secs(5);
+    let db = OwnDb::connect_in_memory().await?;
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let tmp = tempfile::tempdir()?;
+    let roots = [tmp.path().display().to_string()];
+    let path = tmp.path().join("renamed");
+    std::fs::write(&path, [7; 32768])?;
+    let meta = target(b'a', 7)?;
+    let topic = meta.info_hash;
+    catalog.register_metainfo(meta, None, None, None).await?;
+    let (progress, _) = mpsc::channel(1);
+    let (edits, _) = mpsc::channel(1);
+    let run = catalog
+        .directory_scan()
+        .run(&roots, false, &progress, Some(edits), false)
+        .await?
+        .pending
+        .unwrap();
+    let (_, rx) = CommandQueue::channel(2);
+    let (events, _) = tokio::sync::broadcast::channel(4);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let mut early = super::super::early::Early::default();
+    early.start(run.clone());
+    early.schedule(&actor.catalog);
+    let inputs = early.completed().await;
+    let mut detached = Vec::new();
+    actor.publish_turn(&mut early, inputs, &mut detached).await;
+    let probed = early.completed().await;
+    let (release, held) = oneshot::channel::<()>();
+    let (ready, started) = oneshot::channel();
+    let block = tokio::task::spawn_blocking(move || {
+        let _ = ready.send(());
+        let _ = held.blocking_recv();
+    });
+    timeout(limit, started).await??;
+    timeout(limit, actor.publish_turn(&mut early, probed, &mut detached)).await?;
+    assert!(early.busy());
+    assert!(futures::poll!(Box::pin(early.completed())).is_pending());
+    let unrelated = db.upsert_managed_file(&[3; 32], 1).await?;
+    let (reply, removed) = oneshot::channel();
+    timeout(
+        limit,
+        actor.scan_command(
+            Command::UnregisterFile {
+                file: FileRef::Id(unrelated),
+                reply,
+            },
+            &mut early,
+            &mut detached,
+        ),
+    )
+    .await?;
+    assert!(removed.await??.0);
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 0);
+    release.send(()).unwrap();
+    block.await?;
+    let confirmed = timeout(limit, early.completed()).await?;
+    actor
+        .publish_turn(&mut early, confirmed, &mut detached)
+        .await;
+    assert!(early.ready());
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 0);
+    assert!(run.match_page().await?.is_some());
+    early.schedule(&actor.catalog);
+    while early.busy() {
+        let done = timeout(limit, early.completed()).await?;
+        actor.publish_turn(&mut early, done, &mut detached).await;
+    }
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 2);
+    assert!(run.match_page().await?.is_none());
     Ok(())
 }
 
@@ -173,8 +264,10 @@ async fn topic_turns_service_controls_and_resume_only_unpublished_matches() -> a
     let mut early = super::super::early::Early::default();
     early.start(run.clone());
     early.schedule(&catalog);
-    let inputs = early.completed().await;
-    assert!(!early.publish(&mut catalog, inputs, &[]).await?);
+    for _ in 0..2 {
+        let inputs = early.completed().await;
+        assert!(!early.publish(&mut catalog, inputs, &[]).await?);
+    }
     let (tx, rx) = CommandQueue::channel(4);
     let (events, mut updates) = tokio::sync::broadcast::channel(8);
     let mut actor = SeedingLoop::new(catalog, rx, events);
@@ -222,8 +315,10 @@ async fn topic_turns_service_controls_and_resume_only_unpublished_matches() -> a
     assert!(run.match_page().await?.is_some());
 
     early.schedule(&actor.catalog);
-    let inputs = early.completed().await;
-    assert!(!early.publish(&mut actor.catalog, inputs, &[]).await?);
+    for _ in 0..2 {
+        let inputs = early.completed().await;
+        assert!(!early.publish(&mut actor.catalog, inputs, &[]).await?);
+    }
     let done = early.completed().await;
     actor.publish_turn(&mut early, done, &mut detached).await;
     assert_eq!(db.get_seeding_torrents().await?.len(), 3);
@@ -235,8 +330,10 @@ async fn topic_turns_service_controls_and_resume_only_unpublished_matches() -> a
     assert!(successor.match_page().await?.is_some());
     early.start(successor.clone());
     early.schedule(&actor.catalog);
-    let inputs = early.completed().await;
-    assert!(!early.publish(&mut actor.catalog, inputs, &[]).await?);
+    for _ in 0..2 {
+        let inputs = early.completed().await;
+        assert!(!early.publish(&mut actor.catalog, inputs, &[]).await?);
+    }
     let done = early.completed().await;
     assert!(early.publish(&mut actor.catalog, done, &[]).await?);
     assert!(!early.busy());

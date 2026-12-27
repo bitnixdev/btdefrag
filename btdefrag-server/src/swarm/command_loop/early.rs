@@ -2,7 +2,7 @@
 //! publication, not probing. Any intervening mutation leaves the page queued.
 use super::{Evidence, Reconciliation, SeedCatalog};
 use crate::db::own::discovery::{Discovery, MatchPage};
-use crate::swarm::catalog::scan_match::EarlyInput;
+use crate::swarm::catalog::scan_match::{ConfirmedTurn, EarlyInput};
 use anyhow::Result;
 use tokio::task::JoinSet;
 
@@ -12,6 +12,7 @@ pub(super) enum Completed {
     Idle,
     Prepared(Box<EarlyInput>),
     Probed(Box<Probed>),
+    Confirmed(Box<(MatchPage, Reconciliation, ConfirmedTurn)>),
 }
 
 #[derive(Default)]
@@ -19,7 +20,6 @@ pub(super) struct Early {
     run: Option<Discovery>,
     work: JoinSet<Result<Completed>>,
     invalidated: bool,
-    pending: Option<Box<Probed>>,
 }
 
 impl Early {
@@ -27,7 +27,7 @@ impl Early {
         self.run = Some(run)
     }
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some() || !self.work.is_empty()
+        !self.work.is_empty()
     }
     pub(super) fn ready(&self) -> bool {
         self.run.is_some() && !self.busy()
@@ -55,10 +55,14 @@ impl Early {
         });
     }
 
+    fn confirm(&mut self, (page, pass, evidence): Probed) {
+        self.work.spawn(async move {
+            let turn = evidence.confirm_topic().await?;
+            Ok(Completed::Confirmed(Box::new((page, pass, turn))))
+        });
+    }
+
     pub(super) async fn completed(&mut self) -> Result<Completed> {
-        if let Some(next) = self.pending.take() {
-            return Ok(Completed::Probed(next));
-        }
         self.work.join_next().await.expect("active scan match")?
     }
     pub(super) async fn publish(
@@ -67,12 +71,15 @@ impl Early {
         done: Result<Completed>,
         detached: &[([u8; 20], Vec<String>)],
     ) -> Result<bool> {
-        let done = done?;
         if self.invalidated {
-            log::debug!("early invalidated");
+            if let Err(error) = done {
+                log::debug!("early invalidated during check: {error:#}");
+            } else {
+                log::debug!("early invalidated");
+            }
             return Ok(false);
         }
-        let (page, mut pass, mut evidence) = match done {
+        let (page, mut pass, turn) = match done? {
             Completed::Idle => return Ok(false),
             Completed::Prepared(input) => {
                 let EarlyInput {
@@ -104,11 +111,15 @@ impl Early {
                 });
                 return Ok(false);
             }
-            Completed::Probed(done) => *done,
+            Completed::Probed(done) => {
+                self.confirm(*done);
+                return Ok(false);
+            }
+            Completed::Confirmed(done) => *done,
         };
-        let changed = catalog.publish_early(&mut pass, &mut evidence).await?;
+        let (changed, evidence) = catalog.publish_early(&mut pass, turn).await?;
         if evidence.has_winners() {
-            self.pending = Some(Box::new((page, pass, evidence)));
+            self.confirm((page, pass, evidence));
         } else {
             page.acknowledge().await?;
         }

@@ -87,12 +87,7 @@ async fn early_ranges_skip_shared_edges_and_refresh_the_live_neighbor() -> Resul
             // The old tail changed after the worker completed. Neither
             // the newly matched path nor its credit may escape on failure.
             fs::write(first.join("short"), [5; 37])?;
-            assert!(
-                catalog
-                    .publish_early(&mut pass, &mut evidence)
-                    .await
-                    .is_err()
-            );
+            assert!(evidence.confirm_topic().await.is_err());
             assert_eq!(catalog.db.get_have_piece_indices(&topic).await?, vec![0, 3]);
             assert!(run.match_page().await?.is_some());
             assert!(!catalog.active_swarms[&topic].current_view().serves(2));
@@ -105,7 +100,10 @@ async fn early_ranges_skip_shared_edges_and_refresh_the_live_neighbor() -> Resul
                 .evaluate()
                 .await?;
         }
-        assert!(catalog.publish_early(&mut pass, &mut evidence).await?);
+        let (published, evidence) = catalog
+            .publish_early(&mut pass, evidence.confirm_topic().await?)
+            .await?;
+        assert!(published);
         assert!(!evidence.has_winners());
         assert_eq!(catalog.db.get_have_piece_indices(&topic).await?, expected);
         let view = catalog.active_swarms[&topic].current_view();

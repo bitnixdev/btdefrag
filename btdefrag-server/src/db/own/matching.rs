@@ -25,18 +25,28 @@ pub(crate) struct WholeFile<'a> {
 }
 
 impl WholeFile<'_> {
-    // Only replace existing offers with a freshly checked neighbor snapshot.
+    #[cfg(test)]
     pub(crate) async fn publish(
         db: &OwnDb,
         run: Option<&super::discovery::Discovery>,
         files: &[Self],
-        neighbors: Option<&Neighbors>,
+        neighbors: Option<Neighbors>,
     ) -> Result<bool> {
-        let Some(first) = files.first() else {
+        let Some(credit) = Self::confirm(files, neighbors).await? else {
             return Ok(false);
         };
+        credit.publish(db, run).await
+    }
+
+    pub(crate) async fn confirm(
+        files: &[Self],
+        neighbors: Option<Neighbors>,
+    ) -> Result<Option<CheckedRanges>> {
+        let Some(first) = files.first() else {
+            return Ok(None);
+        };
         if files.len() > 32 {
-            return Ok(false);
+            return Ok(None);
         }
         let state = first.slot.torrent_state;
         if !matches!(
@@ -44,13 +54,13 @@ impl WholeFile<'_> {
             super::TorrentState::Registered | super::TorrentState::Seeding
         ) || (state == super::TorrentState::Seeding && neighbors.is_none())
         {
-            return Ok(false);
+            return Ok(None);
         }
-        if let Some(prior) = neighbors {
+        if let Some(prior) = &neighbors {
             prior.check().await?;
         }
-        let topic = &first.slot.info_hash;
-        let length = first.slot.piece_length;
+        let mut ranges = Vec::with_capacity(files.len());
+        let mut remaining = 4096;
         for file in files {
             let meta = tokio::fs::symlink_metadata(&file.candidate.disk_path).await?;
             file.candidate.check_metadata(&meta)?;
@@ -58,7 +68,46 @@ impl WholeFile<'_> {
                 file.candidate.size == file.slot.size && ChangeTime::from(&meta) == file.before,
                 "verified candidate changed"
             );
+
+            if file.pieces.len() > remaining {
+                return Ok(None);
+            }
+            remaining -= file.pieces.len();
+            ranges.push(RangeProof {
+                candidate: file.candidate.clone(),
+                slot: file.slot.clone(),
+                pieces: file.pieces.to_vec(),
+            });
         }
+        Ok(Some(CheckedRanges { ranges, neighbors }))
+    }
+}
+
+// Own only the checked topic, not the rest of the speculative page.
+// Copy at most 32 slot identities and 4096 ordered piece digests.
+struct RangeProof {
+    candidate: ScanCandidate,
+    slot: super::MatchableTorrentFile,
+    pieces: Vec<[u8; 20]>,
+}
+
+pub(crate) struct CheckedRanges {
+    ranges: Vec<RangeProof>,
+    neighbors: Option<Neighbors>,
+}
+
+impl CheckedRanges {
+    pub(crate) async fn publish(
+        self,
+        db: &OwnDb,
+        run: Option<&super::discovery::Discovery>,
+    ) -> Result<bool> {
+        let files = &self.ranges;
+        let neighbors = self.neighbors.as_ref();
+        let first = &files[0];
+        let topic = &first.slot.info_hash;
+        let length = first.slot.piece_length;
+        let state = first.slot.torrent_state;
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
         let size: Option<i64> = sqlx::query_scalar(
@@ -114,7 +163,7 @@ impl WholeFile<'_> {
             return Ok(false);
         }
         for file in files {
-            let slot = file.slot;
+            let slot = &file.slot;
             let end = slot
                 .file_offset
                 .checked_add(slot.size)

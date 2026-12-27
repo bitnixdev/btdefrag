@@ -5,8 +5,8 @@ use crate::db::own::{
     MatchableTorrentFile,
     discovery::Refresh,
     matching::{
-        ChangeTime, Confirmed, Neighbors, Rechecked, Relocation, ScanCandidate, VerificationRead,
-        WholeFile,
+        ChangeTime, CheckedRanges, Confirmed, Neighbors, Rechecked, Relocation, ScanCandidate,
+        VerificationRead, WholeFile,
     },
 };
 use std::collections::HashSet;
@@ -151,6 +151,11 @@ pub(in crate::swarm) struct Search {
     index_fingerprint: u64,
 }
 
+pub(in crate::swarm) struct ConfirmedTurn {
+    evidence: Evidence,
+    credit: Option<CheckedRanges>,
+}
+
 pub(in crate::swarm) struct Evidence {
     dependencies: HashSet<Topic>,
     interrupted: Interruption,
@@ -174,9 +179,17 @@ impl Evidence {
             .map(|&id| self.metas[id].info_hash)
     }
 
-    async fn credit_topic(&mut self, db: &OwnDb, pass: &mut Reconciliation) -> Result<bool> {
+    pub(in crate::swarm) async fn confirm_topic(mut self) -> Result<ConfirmedTurn> {
+        let credit = self.checked_ranges().await?;
+        Ok(ConfirmedTurn {
+            evidence: self,
+            credit,
+        })
+    }
+
+    async fn checked_ranges(&mut self) -> Result<Option<CheckedRanges>> {
         let Some(topic) = self.next_topic() else {
-            return Ok(false);
+            return Ok(None);
         };
         let prior = self.neighbors.remove(&topic);
         let mut files = Vec::new();
@@ -190,17 +203,17 @@ impl Evidence {
                 || meta.slot.meta_version != TorrentVersion::V1Only
                 || files.len() == 32
             {
-                return Ok(false);
+                return Ok(None);
             }
             let candidate = &self.candidates[index];
             let Some(pieces) = meta
                 .proof
                 .whole_v1(meta.slot.file_offset, candidate.size, outcome)
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(&before) = self.changes.get(&index) else {
-                return Ok(false);
+                return Ok(None);
             };
             files.push(WholeFile {
                 candidate,
@@ -209,7 +222,21 @@ impl Evidence {
                 pieces,
             });
         }
-        if !WholeFile::publish(db, pass.result.pending.as_ref(), &files, prior.as_ref()).await? {
+
+        WholeFile::confirm(&files, prior).await
+    }
+
+    async fn credit_topic(
+        &mut self,
+        db: &OwnDb,
+        pass: &mut Reconciliation,
+        credit: Option<CheckedRanges>,
+    ) -> Result<bool> {
+        let Some(credit) = credit else {
+            return Ok(false);
+        };
+        let topic = self.next_topic().context("missing confirmed topic")?;
+        if !credit.publish(db, pass.result.pending.as_ref()).await? {
             return Ok(false);
         }
         self.winners
@@ -653,12 +680,16 @@ impl SeedCatalog {
     pub(in crate::swarm) async fn publish_early(
         &mut self,
         pass: &mut Reconciliation,
-        evidence: &mut Evidence,
-    ) -> Result<bool> {
+        turn: ConfirmedTurn,
+    ) -> Result<(bool, Evidence)> {
+        let ConfirmedTurn {
+            mut evidence,
+            credit,
+        } = turn;
         let binding = std::time::Instant::now();
-        let credited = evidence.credit_topic(&self.db, pass).await?;
+        let credited = evidence.credit_topic(&self.db, pass, credit).await?;
         if !credited {
-            self.apply_search(pass, evidence).await;
+            self.apply_search(pass, &mut evidence).await;
         }
         log::debug!("early binding_us={}", binding.elapsed().as_micros());
         for error in pass.result.errors.drain(..) {
@@ -666,7 +697,7 @@ impl SeedCatalog {
         }
         let started = std::time::Instant::now();
         let Some(refresh) = pass.changed.pop() else {
-            return Ok(false);
+            return Ok((false, evidence));
         };
         debug_assert!(pass.changed.is_empty());
         let topic = refresh.topic;
@@ -681,7 +712,7 @@ impl SeedCatalog {
             "early topics=1 reused={credited} refresh_us={}",
             started.elapsed().as_micros()
         );
-        Ok(true)
+        Ok((true, evidence))
     }
 
     async fn publish_credit(&mut self, topic: Topic) -> Result<()> {
