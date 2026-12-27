@@ -376,7 +376,10 @@ impl SeedCatalog {
         let db = self.db.clone();
         let seen = Arc::clone(&pass.seen);
         async move {
-            if db.find_managed_files_for_scanned(&seen).await? != *evidence.candidates {
+            if !db
+                .scanned_candidates_current(&seen, &evidence.candidates)
+                .await?
+            {
                 return Ok(None);
             }
             for (index, before) in &evidence.boundaries {

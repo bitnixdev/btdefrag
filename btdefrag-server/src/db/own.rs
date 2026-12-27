@@ -1455,14 +1455,37 @@ impl OwnDb {
         &self,
         seen_files: &[(i64, String)],
     ) -> Result<Vec<matching::ScanCandidate>> {
-        if seen_files.is_empty() {
-            return Ok(Vec::new());
+        let mut result = Vec::with_capacity(seen_files.len());
+        for batch in seen_files.chunks(Self::SCAN_PAGE) {
+            result.extend(self.scanned_page(batch).await?);
         }
+        Ok(result)
+    }
+
+    const SCAN_PAGE: usize = 4096;
+
+    /// Revalidate the ordered input without materializing a second copy
+    /// of the library. Paused or detached rows can make a page short or
+    /// empty, so consume the returned prefix, not the number requested.
+    pub(crate) async fn scanned_candidates_current(
+        &self,
+        seen: &[(i64, String)],
+        mut expected: &[matching::ScanCandidate],
+    ) -> Result<bool> {
+        for batch in seen.chunks(Self::SCAN_PAGE) {
+            let rows = self.scanned_page(batch).await?;
+            let Some(rest) = expected.strip_prefix(rows.as_slice()) else {
+                return Ok(false);
+            };
+            expected = rest;
+        }
+        Ok(expected.is_empty())
+    }
+
+    async fn scanned_page(&self, batch: &[(i64, String)]) -> Result<Vec<matching::ScanCandidate>> {
         // Commands can detach or replace a path between batch commit and
         // reconciliation. Only return pairs still bound to that exact file.
-        let mut result = Vec::with_capacity(seen_files.len());
-        for batch in seen_files.chunks(4096) {
-            let rows = sqlx::query_as::<_,matching::ScanCandidate>(
+        sqlx::query_as::<_,matching::ScanCandidate>(
                 "SELECT mf.id AS file_id, mf.size, mf.v2_pieces_root, fl.path AS disk_path,fl.id AS location,fl.inode,fl.device,fl.mtime_ns
                  FROM json_each(?1) seen
                  JOIN file_locations fl ON fl.path=json_extract(seen.value,'$[1]')
@@ -1472,10 +1495,7 @@ impl OwnDb {
             .bind(sqlx::types::Json(batch))
             .fetch_all(&self.pool)
             .await
-            .context("find_managed_files_for_scanned failed")?;
-            result.extend(rows);
-        }
-        Ok(result)
+            .context("find_managed_files_for_scanned failed")
     }
 
     // ---- Torrent seeding methods ----
@@ -2913,6 +2933,93 @@ pub struct FileTorrentRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scan_recheck_compares_filtered_pages_including_aliases_and_tail() -> Result<()> {
+        let db = OwnDb::connect_in_memory().await?;
+        let id = db.upsert_managed_file(&[1; 32], 15).await?;
+        let paused = db.upsert_managed_file(&[2; 32], 16).await?;
+        for path in ["/a", "/b", "/tail"] {
+            db.upsert_file_location(id, path, 1, 2).await?;
+        }
+        db.upsert_file_location(paused, "/paused", 2, 2).await?;
+        sqlx::query("UPDATE managed_files SET paused=1 WHERE id=?")
+            .bind(paused)
+            .execute(&db.pool)
+            .await?;
+        let p = OwnDb::SCAN_PAGE;
+        // A short first page, then an entirely filtered page, then
+        // another alias of the same file at the start of the third.
+        let mut seen = vec![(id, "/missing".to_owned()); 2 * p + 3];
+        seen[0] = (id, "/a".into());
+        seen[p - 1] = (id, "/b".into());
+        seen[p] = (paused, "/paused".into());
+        seen[p + 1] = (paused, "/a".into());
+        seen[2 * p] = (id, "/a".into());
+        seen[2 * p + 2] = (id, "/tail".into());
+        let expected = db.find_managed_files_for_scanned(&seen).await?;
+        assert_eq!(
+            expected
+                .iter()
+                .map(|c| c.disk_path.as_str())
+                .collect::<Vec<_>>(),
+            ["/a", "/b", "/a", "/tail"]
+        );
+        assert!(db.scanned_candidates_current(&seen, &expected).await?);
+        assert!(db.scanned_candidates_current(&seen[p..2 * p], &[]).await?);
+        assert!(!db.scanned_candidates_current(&seen, &expected[..3]).await?);
+        assert!(
+            !db.scanned_candidates_current(&seen[..2 * p + 2], &expected)
+                .await?
+        );
+        seen.swap(p - 1, 2 * p);
+        assert!(!db.scanned_candidates_current(&seen, &expected).await?);
+        seen.swap(p - 1, 2 * p);
+        sqlx::query("UPDATE managed_files SET paused=0 WHERE id=?")
+            .bind(paused)
+            .execute(&db.pool)
+            .await?;
+        assert!(!db.scanned_candidates_current(&seen, &expected).await?);
+        let resumed = db.find_managed_files_for_scanned(&seen).await?;
+        db.upsert_file_location_with_mtime(id, "/tail", 1, 2, Some(5))
+            .await?;
+        assert!(!db.scanned_candidates_current(&seen, &resumed).await?);
+        Ok(())
+    }
+
+    // Run in separate processes under /usr/bin/time -l. A repeated path
+    // isolates retained row copies from SQLite page cache growth. Not a
+    // measurement of unique-path lookups or real storage throughput.
+    async fn recheck_memory(paged: bool) -> Result<()> {
+        let db = OwnDb::connect_in_memory().await?;
+        let id = db
+            .upsert_managed_file_with_v2_root(&[1; 32], 1024, Some(&[2; 32]))
+            .await?;
+        let path = format!("/files/{}", "a".repeat(121));
+        db.upsert_file_location(id, &path, 1, 2).await?;
+        let seen = vec![(id, path); 567347];
+        let snapshot = db.find_managed_files_for_scanned(&seen).await?;
+        assert_eq!(snapshot.len(), seen.len());
+        let start = std::time::Instant::now();
+        let current = if paged {
+            db.scanned_candidates_current(&seen, &snapshot).await?
+        } else {
+            db.find_managed_files_for_scanned(&seen).await? == snapshot
+        };
+        assert!(current);
+        eprintln!("recheck paged={paged} elapsed={:?}", start.elapsed());
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "manual candidate revalidation peak RSS baseline"]
+    async fn candidate_recheck_full_copy() -> Result<()> {
+        recheck_memory(false).await
+    }
+    #[tokio::test]
+    #[ignore = "manual candidate revalidation peak RSS"]
+    async fn candidate_recheck_pages() -> Result<()> {
+        recheck_memory(true).await
+    }
 
     #[tokio::test]
     async fn states_round_trip_and_unknown_text_fails() -> Result<()> {
