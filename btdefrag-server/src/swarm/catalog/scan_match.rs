@@ -85,7 +85,6 @@ struct TargetMeta {
     proof: Arc<CandidateProof>,
     is_active_swarm: bool,
     has_shared_boundary: bool,
-    single_file: bool,
 }
 enum TargetSelection {
     Direct {
@@ -121,6 +120,57 @@ pub(in crate::swarm) struct Evidence {
 }
 
 impl Evidence {
+    fn next_topic(&self) -> Option<Topic> {
+        self.winners
+            .keys()
+            .min()
+            .map(|&id| self.metas[id].info_hash)
+    }
+
+    async fn credit_topic(&mut self, db: &OwnDb, pass: &mut Reconciliation) -> Result<bool> {
+        let Some(topic) = self.next_topic() else {
+            return Ok(false);
+        };
+        let mut files = Vec::new();
+        for (&id, &(index, outcome)) in &self.winners {
+            let meta = &self.metas[id];
+            if meta.info_hash != topic {
+                continue;
+            }
+            if meta.is_active_swarm
+                || meta.slot.torrent_state != TorrentState::Registered
+                || meta.slot.meta_version != TorrentVersion::V1Only
+                || files.len() == 32
+            {
+                return Ok(false);
+            }
+            let candidate = &self.candidates[index];
+            let Some(pieces) = meta
+                .proof
+                .whole_v1(meta.slot.file_offset, candidate.size, outcome)
+            else {
+                return Ok(false);
+            };
+            let Some(&before) = self.changes.get(&index) else {
+                return Ok(false);
+            };
+            files.push(WholeFile {
+                candidate,
+                slot: &meta.slot,
+                before,
+                pieces,
+            });
+        }
+        if !WholeFile::publish(db, pass.result.pending.as_ref(), &files).await? {
+            return Ok(false);
+        }
+        self.winners
+            .retain(|&id, _| self.metas[id].info_hash != topic);
+        pass.changed.push(topic);
+        pass.result.errors.append(&mut self.errors);
+        Ok(true)
+    }
+
     pub(in crate::swarm) fn has_winners(&self) -> bool {
         !self.winners.is_empty()
     }
@@ -161,7 +211,6 @@ impl SeedCatalog {
         let changed_topics = &mut pass.changed;
         let errors = &mut pass.result.errors;
         let mut proofs: HashMap<[u8; 20], Option<Arc<CandidateProof>>> = HashMap::new();
-        let mut singles = HashSet::new();
 
         for entry in &matchable {
             if entry.bound_paused || entry.size <= 0 {
@@ -192,7 +241,7 @@ impl SeedCatalog {
                     match tokio::fs::try_exists(cur_path).await {
                         Ok(false) => {
                             match candidate
-                                .bind(&self.db, entry, pass.result.pending.as_ref(), None)
+                                .bind(&self.db, entry, pass.result.pending.as_ref())
                                 .await
                             {
                                 Ok(()) => {
@@ -241,12 +290,7 @@ impl SeedCatalog {
                 continue;
             }
             let total_size = match self.db.get_torrent_file_sizes(&hash_arr).await {
-                Ok(rows) => {
-                    if pass.early && rows.len() == 1 {
-                        singles.insert(hash_arr);
-                    }
-                    rows.iter().map(|(_, s)| *s).sum()
-                }
+                Ok(rows) => rows.iter().map(|(_, s)| *s).sum(),
                 Err(err) => {
                     errors.push(format!(
                         "torrent {}: failed to load file sizes: {err:#}",
@@ -349,7 +393,6 @@ impl SeedCatalog {
             });
             metas.push(TargetMeta {
                 info_hash: hash_arr,
-                single_file: singles.contains(&hash_arr),
                 is_active_swarm: self.active_swarms.contains_key(&hash_arr),
                 has_shared_boundary: proof.has_shared_boundary(
                     entry.file_index,
@@ -455,13 +498,16 @@ impl SeedCatalog {
 
     // Keep the bind and refresh of one topic in the same actor turn.
     // Later topics remain entirely unbound if a command revokes the page.
-    async fn apply_search(&mut self, pass: &mut Reconciliation, evidence: &mut Evidence) -> bool {
-        let mut credited = false;
+    async fn apply_search(&mut self, pass: &mut Reconciliation, evidence: &mut Evidence) {
+        let topic = if pass.early {
+            evidence.next_topic()
+        } else {
+            None
+        };
         let Evidence {
             candidates,
             metas,
             winners,
-            changes,
             new_misses,
             index_fingerprint,
             errors: read_errors,
@@ -475,33 +521,14 @@ impl SeedCatalog {
                 self.scan_miss_cache.insert(fid, *index_fingerprint);
             }
         }
-        let topic = pass
-            .early
-            .then(|| winners.keys().min().map(|&id| metas[id].info_hash))
-            .flatten();
         for (target_id, (cand_idx, outcome)) in
             winners.extract_if(|&id, _| topic.is_none_or(|hash| metas[id].info_hash == hash))
         {
             let meta = &metas[target_id];
             let cand = &candidates[cand_idx];
             let actual_id = cand.file_id;
-            // Reuse the background piece check only for a new, independently
-            // complete v1 torrent. Bound the compare-and-credit transaction.
-            let mut verified = None;
-            if pass.early
-                && meta.single_file
-                && !meta.is_active_swarm
-                && meta.slot.meta_version == TorrentVersion::V1Only
-                && meta.slot.torrent_state == TorrentState::Registered
-                && let Some(&before) = changes.get(&cand_idx)
-                && let Some(pieces) = meta.proof.whole_v1(cand.size, outcome)
-                && pieces.len() <= 4096
-            {
-                verified = Some(WholeFile { before, pieces });
-            }
-            let complete = verified.is_some();
             if let Err(e) = cand
-                .bind(&self.db, &meta.slot, pass.result.pending.as_ref(), verified)
+                .bind(&self.db, &meta.slot, pass.result.pending.as_ref())
                 .await
             {
                 errors.push(format!(
@@ -512,7 +539,6 @@ impl SeedCatalog {
                 ));
                 continue;
             }
-            credited |= complete;
             info!(
                 "hash-matched ({:?}) file_id={} ({}) → {}:{}",
                 outcome,
@@ -525,7 +551,6 @@ impl SeedCatalog {
                 changed_topics.push(meta.info_hash);
             }
         }
-        credited
     }
 }
 
@@ -943,7 +968,10 @@ impl SeedCatalog {
         evidence: &mut Evidence,
     ) -> Result<bool> {
         let binding = std::time::Instant::now();
-        let credited = self.apply_search(pass, evidence).await;
+        let credited = evidence.credit_topic(&self.db, pass).await?;
+        if !credited {
+            self.apply_search(pass, evidence).await;
+        }
         log::debug!("early binding_us={}", binding.elapsed().as_micros());
         for error in pass.result.errors.drain(..) {
             warn!("early scan match deferred to final reconciliation: {error}");

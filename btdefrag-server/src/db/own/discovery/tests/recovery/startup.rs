@@ -148,14 +148,14 @@ async fn scoped_detach_survives_recovery_but_not_a_new_scan() -> Result<()> {
     // Even evidence using the new unbound slot cannot overwrite the detach.
     let slots = db.list_matchable_torrent_files().await?;
     let slot = slots.iter().find(|s| s.info_hash == *topic).unwrap();
-    assert!(full.bind(&db, slot, Some(first), None).await.is_err());
+    assert!(full.bind(&db, slot, Some(first)).await.is_err());
     let replacement = db.discovery(&roots, false).await?;
     assert!(first.detached_paths().await.is_err());
     let other = slots
         .iter()
         .find(|s| s.info_hash == keeper.info_hash)
         .unwrap();
-    assert!(full.bind(&db, other, Some(first), None).await.is_err());
+    assert!(full.bind(&db, other, Some(first)).await.is_err());
     assert_eq!(
         replacement.detached_paths().await?,
         second.detached_paths().await?

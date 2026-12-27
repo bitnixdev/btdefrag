@@ -43,7 +43,7 @@ async fn scan_binding_rejects_stale_candidates_and_slots_without_importing() -> 
             sqlx::query_as::<_,(Option<String>,i64,i64)>("SELECT disk_path,(SELECT count(*) FROM torrent_memberships),(SELECT count(*) FROM file_locations) FROM torrent_files WHERE file_index=0").fetch_one(&db.pool).await
         };
         let before = state().await?;
-        let result = candidate.bind(&db, &slot, None, None).await;
+        let result = candidate.bind(&db, &slot, None).await;
         if mutation == "unchanged" {
             result?;
             assert_eq!(state().await?, (Some(path.display().to_string()), 1, 1));
@@ -107,11 +107,12 @@ async fn complete_scan_credit_is_atomic_and_requires_every_original_piece() -> R
         let slot = db.list_matchable_torrent_files().await?.remove(0);
         let before = candidate.check()?;
         let outcome = proof.try_verify_path_sync(0, 0, slot.size, &path)?;
-        let hashes = proof.whole_v1(slot.size, outcome).unwrap();
+        let hashes = proof.whole_v1(0, slot.size, outcome).unwrap();
         assert_eq!(hashes.len(), 3);
         assert!(
             proof
                 .whole_v1(
+                    0,
                     slot.size,
                     MatchOutcome::Complete {
                         verified: 1,
@@ -135,19 +136,19 @@ async fn complete_scan_credit_is_atomic_and_requires_every_original_piece() -> R
                 sqlx::raw_sql(sql).execute(&db.pool).await?;
             }
         }
-        let result = candidate
-            .bind(
-                &db,
-                &slot,
-                None,
-                Some(WholeFile {
-                    before,
-                    pieces: hashes,
-                }),
-            )
-            .await;
+        let result = WholeFile::publish(
+            &db,
+            None,
+            &[WholeFile {
+                candidate: &candidate,
+                slot: &slot,
+                before,
+                pieces: hashes,
+            }],
+        )
+        .await;
         if mutation == "intact" {
-            result?;
+            assert!(result?);
             db.pool.close().await;
             let reopened = OwnDb::connect(&wal).await?;
             assert_eq!(reopened.get_seeding_torrents().await?.len(), 1);

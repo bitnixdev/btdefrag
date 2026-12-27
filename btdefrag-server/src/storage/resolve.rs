@@ -231,19 +231,34 @@ impl CandidateProof {
 
     // Complete may mean only a whole-file hint. Only a full, nonempty
     // vector of checked wire pieces can replace a subsequent layout read.
-    pub(crate) fn whole_v1(&self, size: i64, outcome: MatchOutcome) -> Option<&[[u8; 20]]> {
+    pub(crate) fn whole_v1(
+        &self,
+        offset: i64,
+        size: i64,
+        outcome: MatchOutcome,
+    ) -> Option<&[[u8; 20]]> {
         let MatchOutcome::Complete { verified, total } = outcome else {
             return None;
         };
-        (size > 0
-            && self.total_size == size
-            && self.piece_length > 0
-            && self.v2_files.is_empty()
-            && self.merkle_tree.is_none()
-            && verified == total
-            && verified as usize == self.v1_hashes.len()
-            && i64::from(total) == 1 + (size - 1) / self.piece_length)
-            .then_some(&self.v1_hashes)
+        let end = offset.checked_add(size)?;
+        let length = self.piece_length;
+        if offset < 0
+            || size <= 0
+            || end > self.total_size
+            || length <= 0
+            || offset % length != 0
+            || (end != self.total_size && end % length != 0)
+            || !self.v2_files.is_empty()
+            || self.merkle_tree.is_some()
+            || verified != total
+            || i64::from(total) != 1 + (size - 1) / length
+            || self.v1_hashes.len() as i64 != 1 + (self.total_size - 1) / length
+        {
+            return None;
+        }
+        let start = usize::try_from(offset / length).ok()?;
+        self.v1_hashes
+            .get(start..start.checked_add(total as usize)?)
     }
 
     pub(crate) fn piece_length(&self) -> i64 {

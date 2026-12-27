@@ -18,10 +18,20 @@ const SIZE: usize = 8 << 20;
 const PIECE: usize = 256 << 10;
 const SMALL: usize = 32 << 10;
 
-fn target(byte: u8) -> Result<Metainfo> {
-    let digest = Sha1::digest(vec![byte; PIECE]);
-    let pieces = digest.repeat(SIZE / PIECE);
-    let mut raw = format!("d4:infod6:lengthi{SIZE}e4:name1:").into_bytes();
+fn target(byte: u8, multi: bool) -> Result<Metainfo> {
+    let mut pieces = Vec::new();
+    let mut raw = if multi {
+        let mut raw = b"d4:infod5:filesl".to_vec();
+        for i in 0..2 {
+            raw.extend(format!("d6:lengthi{}e4:pathl1:{i}ee", SIZE / 2).as_bytes());
+            pieces.extend(Sha1::digest(vec![byte + i * 16; PIECE]).repeat(SIZE / 2 / PIECE));
+        }
+        raw.extend(b"e4:name1:");
+        raw
+    } else {
+        pieces.extend(Sha1::digest(vec![byte; PIECE]).repeat(SIZE / PIECE));
+        format!("d4:infod6:lengthi{SIZE}e4:name1:").into_bytes()
+    };
     raw.push(byte);
     raw.extend(format!("12:piece lengthi{PIECE}e6:pieces{}:", pieces.len()).as_bytes());
     raw.extend(pieces);
@@ -44,7 +54,7 @@ async fn control(tx: &CommandQueue) -> Result<Duration> {
     Ok(start.elapsed())
 }
 
-async fn trial(root: &Path, early: bool, controls: bool) -> Result<()> {
+async fn trial(root: &Path, early: bool, controls: bool, multi: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let db = OwnDb::connect(&tmp.path().join("index.db")).await?;
     let routes = SwarmRoutes::default();
@@ -59,7 +69,7 @@ async fn trial(root: &Path, early: bool, controls: bool) -> Result<()> {
     .http_seeding(true);
     let mut targets = Vec::new();
     for n in 0..TOPICS {
-        let meta = target(b'a' + n as u8)?;
+        let meta = target(b'a' + n as u8, multi)?;
         targets.push(meta.info_hash);
         catalog.register_metainfo(meta, None, None, None).await?;
     }
@@ -88,7 +98,10 @@ async fn trial(root: &Path, early: bool, controls: bool) -> Result<()> {
         let elapsed = start.elapsed();
         let _ = stop.send(());
         assert!(result.errors.is_empty(), "{:?}", result.errors);
-        assert_eq!(result.files_registered, (BACKLOG + TOPICS) as u64);
+        assert_eq!(
+            result.files_registered,
+            (BACKLOG + TOPICS * if multi { 2 } else { 1 }) as u64
+        );
         Ok::<_, anyhow::Error>(elapsed)
     };
     let probe = async {
@@ -109,7 +122,12 @@ async fn trial(root: &Path, early: bool, controls: bool) -> Result<()> {
         let mut shared = [None; TOPICS];
         loop {
             for (n, hash) in targets.iter().enumerate() {
-                if registered[n].is_none() && store.is_registered(&root.join(n.to_string())).await?
+                if registered[n].is_none()
+                    && store.is_registered(&root.join(n.to_string())).await?
+                    && (!multi
+                        || store
+                            .is_registered(&root.join(format!("other-{n}")))
+                            .await?)
                 {
                     registered[n] = Some(start.elapsed());
                 }
@@ -143,7 +161,7 @@ async fn trial(root: &Path, early: bool, controls: bool) -> Result<()> {
     lag.sort_unstable();
     samples.sort_unstable();
     eprintln!(
-        "sharing early={early} controls={controls} total_ms={:.2} mib_s={:.2} first_ms={:.2} last_ms={:.2} lag_max_ms={:.2} n={} control_p95_ms={} control_max_ms={}",
+        "sharing early={early} controls={controls} multi={multi} total_ms={:.2} mib_s={:.2} first_ms={:.2} last_ms={:.2} lag_max_ms={:.2} n={} control_p95_ms={} control_max_ms={}",
         ms(elapsed),
         mib / elapsed.as_secs_f64(),
         ms(*first),
@@ -165,6 +183,16 @@ async fn trial(root: &Path, early: bool, controls: bool) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual release experiment: 160 MiB of warm files, fresh SQLite WAL per trial"]
 async fn sharing_latency() -> Result<()> {
+    sweep(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual release experiment: four two-file v1 topics, 160 MiB warm"]
+async fn multi_file_sharing_latency() -> Result<()> {
+    sweep(true).await
+}
+
+async fn sweep(multi: bool) -> Result<()> {
     let _ = env_logger::try_init();
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -172,7 +200,14 @@ async fn sharing_latency() -> Result<()> {
     std::fs::create_dir(&backlog)?;
     // Root files reach discovery before the nested backlog.
     for n in 0..TOPICS {
-        std::fs::write(root.join(n.to_string()), vec![b'a' + n as u8; SIZE])?;
+        let size = if multi { SIZE / 2 } else { SIZE };
+        std::fs::write(root.join(n.to_string()), vec![b'a' + n as u8; size])?;
+        if multi {
+            std::fs::write(
+                root.join(format!("other-{n}")),
+                vec![b'a' + n as u8 + 16; size],
+            )?;
+        }
     }
     for n in 0..BACKLOG {
         let mut data = [9; SMALL];
@@ -182,7 +217,7 @@ async fn sharing_latency() -> Result<()> {
     for reverse in [false, true] {
         for controls in [reverse, !reverse] {
             for early in [reverse, !reverse] {
-                timeout(Duration::from_secs(45), trial(root, early, controls)).await??;
+                timeout(Duration::from_secs(45), trial(root, early, controls, multi)).await??;
             }
         }
     }

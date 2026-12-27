@@ -46,6 +46,68 @@ async fn seed(catalog: &mut SeedCatalog, path: &Path, data: &[u8]) -> Result<[u8
 }
 
 #[tokio::test]
+async fn early_ranges_skip_shared_edges_and_refresh_the_live_neighbor() -> Result<()> {
+    use super::super::scan_match::Reconciliation;
+    const P: usize = 16384;
+    let mut catalog = test_catalog().await;
+    let tmp = TempDir::new()?;
+    let mut raw = b"d4:infod5:filesl".to_vec();
+    for (i, size) in [P, 7, P - 7, P, 37].into_iter().enumerate() {
+        raw.extend(format!("d6:lengthi{size}e4:pathl1:{i}ee").as_bytes());
+    }
+    raw.extend(b"e4:name1:x12:piece lengthi16384e6:pieces80:");
+    for i in 0..4u8 {
+        raw.extend(sha1_hash(&vec![i + 1; if i == 3 { 37 } else { P }]));
+    }
+    raw.extend(b"ee");
+    let meta = Metainfo::parse(&raw)?;
+    let topic = meta.info_hash;
+    catalog.register_metainfo(meta, None, None, None).await?;
+    let first = tmp.path().join("first");
+    fs::create_dir(&first)?;
+    fs::write(first.join("renamed"), vec![1; P])?;
+    fs::write(first.join("edge"), [2; 7])?;
+    fs::write(first.join("short"), [4; 37])?;
+    let second = tmp.path().join("second");
+    fs::create_dir(&second)?;
+    fs::write(second.join("later"), vec![3; P])?;
+
+    for (dir, expected) in [(&first, vec![0, 3]), (&second, vec![0, 2, 3])] {
+        let result = register_edit(&mut catalog, dir).await?;
+        let run = result.pending.as_ref().unwrap();
+        let page = run.match_page().await?.unwrap();
+        let mut pass = Reconciliation::early(run.clone(), page.files.clone()).await?;
+        let mut evidence = catalog
+            .prepare_scan_search(&mut pass)
+            .await?
+            .unwrap()
+            .evaluate()
+            .await?;
+        assert!(catalog.publish_early(&mut pass, &mut evidence).await?);
+        assert!(!evidence.has_winners());
+        assert_eq!(catalog.db.get_have_piece_indices(&topic).await?, expected);
+        let view = catalog.active_swarms[&topic].current_view();
+        assert!(view.reads(0, &vec![1; P]).await);
+        assert!(!view.serves(1));
+        assert_eq!(view.reads(2, &vec![3; P]).await, dir == &second);
+        assert!(view.reads(3, &[4; 37]).await);
+        page.acknowledge().await?;
+        result.reconciled().await?;
+    }
+    // Withdrawal of one independent range leaves both other offers intact.
+    catalog
+        .unregister(crate::swarm::commands::FileRef::Path(
+            first.join("renamed").canonicalize()?,
+        ))
+        .await?;
+    let view = catalog.active_swarms[&topic].current_view();
+    assert!(!view.serves(0) && !view.serves(1));
+    assert!(view.reads(2, &vec![3; P]).await);
+    assert!(view.reads(3, &[4; 37]).await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn staging_masks_all_edit_pages_before_catalog_poll_and_through_restart() -> Result<()> {
     use tokio::time::{Duration, timeout};
     let dir = TempDir::new()?;

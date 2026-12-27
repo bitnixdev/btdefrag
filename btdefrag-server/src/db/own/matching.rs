@@ -14,59 +14,127 @@ impl From<&std::fs::Metadata> for ChangeTime {
     }
 }
 
+/// One independently verified file in an early topic turn.
 pub(crate) struct WholeFile<'a> {
+    pub(crate) candidate: &'a ScanCandidate,
+    pub(crate) slot: &'a super::MatchableTorrentFile,
     pub(crate) before: ChangeTime,
     pub(crate) pieces: &'a [[u8; 20]],
 }
 
 impl WholeFile<'_> {
-    async fn credit(
-        &self,
-        tx: &mut SqliteConnection,
-        slot: &super::MatchableTorrentFile,
-    ) -> Result<()> {
-        let count = self.pieces.len() as i64;
-        ensure!(
-            slot.size > 0
-                && slot.piece_length > 0
-                && count == 1 + (slot.size - 1) / slot.piece_length
-                && slot.file_offset == 0
-                && slot.file_index == 0
-                && slot.current_disk_path.is_none()
-                && slot.bound_file_id.is_none()
-                && slot.meta_version == super::TorrentVersion::V1Only,
-            "not a whole v1 file"
-        );
-        // Compare each ordered hash in SQLite without round trips per piece.
-        // The unique (topic,index) key and exact row count forbid gaps/extras.
-        let current:bool=sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM torrents t WHERE t.info_hash=?1
-              AND t.state='registered' AND t.meta_version=?2 AND t.piece_length=?3 AND t.total_size=?4
-              AND NOT EXISTS(SELECT 1 FROM manifest_matches WHERE info_hash=?1)
-              AND (SELECT count(*) FROM torrent_files WHERE info_hash=?1 AND file_index<>0)=0
-              AND EXISTS(SELECT 1 FROM torrent_files WHERE info_hash=?1 AND file_index=0 AND is_padding=0)
-              AND (SELECT count(*) FROM torrent_pieces WHERE info_hash=?1)=?5)"
-        ).bind(&slot.info_hash).bind(slot.meta_version.to_db_int()).bind(slot.piece_length).bind(slot.size).bind(count)
-        .fetch_one(&mut *tx).await?;
-        ensure!(current, "verified layout superseded");
-        let updated = sqlx::query(
-            "UPDATE torrent_pieces SET have=1 WHERE info_hash=?1
-             AND piece_index>=0 AND piece_index<?2 AND sha1_hash=substr(?3,1+piece_index*20,20)",
+    // A new topic has no previous offers to reauthenticate. For existing
+    // layouts let the regular refresh check neighbors and withdrawals.
+    pub(crate) async fn publish(
+        db: &OwnDb,
+        run: Option<&super::discovery::Discovery>,
+        files: &[Self],
+    ) -> Result<bool> {
+        let Some(first) = files.first() else {
+            return Ok(false);
+        };
+        if files.len() > 32 {
+            return Ok(false);
+        }
+        let topic = &first.slot.info_hash;
+        let length = first.slot.piece_length;
+        for file in files {
+            let meta = tokio::fs::symlink_metadata(&file.candidate.disk_path).await?;
+            file.candidate.check_metadata(&meta)?;
+            ensure!(
+                file.candidate.size == file.slot.size && ChangeTime::from(&meta) == file.before,
+                "verified candidate changed"
+            );
+        }
+        let mut writer = db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        let size: Option<i64> = sqlx::query_scalar(
+            "SELECT total_size FROM torrents WHERE info_hash=?1 AND state='registered'
+              AND meta_version=?2 AND piece_length=?3 AND total_size>0
+              AND NOT EXISTS(SELECT 1 FROM manifest_matches WHERE info_hash=?1)",
         )
-        .bind(&slot.info_hash)
-        .bind(count)
-        .bind(self.pieces.as_flattened())
-        .execute(&mut *tx)
+        .bind(topic)
+        .bind(super::TorrentVersion::V1Only.to_db_int())
+        .bind(length)
+        .fetch_optional(&mut *tx)
         .await?;
-        ensure!(
-            updated.rows_affected() == count as u64,
-            "verified pieces superseded"
-        );
+        let size = size.context("verified layout superseded")?;
+        ensure!(length > 0, "invalid piece length");
+        let count = 1 + (size - 1) / length;
+        if count > 4096 {
+            return Ok(false);
+        }
+        let rows = sqlx::query_as::<_, (i32, i64, bool)>(
+            "SELECT file_index,size,is_padding OR COALESCE(disk_path,'')<>'' FROM torrent_files
+             WHERE info_hash=? ORDER BY file_index LIMIT 257",
+        )
+        .bind(topic)
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.len() > 256 || rows.iter().any(|r| r.2) {
+            return Ok(false);
+        }
+        let mut offsets = Vec::with_capacity(rows.len());
+        let mut offset = 0i64;
+        for (index, bytes, _) in rows {
+            ensure!(
+                index as usize == offsets.len() && bytes >= 0,
+                "invalid file layout"
+            );
+            offsets.push(offset);
+            offset = offset.checked_add(bytes).context("invalid layout size")?;
+        }
+        ensure!(size == offset, "verified layout size changed");
+        let (stored, occupied): (i64, bool) = sqlx::query_as(
+            "SELECT count(*),COALESCE(max(have),0) OR EXISTS(
+              SELECT 1 FROM torrent_memberships WHERE info_hash=?1)
+             FROM torrent_pieces WHERE info_hash=?1",
+        )
+        .bind(topic)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(stored == count, "verified piece count changed");
+        if occupied {
+            return Ok(false);
+        }
+        for file in files {
+            let slot = file.slot;
+            let end = slot
+                .file_offset
+                .checked_add(slot.size)
+                .context("invalid file end")?;
+            ensure!(
+                &slot.info_hash == topic
+                    && slot.piece_length == length
+                    && slot.size > 0
+                    && slot.meta_version == super::TorrentVersion::V1Only
+                    && slot.bound_file_id.is_none()
+                    && slot.current_disk_path.is_none()
+                    && offsets.get(slot.file_index as usize) == Some(&slot.file_offset)
+                    && slot.file_offset % length == 0
+                    && (end == size || end % length == 0)
+                    && file.pieces.len() as i64 == 1 + (slot.size - 1) / length,
+                "not an independent v1 file"
+            );
+            file.candidate.bind_in(&mut tx, slot, run).await?;
+            // Compare the exact ordered range. The unique (topic,index)
+            // key plus affected row count forbid a gap or a changed hash.
+            let start = slot.file_offset / length;
+            let updated=sqlx::query("UPDATE torrent_pieces SET have=1 WHERE info_hash=?1
+                 AND piece_index>=?2 AND piece_index<?3 AND sha1_hash=substr(?4,1+(piece_index-?2)*20,20)")
+                .bind(topic).bind(start).bind(start+file.pieces.len() as i64)
+                .bind(file.pieces.as_flattened()).execute(&mut *tx).await?;
+            ensure!(
+                updated.rows_affected() == file.pieces.len() as u64,
+                "verified pieces superseded"
+            );
+        }
         sqlx::query("UPDATE torrents SET state='seeding' WHERE info_hash=?")
-            .bind(&slot.info_hash)
-            .execute(tx)
+            .bind(topic)
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(true)
     }
 }
 
@@ -108,20 +176,24 @@ impl ScanCandidate {
         db: &OwnDb,
         slot: &super::MatchableTorrentFile,
         run: Option<&super::discovery::Discovery>,
-        verified: Option<WholeFile<'_>>,
     ) -> Result<()> {
         let meta = tokio::fs::symlink_metadata(&self.disk_path).await?;
         self.check_metadata(&meta)?;
-        if let Some(proof) = &verified {
-            ensure!(
-                self.size == slot.size && ChangeTime::from(&meta) == proof.before,
-                "verified candidate changed"
-            );
-        }
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
+        self.bind_in(&mut tx, slot, run).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn bind_in(
+        &self,
+        tx: &mut SqliteConnection,
+        slot: &super::MatchableTorrentFile,
+        run: Option<&super::discovery::Discovery>,
+    ) -> Result<()> {
         if let Some(run) = run {
-            run.ensure_binding(&mut tx, &slot.info_hash, &self.disk_path)
+            run.ensure_binding(tx, &slot.info_hash, &self.disk_path)
                 .await?;
         }
         let current: bool = sqlx::query_scalar(
@@ -146,20 +218,15 @@ impl ScanCandidate {
             .bind(self.file_id).bind(self.inode).bind(self.device).bind(self.mtime_ns).bind(self.size).bind(slot.bound_file_id)
             .fetch_one(&mut *tx).await?;
         ensure!(current, "scan binding superseded");
-        if let Some(proof) = verified {
-            proof.credit(&mut tx, slot).await?;
-        }
         OwnDb::bind_file(
-            &mut tx,
+            tx,
             &slot.info_hash,
             slot.file_index,
             self.file_id,
             &self.disk_path,
             &slot.path_in_torrent,
         )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        .await
     }
 }
 
