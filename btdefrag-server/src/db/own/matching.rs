@@ -247,6 +247,20 @@ impl Relocation {
     }
 }
 
+/// The exact registered location whose filesystem stamp was checked.
+/// Database identity and slot guards still run in the writer transaction.
+pub(crate) struct CheckedCandidate(ScanCandidate);
+impl CheckedCandidate {
+    pub(crate) async fn bind(
+        self,
+        db: &OwnDb,
+        slot: &super::MatchableTorrentFile,
+        run: Option<&super::discovery::Discovery>,
+    ) -> Result<(super::discovery::Refresh, bool)> {
+        self.0.bind_registered(db, slot, run).await
+    }
+}
+
 impl ScanCandidate {
     pub(crate) fn check(&self) -> Result<ChangeTime> {
         let meta = std::fs::symlink_metadata(&self.disk_path)?;
@@ -266,14 +280,27 @@ impl ScanCandidate {
         Ok(())
     }
 
+    pub(crate) async fn checked(self) -> Result<CheckedCandidate> {
+        let meta = tokio::fs::symlink_metadata(&self.disk_path).await?;
+        self.check_metadata(&meta)?;
+        Ok(CheckedCandidate(self))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn bind(
         &self,
         db: &OwnDb,
         slot: &super::MatchableTorrentFile,
         run: Option<&super::discovery::Discovery>,
     ) -> Result<(super::discovery::Refresh, bool)> {
-        let meta = tokio::fs::symlink_metadata(&self.disk_path).await?;
-        self.check_metadata(&meta)?;
+        self.clone().checked().await?.bind(db, slot, run).await
+    }
+    async fn bind_registered(
+        &self,
+        db: &OwnDb,
+        slot: &super::MatchableTorrentFile,
+        run: Option<&super::discovery::Discovery>,
+    ) -> Result<(super::discovery::Refresh, bool)> {
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
         self.bind_in(&mut tx, slot, run).await?;

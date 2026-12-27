@@ -72,7 +72,7 @@ async fn interrupted_read(exhaust: bool) -> anyhow::Result<()> {
             &progress,
         )
         .await?;
-    let mut pending = catalog.apply_scan(pass, Ok(None)).await;
+    let mut pending = catalog.apply_scan(pass, Ok(())).await;
     let mut start = tokio::time::Instant::now();
     for _ in 0..if exhaust { 2 } else { 1 } {
         let check = pending.next().await?.unwrap();
@@ -152,7 +152,7 @@ async fn interrupted_read(exhaust: bool) -> anyhow::Result<()> {
         )
         .await?;
     let done = catalog
-        .finish_scan(pass, Ok(None))
+        .finish_scan(pass, Ok(()))
         .await?
         .reconciled()
         .await?;
@@ -609,9 +609,10 @@ async fn interrupted_search_retains_run_but_a_disappeared_candidate_does_not() -
         } else {
             let search = catalog.prepare_scan_search(&mut pass).await?.unwrap();
             fs::remove_file(&file)?;
-            let evidence = search.evaluate().await?;
+            let mut evidence = search.evaluate().await?;
+            catalog.apply_search(&mut pass, &mut evidence).await;
             let result = catalog
-                .finish_scan(pass, Ok(Some(evidence)))
+                .finish_scan(pass, Ok(()))
                 .await?
                 .reconciled()
                 .await?;
@@ -706,6 +707,117 @@ fn final_verification_serves_controls_and_never_reopens_a_stopped_view() -> anyh
 
 /// Freeze only the blocking pool after registration. A command can finish
 /// before the search returns, and a removed winner cannot be re-imported.
+#[test]
+fn partial_final_publication_rebuilds_after_a_control_without_losing_receipts() -> anyhow::Result<()>
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(interrupt_final_binding())
+}
+
+async fn interrupt_final_binding() -> anyhow::Result<()> {
+    use sha1::{Digest, Sha1};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let db = OwnDb::connect_in_memory().await?;
+    let mut topics = Vec::new();
+    for byte in [7u8, 8, 9] {
+        let mut raw = b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+        let bytes = [byte; 16384];
+        raw.extend(Sha1::digest(bytes));
+        raw.extend(b"ee");
+        let meta = crate::torrent::Metainfo::parse(&raw)?;
+        topics.push(meta.info_hash);
+        db.register_manifest(&meta, &[1; 20], None, None).await?;
+        std::fs::write(root.join(byte.to_string()), bytes)?;
+    }
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let (progress, _) = mpsc::channel(1);
+    let (tx, _) = mpsc::channel(1);
+    let result = catalog
+        .directory_scan()
+        .run(
+            &[root.display().to_string()],
+            false,
+            &progress,
+            Some(tx),
+            false,
+        )
+        .await?;
+    let run = result.pending.clone().unwrap();
+    let mut pass = catalog.begin_reconciliation(result, &progress).await?;
+    let mut evidence = catalog
+        .prepare_scan_search(&mut pass)
+        .await?
+        .unwrap()
+        .evaluate()
+        .await?;
+    let first = evidence.bindings(&mut pass).next().unwrap();
+    let checked = first.check().await?;
+    first
+        .publish(&catalog, &mut pass, checked, &mut Default::default())
+        .await;
+    let tickets = run.refresh_page(None).await?.1;
+    assert_eq!(tickets.len(), 1);
+    // Removing an unrelated identity invalidates the whole search. The
+    // remaining two candidates still exist, so writer guards alone would
+    // not prevent stale publication.
+    let unrelated = root.join("other");
+    std::fs::write(&unrelated, b"other")?;
+    catalog.register_file(&unrelated).await?;
+    let (tx, rx) = CommandQueue::channel(2);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let (release, held) = oneshot::channel::<()>();
+    let (ready, started) = oneshot::channel();
+    let block = tokio::task::spawn_blocking(move || {
+        let _ = ready.send(());
+        let _ = held.blocking_recv();
+    });
+    timeout(LIMIT, started).await??;
+    let task = tokio::spawn(async move {
+        let current = actor.bind_scan(&mut pass, evidence).await?;
+        anyhow::Ok((actor, pass, current))
+    });
+    let (reply, removed) = oneshot::channel();
+    tx.send(Command::UnregisterFile {
+        file: FileRef::Path(unrelated),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert!(timeout(LIMIT, removed).await???.0);
+    assert!(!task.is_finished());
+    release.send(()).unwrap();
+    block.await?;
+    let (mut actor, mut pass, current) = timeout(LIMIT, task).await???;
+    assert!(!current);
+    let after = run.refresh_page(None).await?.1;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].topic, tickets[0].topic);
+    let matching = actor.match_scan(&mut pass).await;
+    assert_eq!(run.refresh_page(None).await?.1.len(), 3);
+    let done = actor
+        .catalog
+        .finish_scan(pass, matching)
+        .await?
+        .reconciled()
+        .await?;
+    assert!(done.errors.is_empty(), "{:?}", done.errors);
+    for topic in topics {
+        assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0]);
+    }
+    Ok(())
+}
+
 #[test]
 fn relocation_serves_controls_and_rolls_back_a_failed_prune() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -810,7 +922,7 @@ async fn relocate_during_control(remove: bool) -> anyhow::Result<()> {
         old.to_str()
     );
     assert_eq!(db.find_managed_files_by_size(16384).await?.len(), 2);
-    assert!(actor.catalog.finish_scan(pass, Ok(None)).await.is_err());
+    assert!(actor.catalog.finish_scan(pass, Ok(())).await.is_err());
     db.execute_raw("DROP TRIGGER refuse_prune").await?;
     let retry = timeout(
         LIMIT,

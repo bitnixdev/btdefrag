@@ -299,8 +299,8 @@ impl SeedingLoop {
         for (topic, paths) in detached {
             pass.detached(topic, paths);
         }
-        let evidence = self.match_scan(&mut pass).await;
-        let mut pending = self.catalog.apply_scan(pass, evidence).await;
+        let matched = self.match_scan(&mut pass).await;
+        let mut pending = self.catalog.apply_scan(pass, matched).await;
         while let Some(refresh) = pending.next().await? {
             let outcome = self.refresh_scan_topic(&refresh).await;
             pending.record(refresh, outcome).await?;
@@ -406,7 +406,7 @@ impl SeedingLoop {
 
     // Finish each worker before retrying. Persistent churn must not spin
     // forever or retire a run with incomplete matching.
-    async fn match_scan(&mut self, pass: &mut Reconciliation) -> anyhow::Result<Option<Evidence>> {
+    async fn match_scan(&mut self, pass: &mut Reconciliation) -> anyhow::Result<()> {
         for _ in 0..4 {
             let (mut snapshot, changed) = self
                 .scan_work(self.catalog.scan_snapshot(pass), Some(pass))
@@ -418,20 +418,51 @@ impl SeedingLoop {
                 continue;
             }
             let Some(search) = self.catalog.prepare_snapshot(pass, snapshot).await? else {
-                return Ok(None);
+                return Ok(());
             };
             let (evidence, overlap) = self.scan_work(search.evaluate(), Some(pass)).await?;
             if evidence.affected(&overlap.topics) {
                 continue;
             }
-            if !overlap.library {
-                return Ok(Some(evidence));
-            }
-            if let Some(current) = self.revalidate_scan(pass, evidence).await? {
-                return Ok(Some(current));
+            let current = if overlap.library {
+                self.revalidate_scan(pass, evidence).await?
+            } else {
+                Some(evidence)
+            };
+            if let Some(evidence) = current
+                && self.bind_scan(pass, evidence).await?
+            {
+                return Ok(());
             }
         }
         anyhow::bail!("library kept changing during matching; retry scan")
+    }
+
+    async fn bind_scan(
+        &mut self,
+        pass: &mut Reconciliation,
+        mut evidence: Evidence,
+    ) -> anyhow::Result<bool> {
+        if let Some(update) = self.catalog.update_misses(&mut evidence) {
+            let (cache, overlap) = self.scan_work(update, Some(pass)).await?;
+            if overlap.library || evidence.affected(&overlap.topics) {
+                return Ok(false);
+            }
+            self.catalog.accept_misses(cache);
+        }
+        let mut downgraded = std::collections::HashSet::new();
+        for winner in evidence.bindings(pass) {
+            let (checked, overlap) = self.scan_work(winner.check(), Some(pass)).await?;
+            // Previous commits remain durable; never publish the current
+            // winner or the remaining suffix after a relevant mutation.
+            if overlap.library || winner.affected(&overlap.topics) {
+                return Ok(false);
+            }
+            winner
+                .publish(&self.catalog, pass, checked, &mut downgraded)
+                .await;
+        }
+        Ok(true)
     }
 
     async fn relocate_scan(

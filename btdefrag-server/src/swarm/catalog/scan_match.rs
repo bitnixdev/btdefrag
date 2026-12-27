@@ -11,6 +11,7 @@ use crate::db::own::{
 use std::collections::HashSet;
 
 mod boundary;
+mod publication;
 mod ranking;
 mod snapshot;
 pub(in crate::swarm) use snapshot::Snapshot;
@@ -389,83 +390,25 @@ impl SeedCatalog {
         })
     }
 
-    // Keep the bind and refresh of one topic in the same actor turn.
-    // Later topics remain entirely unbound if a command revokes the page.
-    async fn apply_search(&mut self, pass: &mut Reconciliation, evidence: &mut Evidence) {
-        let topic = if pass.early {
-            evidence.next_topic()
-        } else {
-            None
-        };
-        let Evidence {
-            candidates,
-            metas,
-            winners,
-            new_misses,
-            index_fingerprint,
-            errors: read_errors,
-            ..
-        } = evidence;
-        if let Some(error) = evidence.interrupted.0.take() {
-            pass.interrupted.0.get_or_insert(error);
-        }
-        let changed_topics = &mut pass.changed;
-        let errors = &mut pass.result.errors;
-        errors.append(read_errors);
-        if !pass.early && !new_misses.is_empty() {
-            Arc::make_mut(&mut self.scan_miss_cache)
-                .extend(new_misses.drain(..).map(|fid| (fid, *index_fingerprint)));
+    // Direct callers and the bounded early page share final publication
+    // semantics. The command loop interleaves controls between final winners.
+    pub(in crate::swarm) async fn apply_search(
+        &mut self,
+        pass: &mut Reconciliation,
+        evidence: &mut Evidence,
+    ) {
+        if !pass.early
+            && let Some(update) = self.update_misses(evidence)
+        {
+            match update.await {
+                Ok(cache) => self.accept_misses(cache),
+                Err(error) => pass.interrupted.infrastructure(error),
+            }
         }
         let mut downgraded = HashSet::new();
-        for (target_id, (cand_idx, outcome)) in
-            winners.extract_if(|&id, _| topic.is_none_or(|hash| metas[id].info_hash == hash))
-        {
-            let meta = &metas[target_id];
-            let cand = &candidates[cand_idx];
-            let actual_id = cand.file_id;
-            // Only a downgrade committed by this pass changes the state
-            // expected by subsequent winners of the same topic.
-            let mut slot = std::borrow::Cow::Borrowed(&meta.slot);
-            if downgraded.contains(&meta.info_hash) {
-                slot.to_mut().torrent_state = TorrentState::Registered;
-            }
-            let refresh = match cand
-                .bind(&self.db, &slot, pass.result.pending.as_ref())
-                .await
-            {
-                Ok((refresh, empty)) => {
-                    if empty {
-                        downgraded.insert(meta.info_hash);
-                    }
-                    refresh
-                }
-                Err(e) => {
-                    errors.push(format!(
-                        "{}: binding failed for {}:{}: {e:#}",
-                        cand.disk_path,
-                        hex::encode(meta.info_hash),
-                        meta.slot.file_index
-                    ));
-                    pass.interrupted.infrastructure(e);
-                    continue;
-                }
-            };
-            info!(
-                "hash-matched ({:?}) file_id={} ({}) → {}:{}",
-                outcome,
-                actual_id,
-                cand.disk_path,
-                hex::encode(meta.info_hash),
-                meta.slot.file_index
-            );
-            if pass.early {
-                // One early turn handles exactly one topic. Only its newest
-                // ticket may acknowledge the coalesced binding changes.
-                changed_topics.clear();
-                changed_topics.push(refresh);
-            } else if pass.result.pending.is_none() {
-                changed_topics.push(refresh);
-            }
+        for winner in evidence.bindings(pass) {
+            let checked = winner.check().await.and_then(|r| r);
+            winner.publish(self, pass, checked, &mut downgraded).await;
         }
     }
 }
@@ -766,7 +709,7 @@ impl SeedCatalog {
     pub(in crate::swarm) async fn finish_scan(
         &mut self,
         pass: Reconciliation,
-        search: Result<Option<Evidence>>,
+        search: Result<()>,
     ) -> Result<ScanResult> {
         let mut pending = self.apply_scan(pass, search).await;
         while let Some(check) = pending.next().await? {
@@ -783,18 +726,12 @@ impl SeedCatalog {
     pub(in crate::swarm) async fn apply_scan(
         &mut self,
         mut pass: Reconciliation,
-        search: Result<Option<Evidence>>,
+        search: Result<()>,
     ) -> FinalScan {
-        match search {
-            Ok(Some(mut evidence)) => {
-                self.apply_search(&mut pass, &mut evidence).await;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                warn!("post-scan hash-indexed matching failed: {e}");
-                pass.result.errors.push(format!("matching failed: {e:#}"));
-                pass.interrupted.0.get_or_insert(e);
-            }
+        if let Err(e) = search {
+            warn!("post-scan hash-indexed matching failed: {e}");
+            pass.result.errors.push(format!("matching failed: {e:#}"));
+            pass.interrupted.0.get_or_insert(e);
         }
         let Reconciliation {
             seen,

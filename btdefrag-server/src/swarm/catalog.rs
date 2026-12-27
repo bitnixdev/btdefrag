@@ -291,12 +291,15 @@ impl SeedCatalog {
             .scan_directories(paths, include_dotfiles, progress_tx)
             .await?;
         let mut pass = self.begin_reconciliation(result, progress_tx).await?;
-        let evidence = match self.prepare_scan_search(&mut pass).await {
-            Ok(Some(search)) => search.evaluate().await.map(Some),
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
-        };
-        self.finish_scan(pass, evidence).await
+        let matched = async {
+            if let Some(search) = self.prepare_scan_search(&mut pass).await? {
+                let mut evidence = search.evaluate().await?;
+                self.apply_search(&mut pass, &mut evidence).await;
+            }
+            Ok(())
+        }
+        .await;
+        self.finish_scan(pass, matched).await
     }
 
     /// Resume seeding torrents that were in 'seeding' state when the server last shut down.
