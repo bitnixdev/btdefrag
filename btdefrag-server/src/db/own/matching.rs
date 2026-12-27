@@ -36,10 +36,19 @@ impl ScanCandidate {
         Ok(())
     }
 
-    pub(crate) async fn bind(&self, db: &OwnDb, slot: &super::MatchableTorrentFile) -> Result<()> {
+    pub(crate) async fn bind(
+        &self,
+        db: &OwnDb,
+        slot: &super::MatchableTorrentFile,
+        run: Option<&super::discovery::Discovery>,
+    ) -> Result<()> {
         let meta = tokio::fs::symlink_metadata(&self.disk_path).await?;
         self.check_metadata(&meta)?;
         let mut tx = db.begin_scan_batch().await?;
+        if let Some(run) = run {
+            run.ensure_binding(&mut tx, &slot.info_hash, &self.disk_path)
+                .await?;
+        }
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS(
             SELECT 1 FROM torrent_files tf JOIN torrents t ON t.info_hash=tf.info_hash

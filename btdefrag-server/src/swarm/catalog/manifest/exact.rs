@@ -76,6 +76,12 @@ impl<'a> Target<'a> {
         // The ordering spans two tables plus local hints. Select a bounded
         // global head so a recent complete copy still costs one proof read,
         // even if it sorts last by managed id.
+        let eligible = |c: &Candidate| {
+            !store
+                .excluded
+                .as_ref()
+                .is_some_and(|paths| paths.contains(&c.path))
+        };
         const HEAD: usize = Range::PAGE;
         let mut head = Vec::new();
         let mut overflow = false;
@@ -85,7 +91,11 @@ impl<'a> Target<'a> {
             let Some(last) = rows.last() else { break };
             range = range.after(last);
             let done = rows.len() < Range::PAGE;
-            head.extend(rows.into_iter().map(|c| Choice::new(c, hints)));
+            head.extend(
+                rows.into_iter()
+                    .filter(eligible)
+                    .map(|c| Choice::new(c, hints)),
+            );
             head.sort_unstable_by(|a, b| b.priority().cmp(&a.priority()));
             overflow |= head.len() > HEAD;
             head.truncate(HEAD);
@@ -106,6 +116,7 @@ impl<'a> Target<'a> {
                 let done = rows.len() < Range::PAGE;
                 let mut page: Vec<_> = rows
                     .into_iter()
+                    .filter(eligible)
                     .filter(|c| !tested.contains(&c.location_id))
                     .map(|c| Choice::new(c, hints))
                     .filter(|c| {

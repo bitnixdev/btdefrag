@@ -62,7 +62,32 @@ async fn ensure_lease(conn: &mut sqlx::SqliteConnection, id: i64, lease: i64) ->
     Ok(())
 }
 
+fn scoped_paths(rows: Vec<(Vec<u8>, String)>) -> Result<Vec<([u8; 20], String)>> {
+    rows.into_iter()
+        .map(|(hash, path)| {
+            let topic = hash
+                .as_slice()
+                .try_into()
+                .context("invalid scan exclusion topic")?;
+            Ok((topic, path))
+        })
+        .collect()
+}
+
 impl OwnDb {
+    /// Startup also runs automatic library matching before scan replay.
+    /// Retired runs awaiting bounded cleanup no longer constrain that search.
+    pub(crate) async fn outstanding_detaches(&self) -> Result<Vec<([u8; 20], String)>> {
+        scoped_paths(
+            sqlx::query_as(
+                "SELECT DISTINCT e.info_hash,e.path FROM scan_topic_exclusions e
+             JOIN scan_runs r ON r.id=e.run_id WHERE r.retired=0",
+            )
+            .fetch_all(&self.pool)
+            .await?,
+        )
+    }
+
     /// A single cascading delete at library scale holds the SQLite writer for
     /// seconds. Release the writer after each page, even on crash recovery.
     async fn reclaim_scan(&self, id: i64) -> Result<()> {
@@ -70,6 +95,7 @@ impl OwnDb {
             "scan_observations",
             "scan_frontier",
             "scan_exclusions",
+            "scan_topic_exclusions",
             "scan_walk_errors",
         ] {
             let sql = format!(
@@ -195,6 +221,46 @@ impl Batch {
 }
 
 impl Discovery {
+    pub(crate) async fn detached_paths(&self) -> Result<Vec<([u8; 20], String)>> {
+        let mut tx = self.db.pool.begin().await?;
+        ensure_lease(&mut tx, self.id, self.lease).await?;
+        let rows = sqlx::query_as::<_, (Vec<u8>, String)>(
+            "SELECT info_hash,path FROM scan_topic_exclusions WHERE run_id=?",
+        )
+        .bind(self.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        scoped_paths(rows)
+    }
+
+    // The snapshot used for ranking is not authority to bind. Recheck under
+    // the same writer as the slot update, including after a lease takeover.
+    pub(super) async fn ensure_binding(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        topic: &[u8],
+        path: &str,
+    ) -> Result<()> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM scan_runs WHERE id=?1 AND lease=?2 AND retired=0
+             AND NOT EXISTS(SELECT 1 FROM scan_topic_exclusions
+                 WHERE run_id=?1 AND info_hash=?3 AND (path=?4 OR instr(?4,path||'/')=1))
+             AND NOT EXISTS(SELECT 1 FROM scan_exclusions
+                 WHERE run_id=?1 AND subtree=0 AND path=?4)
+             AND NOT EXISTS(SELECT 1 FROM scan_exclusions
+                 WHERE run_id=?1 AND subtree=1 AND (path=?4 OR instr(?4,path||'/')=1))",
+        )
+        .bind(self.id)
+        .bind(self.lease)
+        .bind(topic)
+        .bind(path)
+        .fetch_optional(conn)
+        .await?
+        .context("scan lease superseded or path detached")?;
+        Ok(())
+    }
+
     async fn persist(&self, batch: Batch, finished: Option<i64>) -> Result<Totals> {
         let mut writer = self.db.scan_writer().await?;
         let mut tx = writer.begin().await?;

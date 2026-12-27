@@ -266,7 +266,20 @@ impl OwnDb {
             "detach requires a nonempty path"
         );
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if scope.is_none() {
+        if let Some(topic) = scope {
+            // A shared location may survive this detach. Exclude its subtree
+            // from this topic only, for every outstanding scan (including
+            // interrupted runs). Failure to detach rolls back the fence too.
+            sqlx::query(
+                "INSERT INTO scan_topic_exclusions(run_id,info_hash,path)
+                 SELECT r.id,?1,p.value FROM scan_runs r CROSS JOIN json_each(?2) p
+                 WHERE r.retired=0 ON CONFLICT DO NOTHING",
+            )
+            .bind(topic.as_slice())
+            .bind(Json(paths))
+            .execute(&mut *tx)
+            .await?;
+        } else {
             // Also fence pending paths not yet registered or even enumerated.
             sqlx::query(
                 "INSERT INTO scan_exclusions(run_id,path,subtree)

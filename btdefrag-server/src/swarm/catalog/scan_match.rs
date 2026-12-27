@@ -6,17 +6,44 @@ use std::collections::HashSet;
 
 type Topic = [u8; 20];
 
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(super) struct Excluded(HashSet<PathBuf>);
+
+impl Excluded {
+    pub(super) fn contains(&self, path: &str) -> bool {
+        std::path::Path::new(path)
+            .ancestors()
+            .any(|p| self.0.contains(p))
+    }
+
+    pub(super) async fn outstanding(db: &OwnDb) -> Result<HashMap<Topic, Arc<Self>>> {
+        let mut by_topic = HashMap::<Topic, Self>::new();
+        for (topic, path) in db.outstanding_detaches().await? {
+            by_topic.entry(topic).or_default().0.insert(path.into());
+        }
+        Ok(by_topic
+            .into_iter()
+            .map(|(topic, paths)| (topic, Arc::new(paths)))
+            .collect())
+    }
+}
+
 pub(in crate::swarm) struct Reconciliation {
     result: ScanResult,
     changed: Vec<Topic>,
-    detached: HashMap<Topic, Arc<Vec<PathBuf>>>,
+    detached: HashMap<Topic, Arc<Excluded>>,
 }
 
 impl Reconciliation {
     // A topic-scoped detach can leave the same path in the shared library.
     // Exclude only that path/subtree for that topic, not its other candidates.
-    pub(in crate::swarm) fn detached(&mut self, topic: Topic, paths: Vec<String>) {
+    pub(in crate::swarm) fn detached(
+        &mut self,
+        topic: Topic,
+        paths: impl IntoIterator<Item = String>,
+    ) {
         Arc::make_mut(self.detached.entry(topic).or_default())
+            .0
             .extend(paths.into_iter().map(PathBuf::from));
     }
 }
@@ -24,7 +51,7 @@ impl Reconciliation {
 struct TargetMeta {
     info_hash: Topic,
     slot: MatchableTorrentFile,
-    excluded: Option<Arc<Vec<PathBuf>>>,
+    excluded: Option<Arc<Excluded>>,
     proof: Arc<CandidateProof>,
     is_active_swarm: bool,
     has_shared_boundary: bool,
@@ -86,10 +113,8 @@ impl SeedCatalog {
             return Ok(None);
         }
 
-        let scanned_path_by_id: HashMap<i64, &str> = candidates
-            .iter()
-            .map(|c| (c.file_id, c.disk_path.as_str()))
-            .collect();
+        let scanned_by_id: HashMap<i64, &ScanCandidate> =
+            candidates.iter().map(|c| (c.file_id, c)).collect();
 
         let changed_topics = &mut pass.changed;
         let errors = &mut pass.result.errors;
@@ -114,25 +139,18 @@ impl SeedCatalog {
                 // and remove the vanished location so Matched Files shows only live paths.
                 if let (Some(bound_id), Some(cur_path)) =
                     (entry.bound_file_id, entry.current_disk_path.as_deref())
-                    && let Some(&new_path) = scanned_path_by_id.get(&bound_id)
-                    && cur_path != new_path
-                    && !pass.detached.get(&hash_arr).is_some_and(|paths| {
-                        paths
-                            .iter()
-                            .any(|p| std::path::Path::new(new_path).starts_with(p))
-                    })
+                    && let Some(candidate) = scanned_by_id.get(&bound_id)
+                    && cur_path != candidate.disk_path
+                    && !pass
+                        .detached
+                        .get(&hash_arr)
+                        .is_some_and(|paths| paths.contains(&candidate.disk_path))
                 {
+                    let new_path = &candidate.disk_path;
                     match tokio::fs::try_exists(cur_path).await {
                         Ok(false) => {
-                            match self
-                                .db
-                                .replace_torrent_file_binding(
-                                    &hash_arr,
-                                    entry.file_index,
-                                    bound_id,
-                                    new_path,
-                                    &entry.path_in_torrent,
-                                )
+                            match candidate
+                                .bind(&self.db, entry, pass.result.pending.as_ref())
                                 .await
                             {
                                 Ok(()) => {
@@ -409,7 +427,10 @@ impl SeedCatalog {
             let meta = &metas[target_id];
             let cand = &candidates[cand_idx];
             let actual_id = cand.file_id;
-            if let Err(e) = cand.bind(&self.db, &meta.slot).await {
+            if let Err(e) = cand
+                .bind(&self.db, &meta.slot, pass.result.pending.as_ref())
+                .await
+            {
                 errors.push(format!(
                     "{}: binding failed for {}:{}: {e:#}",
                     cand.disk_path,
@@ -500,7 +521,7 @@ impl Search {
                     if spec
                         .excluded
                         .as_ref()
-                        .is_some_and(|paths| paths.iter().any(|p| path.starts_with(p)))
+                        .is_some_and(|paths| paths.contains(&cand.disk_path))
                     {
                         continue;
                     }
@@ -820,11 +841,17 @@ impl SeedCatalog {
             })
             .await;
 
-        Ok(Reconciliation {
+        let mut pass = Reconciliation {
             result,
             changed: Vec::new(),
             detached: HashMap::new(),
-        })
+        };
+        if let Some(run) = &pass.result.pending {
+            for (topic, path) in run.detached_paths().await? {
+                pass.detached(topic, [path]);
+            }
+        }
+        Ok(pass)
     }
     pub(in crate::swarm) async fn finish_scan(
         &mut self,

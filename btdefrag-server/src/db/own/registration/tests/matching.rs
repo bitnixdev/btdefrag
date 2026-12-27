@@ -43,7 +43,7 @@ async fn scan_binding_rejects_stale_candidates_and_slots_without_importing() -> 
             sqlx::query_as::<_,(Option<String>,i64,i64)>("SELECT disk_path,(SELECT count(*) FROM torrent_memberships),(SELECT count(*) FROM file_locations) FROM torrent_files WHERE file_index=0").fetch_one(&db.pool).await
         };
         let before = state().await?;
-        let result = candidate.bind(&db, &slot).await;
+        let result = candidate.bind(&db, &slot, None).await;
         if mutation == "unchanged" {
             result?;
             assert_eq!(state().await?, (Some(path.display().to_string()), 1, 1));

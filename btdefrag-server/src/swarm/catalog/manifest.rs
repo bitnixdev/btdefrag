@@ -23,6 +23,7 @@ pub(super) struct ManagedCandidates {
     db: OwnDb,
     scan_workers: Option<u8>,
     failures: Arc<ReadFailures>,
+    excluded: Option<Arc<scan_match::Excluded>>,
     scope: crate::db::own::candidates::Scope,
 }
 
@@ -91,6 +92,7 @@ impl SeedCatalog {
             scan_workers: self.scan_workers,
             failures: Arc::default(),
             scope: crate::db::own::candidates::Scope::Current,
+            excluded: None,
         }
     }
 
@@ -203,6 +205,10 @@ impl ManifestSearch {
 }
 
 impl ManagedCandidates {
+    pub(super) fn excluding(mut self, paths: Option<Arc<scan_match::Excluded>>) -> Self {
+        self.excluded = paths;
+        self
+    }
     /// Resolve a single torrent file against managed_files by:
     /// 1. Exact BEP 52 v2 Merkle root (O(1) indexed),
     /// 2. Exact file size (complete or sparse swiss-cheese),

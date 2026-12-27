@@ -503,6 +503,7 @@ impl SeedCatalog {
             torrents.len()
         );
 
+        let mut exclusions = scan_match::Excluded::outstanding(&self.db).await?;
         for t in torrents {
             let info_hash: [u8; 20] = t
                 .info_hash
@@ -515,7 +516,10 @@ impl SeedCatalog {
             }
 
             let name = t.name.clone();
-            match self.try_resolve_and_seed(info_hash, t).await {
+            match self
+                .try_resolve_and_seed(info_hash, t, exclusions.remove(&info_hash))
+                .await
+            {
                 Ok(true) => info!(
                     "promoted registered → seeding: {} ({})",
                     name,
@@ -932,10 +936,17 @@ impl SeedCatalog {
             (&crate::db::own::UnresolvedTorrentFile, MatchOutcome),
         > = HashMap::new();
 
+        let exclusions = scan_match::Excluded::outstanding(&self.db).await?;
         for u in &unresolved {
             let Ok(hash_arr): Result<[u8; 20], _> = u.info_hash.as_slice().try_into() else {
                 continue;
             };
+            if exclusions
+                .get(&hash_arr)
+                .is_some_and(|paths| paths.contains(&u.disk_path))
+            {
+                continue;
+            }
             let sizes = match file_sizes.entry(u.info_hash.clone()) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -1060,6 +1071,7 @@ impl SeedCatalog {
         &mut self,
         info_hash: [u8; 20],
         row: crate::db::own::TorrentRow,
+        excluded: Option<Arc<scan_match::Excluded>>,
     ) -> Result<bool> {
         let piece_length = row.piece_length;
         let meta_version = row.meta_version;
@@ -1099,6 +1111,7 @@ impl SeedCatalog {
 
         // Try to resolve unresolved files via content-verified managed_files lookup
         let mut any_resolved = false;
+        let managed = self.managed_candidates().excluding(excluded);
         for f in db_file_layout.files.iter() {
             if f.is_padding || proof.is_synthetic(f.file_index) {
                 continue;
@@ -1109,8 +1122,7 @@ impl SeedCatalog {
                 continue;
             }
 
-            if let Some((_file_id, disk_path, _outcome)) = self
-                .managed_candidates()
+            if let Some((_file_id, disk_path, _outcome)) = managed
                 .resolve_managed_candidate(&proof, f.file_index, f.offset_in_torrent, f.size, None)
                 .await?
                 && let Some(actual_id) = self.refresh_candidate_identity(&disk_path).await?

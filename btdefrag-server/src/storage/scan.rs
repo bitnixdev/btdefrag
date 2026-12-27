@@ -84,7 +84,7 @@ pub struct ScanResult {
     pub edited_paths: Vec<String>,
     /// Scanned `(file_id, canonical_disk_path)` pairs observed during this scan.
     pub seen_files: Vec<(i64, String)>,
-    pending: Option<Discovery>,
+    pub(crate) pending: Option<Discovery>,
 }
 
 impl ScanResult {
