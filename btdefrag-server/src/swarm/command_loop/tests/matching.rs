@@ -1,0 +1,119 @@
+use super::*;
+use crate::swarm::commands::FileRef;
+use std::time::Duration;
+use tokio::time::timeout;
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// Hold Tokio's sole blocking slot. A two-piece target with only one
+/// piece on disk requires the non-exact index even if the path disappears.
+/// No clock-based assumptions about the cost of hashing small fixtures.
+#[test]
+fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            for explicit in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let root = dir.path().canonicalize()?;
+                let path = root.join("x");
+                let bytes = vec![7; 16384];
+                std::fs::write(&path, &bytes)?;
+                use sha1::{Digest, Sha1};
+                let mut raw =
+                    b"d4:infod6:lengthi32768e4:name1:x12:piece lengthi16384e6:pieces40:".to_vec();
+                raw.extend(Sha1::digest(&bytes));
+                raw.extend(Sha1::digest(&bytes));
+                raw.extend(b"ee");
+                let torrent = root.join("x.torrent");
+                std::fs::write(&torrent, &raw)?;
+                let db = OwnDb::connect_in_memory().await?;
+                let catalog = SeedCatalog::new(
+                    db.clone(),
+                    SwarmRoutes::default(),
+                    [1; 20],
+                    None,
+                    Arc::new(TrackerClient::new()),
+                );
+                catalog.register_file(&path).await?;
+                let (tx, rx) = mpsc::channel(4);
+                let (events, _) = tokio::sync::broadcast::channel(8);
+                let actor = tokio::spawn(SeedingLoop::new(catalog, rx, events).run());
+                let (release, held) = oneshot::channel::<()>();
+                let (ready, started) = oneshot::channel();
+                let block = tokio::task::spawn_blocking(move || {
+                    let _ = ready.send(());
+                    let _ = held.blocking_recv();
+                });
+                timeout(LIMIT, started).await??;
+                let (progress_tx, mut progress) = mpsc::channel(16);
+                let (reply, mut added) = oneshot::channel();
+                tx.send(Command::AddTorrent {
+                    torrent_path: torrent.display().to_string(),
+                    data_directory: explicit.then(|| root.display().to_string()),
+                    progress_tx,
+                    reply,
+                })
+                .await
+                .unwrap();
+                for phase in ["parsing", "resolving"] {
+                    assert_eq!(timeout(LIMIT, progress.recv()).await?.unwrap().phase, phase);
+                }
+
+                // A second upload waits behind the first but cannot block removal.
+                let second = root.join("y.torrent");
+                let pos = raw.windows(7).position(|s| s == b"name1:x").unwrap();
+                raw[pos + 6] = b'y';
+                std::fs::write(&second, raw)?;
+                let (reply, mut queued) = oneshot::channel();
+                let (progress_tx, mut later) = mpsc::channel(16);
+                tx.send(Command::AddTorrent {
+                    torrent_path: second.display().to_string(),
+                    data_directory: None,
+                    progress_tx,
+                    reply,
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    timeout(LIMIT, later.recv()).await?.unwrap().phase,
+                    "parsing"
+                );
+                let (reply, removed) = oneshot::channel();
+                tx.send(Command::UnregisterFile {
+                    file: FileRef::Path(path),
+                    reply,
+                })
+                .await
+                .unwrap();
+                assert!(timeout(LIMIT, removed).await???.0);
+                assert!(matches!(
+                    added.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                assert!(matches!(
+                    queued.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                assert!(matches!(
+                    later.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+                drop(tx);
+                release.send(()).unwrap();
+                block.await?;
+                let result = timeout(LIMIT, added).await??;
+                if explicit {
+                    assert!(matches!(result,Err(e) if e.to_string().contains("library changed")));
+                } else {
+                    assert_eq!(result?.pieces_have, 0);
+                }
+                assert_eq!(timeout(LIMIT, queued).await???.pieces_have, 0);
+                timeout(LIMIT, actor).await??;
+                assert_eq!(db.count_managed_files().await?, 0);
+            }
+            Ok(())
+        })
+}

@@ -29,6 +29,7 @@ use crate::tracker::TrackerClient;
 use merkle::PieceEvidence;
 
 mod candidates;
+pub(super) mod manifest;
 mod merkle;
 
 /// Expected transfer-control failures distinct from unexpected I/O or DB errors.
@@ -1629,94 +1630,6 @@ impl SeedCatalog {
         Ok(())
     }
 
-    /// Resolve a single torrent file against managed_files by:
-    /// 1. Exact BEP 52 v2 Merkle root (O(1) indexed),
-    /// 2. Exact file size (complete or sparse swiss-cheese),
-    /// 3. Hinted unverifiable fallback. Non-exact matching runs once per torrent.
-    async fn resolve_managed_candidate(
-        &self,
-        proof: &Arc<CandidateProof>,
-        file_index: i32,
-        file_offset: i64,
-        file_size: i64,
-        hinted: Option<(&crate::db::own::hints::SeedCandidates, &str)>,
-    ) -> Result<Option<(i64, String, MatchOutcome)>> {
-        // 1. Exact BEP 52 v2 Merkle root (O(1) lookup, filename-independent).
-        if let Some(root) = proof.v2_root(file_index) {
-            let by_root = self.db.find_managed_files_by_v2_root(&root).await?;
-            if !by_root.is_empty() {
-                let ordered: Vec<&(i64, String)> = by_root.iter().collect();
-                if let Some(((id, path), outcome)) = proof
-                    .select_candidate_with_outcome(
-                        file_index,
-                        file_offset,
-                        file_size,
-                        &ordered,
-                        false,
-                    )
-                    .await?
-                    && outcome.is_complete()
-                {
-                    return Ok(Some((*id, path.clone(), outcome)));
-                }
-            }
-        }
-
-        // 2. Exact-size candidates (complete v1/v2 or sparse/preallocated swiss-cheese).
-        let exact_candidates = self.db.find_managed_files_by_size(file_size).await?;
-        let ordered: Vec<&(i64, String)> = match hinted {
-            Some((h, path_in_torrent)) => h.ordered(path_in_torrent, &exact_candidates),
-            None => exact_candidates.iter().collect(),
-        };
-        let best: Option<(i64, String, MatchOutcome)> = proof
-            .select_candidate_with_outcome(file_index, file_offset, file_size, &ordered, false)
-            .await?
-            .map(|((id, path), outcome)| (*id, path.clone(), outcome));
-
-        if best.is_some() {
-            return Ok(best);
-        }
-
-        // 3. Hinted unverifiable fallback (tiny multi-file v1 entry sharing a boundary piece).
-        if let Some((h, _)) = hinted {
-            let hinted_only: Vec<&(i64, String)> =
-                ordered.into_iter().filter(|c| h.is_hinted(c)).collect();
-            if let Some(((id, path), outcome)) = proof
-                .select_candidate_with_outcome(
-                    file_index,
-                    file_offset,
-                    file_size,
-                    &hinted_only,
-                    true,
-                )
-                .await?
-            {
-                return Ok(Some((*id, path.clone(), outcome)));
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Batch non-exact-size matching across all incomplete/unresolved targets of a
-    /// single torrent using ONE `PieceIndex` and ONE scan over managed candidates,
-    /// avoiding N×M re-reads when adding or attaching multi-file torrents.
-    async fn resolve_non_exact_batch(
-        &self,
-        proof: &Arc<CandidateProof>,
-        targets: &[(i32, i64, i64)],
-    ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
-        // Until matching and hashing share permits, cap concurrent candidate
-        // buffers (individual pieces can be 64 MiB). Respect single-worker scans.
-        let workers = self
-            .scan_workers
-            .map(usize::from)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
-            .clamp(1, 2);
-        let matching = candidates::resolve(&self.db, proof, targets, workers);
-        crate::storage::scan::observe_ingest("matching.non_exact", matching).await
-    }
-
     /// Reconcile memberships for all torrents:
     /// 1. Bulk-create memberships where disk_path already matches a file_location.
     /// 2. For remaining unresolved torrent files, verify candidates by piece hash
@@ -1917,6 +1830,7 @@ impl SeedCatalog {
             }
 
             if let Some((_file_id, disk_path, _outcome)) = self
+                .managed_candidates()
                 .resolve_managed_candidate(&proof, f.file_index, f.offset_in_torrent, f.size, None)
                 .await?
                 && let Some(actual_id) = self.refresh_candidate_identity(&disk_path).await?
@@ -2116,6 +2030,7 @@ impl SeedCatalog {
             }
             eligible_indices.push(f.file_index);
             let matched = self
+                .managed_candidates()
                 .resolve_managed_candidate(&proof, f.file_index, f.offset_in_torrent, f.size, None)
                 .await?;
             let is_complete = matched.as_ref().is_some_and(|(_, _, o)| o.is_complete());
@@ -2128,7 +2043,10 @@ impl SeedCatalog {
         }
 
         if !needs_range.is_empty() {
-            let ranged = self.resolve_non_exact_batch(&proof, &needs_range).await?;
+            let ranged = self
+                .managed_candidates()
+                .resolve_non_exact_batch(&proof, &needs_range)
+                .await?;
             for (file_index, cand) in ranged {
                 let replace = exact_matches
                     .get(&file_index)
@@ -2330,6 +2248,16 @@ impl SeedCatalog {
         data_directory: Option<&str>,
         progress_tx: mpsc::Sender<AddTorrentProgress>,
     ) -> Result<AddTorrentResult> {
+        let meta = self.admit_upload(torrent_path, &progress_tx).await?;
+        self.match_registered(meta, data_directory, progress_tx)
+            .await
+    }
+
+    pub(super) async fn admit_upload(
+        &self,
+        torrent_path: &str,
+        progress_tx: &mpsc::Sender<AddTorrentProgress>,
+    ) -> Result<Metainfo> {
         let _ = progress_tx
             .send(AddTorrentProgress {
                 phase: "parsing".into(),
@@ -2344,13 +2272,8 @@ impl SeedCatalog {
         let meta = Metainfo::parse(&raw_torrent_bytes)
             .with_context(|| format!("failed to parse torrent: {torrent_path}"))?;
 
-        self.register_metainfo(
-            meta,
-            Some(&raw_torrent_bytes),
-            data_directory,
-            Some(progress_tx),
-        )
-        .await
+        self.admit_metadata(&meta, Some(&raw_torrent_bytes)).await?;
+        Ok(meta)
     }
 
     /// Register an already-authenticated `Metainfo` (from `.torrent` upload or
@@ -2368,6 +2291,17 @@ impl SeedCatalog {
             Some(tx) => tx,
             None => mpsc::channel(1).0,
         };
+
+        self.admit_metadata(&meta, raw_torrent_bytes).await?;
+        self.match_registered(meta, data_directory, progress_tx)
+            .await
+    }
+
+    async fn admit_metadata(
+        &self,
+        meta: &Metainfo,
+        raw_torrent_bytes: Option<&[u8]>,
+    ) -> Result<()> {
         if self.active_swarms.contains_key(&meta.info_hash) {
             return Err(CatalogError::conflict("torrent already seeding").into());
         }
@@ -2377,80 +2311,43 @@ impl SeedCatalog {
                 crate::bep::bep_0027::Discovery::try_from(meta.info_dict_bytes.as_slice())?;
             self.routes.bootstrap(raw_bytes, discovery).await?;
         }
-        self.admission().publish(&meta, None).await?;
-        self.match_registered(meta, data_directory, progress_tx)
-            .await
+
+        self.admission().publish(meta, None).await
     }
 
-    pub(super) async fn match_registered(
+    async fn match_registered(
         &mut self,
         meta: Metainfo,
         data_directory: Option<&str>,
         progress_tx: mpsc::Sender<AddTorrentProgress>,
     ) -> Result<AddTorrentResult> {
+        let evidence = self
+            .manifest_search(meta, progress_tx)
+            .await?
+            .evaluate()
+            .await?;
+        self.finish_manifest(evidence, data_directory).await
+    }
+
+    pub(super) async fn finish_manifest(
+        &mut self,
+        evidence: manifest::ResolvedManifest,
+        data_directory: Option<&str>,
+    ) -> Result<AddTorrentResult> {
+        let manifest::ResolvedManifest {
+            search,
+            proof,
+            mut exact_matches,
+            file_offsets,
+        } = evidence;
+        let (meta, attempt, progress_tx) = search.into_parts();
         if self.active_swarms.contains_key(&meta.info_hash) {
             return Err(CatalogError::conflict("torrent already seeding").into());
         }
-        let attempt = self.db.begin_matching(meta.info_hash).await?;
+        let data_dir = data_directory.map(PathBuf::from);
         let version = meta.version();
         let info_hash_hex = hex::encode(meta.info_hash);
         let total_pieces = meta.piece_count();
-        let _ = progress_tx
-            .send(AddTorrentProgress {
-                phase: "resolving".into(),
-                pieces_total: total_pieces,
-                info_hash: info_hash_hex.clone(),
-                name: meta.name.clone(),
-                ..Default::default()
-            })
-            .await;
-
-        let hinted = self.db.seed_candidates(&meta.info_hash).await?;
-
-        // Resolve each torrent file to a disk path via content-addressed lookup.
-        let data_dir = data_directory.map(PathBuf::from);
-
-        let proof = Self::candidate_proof_for_metainfo(&meta);
-        let mut exact_matches: HashMap<i32, (i64, String, MatchOutcome)> = HashMap::new();
-        let mut needs_range: Vec<(i32, i64, i64)> = Vec::new();
-        let mut file_offsets: Vec<i64> = Vec::with_capacity(meta.file_metas.len());
-        let mut running_offset = 0i64;
-        for fm in &meta.file_metas {
-            let current_offset = running_offset;
-            running_offset += fm.size;
-            file_offsets.push(current_offset);
-            if fm.is_padding() || fm.is_symlink() {
-                continue;
-            }
-            let matched = self
-                .resolve_managed_candidate(
-                    &proof,
-                    fm.file_index,
-                    current_offset,
-                    fm.size,
-                    Some((&hinted, &fm.path)),
-                )
-                .await?;
-            let is_complete = matched.as_ref().is_some_and(|(_, _, o)| o.is_complete());
-            if let Some(m) = matched {
-                exact_matches.insert(fm.file_index, m);
-            }
-            if !is_complete {
-                needs_range.push((fm.file_index, current_offset, fm.size));
-            }
-        }
-        if !needs_range.is_empty() {
-            let ranged = self.resolve_non_exact_batch(&proof, &needs_range).await?;
-            for (file_index, cand) in ranged {
-                let replace = exact_matches
-                    .get(&file_index)
-                    .and_then(|(_, _, prev)| prev.rank())
-                    .is_none_or(|prev_rank| cand.2.rank().is_some_and(|r| r > prev_rank));
-                if replace {
-                    exact_matches.insert(file_index, cand);
-                }
-            }
-        }
 
         let mut torrent_files = Vec::new();
         let mut bindings = Vec::new();

@@ -15,6 +15,8 @@ use crate::swarm::commands::Command;
 use crate::web::ScanTracker;
 use crate::web::events::{EventTx, StateEvent};
 
+mod manifests;
+
 enum ScanRequest {
     New {
         paths: Vec<String>,
@@ -25,6 +27,7 @@ enum ScanRequest {
 }
 
 pub struct SeedingLoop {
+    manifests: manifests::Manifests,
     recovery: Option<(ScanTracker, Vec<PendingScan>)>,
     catalog: SeedCatalog,
     rx: mpsc::Receiver<Command>,
@@ -34,6 +37,7 @@ pub struct SeedingLoop {
 impl SeedingLoop {
     pub fn new(catalog: SeedCatalog, rx: mpsc::Receiver<Command>, event_tx: EventTx) -> Self {
         Self {
+            manifests: Default::default(),
             recovery: None,
             catalog,
             rx,
@@ -131,7 +135,15 @@ impl SeedingLoop {
         } else {
             self.resume_seeding().await;
         }
-        while let Some(cmd) = self.rx.recv().await {
+        loop {
+            let cmd = tokio::select! {
+                result = self.manifests.completed(), if self.manifests.running() => {
+                    self.complete_manifest(result).await;
+                    continue;
+                }
+                Some(cmd) = self.rx.recv(), if self.manifests.has_room(self.rx.max_capacity()) => cmd,
+                else => break,
+            };
             if let Command::Scan {
                 paths,
                 include_dotfiles,
@@ -192,7 +204,8 @@ impl SeedingLoop {
                     let result = observe_ingest("catalog.scan_edits", self.catalog.commit_scan_batch(batch.files)).await;
                     let _ = batch.reply.send(result);
                 }
-                Some(other) = self.rx.recv() => {
+                result = self.manifests.completed(), if self.manifests.running() => self.complete_manifest(result).await,
+                Some(other) = self.rx.recv(), if self.manifests.has_room(self.rx.max_capacity()) => {
                     let stage = match &other {
                         Command::AddTorrent { .. } => "catalog.scan_edits.blocked_by_add_torrent",
                         Command::RegisterMetainfo { .. } => "catalog.scan_edits.blocked_by_registration",
@@ -221,16 +234,15 @@ impl SeedingLoop {
                 data_directory,
                 progress_tx,
                 reply,
-            } => {
-                let result = self
-                    .catalog
-                    .add_torrent(&torrent_path, data_directory.as_deref(), progress_tx)
-                    .await;
-                if result.is_ok() {
-                    self.emit_event();
+            } => match self.catalog.admit_upload(&torrent_path, &progress_tx).await {
+                Ok(meta) => {
+                    self.schedule_manifest(meta, data_directory, progress_tx, reply)
+                        .await
                 }
-                let _ = reply.send(result);
-            }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                }
+            },
 
             Command::RegisterMetainfo {
                 meta,
@@ -249,12 +261,8 @@ impl SeedingLoop {
                 // Magnets have no upload progress consumer. Drop the receiver
                 // before awaiting so a second progress send cannot block.
                 let (progress, _) = mpsc::channel(1);
-                let result = self
-                    .catalog
-                    .match_registered(*meta, data_directory.as_deref(), progress)
+                self.schedule_manifest(*meta, data_directory, progress, reply)
                     .await;
-                self.emit_event();
-                let _ = reply.send(result);
             }
 
             Command::AttachPaths {
@@ -279,6 +287,7 @@ impl SeedingLoop {
                     None => self.catalog.detach_all(&paths).await,
                 };
                 if result.is_ok() {
+                    self.manifests.revoke_imports();
                     self.emit_event();
                 }
                 let _ = reply.send(result);
@@ -327,6 +336,7 @@ impl SeedingLoop {
             Command::RemoveFile { disk_path, reply } => {
                 let result = self.catalog.remove_file(&disk_path).await;
                 if result.is_ok() {
+                    self.manifests.revoke_imports();
                     self.emit_event();
                 }
                 let _ = reply.send(result);
@@ -334,7 +344,8 @@ impl SeedingLoop {
 
             Command::UnregisterFile { file, reply } => {
                 let result = self.catalog.unregister(file).await;
-                if result.is_ok() {
+                if matches!(&result, Ok((true, _))) {
+                    self.manifests.revoke_imports();
                     self.emit_event();
                 }
                 let _ = reply.send(result);
@@ -370,6 +381,7 @@ impl SeedingLoop {
 
 #[cfg(test)]
 mod tests {
+    mod matching;
     use super::*;
     use std::sync::Arc;
     use tokio::sync::oneshot;

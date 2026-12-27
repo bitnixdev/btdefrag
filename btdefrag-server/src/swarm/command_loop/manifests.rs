@@ -1,0 +1,132 @@
+use std::collections::VecDeque;
+
+use super::SeedingLoop;
+use crate::swarm::catalog::{
+    AddTorrentResult, CatalogError,
+    manifest::{ManifestSearch, ResolvedManifest},
+};
+use crate::torrent::Metainfo;
+use anyhow::Result;
+use btdefrag_proto::btdefrag::AddTorrentProgress;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+
+type Reply = oneshot::Sender<Result<AddTorrentResult>>;
+
+struct Request {
+    topic: [u8; 20],
+    directory: Result<Option<String>>,
+    reply: Reply,
+}
+
+/// One evaluation at a time, retaining FIFO among manifests and bounding
+/// queued metadata by the existing command capacity. The actor owns replies
+/// so worker failures cannot strand an admitted caller.
+#[derive(Default)]
+pub(super) struct Manifests {
+    queued: VecDeque<(ManifestSearch, Request)>,
+    active: Option<Request>,
+    work: JoinSet<Result<ResolvedManifest>>,
+}
+
+impl Manifests {
+    pub(super) fn has_room(&self, capacity: usize) -> bool {
+        self.queued.len() < capacity
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn start(&mut self) {
+        if self.active.is_none()
+            && let Some((search, request)) = self.queued.pop_front()
+        {
+            self.active = Some(request);
+            self.work.spawn(search.evaluate());
+        }
+    }
+
+    pub(super) async fn completed(&mut self) -> Result<ResolvedManifest> {
+        self.work.join_next().await.expect("active manifest task")?
+    }
+
+    // Explicit directories authorize importing even an untracked path.
+    // Revoke pending imports on removal: unlike managed matches they have
+    // no prior location id with which to distinguish detach from absence.
+    pub(super) fn revoke_imports(&mut self) {
+        for request in self
+            .active
+            .iter_mut()
+            .chain(self.queued.iter_mut().map(|(_, r)| r))
+        {
+            if matches!(request.directory, Ok(Some(_))) {
+                request.directory = Err(CatalogError::conflict(
+                    "library changed during explicit import; retry upload",
+                )
+                .into());
+            }
+        }
+    }
+}
+
+impl SeedingLoop {
+    pub(super) async fn schedule_manifest(
+        &mut self,
+        meta: Metainfo,
+        directory: Option<String>,
+        progress: mpsc::Sender<AddTorrentProgress>,
+        reply: Reply,
+    ) {
+        let topic = meta.info_hash;
+        if self
+            .manifests
+            .active
+            .iter()
+            .chain(self.manifests.queued.iter().map(|(_, r)| r))
+            .any(|r| r.topic == topic)
+        {
+            let _ = reply.send(Err(CatalogError::conflict(
+                "torrent matching already in progress",
+            )
+            .into()));
+            return;
+        }
+        match self.catalog.manifest_search(meta, progress).await {
+            Ok(search) => {
+                self.manifests.queued.push_back((
+                    search,
+                    Request {
+                        topic,
+                        directory: Ok(directory),
+                        reply,
+                    },
+                ));
+                self.manifests.start();
+                self.emit_event();
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+
+    pub(super) async fn complete_manifest(&mut self, evidence: Result<ResolvedManifest>) {
+        let request = self
+            .manifests
+            .active
+            .take()
+            .expect("active manifest request");
+        let result = match (evidence, request.directory) {
+            (Ok(evidence), Ok(directory)) => {
+                self.catalog
+                    .finish_manifest(evidence, directory.as_deref())
+                    .await
+            }
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        };
+        self.emit_event();
+        let _ = request.reply.send(result);
+        self.manifests.start();
+    }
+}
