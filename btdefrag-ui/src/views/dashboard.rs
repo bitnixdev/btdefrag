@@ -713,7 +713,30 @@ fn unfinished_scans(
                 })
                 .build(kit)
                 .key(format!("resume-scan-{}", run.id));
-            item = item.child(row().child(button));
+            let mut controls = row().gap(8.).flex_wrap().child(button);
+            if run.exhausted_reads {
+                item = item.child(
+                    text("Some files reached the read retry limit. Resume skips those files.")
+                        .font(kit.ty.text_small)
+                        .color(TEXT_WARN),
+                );
+                let retry = ActionKind::RetryScanReads {
+                    id: run.id,
+                    lease: run.lease,
+                };
+                controls = controls.child(
+                    Button::new("Resume and retry reads")
+                        .control_size(ControlSize::Small)
+                        .skin(ButtonSkin::for_variant(kit, ButtonVariant::Neutral))
+                        .disabled(busy)
+                        .on_press(move |s: &mut UiState| {
+                            s.trigger_action(retry.clone());
+                        })
+                        .build(kit)
+                        .key(format!("retry-scan-{}", run.id)),
+                );
+            }
+            item = item.child(controls);
         }
         list = list.child(item);
     }

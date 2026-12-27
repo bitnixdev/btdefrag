@@ -303,7 +303,12 @@ async fn resume_scan_validates_every_root_without_rewalking_or_recreating_a_run(
     std::fs::create_dir(&second)?;
     std::fs::write(first.join(".hidden"), b"first")?;
     std::fs::write(second.join("file"), b"second")?;
-    let db = OwnDb::connect_in_memory().await?;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    let db = OwnDb::new(pool.clone());
     let run = db
         .discovery(
             &[first.display().to_string(), second.display().to_string()],
@@ -311,6 +316,9 @@ async fn resume_scan_validates_every_root_without_rewalking_or_recreating_a_run(
         )
         .await?;
     assert_eq!(run.start().1.try_collect::<Vec<_>>().await?.len(), 2);
+    sqlx::query("UPDATE scan_observations SET failures=4,terminal_error='offline'")
+        .execute(&pool)
+        .await?;
     std::fs::write(first.join("late"), b"not in saved walk")?;
     std::fs::rename(&second, &offline)?;
     std::fs::create_dir(&second)?;
@@ -333,7 +341,7 @@ async fn resume_scan_validates_every_root_without_rewalking_or_recreating_a_run(
     let server = TestServer::start(state).await;
     let endpoint = |lease| {
         server.url(&format!(
-            "/api/scans/{}/resume?lease={lease}",
+            "/api/scans/{}/resume?lease={lease}&retry_reads=true",
             checkpoint.id
         ))
     };
@@ -378,6 +386,7 @@ async fn resume_scan_validates_every_root_without_rewalking_or_recreating_a_run(
         assert_eq!(status.phase, phase, "{status:?}");
         assert_eq!(status.pipeline.unwrap().run_id, Some(checkpoint.id));
         if phase == "error" {
+            assert!(db.unfinished_scans(None, None).await?.runs[0].exhausted_reads);
             assert_eq!(db.count_managed_files().await?, 0);
             assert_eq!(
                 db.unfinished_scans(None, None).await?.runs[0].recovery_issue,

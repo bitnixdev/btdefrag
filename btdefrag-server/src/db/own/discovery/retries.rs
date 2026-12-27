@@ -27,6 +27,55 @@ pub(crate) struct RetryQueue {
     next: Option<i64>,
 }
 
+impl Discovery {
+    /// A resume request authorizes at most one fresh budget per exhausted
+    /// observation. A crash between pages retains the intent; consume it
+    /// before dispatch so a subsequent failure cannot reset itself.
+    pub(super) async fn prepare_retries(&self) -> Result<()> {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT retry_reads FROM scan_runs WHERE id=? AND lease=? AND retired=0",
+        )
+        .bind(self.id)
+        .bind(self.lease)
+        .fetch_optional(&self.db.pool)
+        .await?
+        .context("scan lease superseded")?;
+        if pending {
+            while self.reset_retry_page().await? {}
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reset_retry_page(&self) -> Result<bool> {
+        let mut writer = self.db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        let pending: bool = sqlx::query_scalar(
+            "SELECT retry_reads FROM scan_runs WHERE id=? AND lease=? AND retired=0",
+        )
+        .bind(self.id)
+        .bind(self.lease)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("scan lease superseded")?;
+        if !pending {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let changed=sqlx::query("UPDATE scan_observations SET failures=0,terminal_error=NULL
+            WHERE id IN (SELECT id FROM scan_observations WHERE run_id=? AND terminal_error IS NOT NULL ORDER BY id LIMIT ?)")
+            .bind(self.id).bind(super::PAGE as i64).execute(&mut *tx).await?.rows_affected();
+        let more = changed == super::PAGE as u64;
+        if !more {
+            sqlx::query("UPDATE scan_runs SET retry_reads=0 WHERE id=?")
+                .bind(self.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(more)
+    }
+}
+
 impl RetryQueue {
     pub(crate) fn new(run: Discovery) -> Self {
         Self {

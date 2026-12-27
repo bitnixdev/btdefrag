@@ -309,6 +309,8 @@ pub struct ScanRunPage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanRun {
     #[serde(default)]
+    pub exhausted_reads: bool,
+    #[serde(default)]
     pub paused: bool,
     pub id: i64,
     pub lease: i64,

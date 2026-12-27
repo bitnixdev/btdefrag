@@ -1470,9 +1470,16 @@ pub(super) async fn pause_scan(
     ))
 }
 
+#[derive(Deserialize)]
+pub(super) struct ResumeQuery {
+    lease: i64,
+    #[serde(default)]
+    retry_reads: bool,
+}
+
 pub(super) async fn resume_scan(
     Path(id): Path<i64>,
-    Query(query): Query<ScanLease>,
+    Query(query): Query<ResumeQuery>,
     State(state): State<AppState>,
     Extension(tracker): Extension<ScanTracker>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
@@ -1482,6 +1489,11 @@ pub(super) async fn resume_scan(
         .await
         .map_err(ApiError::db)?
         .ok_or_else(|| ApiError::conflict("Scan is no longer current. Refresh the list."))?;
+    let pending = if query.retry_reads {
+        pending.with_read_retry()
+    } else {
+        pending
+    };
     launch_scan(
         state,
         tracker,

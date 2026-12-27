@@ -13,6 +13,7 @@ pub struct PendingScan {
     lease: i64,
     paths: Vec<String>,
     include_dotfiles: bool,
+    retry_reads: bool,
 }
 
 impl OwnDb {
@@ -24,11 +25,12 @@ impl OwnDb {
         active: Option<i64>,
     ) -> Result<ScanRunPage> {
         const PAGE: usize = 4;
-        let rows = sqlx::query_as::<_, (i64, i64, bool, String, bool, bool, bool, Option<String>)>(
+        let rows = sqlx::query_as::<_, (i64, i64, bool, String, bool, bool, bool,bool, Option<String>)>(
             "SELECT r.id,r.lease,r.paused,r.request,
             EXISTS(SELECT 1 FROM scan_frontier WHERE run_id=r.id AND complete=0),
             EXISTS(SELECT 1 FROM scan_ready WHERE run_id=r.id),
             EXISTS(SELECT 1 FROM scan_refreshes WHERE run_id=r.id),
+            EXISTS(SELECT 1 FROM scan_observations WHERE run_id=r.id AND terminal_error IS NOT NULL),
             r.recovery_issue FROM scan_runs r
             WHERE retired=0 AND id>?1 AND id IS NOT ?2 ORDER BY id LIMIT ?3",
         )
@@ -47,6 +49,7 @@ impl OwnDb {
             discovery_pending,
             registration_pending,
             verification_pending,
+            exhausted_reads,
             issue,
         ) in rows.into_iter().take(PAGE)
         {
@@ -70,6 +73,7 @@ impl OwnDb {
                 discovery_pending,
                 registration_pending,
                 verification_pending,
+                exhausted_reads,
                 recovery_issue,
             });
         }
@@ -109,6 +113,7 @@ impl OwnDb {
         let (paths, include_dotfiles) = serde_json::from_str(request)
             .with_context(|| format!("invalid stored scan request {id}"))?;
         Ok(PendingScan {
+            retry_reads: false,
             db: self.clone(),
             id,
             lease,
@@ -119,6 +124,13 @@ impl OwnDb {
 }
 
 impl PendingScan {
+    pub(crate) fn with_read_retry(self) -> Self {
+        Self {
+            retry_reads: true,
+            ..self
+        }
+    }
+
     pub(crate) fn run_id(&self) -> i64 {
         self.id
     }
@@ -175,9 +187,12 @@ impl PendingScan {
             }
         }
         let lease = sqlx::query_scalar(
-            "UPDATE scan_runs SET lease=lease+1,recovery_issue=NULL,paused=0 WHERE id=? AND retired=0 AND lease=? RETURNING lease",
+            "UPDATE scan_runs SET lease=lease+1,recovery_issue=NULL,paused=0,
+             retry_reads=retry_reads OR ?3 WHERE id=?1 AND retired=0 AND lease=?2 RETURNING lease",
         )
-        .bind(self.id).bind(self.lease)
+        .bind(self.id)
+        .bind(self.lease)
+        .bind(self.retry_reads)
         .fetch_optional(&self.db.pool)
         .await?
         .context("scan retired during recovery")?;

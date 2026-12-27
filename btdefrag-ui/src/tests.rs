@@ -2361,6 +2361,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
             .runs
             .push(btdefrag_web_types::ScanRun {
                 id: 31,
+                exhausted_reads: false,
                 paused: false,
                 lease: 4,
                 first_root: "/offline/media".into(),
@@ -2428,52 +2429,62 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
 
 #[test]
 fn resume_checkpoint_sends_only_the_displayed_id_and_lease() {
-    let fake = FakeBackend::new();
-    let mut rt = boot_runtime(
-        &fake,
-        Route::Files,
-        (390., 1200.),
-        Some("http://localhost:3000/"),
-    );
-    let mut page = library_page("/linux.iso", sample_hash().into(), None);
-    Arc::make_mut(&mut page)
-        .unfinished_scans
-        .runs
-        .push(btdefrag_web_types::ScanRun {
-            id: 19,
-            paused: true,
-            lease: 7,
-            first_root: "/offline".into(),
-            root_count: 3,
-            include_dotfiles: false,
-            discovery_pending: false,
-            registration_pending: true,
-            verification_pending: true,
-            recovery_issue: Some(btdefrag_web_types::ScanRootIssue::Unavailable),
+    for retry in [false, true] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(
+            &fake,
+            Route::Files,
+            (390., 1200.),
+            Some("http://localhost:3000/"),
+        );
+        let mut page = library_page("/linux.iso", sample_hash().into(), None);
+        Arc::make_mut(&mut page)
+            .unfinished_scans
+            .runs
+            .push(btdefrag_web_types::ScanRun {
+                id: 19,
+                exhausted_reads: true,
+                paused: true,
+                lease: 7,
+                first_root: "/offline".into(),
+                root_count: 3,
+                include_dotfiles: false,
+                discovery_pending: false,
+                registration_pending: true,
+                verification_pending: true,
+                recovery_issue: Some(btdefrag_web_types::ScanRootIssue::Unavailable),
+            });
+        assert!(fake.reply_next_library(Ok(page)));
+        let _ = rt.frame(0.048);
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Scan 19 · Paused")
+        );
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Resume and retry reads")
+        );
+        rt.click(if retry {
+            "retry-scan-19"
+        } else {
+            "resume-scan-19"
         });
-    assert!(fake.reply_next_library(Ok(page)));
-    let _ = rt.frame(0.048);
-    assert!(
-        rt.accessibility_json()
-            .to_string()
-            .contains("Scan 19 · Paused")
-    );
-    rt.click("resume-scan-19");
-    let _ = rt.frame(0.064);
-    let action = ActionKind::ResumeScan { id: 19, lease: 7 };
-    assert_eq!(
-        action.method_and_path(),
-        ("POST", "/api/scans/19/resume?lease=7".to_owned())
-    );
-    assert!(matches!(
-        fake.history().last(),
-        Some(FakeRequest::Action {
-            action: ActionKind::ResumeScan { id: 19, lease: 7 },
-            ..
-        })
-    ));
-    assert!(rt.state.is_action_pending(&action.key()));
-    clear_event_subscription();
+        let _ = rt.frame(0.064);
+        let expected = if retry {
+            "/api/scans/19/resume?lease=7&retry_reads=true"
+        } else {
+            "/api/scans/19/resume?lease=7"
+        };
+        let history = fake.history();
+        let Some(FakeRequest::Action { action, .. }) = history.last() else {
+            panic!("missing resume")
+        };
+        assert_eq!(action.method_and_path(), ("POST", expected.to_owned()));
+        assert!(rt.state.is_action_pending(&action.key()));
+        clear_event_subscription();
+    }
 }
 
 #[test]

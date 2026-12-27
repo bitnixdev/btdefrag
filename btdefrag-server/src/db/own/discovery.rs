@@ -362,6 +362,8 @@ impl Discovery {
     }
 
     async fn walk(&self, tx: &watch::Sender<Totals>) -> Result<()> {
+        // No jobs are visible until the initial totals are published.
+        self.prepare_retries().await?;
         let (files, bytes, latest): (i64, i64, Option<i64>) = sqlx::query_as(
             "SELECT count(*), coalesce(sum(size),0), max(id) FROM scan_observations WHERE run_id=?",
         )

@@ -763,6 +763,10 @@ pub enum ActionKind {
         id: i64,
         lease: i64,
     },
+    RetryScanReads {
+        id: i64,
+        lease: i64,
+    },
     ResumeScan {
         id: i64,
         lease: i64,
@@ -791,7 +795,7 @@ impl ActionKind {
             Self::CancelMagnet(hash) => hash.cancel_magnet_key(),
             Self::UploadTorrent { .. } => ActionKey::new("upload-torrent"),
             Self::PauseScan { id, .. } => ActionKey::new(format!("pause-scan-{id}")),
-            Self::ResumeScan { .. } | Self::ScanDirectory { .. } => {
+            Self::RetryScanReads { .. } | Self::ResumeScan { .. } | Self::ScanDirectory { .. } => {
                 ActionKey::new("scan-directory")
             }
             Self::StartTorrent(hash) => hash.start_key(),
@@ -821,6 +825,10 @@ impl ActionKind {
             Self::PauseScan { id, lease } => {
                 ("POST", format!("/api/scans/{id}/pause?lease={lease}"))
             }
+            Self::RetryScanReads { id, lease } => (
+                "POST",
+                format!("/api/scans/{id}/resume?lease={lease}&retry_reads=true"),
+            ),
             Self::ResumeScan { id, lease } => {
                 ("POST", format!("/api/scans/{id}/resume?lease={lease}"))
             }

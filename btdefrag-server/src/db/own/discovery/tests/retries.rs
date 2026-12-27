@@ -2,6 +2,75 @@ use super::*;
 use crate::storage::file_store::FileDigest;
 
 #[tokio::test]
+async fn read_retry_intent_survives_interrupted_reset_and_only_applies_once() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let database = tmp.path().join("queue.db");
+    let root = tmp.path().join("files");
+    fs::create_dir(&root)?;
+    for i in 0..(PAGE * 2 + 3) {
+        fs::write(root.join(i.to_string()), b"repair")?;
+    }
+    let db = OwnDb::connect(&database).await?;
+    let run = db.discovery(&[root.display().to_string()], false).await?;
+    let rows = run.start().1.try_collect::<Vec<_>>().await?;
+    assert_eq!(rows.len(), PAGE * 2 + 3);
+    // Two nonterminal failures: one sleeping, one interrupted after claim.
+    sqlx::query("UPDATE scan_observations SET failures=4,terminal_error='offline' WHERE id>2")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE scan_observations SET failures=1,retry_at_ms=CASE WHEN id=1 THEN 123 END WHERE id<=2")
+        .execute(&db.pool).await?;
+    assert!(run.pause(run.id, run.lease()).await?);
+    let saved = db.unfinished_scans(None, None).await?.runs.remove(0);
+    assert!(saved.paused && saved.exhausted_reads);
+    let resumed = db
+        .saved_scan(saved.id, saved.lease)
+        .await?
+        .unwrap()
+        .reopen()
+        .await?;
+    resumed.prepare_retries().await?;
+    let saved = db.unfinished_scans(None, None).await?.runs.remove(0);
+    assert!(saved.exhausted_reads);
+    let retry = db
+        .saved_scan(saved.id, saved.lease)
+        .await?
+        .unwrap()
+        .with_read_retry()
+        .reopen()
+        .await?;
+    assert!(resumed.reset_retry_page().await.is_err());
+    assert!(retry.reset_retry_page().await?);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM scan_observations WHERE terminal_error IS NOT NULL"
+        )
+        .fetch_one(&db.pool)
+        .await?,
+        PAGE as i64 + 1
+    );
+    db.pool.close().await;
+    let db = OwnDb::connect(&database).await?;
+    let recovered = db.interrupted_scans().await?.remove(0).reopen().await?;
+    let replay = recovered.start().1.try_collect::<Vec<_>>().await?;
+    assert_eq!(replay.len(), rows.len());
+    assert!(!db.unfinished_scans(None, None).await?.runs[0].exhausted_reads);
+    let budgets = sqlx::query_as::<_, (i64, Option<i64>)>(
+        "SELECT failures,retry_at_ms FROM scan_observations ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(&budgets[..2], &[(1, Some(123)), (1, None)]);
+    assert!(budgets[2..].iter().all(|&pair| pair == (0, None)));
+    sqlx::query("UPDATE scan_observations SET failures=4,terminal_error='new failure' WHERE id=3")
+        .execute(&db.pool)
+        .await?;
+    recovered.prepare_retries().await?;
+    assert!(db.unfinished_scans(None, None).await?.runs[0].exhausted_reads);
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_first_path_releases_only_slot_and_returns_with_new_bytes() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     fs::write(tmp.path().join("a"), b"old")?;
