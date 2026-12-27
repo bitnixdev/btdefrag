@@ -123,7 +123,8 @@ async fn final_verification_fences_shared_edges_and_replaces_credit_atomically()
         )
         .await?;
     }
-    let check = || Rechecked::evaluate(db.clone(), topic);
+    let capacity = crate::storage::capacity::IngestCapacity::configured(Some(2));
+    let check = || Rechecked::evaluate(db.clone(), topic, capacity.clone());
     db.mark_pieces_have(&topic, &[0, 1, 2, 3, 4]).await?;
     db.update_torrent_state(&topic, TorrentState::Seeding)
         .await?;
@@ -174,7 +175,7 @@ async fn final_verification_fences_shared_edges_and_replaces_credit_atomically()
     let alternate = root.join("elsewhere");
     std::fs::rename(path(0), &alternate)?;
     std::os::unix::fs::symlink(alternate, path(0))?;
-    Rechecked::evaluate(db.clone(), topic)
+    Rechecked::evaluate(db.clone(), topic, capacity.clone())
         .await?
         .unwrap()
         .publish(&db)
@@ -184,7 +185,7 @@ async fn final_verification_fences_shared_edges_and_replaces_credit_atomically()
         std::fs::remove_file(path(i))?;
     }
     assert_eq!(
-        Rechecked::evaluate(db.clone(), topic)
+        Rechecked::evaluate(db.clone(), topic, capacity.clone())
             .await?
             .unwrap()
             .publish(&db)
@@ -271,7 +272,14 @@ async fn active_ranges_recheck_shared_edges_and_fence_late_changes() -> Result<(
             "missing" => std::fs::remove_file(path(2))?,
             _ => {}
         }
-        let checked = Neighbors::verify(&db, topic, P as i64, proof.clone()).await;
+        let checked = Neighbors::verify(
+            &db,
+            topic,
+            P as i64,
+            proof.clone(),
+            &crate::storage::capacity::IngestCapacity::configured(Some(2)),
+        )
+        .await;
         if change == "missing" {
             assert!(checked.is_err());
             assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 1, 2, 3]);

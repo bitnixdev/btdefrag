@@ -76,12 +76,17 @@ async fn interrupted_read(exhaust: bool) -> anyhow::Result<()> {
     let mut start = tokio::time::Instant::now();
     for _ in 0..if exhaust { 2 } else { 1 } {
         let check = pending.next().await?.unwrap();
-        let checked = Rechecked::evaluate_with(db.clone(), topic, |layout, i, extent| {
-            if i == 1 {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-            }
-            layout.read_available_piece(i, extent)
-        })
+        let checked = Rechecked::evaluate_with(
+            db.clone(),
+            topic,
+            crate::storage::capacity::IngestCapacity::configured(Some(2)),
+            |layout, i, extent| {
+                if i == 1 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+                }
+                layout.read_available_piece(i, extent)
+            },
+        )
         .await?;
         let outcome = catalog.publish_check(&check.refresh, checked).await;
         assert_eq!(outcome.as_ref().unwrap(), &VerificationRead::Interrupted);

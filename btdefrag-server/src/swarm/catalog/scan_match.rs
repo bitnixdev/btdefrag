@@ -640,6 +640,7 @@ impl Search {
                     meta.info_hash,
                     meta.slot.piece_length,
                     meta.proof.clone(),
+                    &capacity,
                 )
                 .await
                 {
@@ -778,7 +779,7 @@ impl SeedCatalog {
         &self,
         topic: Topic,
     ) -> impl Future<Output = Result<Option<Rechecked>>> + Send + 'static + use<> {
-        Rechecked::evaluate(self.db.clone(), topic)
+        Rechecked::evaluate(self.db.clone(), topic, self.capacity.clone())
     }
 
     pub(in crate::swarm) async fn publish_check(

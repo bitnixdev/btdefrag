@@ -4,6 +4,7 @@ use super::{ChangeTime, OwnDb, Stamp};
 use crate::bep::{bep_0003::piece::PieceHash, bep_0052::metainfo::TorrentVersion};
 use crate::db::own::TorrentState;
 use crate::storage::{
+    capacity::IngestCapacity,
     layout::{TorrentFile, TorrentLayout},
     resolve::{CandidateProof, ReadFailures},
 };
@@ -92,8 +93,9 @@ impl Neighbors {
         topic: [u8; 20],
         length: i64,
         proof: Arc<CandidateProof>,
+        capacity: &IngestCapacity,
     ) -> Result<Option<Self>> {
-        Self::read(db, topic, length, proof, false, available).await
+        Self::read(db, topic, length, proof, false, available, capacity).await
     }
 
     async fn read(
@@ -103,6 +105,7 @@ impl Neighbors {
         proof: Arc<CandidateProof>,
         allow_missing: bool,
         read: PieceRead,
+        capacity: &IngestCapacity,
     ) -> Result<Option<Self>> {
         let slots = {
             let mut conn = db.pool.acquire().await?;
@@ -129,7 +132,7 @@ impl Neighbors {
                 .get_mut(index as usize)
                 .context("invalid prior availability")? = 1;
         }
-        tokio::task::spawn_blocking(move || {
+        let (layout, evidence) = tokio::task::spawn_blocking(move || {
             let layout = TorrentLayout::from_resolved(
                 topic,
                 length,
@@ -157,39 +160,83 @@ impl Neighbors {
                 .iter()
                 .map(|s| s.stamp(allow_missing.then_some(&failures)))
                 .collect::<Result<Vec<_>>>()?;
-            let mut hashes = Vec::new();
-            let mut have = Vec::new();
-            let extent = |file: i32| stamps[file as usize].map(|(s, _)| s.size);
-            for index in 0..layout.total_pieces {
-                let expected = proof
-                    .v1_or_merkle_piece_hash(index)
-                    .context("missing neighbor digest")?;
-                hashes.push(expected);
-                let bytes = match read(&layout, index, &extent) {
-                    Err(error) if allow_missing => {
-                        let Some(io) = error.downcast_ref::<std::io::Error>() else {
-                            return Err(error);
-                        };
-                        failures
-                            .record_at(format_args!("{} piece {index}", hex::encode(topic)), io);
-                        None
-                    }
-                    other => other?,
-                };
-                have.push(u8::from(
-                    bytes.is_some_and(|data| PieceHash::from(expected).matches(&data)),
-                ));
-            }
-            Ok(Some(Self {
-                failures,
-                slots: slots.into(),
-                stamps,
-                previous,
-                hashes,
-                have,
-            }))
+            Ok::<_, anyhow::Error>((
+                layout,
+                Self {
+                    failures,
+                    slots: slots.into(),
+                    stamps,
+                    previous,
+                    hashes: Vec::new(),
+                    have: Vec::new(),
+                },
+            ))
         })
-        .await?
+        .await??;
+        evidence
+            .authenticate(capacity, layout, length, proof, allow_missing, read)
+            .await
+            .map(Some)
+    }
+
+    /// Carry the original stamps and availability across all turns. A
+    /// partial bitmap never escapes; publication checks the entire input.
+    async fn authenticate(
+        self,
+        capacity: &IngestCapacity,
+        layout: TorrentLayout,
+        length: i64,
+        proof: Arc<CandidateProof>,
+        allow_missing: bool,
+        read: impl FnMut(&TorrentLayout, u32, &dyn Fn(i32) -> Option<i64>) -> Result<Option<Vec<u8>>>
+        + Send
+        + 'static,
+    ) -> Result<Self> {
+        let per_turn = (16 * 1024 * 1024 / length).clamp(1, 64) as u32;
+        let mut evidence = self;
+        let mut read = read;
+        for start in (0..layout.total_pieces).step_by(per_turn as usize) {
+            let layout = layout.clone();
+            let proof = proof.clone();
+            (evidence, read) = capacity
+                .probe(move || {
+                    let topic = layout.info_hash;
+                    let Self {
+                        stamps,
+                        hashes,
+                        have,
+                        failures,
+                        ..
+                    } = &mut evidence;
+                    let extent = |file: i32| stamps[file as usize].map(|(s, _)| s.size);
+                    for index in start..(start + per_turn).min(layout.total_pieces) {
+                        let expected = proof
+                            .v1_or_merkle_piece_hash(index)
+                            .context("missing neighbor digest")?;
+                        hashes.push(expected);
+                        let bytes = match read(&layout, index, &extent) {
+                            Err(error) if allow_missing => {
+                                let Some(io) = error.downcast_ref::<std::io::Error>() else {
+                                    return Err(error);
+                                };
+                                failures.record_at(
+                                    format_args!("{} piece {index}", hex::encode(topic)),
+                                    io,
+                                );
+                                None
+                            }
+                            other => other?,
+                        };
+                        have.push(u8::from(
+                            bytes.is_some_and(|data| PieceHash::from(expected).matches(&data)),
+                        ));
+                    }
+
+                    Ok::<_, anyhow::Error>((evidence, read))
+                })
+                .await??;
+        }
+        Ok(evidence)
     }
 
     pub(super) async fn check(&self) -> Result<()> {
@@ -238,6 +285,93 @@ impl Neighbors {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha1::{Digest, Sha1};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn a_waiting_digest_preempts_the_next_batch_without_losing_credit_or_errors() -> Result<()>
+    {
+        let count = 131;
+        let proof = Arc::new(CandidateProof::v1(
+            1,
+            count,
+            (0..count).map(|i| Sha1::digest([i as u8]).into()).collect(),
+        ));
+        let layout = TorrentLayout::from_resolved(
+            [1; 20],
+            1,
+            TorrentVersion::V1Only,
+            vec![TorrentFile {
+                file_index: 0,
+                path: "test".into(),
+                disk_path: "test".into(),
+                size: count,
+                is_padding: false,
+            }],
+        );
+        let evidence = Neighbors {
+            failures: Arc::default(),
+            slots: Arc::from([]),
+            stamps: vec![],
+            previous: vec![1; count as usize],
+            hashes: vec![],
+            have: vec![],
+        };
+        let capacity = IngestCapacity::configured(Some(2));
+        let one = capacity.hash().await?;
+        let (tx, started) = tokio::sync::oneshot::channel();
+        let (release, rx) = std::sync::mpsc::channel();
+        let seen = Arc::new(std::sync::atomic::AtomicU32::default());
+        let progress = seen.clone();
+        let work = capacity.clone();
+        let mut tx = Some(tx);
+        let task = tokio::spawn(async move {
+            evidence
+                .authenticate(&work, layout, 1, proof, true, move |_, index, _| {
+                    assert_eq!(
+                        index,
+                        progress.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    );
+                    if index == 0 {
+                        tx.take().unwrap().send(()).unwrap();
+                        rx.recv_timeout(Duration::from_secs(5))?;
+                    }
+                    match index {
+                        63 => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+                        64 => Ok(None),
+                        128 => Ok(Some(vec![0])),
+                        _ => Ok(Some(vec![index as u8])),
+                    }
+                })
+                .await
+        });
+        timeout(Duration::from_secs(5), started).await??;
+        let mut queued = Box::pin(capacity.hash());
+        assert!(futures::poll!(&mut queued).is_pending());
+        release.send(())?;
+        let second = timeout(Duration::from_secs(5), queued).await??;
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 64);
+        assert!(!task.is_finished());
+        drop(second);
+        let result = timeout(Duration::from_secs(5), task).await???;
+        drop(one);
+        assert!(result.failures.needs_retry());
+        assert_eq!(result.hashes.len(), count as usize);
+        assert_eq!(result.previous, vec![1; count as usize]);
+        assert_eq!(
+            result.have,
+            (0..count)
+                .map(|i| u8::from(!matches!(i, 63 | 64 | 128)))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+}
+
 /// Full-layout evidence. Unlike an early addition this replaces the entire
 /// bitmap, including negative evidence and shared file boundaries.
 pub(crate) struct Rechecked {
@@ -276,13 +410,18 @@ impl CheckedCredit {
 }
 
 impl Rechecked {
-    pub(crate) async fn evaluate(db: OwnDb, topic: [u8; 20]) -> Result<Option<Self>> {
-        Self::evaluate_with(db, topic, available).await
+    pub(crate) async fn evaluate(
+        db: OwnDb,
+        topic: [u8; 20],
+        capacity: IngestCapacity,
+    ) -> Result<Option<Self>> {
+        Self::evaluate_with(db, topic, capacity, available).await
     }
 
     pub(crate) async fn evaluate_with(
         db: OwnDb,
         topic: [u8; 20],
+        capacity: IngestCapacity,
         read: PieceRead,
     ) -> Result<Option<Self>> {
         let Some(row) = db.get_torrent_info(&topic).await? else {
@@ -309,7 +448,9 @@ impl Rechecked {
             return Ok(None);
         }
         let proof = Arc::new(CandidateProof::v1(length, size, hashes));
-        let Some(evidence) = Neighbors::read(&db, topic, length, proof, true, read).await? else {
+        let Some(evidence) =
+            Neighbors::read(&db, topic, length, proof, true, read, &capacity).await?
+        else {
             return Ok(None);
         };
         ensure!(

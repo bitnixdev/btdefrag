@@ -155,13 +155,18 @@ async fn restart_retries_committed_binding_without_rediscovery() -> Result<()> {
         TorrentState::Registered
     );
     let slot = db.list_matchable_torrent_files().await?.remove(0);
-    let checked = Rechecked::evaluate(db.clone(), topic).await?.unwrap();
+    let capacity = crate::storage::capacity::IngestCapacity::configured(Some(2));
+    let checked = Rechecked::evaluate(db.clone(), topic, capacity.clone())
+        .await?
+        .unwrap();
     let (second, _) = candidate.bind(&db, &slot, Some(&run)).await?;
     assert!(checked.publish_for(&db, &first).await.is_err());
     first.acknowledge().await?;
     assert_eq!(run.refresh_page(None).await?.1.len(), 1);
     let takeover = db.discovery(&roots, false).await?;
-    let checked = Rechecked::evaluate(db.clone(), topic).await?.unwrap();
+    let checked = Rechecked::evaluate(db.clone(), topic, capacity)
+        .await?
+        .unwrap();
     assert!(checked.publish_for(&db, &second).await.is_err());
     assert!(second.before_fallback().await.is_err());
     assert!(second.acknowledge().await.is_err());
