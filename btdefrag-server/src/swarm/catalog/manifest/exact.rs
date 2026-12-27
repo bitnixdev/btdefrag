@@ -150,7 +150,7 @@ impl<'a> Target<'a> {
                 self.offset,
                 self.size,
                 ordered,
-                true,
+                &store.capacity,
                 store.failures.clone(),
             )
             .await?

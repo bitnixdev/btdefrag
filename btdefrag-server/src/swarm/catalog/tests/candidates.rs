@@ -1,5 +1,65 @@
 use super::*;
 #[tokio::test]
+async fn exact_probes_yield_between_aliases_and_stop_at_the_first_complete_copy() -> Result<()> {
+    use crate::storage::resolve::ReadFailures;
+    use tokio::time::{Duration, timeout};
+    let catalog = test_catalog().await.with_scan_workers(Some(2));
+    let capacity = &catalog.capacity;
+    let dir = TempDir::new()?;
+    let decoy = dir.path().join("decoy");
+    let complete = dir.path().join("complete");
+    let missing = dir.path().join("missing");
+    std::fs::write(&decoy, [4; 16384])?;
+    std::fs::write(&complete, [7; 16384])?;
+    let proof = Arc::new(CandidateProof::v1(
+        16384,
+        16384,
+        vec![sha1_hash(&[7; 16384])],
+    ));
+    let failures = Arc::new(ReadFailures::default());
+    let first = capacity.hash().await?;
+    let second = capacity.hash().await?;
+    let mut search = Box::pin(proof.select_reporting(
+        0,
+        0,
+        16384,
+        vec![decoy, missing.clone(), complete.clone()],
+        capacity,
+        failures.clone(),
+    ));
+    assert!(futures::poll!(&mut search).is_pending());
+    let mut queued = Box::pin(capacity.hash());
+    assert!(futures::poll!(&mut queued).is_pending());
+    drop(first);
+    assert!(futures::poll!(&mut search).is_pending());
+    let next = timeout(Duration::from_secs(3), queued).await??;
+    // Even when the async caller resumes, the second probe cannot
+    // begin while the queued digest and its sibling hold both slots.
+    assert!(futures::poll!(&mut search).is_pending());
+    assert!(!failures.incomplete());
+    drop(second);
+    let (i, outcome) = timeout(Duration::from_secs(3), search).await??.unwrap();
+    assert_eq!(i, 2);
+    assert!(outcome.is_complete() && failures.needs_retry());
+    let clean = Arc::new(ReadFailures::default());
+    let (i, outcome) = proof
+        .select_reporting(
+            0,
+            0,
+            16384,
+            vec![complete, missing],
+            capacity,
+            clean.clone(),
+        )
+        .await?
+        .unwrap();
+    assert_eq!(i, 0);
+    assert!(outcome.is_complete() && !clean.incomplete());
+    drop(next);
+    Ok(())
+}
+
+#[tokio::test]
 async fn exact_pages_preserve_hint_order_fallback_and_stronger_late_proofs() -> Result<()> {
     use crate::db::own::hints::SeedCandidates;
     let catalog = test_catalog().await;

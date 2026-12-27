@@ -771,59 +771,57 @@ impl CandidateProof {
                 file_offset,
                 file_size,
                 candidates.iter().map(|(_, p)| PathBuf::from(p)).collect(),
-                allow_unverifiable,
+                &crate::storage::capacity::IngestCapacity::configured(Some(1)),
                 Arc::default(),
             )
             .await?;
-        Ok(selected.map(|(idx, outcome)| (candidates[idx], outcome)))
+        Ok(selected
+            .filter(|(_, outcome)| allow_unverifiable || *outcome != MatchOutcome::Unverifiable)
+            .map(|(idx, outcome)| (candidates[idx], outcome)))
     }
 
+    /// Probe in preference order. Give queued hashes and other searches
+    /// a turn between files, not just between 64-location metadata pages.
+    /// The caller decides if the best unverifiable path has a valid hint.
     pub(crate) async fn select_reporting(
         self: &Arc<Self>,
         file_index: i32,
         file_offset: i64,
         file_size: i64,
         paths: Vec<PathBuf>,
-        allow_unverifiable: bool,
+        capacity: &crate::storage::capacity::IngestCapacity,
         failures: Arc<ReadFailures>,
     ) -> Result<Option<(usize, MatchOutcome)>> {
-        if paths.is_empty() || self.is_synthetic(file_index) {
+        if self.is_synthetic(file_index) {
             return Ok(None);
         }
-        let proof = Arc::clone(self);
-        let chosen = tokio::task::spawn_blocking(move || {
-            let mut best: Option<(usize, MatchOutcome)> = None;
-            let mut first_unverifiable: Option<usize> = None;
-            for (idx, path) in paths.iter().enumerate() {
-                let Some(outcome) = failures.checked(
-                    path,
-                    proof.try_verify_path_sync(file_index, file_offset, file_size, path),
-                ) else {
-                    continue;
-                };
-                match outcome {
-                    MatchOutcome::Complete { .. } => return Some((idx, outcome)),
-                    MatchOutcome::InteriorVerified { .. } | MatchOutcome::Partial { .. } => {
-                        let rank = outcome.rank().unwrap();
-                        let replace = best
-                            .and_then(|(_, prev)| prev.rank())
-                            .is_none_or(|prev_rank| rank > prev_rank);
-                        if replace {
-                            best = Some((idx, outcome));
-                        }
-                    }
-                    MatchOutcome::Mismatch => continue,
-                    MatchOutcome::Unverifiable => {
-                        if allow_unverifiable && first_unverifiable.is_none() {
-                            first_unverifiable = Some(idx);
-                        }
-                    }
-                }
+        let mut best: Option<(usize, MatchOutcome)> = None;
+        for (idx, path) in paths.into_iter().enumerate() {
+            let proof = Arc::clone(self);
+            let failures = Arc::clone(&failures);
+            let Some(outcome) = capacity
+                .probe(move || {
+                    failures.checked(
+                        &path,
+                        proof.try_verify_path_sync(file_index, file_offset, file_size, &path),
+                    )
+                })
+                .await?
+            else {
+                continue;
+            };
+            if outcome.is_complete() {
+                return Ok(Some((idx, outcome)));
             }
-            best.or_else(|| first_unverifiable.map(|idx| (idx, MatchOutcome::Unverifiable)))
-        })
-        .await?;
-        Ok(chosen)
+            // Unverifiable ranks below every positive proof. Never
+            // replace equal ranks: the first path has higher priority.
+            if outcome != MatchOutcome::Mismatch
+                && best.is_none_or(|(_, previous)| outcome.rank() > previous.rank())
+            {
+                best = Some((idx, outcome));
+            }
+        }
+        Ok(best)
     }
 }
 
