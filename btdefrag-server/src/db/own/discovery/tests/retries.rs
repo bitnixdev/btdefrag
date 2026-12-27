@@ -13,7 +13,7 @@ async fn missing_first_path_releases_only_slot_and_returns_with_new_bytes() -> R
     fs::remove_file(&paths[0])?;
     let store = FileStore::new(db.clone());
     let scan = DirectoryScan::new(store.clone()).with_workers(Some(1));
-    let (progress, _) = mpsc::channel(1);
+    let (progress, mut events) = mpsc::channel(16);
     let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
     let catalog = async {
         timeout(Duration::from_secs(3), async {
@@ -39,6 +39,24 @@ async fn missing_first_path_releases_only_slot_and_returns_with_new_bytes() -> R
         tokio::try_join!(scan.run(&roots, false, &progress, Some(tx), true), catalog)?;
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     assert_eq!(result.files_registered, 2);
+    drop(progress);
+    let mut final_sample = None;
+    while let Some(event) = events.recv().await {
+        if let crate::storage::scan::ScanProgress::Registering { activity, .. } = event {
+            final_sample = Some(activity);
+        }
+    }
+    let sample = final_sample.unwrap();
+    assert_eq!(
+        (
+            sample.retries,
+            sample.waiting,
+            sample.prepared,
+            sample.active
+        ),
+        (1, 0, 2, 0)
+    );
+    assert!(sample.registration_complete);
     assert_eq!(result.files_found, 2);
     let mut actual: Vec<Vec<u8>> = sqlx::query_scalar("SELECT content_sha256 FROM managed_files")
         .fetch_all(&db.pool)

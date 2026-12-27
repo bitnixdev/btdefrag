@@ -56,6 +56,7 @@ impl DirectoryScan {
             Arc::new(ScanHashes::new(self.capacity)),
             concurrency,
             None,
+            Default::default(),
         );
         Ok(async_stream::try_stream!{
             let pages=tokio_stream::StreamExt::chunks_timeout(work,32,Duration::from_millis(100));

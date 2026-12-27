@@ -176,9 +176,17 @@ async fn staging_masks_all_edit_pages_before_catalog_poll_and_through_restart() 
     timeout(Duration::from_secs(10), async {
         while let Some(event) = events.recv().await {
             if let ScanProgress::Registering {
-                found: 71, rates, ..
+                found: 71,
+                rates,
+                activity,
+                ..
             } = event
                 && rates.remaining == 0
+                && activity.preparation_complete
+                && activity.pending_edits
+                && activity.pending_registration == 71
+                && !activity.registration_complete
+                && activity.discovery_complete
                 && !live.borrow().serves(0)
             {
                 return;

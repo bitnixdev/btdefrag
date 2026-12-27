@@ -57,12 +57,31 @@ pub enum ScanProgress {
         skipped: u64,
         current: PathBuf,
         rates: ScanRates,
+        activity: ScanActivity,
     },
     Reconciling {
+        matched_pages: u64,
         found: u64,
         registered: u64,
         skipped: u64,
     },
+}
+
+/// Sampled counters for this lease. No per-file status queries or path copies.
+#[derive(Default)]
+pub struct ScanActivity {
+    pub run_id: Option<i64>,
+    pub discovery_complete: bool,
+    pub preparation_complete: bool,
+    pub registration_complete: bool,
+    pub prepared: u64,
+    pub active: usize,
+    pub waiting: u64,
+    pub retries: u64,
+    pub pending_registration: u64,
+    pub pending_edits: bool,
+    pub matched_pages: u64,
+    pub errors: u64,
 }
 
 pub struct ScanRates {
@@ -217,6 +236,7 @@ impl DirectoryScan {
                 .await
                 .context("directory walk task panicked")?;
                 let totals = crate::db::own::discovery::Totals {
+                    complete: true,
                     files: paths.len() as u64,
                     bytes: paths.iter().map(|(_, len)| *len).sum(),
                     ..Default::default()
@@ -242,12 +262,16 @@ impl DirectoryScan {
         let hashes = Arc::new(ScanHashes::new(self.capacity.clone()));
         let mut accounted = 0u64;
         let mut hashed_done = 0u64;
+        let activity = Arc::new(work::Activity::default());
+        let mut prepared = 0u64;
+        let mut pending_registration = 0u64;
         let work = work::scheduled(
             paths,
             self.file_store.clone(),
             hashes.clone(),
             concurrency,
             discovery.clone(),
+            activity.clone(),
         );
         let chunks = tokio_stream::StreamExt::chunks_timeout(work, 32, Duration::from_millis(100));
         tokio::pin!(chunks);
@@ -278,6 +302,7 @@ impl DirectoryScan {
                             if include_paths {
                                 file_paths.push(path.display().to_string());
                             }
+                            prepared+=1;
                             current = path;
                             accounted = accounted.saturating_add(len);
                             match result {
@@ -290,6 +315,7 @@ impl DirectoryScan {
                         }
 
                         if files.is_empty() { continue; }
+                        pending_registration+=files.len() as u64;
                         if batches.is_some() {
                             registration.extend(self.file_store.stage(&files).await?);
                             continue;
@@ -299,6 +325,7 @@ impl DirectoryScan {
                 }
             };
             if let Some(rows) = rows {
+                pending_registration = pending_registration.saturating_sub(rows.len() as u64);
                 for row in rows {
                     match row {
                         Ok(row) => {
@@ -327,8 +354,24 @@ impl DirectoryScan {
             let processed = accounted
                 .saturating_add(hashed.saturating_sub(hashed_done))
                 .min(total);
+            let (active, waiting, retries) = activity.sample();
+            let (run_id, matched_pages) = discovery.as_ref().map(Discovery::progress).unzip();
             let _ = progress_tx
                 .send(ScanProgress::Registering {
+                    activity: ScanActivity {
+                        run_id,
+                        matched_pages: matched_pages.unwrap_or_default(),
+                        discovery_complete: snapshot.complete,
+                        preparation_complete: exhausted,
+                        registration_complete: done,
+                        active,
+                        waiting,
+                        retries,
+                        prepared,
+                        pending_registration,
+                        pending_edits: registration.has_edits(),
+                        errors: errors.len() as u64,
+                    },
                     found: files_found,
                     registered: files_registered,
                     skipped: files_skipped,

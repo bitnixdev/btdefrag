@@ -90,6 +90,9 @@ impl MatchPage {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.run
+            .matched_pages
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }

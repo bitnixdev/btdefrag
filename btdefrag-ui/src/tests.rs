@@ -2273,6 +2273,18 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
         ],
         downloads: Vec::new(),
         scan: Some(ScanStatusSummary {
+            pipeline: Some(btdefrag_web_types::ScanPipeline {
+                run_id: Some(9),
+                discovery_complete: true,
+                prepared: 80,
+                active_jobs: 4,
+                pending_registration: 10,
+                pending_edits: true,
+                registration_idle_ms: 15000,
+                early_pages: 2,
+                elapsed_ms: 17000,
+                ..Default::default()
+            }),
             active: true,
             phase: "registering".to_owned(),
             path: "/srv/incomplete".to_owned(),
@@ -2294,7 +2306,15 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
     let _ = rt.frame(0.112);
 
     let json = rt.accessibility_json().to_string();
-    assert!(json.contains("Hashing files"));
+    for stage in [
+        "Complete · 120 found",
+        "4 active · 40 unfinished",
+        "10 pending · edits queued · no output for 15s",
+        "2 early batches checked",
+        "0:00:17 elapsed",
+    ] {
+        assert!(json.contains(stage), "{stage}");
+    }
     assert!(json.contains("50.0 MiB/s · 35.0 files/s"));
     assert!(json.contains("ETA 0h 01m"));
     assert!(json.contains("Matched Files (2)"));
@@ -2311,6 +2331,56 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
     assert!(!partial_json.contains("renamed_v2.iso"));
 
     clear_event_subscription();
+}
+
+#[test]
+fn file_library_shows_stalled_registration_while_discovery_advances() {
+    let legacy: ScanStatusSummary = serde_json::from_value(serde_json::json!({
+        "active":true,"phase":"registering","path":"/srv/incoming","files_found":10500,
+        "files_registered":9000,"files_skipped":200,"current_path":"","errors":[],"error":null
+    }))
+    .unwrap();
+    assert!(legacy.pipeline.is_none());
+    for width in [390., 1280.] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(
+            &fake,
+            Route::Files,
+            (width, 1200.),
+            Some("http://localhost:3000/"),
+        );
+        let mut page = library_page("/linux.iso", sample_hash().into(), None);
+        Arc::make_mut(&mut page).scan = Some(ScanStatusSummary {
+            pipeline: Some(btdefrag_web_types::ScanPipeline {
+                run_id: Some(72),
+                elapsed_ms: 7343000,
+                active_jobs: 12,
+                prepared: 10200,
+                pending_registration: 1000,
+                pending_edits: true,
+                registration_idle_ms: 79000,
+                retries: 3,
+                pending_retries: 1,
+                early_pages: 29,
+                ..Default::default()
+            }),
+            ..legacy.clone()
+        });
+        assert!(fake.reply_next_library(Ok(page)));
+        let _ = rt.frame(0.048);
+        let tree = rt.accessibility_json().to_string();
+        for output in [
+            "Searching · 10500 found",
+            "12 active · 300 unfinished",
+            "no output for 79s",
+            "29 early batches checked",
+            "2:02:23 elapsed",
+        ] {
+            assert!(tree.contains(output), "{width}: {output}");
+        }
+        assert!(!tree.contains("ETA "));
+        clear_event_subscription();
+    }
 }
 
 #[test]

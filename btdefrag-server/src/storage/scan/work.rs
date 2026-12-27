@@ -17,18 +17,37 @@ fn transient(error: &anyhow::Error) -> bool {
         .is_some_and(|e| crate::storage::transient_read(e.kind()))
 }
 
+#[derive(Default)]
+pub(super) struct Activity {
+    active: std::sync::atomic::AtomicUsize,
+    waiting: std::sync::atomic::AtomicU64,
+    retries: std::sync::atomic::AtomicU64,
+}
+
+use std::sync::atomic::Ordering::Relaxed;
+impl Activity {
+    pub(super) fn sample(&self) -> (usize, u64, u64) {
+        (
+            self.active.load(Relaxed),
+            self.waiting.load(Relaxed),
+            self.retries.load(Relaxed),
+        )
+    }
+}
+
 pub(super) fn scheduled(
     paths: impl Stream<Item = Input> + Unpin + Send + 'static,
     store: FileStore,
     hashes: Arc<ScanHashes>,
     concurrency: usize,
     discovery: Option<Discovery>,
+    activity: Arc<Activity>,
 ) -> impl Stream<Item = Result<Completed>> {
     async_stream::try_stream! {
         let (tx,mut rx) = mpsc::channel(concurrency);
         // Dropping the stream cancels the dispatcher and its async workers.
         let mut dispatch = JoinSet::new();
-        dispatch.spawn(run(paths, store, hashes, concurrency, discovery.map(RetryQueue::new), tx));
+        dispatch.spawn(run(paths, store, hashes, concurrency, discovery.map(RetryQueue::new), tx,activity));
         while let Some(file) = rx.recv().await {
             yield file;
         }
@@ -43,6 +62,7 @@ async fn run(
     concurrency: usize,
     mut retries: Option<RetryQueue>,
     tx: mpsc::Sender<Completed>,
+    activity: Arc<Activity>,
 ) -> Result<()> {
     let mut workers = JoinSet::new();
     let mut exhausted = false;
@@ -55,17 +75,21 @@ async fn run(
         let entry = tokio::select! {
             biased;
             Some(completed) = workers.join_next(), if !workers.is_empty() => {
+                activity.active.store(workers.len(),Relaxed);
                 let (attempt,mut item):(_,Completed) = completed.context("scan worker failed")?;
                 if let (Some(queue),Some(attempt),Err(error))=(&mut retries,attempt,&item.2)
                     && transient(error) {
-                    if queue.failed(attempt,error).await? {continue;}
+                    if queue.failed(attempt,error).await? {activity.waiting.fetch_add(1,Relaxed);continue;}
                     item.2=Err(anyhow::anyhow!("{error:#} (retry limit reached)"));
                 }
                 if tx.send(item).await.is_err() {break;}
                 continue;
             }
             _=async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } }, if slot && deadline.is_some()=>{
-                retries.as_mut().context("retry without durable scan")?.claim_due().await?
+                let entry=retries.as_mut().context("retry without durable scan")?.claim_due().await?;
+                activity.waiting.fetch_sub(1,Relaxed);
+                activity.retries.fetch_add(1,Relaxed);
+                entry
             }
             entry = paths.next(), if !exhausted && slot => {
                 let Some(entry) = entry else {
@@ -79,7 +103,10 @@ async fn run(
         let attempt = match (&mut retries, &observation) {
             (Some(queue), Some(row)) => match queue.observe(row) {
                 Retry::Dispatch(attempt) => Some(attempt),
-                Retry::Waiting => continue,
+                Retry::Waiting => {
+                    activity.waiting.fetch_add(1, Relaxed);
+                    continue;
+                }
                 Retry::Exhausted(message) => {
                     if tx
                         .send((path, len, Err(anyhow::Error::msg(message))))
@@ -102,6 +129,7 @@ async fn run(
                 .await;
             (attempt, (path, len, file))
         });
+        activity.active.store(workers.len(), Relaxed);
     }
     Ok(())
 }

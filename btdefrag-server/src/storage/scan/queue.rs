@@ -40,6 +40,10 @@ impl RegistrationQueue {
         extend(&mut self.ready, batch)
     }
 
+    pub(super) fn has_edits(&self) -> bool {
+        self.edits.is_some()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.ready.is_none() && self.edits.is_none()
     }

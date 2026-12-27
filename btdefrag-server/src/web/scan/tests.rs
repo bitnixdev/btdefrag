@@ -1,0 +1,113 @@
+use super::*;
+use crate::storage::scan::{ScanActivity, ScanRates};
+
+fn sample(found: u64, prepared: u64, registered: u64) -> ScanProgress {
+    ScanProgress::Registering {
+        found,
+        registered,
+        skipped: 0,
+        current: "example".into(),
+        rates: ScanRates {
+            hashed: prepared * 100,
+            remaining: (found - prepared) * 100,
+            processed: prepared * 100,
+            elapsed: Duration::from_secs(prepared),
+        },
+        activity: ScanActivity {
+            run_id: Some(28),
+            prepared,
+            active: 1,
+            pending_registration: prepared - registered,
+            pending_edits: true,
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_input_does_not_hide_stalled_consumers() {
+    let tracker = ScanTracker::new();
+    tracker.try_start("root".into()).unwrap();
+    tracker.record_progress(sample(12, 3, 1));
+    tokio::time::advance(Duration::from_secs(7)).await;
+    tracker.record_progress(sample(15, 3, 1));
+    let p = tracker.snapshot().unwrap().pipeline.unwrap();
+    assert_eq!(
+        (
+            p.discovery_idle_ms,
+            p.preparation_idle_ms,
+            p.registration_idle_ms
+        ),
+        (0, 7000, 7000)
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tracker.record_progress(sample(15, 6, 1));
+    let p = tracker.snapshot().unwrap().pipeline.unwrap();
+    assert_eq!(
+        (
+            p.discovery_idle_ms,
+            p.preparation_idle_ms,
+            p.registration_idle_ms
+        ),
+        (2000, 0, 9000)
+    );
+    assert_eq!(p.pending_registration, 5);
+    tracker.record_progress(sample(15, 6, 2));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tracker.record_progress(sample(15, 6, 2));
+    let p = tracker.snapshot().unwrap().pipeline.unwrap();
+    assert_eq!(
+        (p.elapsed_ms, p.last_progress_ms_ago, p.registration_idle_ms),
+        (10000, 1000, 1000)
+    );
+    tracker.finish_err("interrupted".into());
+    let frozen = tracker.snapshot();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(tracker.snapshot(), frozen);
+    tracker.advance("other".into());
+    assert_eq!(
+        tracker.snapshot().unwrap().pipeline,
+        Some(Default::default())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_progress_channel_invalidates_without_faking_work() {
+    let tracker = ScanTracker::new();
+    tracker.try_start("root".into()).unwrap();
+    let (events, mut changed) = tokio::sync::broadcast::channel(4);
+    let (tx, rx) = mpsc::channel(1);
+    let task = tokio::spawn(tracker.clone().follow(rx, events));
+    tx.send(sample(8, 3, 1)).await.ok().unwrap();
+    changed.recv().await.unwrap();
+    for i in 1..=3 {
+        changed.recv().await.unwrap();
+        let status = tracker.snapshot().unwrap();
+        let p = status.pipeline.unwrap();
+        assert_eq!(p.elapsed_ms, i * 2000);
+        assert_eq!(p.last_progress_ms_ago, p.elapsed_ms);
+        assert_eq!(status.rates.unwrap().elapsed_ms, 3000 + p.elapsed_ms);
+    }
+    tx.send(ScanProgress::Reconciling {
+        found: 8,
+        registered: 8,
+        skipped: 0,
+        matched_pages: 3,
+    })
+    .await
+    .ok()
+    .unwrap();
+    changed.recv().await.unwrap();
+    changed.recv().await.unwrap();
+    let p = tracker.snapshot().unwrap().pipeline.unwrap();
+    assert_eq!((p.early_pages, p.reconciliation_ms), (3, 2000));
+    drop(tx);
+    task.await.unwrap();
+    tracker.finish_ok(ScanResult {
+        errors: vec!["bad file".into(); 37],
+        ..Default::default()
+    });
+    let status = tracker.snapshot().unwrap();
+    assert_eq!(status.errors.len(), MAX_REPORTED_ERRORS);
+    assert_eq!(status.pipeline.unwrap().errors, 37);
+}

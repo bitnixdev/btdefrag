@@ -669,6 +669,7 @@ impl SeedCatalog {
 
         let _ = progress_tx
             .send(ScanProgress::Reconciling {
+                matched_pages: result.pending.as_ref().map_or(0, |run| run.progress().1),
                 found: result.files_found,
                 registered: result.files_registered,
                 skipped: result.files_skipped,

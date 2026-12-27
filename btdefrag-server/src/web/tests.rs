@@ -2393,6 +2393,22 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
     }
     let dash = snapshot.expect("scan did not finish in time");
     let scan_state = dash.scan.as_ref().unwrap();
+    let pipeline = scan_state.pipeline.as_ref().unwrap();
+    assert!(pipeline.run_id.is_some());
+    assert!(
+        pipeline.discovery_complete
+            && pipeline.preparation_complete
+            && pipeline.registration_complete
+            && pipeline.reconciliation_complete
+    );
+    assert_eq!(
+        (
+            pipeline.prepared,
+            pipeline.pending_registration,
+            pipeline.active_jobs
+        ),
+        (3, 0, 0)
+    );
     assert_eq!(scan_state.files_found, 3);
     assert_eq!(scan_state.files_registered, 3);
     assert!(scan_state.error.is_none());

@@ -73,6 +73,7 @@ impl PendingScan {
         .await?
         .context("scan retired during recovery")?;
         Ok(Discovery {
+            matched_pages: Default::default(),
             lease,
             db: self.db,
             id: self.id,

@@ -934,6 +934,7 @@ impl DashboardStatsData {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanStatusItem {
+    pub pipeline: Option<btdefrag_web_types::ScanPipeline>,
     pub active: bool,
     pub phase: String,
     pub path: String,
@@ -947,7 +948,103 @@ pub struct ScanStatusItem {
 }
 
 impl ScanStatusItem {
+    pub fn stages(&self) -> Vec<(&'static str, String)> {
+        let Some(p) = self.pipeline.as_ref().filter(|_| self.active) else {
+            return Vec::new();
+        };
+        let with_age = |detail: String, ms: u64| {
+            if ms >= 5000 {
+                format!("{detail} · no output for {}s", ms / 1000)
+            } else {
+                detail
+            }
+        };
+        let discovery = if p.discovery_complete {
+            "Complete"
+        } else if self.phase == "walking" {
+            "Starting"
+        } else {
+            "Searching"
+        };
+        let pending = self.files_found.saturating_sub(p.prepared);
+        let preparation = if p.preparation_complete {
+            "Complete".to_owned()
+        } else if pending == 0 && !p.discovery_complete {
+            "Waiting for files".to_owned()
+        } else {
+            format!("{} active · {pending} unfinished", p.active_jobs)
+        };
+        let registration = if p.registration_complete {
+            "Complete".to_owned()
+        } else if p.pending_edits {
+            format!("{} pending · edits queued", p.pending_registration)
+        } else if p.pending_registration > 0 {
+            format!("{} pending", p.pending_registration)
+        } else if p.preparation_complete {
+            "Finishing".to_owned()
+        } else {
+            "Waiting for hashes".to_owned()
+        };
+        let matching = if self.phase == "reconciling" {
+            format!("Checking torrent matches · {}s", p.reconciliation_ms / 1000)
+        } else if p.early_pages > 0 {
+            format!("{} early batches checked", p.early_pages)
+        } else {
+            "Waiting for matches".to_owned()
+        };
+        vec![
+            (
+                "Discovery",
+                with_age(
+                    format!("{discovery} · {} found", self.files_found),
+                    p.discovery_idle_ms,
+                ),
+            ),
+            ("Hashing", with_age(preparation, p.preparation_idle_ms)),
+            (
+                "Registration",
+                with_age(registration, p.registration_idle_ms),
+            ),
+            ("Reconciliation", matching),
+        ]
+    }
+
+    pub fn activity_line(&self) -> Option<String> {
+        let p = self.pipeline.as_ref()?;
+        let seconds = p.elapsed_ms / 1000;
+        let mut line = format!(
+            "{}:{:02}:{:02} elapsed",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        );
+        if self.active && p.last_progress_ms_ago >= 5000 {
+            line.push_str(&format!(
+                " · no counter change for {}s",
+                p.last_progress_ms_ago / 1000
+            ));
+        }
+        if p.retries > 0 || p.pending_retries > 0 {
+            line.push_str(&format!(
+                " · {} retries, {} waiting",
+                p.retries, p.pending_retries
+            ));
+        }
+        if p.errors > 0 && self.active {
+            line.push_str(&format!(" · {} errors", p.errors));
+        }
+        Some(line)
+    }
+
     pub fn progress_fraction(&self) -> Option<f32> {
+        if self.active
+            && self
+                .pipeline
+                .as_ref()
+                .is_some_and(|p| !p.discovery_complete || p.registration_complete)
+        {
+            return None;
+        }
         if self.phase == "registering" && self.files_found > 0 {
             let done = self.files_registered + self.files_skipped;
             Some((done as f64 / self.files_found as f64).clamp(0.0, 1.0) as f32)
@@ -968,6 +1065,13 @@ impl ScanStatusItem {
         let files = (self.files_registered + self.files_skipped) as f64 / seconds;
         let remaining = ByteSize::new(rates.bytes_remaining as i64);
         let mut line = format!("{mib:.1} MiB/s · {files:.1} files/s · {remaining} remaining");
+        if self
+            .pipeline
+            .as_ref()
+            .is_some_and(|p| !p.discovery_complete || p.last_progress_ms_ago >= 5000)
+        {
+            return Some(format!("{mib:.1} MiB/s · {files:.1} files/s average"));
+        }
         if rates.bytes_processed > 0 && rates.bytes_remaining > 0 {
             let minutes = (seconds * rates.bytes_remaining as f64
                 / rates.bytes_processed as f64
@@ -981,6 +1085,7 @@ impl ScanStatusItem {
     pub fn phase_label(&self) -> &'static str {
         match self.phase.as_str() {
             "walking" => "Walking directory\u{2026}",
+            "registering" if self.pipeline.is_some() => "Scanning",
             "registering" => "Hashing files\u{2026}",
             "reconciling" => "Matching against v1/v2 torrents\u{2026}",
             "done" => "Scan complete",
@@ -1010,7 +1115,12 @@ impl ScanStatusItem {
                     self.files_found, self.files_registered, self.files_skipped
                 );
                 if !self.errors.is_empty() {
-                    base.push_str(&format!(" \u{00b7} {} error(s)", self.errors.len()));
+                    base.push_str(&format!(
+                        " \u{00b7} {} error(s)",
+                        self.pipeline
+                            .as_ref()
+                            .map_or(self.errors.len() as u64, |p| p.errors)
+                    ));
                 }
                 base
             }
@@ -1022,6 +1132,7 @@ impl ScanStatusItem {
 impl From<ScanStatusSummary> for ScanStatusItem {
     fn from(wire: ScanStatusSummary) -> Self {
         Self {
+            pipeline: wire.pipeline,
             active: wire.active,
             phase: wire.phase,
             path: wire.path,

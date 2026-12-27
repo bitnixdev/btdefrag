@@ -295,8 +295,36 @@ pub struct ScanRates {
     pub bytes_processed: u64,
 }
 
+/// Current scan attempt, not cumulative across restarts. Preparation includes
+/// cached identities and terminal failures. Pending counts include in-flight work.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanPipeline {
+    pub run_id: Option<i64>,
+    pub elapsed_ms: u64,
+    pub last_progress_ms_ago: u64,
+    /// Time since last observed output while the stage has work, not job age.
+    pub discovery_idle_ms: u64,
+    pub preparation_idle_ms: u64,
+    pub registration_idle_ms: u64,
+    pub reconciliation_ms: u64,
+    pub discovery_complete: bool,
+    pub preparation_complete: bool,
+    pub registration_complete: bool,
+    pub reconciliation_complete: bool,
+    pub prepared: u64,
+    pub active_jobs: u64,
+    pub pending_retries: u64,
+    pub retries: u64,
+    pub pending_registration: u64,
+    pub pending_edits: bool,
+    pub early_pages: u64,
+    pub errors: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanStatusSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<ScanPipeline>,
     pub active: bool,
     pub phase: String,
     pub path: String,

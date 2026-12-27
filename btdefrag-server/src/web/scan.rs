@@ -1,17 +1,64 @@
 use std::sync::{Arc, Mutex};
 
 use super::events::{EventTx, StateEvent};
-use btdefrag_web_types::ScanStatusSummary;
+use btdefrag_web_types::{ScanPipeline, ScanStatusSummary};
 use tokio::sync::mpsc;
+use tokio::time::{Duration, Instant};
 
 use crate::storage::scan::{ScanProgress, ScanResult};
+
+#[cfg(test)]
+mod tests;
 
 const MAX_REPORTED_ERRORS: usize = 20;
 
 /// Shared status for web-triggered and automatically resumed scans.
 #[derive(Clone, Default)]
 pub struct ScanTracker {
-    inner: Arc<Mutex<Option<ScanStatusSummary>>>,
+    inner: Arc<Mutex<Option<Tracked>>>,
+}
+
+struct Tracked {
+    status: ScanStatusSummary,
+    started: Instant,
+    changed: Instant,
+    sampled: Instant,
+    discovered: Instant,
+    prepared: Instant,
+    registered: Instant,
+    reconciling: Option<Instant>,
+}
+
+impl Tracked {
+    fn snapshot(&self) -> ScanStatusSummary {
+        let mut status = self.status.clone();
+        if status.active {
+            let now = Instant::now();
+            if let Some(p) = &mut status.pipeline {
+                let age = |at: Instant| (now - at).as_millis() as u64;
+                p.elapsed_ms = age(self.started);
+                if !p.discovery_complete {
+                    p.discovery_idle_ms = age(self.discovered);
+                }
+                if !p.preparation_complete && status.files_found > p.prepared {
+                    p.preparation_idle_ms = age(self.prepared);
+                }
+                if p.pending_registration > 0 {
+                    p.registration_idle_ms = age(self.registered);
+                }
+                if let Some(start) = self.reconciling {
+                    p.reconciliation_ms = age(start);
+                }
+                p.last_progress_ms_ago = (now - self.changed).as_millis() as u64;
+            }
+            if status.phase == "registering"
+                && let Some(rates) = &mut status.rates
+            {
+                rates.elapsed_ms += (now - self.sampled).as_millis() as u64;
+            }
+        }
+        status
+    }
 }
 
 impl ScanTracker {
@@ -20,16 +67,20 @@ impl ScanTracker {
     }
 
     pub(crate) fn snapshot(&self) -> Option<ScanStatusSummary> {
-        self.inner.lock().expect("scan tracker poisoned").clone()
+        self.inner
+            .lock()
+            .expect("scan tracker poisoned")
+            .as_ref()
+            .map(Tracked::snapshot)
     }
 
     /// Begin a new directory scan. Returns `Err(active_path)` if a scan is already running.
     pub(crate) fn try_start(&self, path: String) -> Result<(), String> {
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
         if let Some(current) = guard.as_ref()
-            && current.active
+            && current.status.active
         {
-            return Err(current.path.clone());
+            return Err(current.status.path.clone());
         }
         *guard = Some(Self::walking(path));
         Ok(())
@@ -40,18 +91,29 @@ impl ScanTracker {
         *self.inner.lock().expect("scan tracker poisoned") = Some(Self::walking(path));
     }
 
-    fn walking(path: String) -> ScanStatusSummary {
-        ScanStatusSummary {
-            active: true,
-            phase: "walking".to_owned(),
-            path,
-            files_found: 0,
-            files_registered: 0,
-            files_skipped: 0,
-            current_path: String::new(),
-            rates: None,
-            errors: Vec::new(),
-            error: None,
+    fn walking(path: String) -> Tracked {
+        let now = Instant::now();
+        Tracked {
+            started: now,
+            changed: now,
+            sampled: now,
+            discovered: now,
+            prepared: now,
+            registered: now,
+            reconciling: None,
+            status: ScanStatusSummary {
+                pipeline: Some(ScanPipeline::default()),
+                active: true,
+                phase: "walking".to_owned(),
+                path,
+                files_found: 0,
+                files_registered: 0,
+                files_skipped: 0,
+                current_path: String::new(),
+                rates: None,
+                errors: Vec::new(),
+                error: None,
+            },
         }
     }
 
@@ -64,7 +126,19 @@ impl ScanTracker {
             std::time::Duration::from_millis(500);
         let mut last_phase: Option<u8> = None;
         let mut last_emit: Option<tokio::time::Instant> = None;
-        while let Some(progress) = progress_rx.recv().await {
+        loop {
+            // Invalidate even when no producer can send progress (including
+            // catalog admission and final reconciliation). Never enqueue work.
+            let progress =
+                match tokio::time::timeout(Duration::from_secs(2), progress_rx.recv()).await {
+                    Ok(Some(progress)) => progress,
+                    Ok(None) => break,
+                    Err(_) => {
+                        let _ = events.send(StateEvent::DataChanged);
+                        last_emit = Some(Instant::now());
+                        continue;
+                    }
+                };
             let phase_id = match &progress {
                 crate::storage::scan::ScanProgress::Walking => 0,
                 crate::storage::scan::ScanProgress::Registering { .. } => 1,
@@ -85,9 +159,16 @@ impl ScanTracker {
 
     pub(super) fn record_progress(&self, progress: ScanProgress) {
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
-        let Some(status) = guard.as_mut() else {
+        let Some(tracked) = guard.as_mut().filter(|t| t.status.active) else {
             return;
         };
+        let status = &mut tracked.status;
+        let previous = status.pipeline.clone();
+        let previous_found = status.files_found;
+        let previous_registered = (status.files_registered, status.files_skipped);
+        let previous_hashed = status.rates.as_ref().map(|r| r.bytes_hashed);
+        let previous_phase = status.phase.clone();
+        tracked.sampled = Instant::now();
         match progress {
             ScanProgress::Walking => {
                 status.phase = "walking".to_owned();
@@ -98,7 +179,23 @@ impl ScanTracker {
                 skipped,
                 current,
                 rates,
+                activity: a,
             } => {
+                status.pipeline = Some(ScanPipeline {
+                    run_id: a.run_id,
+                    discovery_complete: a.discovery_complete,
+                    preparation_complete: a.preparation_complete,
+                    registration_complete: a.registration_complete,
+                    prepared: a.prepared,
+                    active_jobs: a.active as u64,
+                    pending_retries: a.waiting,
+                    retries: a.retries,
+                    pending_registration: a.pending_registration,
+                    pending_edits: a.pending_edits,
+                    early_pages: a.matched_pages,
+                    errors: a.errors,
+                    ..Default::default()
+                });
                 status.rates = Some(btdefrag_web_types::ScanRates {
                     bytes_hashed: rates.hashed,
                     bytes_remaining: rates.remaining,
@@ -112,10 +209,15 @@ impl ScanTracker {
                 status.current_path = current.display().to_string();
             }
             ScanProgress::Reconciling {
+                matched_pages,
                 found,
                 registered,
                 skipped,
             } => {
+                if let Some(p) = &mut status.pipeline {
+                    p.early_pages = matched_pages;
+                }
+                tracked.reconciling.get_or_insert(tracked.sampled);
                 status.phase = "reconciling".to_owned();
                 status.files_found = found;
                 status.files_registered = registered;
@@ -123,11 +225,47 @@ impl ScanTracker {
                 status.current_path.clear();
             }
         }
+        let discovered = previous_found != status.files_found;
+        let registered = previous_registered != (status.files_registered, status.files_skipped);
+        let hashed = previous_hashed != status.rates.as_ref().map(|r| r.bytes_hashed);
+        if discovered {
+            tracked.discovered = tracked.sampled;
+        }
+        if let (Some(old), Some(new)) = (&previous, &status.pipeline) {
+            // More input is not evidence that the consumer made progress.
+            if hashed || old.prepared != new.prepared || old.prepared >= previous_found {
+                tracked.prepared = tracked.sampled;
+            }
+            if registered
+                || old.pending_registration == 0
+                || new.pending_registration < old.pending_registration
+            {
+                tracked.registered = tracked.sampled;
+            }
+        }
+        if previous_phase != status.phase
+            || previous != status.pipeline
+            || discovered
+            || registered
+            || hashed
+        {
+            tracked.changed = tracked.sampled;
+        }
     }
 
     pub(crate) fn finish_ok(&self, result: ScanResult) {
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
-        if let Some(status) = guard.as_mut() {
+        if let Some(tracked) = guard.as_mut() {
+            tracked.status = tracked.snapshot();
+            let status = &mut tracked.status;
+            if let Some(p) = &mut status.pipeline {
+                p.errors = result.errors.len() as u64;
+                p.reconciliation_complete = true;
+                p.discovery_complete = true;
+                p.registration_complete = true;
+                p.preparation_complete = true;
+                p.last_progress_ms_ago = 0;
+            }
             status.active = false;
             status.phase = "done".to_owned();
             status.files_found = result.files_found;
@@ -145,7 +283,9 @@ impl ScanTracker {
 
     pub(crate) fn finish_err(&self, message: String) {
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
-        if let Some(status) = guard.as_mut() {
+        if let Some(tracked) = guard.as_mut() {
+            tracked.status = tracked.snapshot();
+            let status = &mut tracked.status;
             status.active = false;
             status.phase = "error".to_owned();
             status.current_path.clear();

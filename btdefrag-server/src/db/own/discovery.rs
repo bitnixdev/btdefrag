@@ -40,6 +40,7 @@ pub(crate) struct Discovery {
     id: i64,
     lease: i64,
     include_dotfiles: bool,
+    matched_pages: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -47,6 +48,7 @@ pub(crate) struct Totals {
     pub files: u64,
     pub bytes: u64,
     pub(crate) latest: Option<i64>,
+    pub(crate) complete: bool,
 }
 
 #[derive(Default)]
@@ -178,6 +180,7 @@ impl OwnDb {
             db: self.clone(),
             id,
             lease,
+            matched_pages: Default::default(),
             include_dotfiles,
         })
     }
@@ -226,6 +229,14 @@ impl Batch {
 }
 
 impl Discovery {
+    pub(crate) fn progress(&self) -> (i64, u64) {
+        (
+            self.id,
+            self.matched_pages
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     pub(crate) async fn detached_paths(&self) -> Result<Vec<([u8; 20], String)>> {
         let mut tx = self.db.pool.begin().await?;
         ensure_lease(&mut tx, self.id, self.lease).await?;
@@ -332,6 +343,7 @@ impl Discovery {
         .await?;
         let mut totals = Totals {
             latest,
+            complete: false,
             files: files as u64,
             bytes: bytes as u64,
         };
@@ -351,6 +363,8 @@ impl Discovery {
             }
             task.await?;
         }
+        totals.complete = true;
+        tx.send_replace(totals);
         Ok(())
     }
 

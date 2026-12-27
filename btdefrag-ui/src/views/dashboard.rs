@@ -664,6 +664,20 @@ fn scan_status_card(kit: &Kit, scan: &ScanStatusItem) -> El {
                 .key("scan-progress-bar"),
         );
     }
+    for (stage, detail) in scan.stages() {
+        card = card.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .gap(6.0)
+                .child(text(stage).font(kit.ty.text_small).color(TEXT_BODY))
+                .child(text(detail).font(kit.ty.text_small).color(TEXT_MUTED)),
+        );
+    }
+    if let Some(line) = scan.activity_line() {
+        card = card.child(text(line).font(kit.ty.text_small).color(TEXT_MUTED));
+    }
     if let Some(line) = scan.throughput() {
         card = card.child(text(line).font(kit.ty.text_small));
     }
