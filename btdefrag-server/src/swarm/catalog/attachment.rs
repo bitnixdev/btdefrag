@@ -93,30 +93,45 @@ impl SeedCatalog {
         info_hash: &[u8; 20],
         paths: &[String],
     ) -> Result<AttachResult> {
-        let (intent, search) = self.prepare_attach(info_hash, paths).await?;
+        use futures::StreamExt;
+        let mut import = self.attachment_import(info_hash, paths.to_vec()).await?;
+        while let Some(page) = import.next().await {
+            self.commit_import(page?).await?;
+        }
+        let (intent, search) = self.prepare_attach(info_hash).await?;
         self.finish_attach(intent, search.evaluate().await).await
+    }
+
+    pub(in crate::swarm) async fn attachment_import(
+        &self,
+        topic: &[u8; 20],
+        paths: Vec<String>,
+    ) -> Result<crate::storage::scan::Import> {
+        anyhow::ensure!(
+            self.db.get_torrent_info(topic).await?.is_some(),
+            "torrent not found"
+        );
+        self.directory_scan().import(paths)
+    }
+
+    pub(in crate::swarm) async fn commit_import(
+        &mut self,
+        files: Vec<crate::storage::file_store::PreparedFile>,
+    ) -> Result<()> {
+        let mut edited = Vec::new();
+        for row in self.file_store.commit_batch(files).await? {
+            match row {
+                Ok(row) => edited.extend(row.edited),
+                Err(error) => warn!("attachment registration failed: {error:#}"),
+            }
+        }
+        self.invalidate_scan_edits(&edited).await
     }
 
     pub(in crate::swarm) async fn prepare_attach(
         &mut self,
         info_hash: &[u8; 20],
-        paths: &[String],
     ) -> Result<(Attachment, AttachmentSearch)> {
-        anyhow::ensure!(
-            self.db.get_torrent_info(info_hash).await?.is_some(),
-            "torrent not found"
-        );
-        // Scan the provided paths into managed_files (dummy progress channel for attach)
-        let scan = self.directory_scan();
-        let (dummy_tx, _) = mpsc::channel::<ScanProgress>(1);
-        let scan_result = scan.scan_directories(paths, false, &dummy_tx).await?;
-        info!(
-            "attach scan: {} found, {} registered, {} skipped",
-            scan_result.files_found, scan_result.files_registered, scan_result.files_skipped
-        );
-
-        self.invalidate_scan_edits(&scan_result.edited_paths)
-            .await?;
         let torrent_info = self
             .db
             .get_torrent_info(info_hash)

@@ -1,3 +1,5 @@
+mod imports;
+pub(crate) use imports::Import;
 mod queue;
 mod work;
 
@@ -171,13 +173,7 @@ impl DirectoryScan {
         .await
     }
 
-    async fn process(
-        &self,
-        input: ScanInput<'_>,
-        progress_tx: &mpsc::Sender<ScanProgress>,
-        batches: Option<mpsc::Sender<ScanBatch>>,
-        include_paths: bool,
-    ) -> Result<ScanResult> {
+    fn concurrency(&self) -> Result<usize> {
         let concurrency = self.workers.map(usize::from).unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map_or(4, usize::from)
@@ -187,6 +183,18 @@ impl DirectoryScan {
             (1..=32).contains(&concurrency),
             "scan workers must be 1..=32"
         );
+
+        Ok(concurrency)
+    }
+
+    async fn process(
+        &self,
+        input: ScanInput<'_>,
+        progress_tx: &mpsc::Sender<ScanProgress>,
+        batches: Option<mpsc::Sender<ScanBatch>>,
+        include_paths: bool,
+    ) -> Result<ScanResult> {
+        let concurrency = self.concurrency()?;
         let _ = progress_tx.send(ScanProgress::Walking).await;
         let (discovery, totals, paths, mut errors) = match input {
             ScanInput::Durable(run) => {
@@ -203,24 +211,10 @@ impl DirectoryScan {
                 let (paths, errors) = tokio::task::spawn_blocking(move || {
                     let mut paths = Vec::new();
                     let mut errors = Vec::new();
-                    for dir in dirs_owned {
-                        for item in WalkDir::new(dir)
-                            .follow_links(false)
-                            .into_iter()
-                            .filter_entry(|e| {
-                                include_dotfiles
-                                    || e.depth() == 0
-                                    || !e.file_name().to_string_lossy().starts_with('.')
-                            })
-                        {
-                            match item {
-                                Ok(e) if e.file_type().is_file() => match e.metadata() {
-                                    Ok(m) => paths.push((e.into_path(), m.len())),
-                                    Err(e) => errors.push(e.to_string()),
-                                },
-                                Ok(_) => {}
-                                Err(e) => errors.push(e.to_string()),
-                            }
+                    for entry in imports::walk(dirs_owned, include_dotfiles) {
+                        match entry {
+                            Ok(file) => paths.push(file),
+                            Err(error) => errors.push(error.to_string()),
                         }
                     }
                     (paths, errors)

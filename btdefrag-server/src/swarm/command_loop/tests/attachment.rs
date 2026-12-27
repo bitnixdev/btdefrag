@@ -5,6 +5,101 @@ use tokio::time::{Duration, timeout};
 const LIMIT: Duration = Duration::from_secs(5);
 
 #[test]
+fn blocked_import_can_be_revoked_and_fresh_import_drains_multiple_pages() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().canonicalize()?;
+            let data = root.join("renamed");
+            std::fs::write(&data, [1; 16384])?;
+            let sub = root.join("nested");
+            std::fs::create_dir(&sub)?;
+            for i in 0..257_u16 {
+                std::fs::write(sub.join(i.to_string()), i.to_be_bytes())?;
+            }
+            std::fs::hard_link(&data, sub.join("alias"))?;
+            std::fs::write(sub.join(".hidden"), b"ignored")?;
+            let mut raw =
+                b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+            raw.extend(Sha1::digest([1; 16384]));
+            raw.extend(b"ee");
+            let meta = crate::torrent::Metainfo::parse(&raw)?;
+            let topic = meta.info_hash;
+            let db = OwnDb::connect_in_memory().await?;
+            let mut catalog = SeedCatalog::new(
+                db.clone(),
+                SwarmRoutes::default(),
+                [1; 20],
+                None,
+                Arc::new(TrackerClient::new()),
+            )
+            .with_scan_workers(Some(1));
+            catalog.register_metainfo(meta, None, None, None).await?;
+            catalog.register_file(&data).await?;
+            let (tx, rx) = CommandQueue::channel(2);
+            let (events, _) = tokio::sync::broadcast::channel(8);
+            let actor = SeedingLoop::new(catalog, rx, events);
+            let task = tokio::spawn(actor.serve_commands());
+            let (release, held) = oneshot::channel::<()>();
+            let (ready, started) = oneshot::channel();
+            let block = tokio::task::spawn_blocking(move || {
+                let _ = ready.send(());
+                let _ = held.blocking_recv();
+            });
+            timeout(LIMIT, started).await??;
+            let paths = vec![root.display().to_string()];
+            let (reply, cancelled) = tx.attachment_reply().await;
+            tx.send(Command::AttachPaths {
+                info_hash: topic,
+                paths: paths.clone(),
+                reply,
+            })
+            .await
+            .unwrap();
+            let (reply, removed) = oneshot::channel();
+            tx.send(Command::UnregisterFile {
+                file: FileRef::Path(data.clone()),
+                reply,
+            })
+            .await
+            .unwrap();
+            assert!(timeout(LIMIT, removed).await???.0);
+            assert!(
+                timeout(LIMIT, cancelled)
+                    .await??
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("library changed")
+            );
+            release.send(()).unwrap();
+            block.await?;
+            assert!(db.list_managed_files().await?.is_empty());
+            // Fresh intent is allowed. More than two pages must drain without
+            // a walk task holding the only thread needed for hashing.
+            let (reply, attached) = tx.attachment_reply().await;
+            tx.send(Command::AttachPaths {
+                info_hash: topic,
+                paths,
+                reply,
+            })
+            .await
+            .unwrap();
+            drop(tx);
+            let added = timeout(LIMIT, attached).await???;
+            timeout(LIMIT, task).await??;
+            assert_eq!(added.pieces_have, 1);
+            assert_eq!(db.find_managed_files_by_size(2).await?.len(), 257);
+            assert_eq!(db.find_managed_files_by_size(16384).await?.len(), 2);
+            assert!(db.find_managed_files_by_size(7).await?.is_empty());
+            Ok(())
+        })
+}
+
+#[test]
 fn blocked_attachment_preserves_live_routes_and_services_controls() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -42,7 +137,7 @@ fn blocked_attachment_preserves_live_routes_and_services_controls() -> anyhow::R
                     assert_eq!(added.state, "stopped");
                     assert!(routes.http_seed(&topic).await.is_none());
                     catalog.start_torrent(&topic).await?;
-                    let (intent, search) = catalog.prepare_attach(&topic, &paths).await?;
+                    let (intent, search) = catalog.prepare_attach(&topic).await?;
                     let hidden = root.join("offline");
                     std::fs::rename(&partial, &hidden)?;
                     let result = search.evaluate().await;
@@ -50,7 +145,7 @@ fn blocked_attachment_preserves_live_routes_and_services_controls() -> anyhow::R
                     assert!(catalog.finish_attach(intent, result).await.is_err());
                     std::fs::rename(hidden, &partial)?;
                 }
-                let (intent, search) = catalog.prepare_attach(&topic, &paths).await?;
+                let (intent, search) = catalog.prepare_attach(&topic).await?;
                 let (tx, rx) = CommandQueue::channel(2);
                 let (events, _) = tokio::sync::broadcast::channel(8);
                 let mut actor = SeedingLoop::new(catalog, rx, events);
