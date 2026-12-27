@@ -72,7 +72,7 @@ async fn interrupted_read(exhaust: bool) -> anyhow::Result<()> {
             &progress,
         )
         .await?;
-    let mut pending = catalog.apply_scan(pass, Ok(())).await;
+    let mut pending = catalog.apply_scan(pass, Ok(()), Ok(0));
     let mut start = tokio::time::Instant::now();
     for _ in 0..if exhaust { 2 } else { 1 } {
         let check = pending.next().await?.unwrap();
@@ -506,6 +506,47 @@ async fn revalidation_keeps_unrelated_seeding_controls_but_rejects_removal() -> 
 /// Hold the only SQLite connection after registration. An unrelated scan
 /// admission must still receive its busy reply before even the first lookup
 /// can finish. The path list must survive the worker round-trip intact.
+#[tokio::test]
+async fn repair_lookup_yields_the_command_inbox_with_the_only_reader_held() -> anyhow::Result<()> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    let db = OwnDb::new(pool.clone());
+    let catalog = SeedCatalog::new(
+        db,
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let (tx, rx) = CommandQueue::channel(2);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let held = pool.acquire().await?;
+    let task = tokio::spawn(async move { actor.repair_memberships().await });
+    let (reply, busy) = oneshot::channel();
+    let (progress_tx, _) = mpsc::channel(1);
+    tx.send(Command::Scan {
+        paths: vec![".".into()],
+        include_dotfiles: false,
+        include_paths: false,
+        progress_tx,
+        reply,
+    })
+    .await
+    .unwrap();
+    let Err(error) = timeout(LIMIT, busy).await?? else {
+        panic!("second scan admitted")
+    };
+    assert!(error.to_string().contains("already running"));
+    assert!(!task.is_finished());
+    drop(held);
+    assert_eq!(timeout(LIMIT, task).await???, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn waiting_for_scan_inputs_does_not_block_the_command_inbox() -> anyhow::Result<()> {
     use sha1::{Digest, Sha1};

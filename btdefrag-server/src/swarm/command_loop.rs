@@ -300,7 +300,8 @@ impl SeedingLoop {
             pass.detached(topic, paths);
         }
         let matched = self.match_scan(&mut pass).await;
-        let mut pending = self.catalog.apply_scan(pass, matched).await;
+        let repairs = self.repair_memberships().await;
+        let mut pending = self.catalog.apply_scan(pass, matched, repairs);
         while let Some(refresh) = pending.next().await? {
             let outcome = self.refresh_scan_topic(&refresh).await;
             pending.record(refresh, outcome).await?;
@@ -463,6 +464,23 @@ impl SeedingLoop {
                 .await;
         }
         Ok(true)
+    }
+
+    async fn repair_memberships(&mut self) -> anyhow::Result<u64> {
+        let mut next = Some(self.catalog.membership_repairs());
+        let mut total = 0;
+        while let Some(read) = next {
+            // No matching remains. Each write rechecks current eligibility,
+            // including pauses, removed paths and competing memberships.
+            let (page, _) = self.scan_work(read.page(), None).await?;
+            let Some(batch) = page else {
+                break;
+            };
+            let (created, more) = batch.commit().await?;
+            total += created;
+            next = more;
+        }
+        Ok(total)
     }
 
     async fn relocate_scan(

@@ -706,12 +706,17 @@ impl SeedCatalog {
         Ok(credit.completion())
     }
 
+    pub(in crate::swarm) fn membership_repairs(&self) -> crate::db::own::memberships::Repairs {
+        self.db.membership_repairs()
+    }
+
     pub(in crate::swarm) async fn finish_scan(
         &mut self,
         pass: Reconciliation,
         search: Result<()>,
     ) -> Result<ScanResult> {
-        let mut pending = self.apply_scan(pass, search).await;
+        let repairs = self.db.reconcile_memberships_by_disk_path().await;
+        let mut pending = self.apply_scan(pass, search, repairs);
         while let Some(check) = pending.next().await? {
             let outcome = async {
                 let checked = check.evaluate(self).await?;
@@ -723,10 +728,11 @@ impl SeedCatalog {
         pending.finish()
     }
 
-    pub(in crate::swarm) async fn apply_scan(
-        &mut self,
+    pub(in crate::swarm) fn apply_scan(
+        &self,
         mut pass: Reconciliation,
         search: Result<()>,
+        repairs: Result<u64>,
     ) -> FinalScan {
         if let Err(e) = search {
             warn!("post-scan hash-indexed matching failed: {e}");
@@ -741,7 +747,7 @@ impl SeedCatalog {
             ..
         } = pass;
         result.seen_files = Arc::unwrap_or_clone(seen);
-        if let Err(e) = self.db.reconcile_memberships_by_disk_path().await {
+        if let Err(e) = repairs {
             warn!("post-scan disk-path membership reconciliation failed: {e}");
             result
                 .errors

@@ -5,6 +5,7 @@ pub(crate) mod discovery;
 mod edits;
 mod library;
 pub(crate) mod matching;
+pub(crate) mod memberships;
 pub(crate) use detach::{ResumeTorrentUpdate, UnregisterTarget};
 pub(crate) mod hints;
 mod magnets;
@@ -981,36 +982,6 @@ impl OwnDb {
         .fetch_all(&self.pool)
         .await
         .context("list file_locations for file_id failed")
-    }
-
-    /// Create memberships for torrent_files that have a disk_path matching a file_location.
-    pub async fn reconcile_memberships_by_disk_path(&self) -> Result<u64> {
-        let result = sqlx::query(
-            "INSERT INTO torrent_memberships (file_id, info_hash, file_index, path_in_torrent)
-             SELECT DISTINCT fl.file_id, tf.info_hash, tf.file_index, tf.path
-             FROM torrent_files tf
-             JOIN file_locations fl ON fl.path = tf.disk_path
-             JOIN managed_files mf ON mf.id = fl.file_id
-             WHERE tf.disk_path != ''
-               AND mf.paused = 0
-               AND NOT EXISTS (SELECT 1 FROM torrent_memberships prior
-                  WHERE prior.info_hash=tf.info_hash AND prior.file_index=tf.file_index)
-               AND tf.info_hash NOT IN (
-                   SELECT ds.info_hash FROM download_sources ds
-                   JOIN downloads d ON d.id = ds.download_id
-                   WHERE d.state IN ('pending', 'downloading')
-               )
-             ON CONFLICT (file_id, info_hash, file_index) DO NOTHING",
-        )
-        .execute(&self.pool)
-        .await
-        .context("reconcile_memberships_by_disk_path failed")?;
-
-        let created = result.rows_affected();
-        if created > 0 {
-            log::info!("reconciled {created} membership(s) via disk_path");
-        }
-        Ok(created)
     }
 
     /// Find torrent_files that have no membership record yet, along with
