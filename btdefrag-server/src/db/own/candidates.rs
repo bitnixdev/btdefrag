@@ -35,6 +35,7 @@ impl Scope {
 pub(crate) struct Range {
     after: (i64, i64, i64),
     max_size: i64,
+    root: Option<[u8; 32]>,
     last_location: i64,
 }
 
@@ -57,6 +58,7 @@ impl OwnDb {
         Ok(last.map(|last_location| Range {
             after: (min_size, i64::MIN, i64::MIN),
             max_size,
+            root: None,
             last_location,
         }))
     }
@@ -92,10 +94,32 @@ impl Scope {
 }
 
 impl Range {
+    pub(crate) const PAGE: usize = 64;
+    // Root equality replaces the size constraint. A Merkle root alone
+    // never authenticates the target extent; the proof still checks it.
+    pub(crate) fn by_root(self, root: [u8; 32]) -> Self {
+        Self {
+            root: Some(root),
+            ..self
+        }
+    }
+
     /// Resume inside a hardlink group separately so both halves seek into the
     /// size and location indexes rather than revisiting all earlier aliases.
     pub(crate) async fn page(&self, db: &OwnDb) -> Result<Vec<Candidate>> {
         let (size, file, location) = self.after;
+        if let Some(root) = self.root {
+            return Ok(sqlx::query_as("SELECT mf.size, mf.id AS file_id, fl.id AS location_id, fl.path, fl.verified_at, mf.v2_pieces_root
+                FROM managed_files mf JOIN file_locations fl ON fl.file_id=mf.id
+                WHERE mf.id=?2 AND mf.v2_pieces_root=?1 AND fl.id>?3 AND fl.id<=?4 AND mf.paused=0
+                UNION ALL
+                SELECT mf.size, mf.id, fl.id, fl.path, fl.verified_at, mf.v2_pieces_root
+                FROM managed_files mf CROSS JOIN file_locations fl ON fl.file_id=mf.id
+                WHERE mf.v2_pieces_root=?1 AND mf.id>?2 AND fl.id<=?4 AND mf.paused=0
+                ORDER BY 2,3 LIMIT ?5")
+                .bind(root.as_slice()).bind(file).bind(location).bind(self.last_location).bind(Self::PAGE as i64)
+                .fetch_all(&db.pool).await?);
+        }
         Ok(sqlx::query_as("SELECT mf.size, mf.id AS file_id, fl.id AS location_id, fl.path, fl.verified_at, mf.v2_pieces_root
             FROM managed_files mf JOIN file_locations fl ON fl.file_id=mf.id
             WHERE mf.id=?2 AND mf.size=?1 AND fl.id>?3 AND fl.id<=?4 AND mf.paused=0
@@ -104,7 +128,7 @@ impl Range {
             FROM managed_files mf JOIN file_locations fl ON fl.file_id=mf.id
             WHERE (mf.size,mf.id)>(?1,?2) AND mf.size<=?5 AND fl.id<=?4 AND mf.paused=0
             ORDER BY 1,2,3 LIMIT ?6")
-        .bind(size).bind(file).bind(location).bind(self.last_location).bind(self.max_size).bind(64)
+        .bind(size).bind(file).bind(location).bind(self.last_location).bind(self.max_size).bind(Self::PAGE as i64)
         .fetch_all(&db.pool).await?)
     }
 
@@ -114,6 +138,49 @@ impl Range {
             ..self
         }
     }
+}
+
+#[tokio::test]
+async fn root_pages_seek_across_aliases_and_respect_the_location_fence() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let root = [42u8; 32];
+    for n in 1..=5 {
+        let file = db
+            .upsert_managed_file_with_v2_root(
+                &[n; 32],
+                100 + n as i64,
+                Some(&[if n == 3 { 5 } else { 42 }; 32]),
+            )
+            .await?;
+        for i in 0..if n == 2 { 145 } else { 1 } {
+            db.upsert_file_location(file, &format!("/{n}/{i}"), file, 1)
+                .await?;
+        }
+    }
+    sqlx::query("UPDATE managed_files SET paused=1 WHERE id=4")
+        .execute(&db.pool)
+        .await?;
+    let mut range = db
+        .candidate_range(100, 100, Scope::Current)
+        .await?
+        .unwrap()
+        .by_root(root);
+    db.upsert_file_location(2, "/late", 2, 1).await?;
+    let mut seen = Vec::new();
+    loop {
+        let page = range.page(&db).await?;
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= Range::PAGE);
+        range = range.after(last);
+        seen.extend(page.into_iter().map(|c| c.path));
+        assert!(seen.len() <= 147);
+    }
+    let expected = std::iter::once("/1/0".to_string())
+        .chain((0..145).map(|i| format!("/2/{i}")))
+        .chain(std::iter::once("/5/0".to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(seen, expected);
+    Ok(())
 }
 
 #[tokio::test]

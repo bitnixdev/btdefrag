@@ -1,4 +1,95 @@
 use super::*;
+#[tokio::test]
+async fn exact_pages_preserve_hint_order_fallback_and_stronger_late_proofs() -> Result<()> {
+    use crate::db::own::hints::SeedCandidates;
+    let catalog = test_catalog().await;
+    let dir = TempDir::new()?;
+    let size = 49152;
+    let data = vec![7; size];
+    let proof = Arc::new(CandidateProof::v1(
+        16384,
+        size as i64,
+        data.chunks(16384).map(sha1_hash).collect(),
+    ));
+    let root = dir.path().canonicalize()?;
+    let path = |n| {
+        root.join(format!("alias-{n}"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut ids = Vec::new();
+    for i in 0..150 {
+        let mut bytes = data.clone();
+        if i != 143 && i != 76 {
+            bytes[16384..].fill(8)
+        } else {
+            bytes[32768..].fill(8)
+        }
+        std::fs::write(path(i), bytes)?;
+        let id = match catalog
+            .file_store
+            .register_file(std::path::Path::new(&path(i)))
+            .await?
+        {
+            RegisterResult::Registered(id) | RegisterResult::AlreadyKnown(id) => id,
+        };
+        ids.push(id);
+    }
+    let mut tx = catalog.db.begin_scan_batch().await?;
+    sqlx::query("UPDATE file_locations SET verified_at='2026-01-01'")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let candidates = catalog.managed_candidates();
+    let hints = SeedCandidates::from_names(HashMap::from([
+        ((ids[0], path(0)), vec!["wrong".into()]),
+        ((ids[149], path(149)), vec!["dir/wanted".into()]),
+    ]));
+    let expected = |i| {
+        std::fs::canonicalize(path(i))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let result = candidates
+        .resolve_managed_candidate(&proof, 0, 0, size as i64, Some((&hints, "wanted")))
+        .await?
+        .unwrap();
+    assert_eq!(result.1, expected(76));
+    assert_eq!(
+        result.2,
+        MatchOutcome::Partial {
+            verified: 2,
+            total: 3
+        }
+    );
+    // Same-sized aliases can change in place between registrations.
+    for i in [0, 76, 143, 149] {
+        std::fs::write(path(i), &data)?;
+    }
+    for (target, winner) in [("wanted", 149), ("other", 0)] {
+        let hit = candidates
+            .resolve_managed_candidate(&proof, 0, 0, size as i64, Some((&hints, target)))
+            .await?
+            .unwrap();
+        assert_eq!(hit.1, expected(winner));
+        assert!(hit.2.is_complete());
+    }
+    let tiny = Arc::new(CandidateProof::v1(131072, 131072, vec![[7; 20]]));
+    assert!(
+        candidates
+            .resolve_managed_candidate(&tiny, 0, 0, size as i64, None)
+            .await?
+            .is_none()
+    );
+    let fallback = candidates
+        .resolve_managed_candidate(&tiny, 0, 0, size as i64, Some((&hints, "wanted")))
+        .await?
+        .unwrap();
+    assert_eq!(fallback.1, expected(149));
+    assert_eq!(fallback.2, MatchOutcome::Unverifiable);
+    Ok(())
+}
 
 #[tokio::test]
 async fn non_exact_pages_preserve_rank_alias_order_and_cross_size_hits() -> Result<()> {

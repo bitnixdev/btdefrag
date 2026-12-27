@@ -1,6 +1,7 @@
 //! Only owned input and database reads cross into candidate evaluation.
 //! The catalog remains the only owner of binding and swarm mutations.
 use super::*;
+mod exact;
 use crate::db::own::matching::Attempt;
 use crate::storage::resolve::ReadFailures;
 
@@ -214,70 +215,24 @@ impl ManagedCandidates {
         file_size: i64,
         hinted: Option<(&crate::db::own::hints::SeedCandidates, &str)>,
     ) -> Result<Option<(i64, String, MatchOutcome)>> {
-        // 1. Exact BEP 52 v2 Merkle root (O(1) lookup, filename-independent).
-        if let Some(root) = proof.v2_root(file_index) {
-            let by_root = self.db.candidates_by_root(&root, self.scope).await?;
-            if !by_root.is_empty() {
-                let ordered: Vec<&(i64, String)> = by_root.iter().collect();
-                if let Some(((id, path), outcome)) = proof
-                    .select_reporting(
-                        file_index,
-                        file_offset,
-                        file_size,
-                        &ordered,
-                        false,
-                        self.failures.clone(),
-                    )
-                    .await?
-                    && outcome.is_complete()
-                {
-                    return Ok(Some((*id, path.clone(), outcome)));
-                }
-            }
+        if proof.is_synthetic(file_index) {
+            return Ok(None);
         }
-
-        // 2. Exact-size candidates (complete v1/v2 or sparse/preallocated swiss-cheese).
-        let exact_candidates = self.db.candidates_by_size(file_size, self.scope).await?;
-        let ordered: Vec<&(i64, String)> = match hinted {
-            Some((h, path_in_torrent)) => h.ordered(path_in_torrent, &exact_candidates),
-            None => exact_candidates.iter().collect(),
-        };
-        let best: Option<(i64, String, MatchOutcome)> = proof
-            .select_reporting(
-                file_index,
-                file_offset,
-                file_size,
-                &ordered,
-                false,
-                self.failures.clone(),
-            )
+        let Some(range) = self
+            .db
+            .candidate_range(file_size, file_size, self.scope)
             .await?
-            .map(|((id, path), outcome)| (*id, path.clone(), outcome));
-
-        if best.is_some() {
-            return Ok(best);
+        else {
+            return Ok(None);
+        };
+        let target = exact::Target::new(proof, file_index, file_offset, file_size);
+        if let Some(root) = proof.v2_root(file_index)
+            && let Some(hit) = target.resolve(self, range.by_root(root), None).await?
+            && hit.2.is_complete()
+        {
+            return Ok(Some(hit));
         }
-
-        // 3. Hinted unverifiable fallback (tiny multi-file v1 entry sharing a boundary piece).
-        if let Some((h, _)) = hinted {
-            let hinted_only: Vec<&(i64, String)> =
-                ordered.into_iter().filter(|c| h.is_hinted(c)).collect();
-            if let Some(((id, path), outcome)) = proof
-                .select_reporting(
-                    file_index,
-                    file_offset,
-                    file_size,
-                    &hinted_only,
-                    true,
-                    self.failures.clone(),
-                )
-                .await?
-            {
-                return Ok(Some((*id, path.clone(), outcome)));
-            }
-        }
-
-        Ok(None)
+        target.resolve(self, range, hinted).await
     }
 
     /// Batch non-exact-size matching across all incomplete/unresolved targets of a

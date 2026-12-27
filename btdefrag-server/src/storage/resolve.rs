@@ -732,30 +732,31 @@ impl CandidateProof {
         candidates: &[&'a (i64, String)],
         allow_unverifiable: bool,
     ) -> Result<Option<(&'a (i64, String), MatchOutcome)>> {
-        self.select_reporting(
-            file_index,
-            file_offset,
-            file_size,
-            candidates,
-            allow_unverifiable,
-            Arc::default(),
-        )
-        .await
+        let selected = self
+            .select_reporting(
+                file_index,
+                file_offset,
+                file_size,
+                candidates.iter().map(|(_, p)| PathBuf::from(p)).collect(),
+                allow_unverifiable,
+                Arc::default(),
+            )
+            .await?;
+        Ok(selected.map(|(idx, outcome)| (candidates[idx], outcome)))
     }
 
-    pub(crate) async fn select_reporting<'a>(
+    pub(crate) async fn select_reporting(
         self: &Arc<Self>,
         file_index: i32,
         file_offset: i64,
         file_size: i64,
-        candidates: &[&'a (i64, String)],
+        paths: Vec<PathBuf>,
         allow_unverifiable: bool,
         failures: Arc<ReadFailures>,
-    ) -> Result<Option<(&'a (i64, String), MatchOutcome)>> {
-        if candidates.is_empty() || self.is_synthetic(file_index) {
+    ) -> Result<Option<(usize, MatchOutcome)>> {
+        if paths.is_empty() || self.is_synthetic(file_index) {
             return Ok(None);
         }
-        let paths: Vec<PathBuf> = candidates.iter().map(|(_, p)| PathBuf::from(p)).collect();
         let proof = Arc::clone(self);
         let chosen = tokio::task::spawn_blocking(move || {
             let mut best: Option<(usize, MatchOutcome)> = None;
@@ -789,7 +790,7 @@ impl CandidateProof {
             best.or_else(|| first_unverifiable.map(|idx| (idx, MatchOutcome::Unverifiable)))
         })
         .await?;
-        Ok(chosen.map(|(idx, outcome)| (candidates[idx], outcome)))
+        Ok(chosen)
     }
 }
 
