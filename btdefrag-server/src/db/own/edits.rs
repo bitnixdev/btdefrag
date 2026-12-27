@@ -142,38 +142,35 @@ impl OwnDb {
         .collect())
     }
 
-    /// Include siblings only for an in-place overwrite, not a path replacement.
-    /// Read only the requested path identities. This is a preflight for
-    /// masking live offers, not authorization: publication checks the full
-    /// set of edited paths again inside the write transaction.
+    /// Only inspect input paths and their recorded inode siblings. The
+    /// caller checks for conflicts again under the publication writer.
     pub(crate) async fn import_identities(
         &self,
-        paths: &[&str],
-    ) -> Result<HashMap<String, (i64, Vec<u8>)>> {
-        let rows = sqlx::query_as::<_, (String, i64, Vec<u8>)>(
-            "SELECT fl.path, fl.file_id, mf.content_sha256
-             FROM json_each(?1) p CROSS JOIN file_locations fl ON fl.path=p.value
-             CROSS JOIN managed_files mf ON mf.id=fl.file_id",
+        paths: &[(&str, i64, i64)],
+    ) -> Result<Vec<(usize, String, i64, Vec<u8>)>> {
+        let rows = sqlx::query_as::<_, (i64, String, i64, Vec<u8>)>(
+            "SELECT p.key,fl.path,fl.file_id,mf.content_sha256
+             FROM json_each(?1) p CROSS JOIN file_locations fl
+             CROSS JOIN managed_files mf ON mf.id=fl.file_id
+             WHERE fl.path=json_extract(p.value,'$[0]') OR
+               (fl.inode=json_extract(p.value,'$[1]') AND fl.device=json_extract(p.value,'$[2]'))",
         )
         .bind(sqlx::types::Json(paths))
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(path, id, digest)| (path, (id, digest)))
-            .collect())
+        rows.into_iter()
+            .map(|(n, path, id, digest)| Ok((usize::try_from(n)?, path, id, digest)))
+            .collect()
     }
 
-    pub(crate) async fn edit_aliases(
-        &self,
-        path: &str,
-        inode: i64,
-        device: i64,
-    ) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar("SELECT alias.path FROM file_locations old
-            JOIN file_locations alias ON alias.file_id=old.file_id AND alias.device=old.device AND alias.inode=old.inode
-            WHERE old.path=? AND old.inode=? AND old.device=?")
-            .bind(path).bind(inode).bind(device).fetch_all(&self.pool).await?)
+    pub(crate) async fn edit_aliases(&self, inode: i64, device: i64) -> Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT path FROM file_locations WHERE inode=? AND device=?")
+                .bind(inode)
+                .bind(device)
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     pub(crate) async fn verify_alternates(&self, paths: &[String]) -> Result<VerifiedAlternates> {

@@ -5,11 +5,14 @@ use std::{fs, path::Path};
 /// Drive the same two receipt lanes as Command::Scan, without final matching
 /// repairing any broken intermediate state before the assertions.
 async fn register_edit(catalog: &mut SeedCatalog, path: &Path) -> Result<ScanResult> {
+    register_roots(catalog, &[path.display().to_string()]).await
+}
+
+async fn register_roots(catalog: &mut SeedCatalog, roots: &[String]) -> Result<ScanResult> {
     let scan = catalog.directory_scan();
-    let roots = [path.display().to_string()];
     let (progress, _) = mpsc::channel(1);
     let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
-    let (result, ()) = tokio::join!(scan.run(&roots, false, &progress, Some(tx), false), async {
+    let (result, ()) = tokio::join!(scan.run(roots, false, &progress, Some(tx), false), async {
         while let Some(batch) = rx.recv().await {
             let _ = batch
                 .reply
@@ -258,6 +261,106 @@ async fn rollback_remains_fenced_until_original_bytes_are_reverified() -> Result
 }
 
 #[tokio::test]
+async fn unseen_hardlink_edit_survives_rollback_detach_and_overlapping_root_recovery() -> Result<()>
+{
+    use crate::swarm::command_loop::SeedingLoop;
+    use crate::web::ScanTracker;
+    use sha2::{Digest, Sha256};
+    let tmp = TempDir::new()?;
+    let base = tmp.path().canonicalize()?;
+    let db_path = base.join("catalog.db");
+    let open = |db| {
+        SeedCatalog::new(
+            db,
+            SwarmRoutes::default(),
+            [5; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        )
+    };
+    let mut catalog = open(OwnDb::connect(&db_path).await?);
+    let original = base.join("original");
+    let topic = seed(&mut catalog, &original, b"old bytes").await?;
+    let live = catalog.active_swarms[&topic].subscribe();
+    let replaced = base.join("replaced");
+    fs::hard_link(&original, &replaced)?;
+    catalog.register_file(&replaced).await?;
+    // Database still lists this path under the old inode. It must not
+    // inherit the new digest just because it was once a sibling.
+    fs::remove_file(&replaced)?;
+    fs::write(&replaced, b"independent")?;
+    let root = base.join("scan");
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested)?;
+    let removed = root.join("removed");
+    fs::write(&removed, b"remove me")?;
+    catalog.register_file(&removed).await?;
+    let alias = nested.join("new-link");
+    fs::hard_link(&original, &alias)?;
+    let changed = b"changed via untracked link";
+    fs::write(&alias, changed)?;
+    let roots = [root.display().to_string(), nested.display().to_string()];
+    catalog.db.execute_raw("CREATE TRIGGER fail_alias BEFORE UPDATE OF have ON torrent_pieces WHEN NEW.have=0 BEGIN SELECT RAISE(ABORT,'alias rollback'); END").await?;
+    let failed = register_roots(&mut catalog, &roots).await;
+    assert!(
+        !live.borrow().serves(0),
+        "staged edit still offered by original path"
+    );
+    assert!(
+        format!("{:#}", failed.err().expect("edit must cross invalidation"))
+            .contains("alias rollback")
+    );
+    assert_eq!(catalog.db.count_have_pieces(&topic).await?, (1, 1));
+    assert!(
+        catalog
+            .db
+            .find_by_sha256(&Sha256::digest(changed))
+            .await?
+            .is_none()
+    );
+    catalog.db.execute_raw("DROP TRIGGER fail_alias").await?;
+    let removed = removed.display().to_string();
+    catalog.detach_all(std::slice::from_ref(&removed)).await?;
+    catalog.stop_torrent(&topic).await?;
+    drop(catalog);
+    let db = OwnDb::connect(&db_path).await?;
+    let mut catalog = open(db.clone());
+    catalog.start_torrent(&topic).await?;
+    assert!(!catalog.active_swarms[&topic].current_view().serves(0));
+    let (tx, rx) = mpsc::channel(4);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let tracker = ScanTracker::default();
+    let actor = SeedingLoop::new(catalog, rx, events)
+        .with_scan_recovery(&db, tracker.clone())
+        .await?;
+    drop(tx);
+    tokio::time::timeout(std::time::Duration::from_secs(10), actor.run()).await?;
+    let status = tracker.snapshot().unwrap();
+    assert!(status.error.is_none(), "{status:?}");
+    assert_eq!(status.files_found, 2);
+    assert_eq!(status.rates.unwrap().bytes_hashed, 0);
+    assert!(db.interrupted_scans().await?.is_empty());
+    assert!(db.find_file_paths_matching(&[removed]).await?.is_empty());
+    let managed = db.find_by_sha256(&Sha256::digest(changed)).await?.unwrap();
+    let mut paths = db.file_location_paths_for_id(managed.id).await?;
+    paths.sort();
+    assert_eq!(
+        paths,
+        [original.display().to_string(), alias.display().to_string()]
+    );
+    assert_eq!(db.count_have_pieces(&topic).await?, (0, 1));
+    assert!(
+        db.get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+            .await?
+            .files[0]
+            .disk_path
+            .as_os_str()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_withdrawal_keeps_old_database_atomic_but_closes_the_live_alias() -> Result<()> {
     let dir = TempDir::new()?;
     let mut catalog = test_catalog().await;
@@ -334,44 +437,51 @@ async fn same_size_alternate_changed_after_verification_loses_piece_credit() -> 
 
 #[tokio::test]
 async fn attachment_rolls_back_identity_and_invalidations_together() -> Result<()> {
-    let dir = TempDir::new()?;
-    let mut catalog = test_catalog().await;
-    let original = dir.path().join("original");
-    let alias = dir.path().join("alias");
-    let addition = dir.path().join("new");
-    let topic = seed(&mut catalog, &original, b"old bytes").await?;
-    fs::hard_link(&original, &alias)?;
-    catalog.register_file(&alias).await?;
-    let live = catalog.active_swarms[&topic].subscribe();
-    fs::write(&alias, b"edited hardlink bytes")?;
-    fs::write(&addition, b"new")?;
-    let db = catalog.db.clone();
-    db.execute_raw(
-        "CREATE TRIGGER fail_attachment BEFORE UPDATE OF have ON torrent_pieces
+    for tracked in [false, true] {
+        let dir = TempDir::new()?;
+        let mut catalog = test_catalog().await;
+        let original = dir.path().join("original");
+        let alias = dir.path().join("alias");
+        let addition = dir.path().join("new");
+        let topic = seed(&mut catalog, &original, b"old bytes").await?;
+        fs::hard_link(&original, &alias)?;
+        if tracked {
+            catalog.register_file(&alias).await?;
+        }
+        let live = catalog.active_swarms[&topic].subscribe();
+        fs::write(&alias, b"edited hardlink bytes")?;
+        fs::write(&addition, b"new")?;
+        let db = catalog.db.clone();
+        db.execute_raw(
+            "CREATE TRIGGER fail_attachment BEFORE UPDATE OF have ON torrent_pieces
         WHEN NEW.have=0 BEGIN SELECT RAISE(ABORT,'attachment fault'); END",
-    )
-    .await?;
-    for fault in [true, false] {
-        let files = vec![
-            catalog.file_store.prepare(&addition, None).await?,
-            catalog.file_store.prepare(&alias, None).await?,
-        ];
-        let result = catalog.commit_import(files).await;
-        assert!(!live.borrow().serves(0));
-        assert!(db.interrupted_scans().await?.is_empty());
-        if fault {
-            let err = result.unwrap_err();
-            assert!(format!("{err:#}").contains("attachment fault"), "{err:#}");
-            assert_eq!(db.find_managed_files_by_size(9).await?.len(), 2);
-            assert_eq!(db.count_managed_files().await?, 1);
-            assert_eq!(db.count_have_pieces(&topic).await?.0, 1);
-            db.execute_raw("DROP TRIGGER fail_attachment").await?;
-        } else {
-            result?;
-            assert_eq!(db.find_managed_files_by_size(21).await?.len(), 2);
-            assert_eq!(db.find_managed_files_by_size(3).await?.len(), 1);
-            assert_eq!(db.count_have_pieces(&topic).await?.0, 0);
-            assert!(!catalog.active_swarms.contains_key(&topic));
+        )
+        .await?;
+        for fault in [true, false] {
+            let files = vec![
+                catalog.file_store.prepare(&addition, None).await?,
+                catalog.file_store.prepare(&alias, None).await?,
+            ];
+            let result = catalog.commit_import(files).await;
+            assert!(!live.borrow().serves(0));
+            assert!(db.interrupted_scans().await?.is_empty());
+            if fault {
+                let err = result.unwrap_err();
+                assert!(format!("{err:#}").contains("attachment fault"), "{err:#}");
+                assert_eq!(
+                    db.find_managed_files_by_size(9).await?.len(),
+                    1 + usize::from(tracked)
+                );
+                assert_eq!(db.count_managed_files().await?, 1);
+                assert_eq!(db.count_have_pieces(&topic).await?.0, 1);
+                db.execute_raw("DROP TRIGGER fail_attachment").await?;
+            } else {
+                result?;
+                assert_eq!(db.find_managed_files_by_size(21).await?.len(), 2);
+                assert_eq!(db.find_managed_files_by_size(3).await?.len(), 1);
+                assert_eq!(db.count_have_pieces(&topic).await?.0, 0);
+                assert!(!catalog.active_swarms.contains_key(&topic));
+            }
         }
     }
     Ok(())

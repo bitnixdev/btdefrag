@@ -14,6 +14,70 @@ use std::{collections::BTreeMap, fs, os::unix::fs::symlink, time::Duration};
 use tokio::time::timeout;
 
 #[tokio::test]
+async fn alias_guard_matches_exhaustive_path_and_inode_conflicts() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let mut tx = db.pool.begin().await?;
+    for id in 1..=3i64 {
+        sqlx::query("INSERT INTO managed_files(id,content_sha256,size) VALUES(?,?,1)")
+            .bind(id)
+            .bind(vec![id as u8; 32])
+            .execute(&mut *tx)
+            .await?;
+    }
+    // Original path (now a different inode), two recorded siblings, and
+    // an unrelated same-number inode on a different device.
+    sqlx::raw_sql("INSERT INTO scan_runs(request) VALUES('root');
+        INSERT INTO scan_observations(run_id,path,device,inode,size,mtime_ns) VALUES(1,'new',1,2,1,1);
+        INSERT INTO scan_ready(run_id,path,generation,canonical,known_id,hashed,lease)
+            VALUES(1,'new',1,'new',2,0,1);").execute(&mut *tx).await?;
+    for mask in 0..64 {
+        let ids = [mask % 4, (mask / 4) % 4, mask / 16];
+        sqlx::query("DELETE FROM file_locations")
+            .execute(&mut *tx)
+            .await?;
+        for ((path, device, inode), id) in
+            [("new", 1, 1), ("a", 1, 2), ("b", 1, 2), ("other", 2, 2)]
+                .into_iter()
+                .zip(ids.into_iter().chain([1]))
+        {
+            if id != 0 {
+                sqlx::query(
+                    "INSERT INTO file_locations(file_id,path,inode,device) VALUES(?,?,?,?)",
+                )
+                .bind(id)
+                .bind(path)
+                .bind(inode)
+                .bind(device)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        for known in [true, false] {
+            sqlx::query("UPDATE scan_inputs SET sha256=?,pieces_root=?")
+                .bind(vec![2u8; 32])
+                .bind(vec![7u8; 32])
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE scan_ready SET known_id=?,hashed=?")
+                .bind(known.then_some(2))
+                .bind(!known)
+                .execute(&mut *tx)
+                .await?;
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM scan_replacements WHERE receipt=1")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            assert_eq!(
+                count,
+                i64::from(ids.iter().any(|&id| id != 0 && id != 2)),
+                "{ids:?} known={known}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reopen_replays_only_unfinished_directories_and_deduplicates_pages() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let database = temp.path().join("index.db");

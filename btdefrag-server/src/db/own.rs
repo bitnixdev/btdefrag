@@ -327,13 +327,21 @@ impl OwnDb {
         device: i64,
         mtime_ns: Option<i64>,
     ) -> Result<Vec<String>> {
-        let prior = sqlx::query_as::<_, (i64, i64, i64)>(
-            "SELECT file_id, inode, device FROM file_locations WHERE path = ?1",
+        // A path replacement and an in-place edit observed through a new
+        // hardlink can happen together. Do not depend on a prior path row.
+        let conflicts = sqlx::query_as::<_, (String, i64, i64)>(
+            "SELECT path,file_id,(SELECT size FROM managed_files WHERE id=?4) FROM file_locations
+             WHERE (path=?1 AND file_id<>?4)
+                OR (inode=?2 AND device=?3 AND file_id<?4)
+                OR (inode=?2 AND device=?3 AND file_id>?4)",
         )
         .bind(path)
-        .fetch_optional(&mut *tx)
+        .bind(inode)
+        .bind(device)
+        .bind(file_id)
+        .fetch_all(&mut *tx)
         .await
-        .context("check prior file_location failed")?;
+        .context("check conflicting file locations")?;
 
         sqlx::query(
             "INSERT INTO file_locations (file_id, path, inode, device, mtime_ns)
@@ -354,42 +362,44 @@ impl OwnDb {
         .await
         .context("upsert_file_location failed")?;
 
-        let mut edited_paths: Vec<String> = Vec::new();
-        if let Some((old_id, old_inode, old_device)) = prior
-            && old_id != file_id
-        {
-            edited_paths.push(path.to_string());
-            if old_inode == inode && old_device == device {
-                let aliases = sqlx::query_scalar::<_, String>(
-                    "SELECT path FROM file_locations
-                     WHERE file_id = ?1 AND inode = ?2 AND device = ?3 AND path != ?4",
-                )
-                .bind(old_id)
-                .bind(old_inode)
-                .bind(old_device)
-                .bind(path)
-                .fetch_all(&mut *tx)
-                .await
-                .context("find hardlink aliases for edited inode failed")?;
-
-                if !aliases.is_empty() {
-                    sqlx::query(
-                        "UPDATE file_locations
-                         SET file_id = ?1, mtime_ns = ?2, verified_at = datetime('now')
-                         WHERE file_id = ?3 AND inode = ?4 AND device = ?5",
-                    )
-                    .bind(file_id)
-                    .bind(mtime_ns)
-                    .bind(old_id)
-                    .bind(old_inode)
-                    .bind(old_device)
-                    .execute(&mut *tx)
-                    .await
-                    .context("update hardlink aliases for edited inode failed")?;
-                    edited_paths.extend(aliases);
+        let mut edited_paths = Vec::with_capacity(conflicts.len());
+        let mut linked = Vec::new();
+        let mut previous = std::collections::HashSet::new();
+        for (alias, old_id, size) in conflicts {
+            if alias != path {
+                // The recorded inode is a withdrawal hint, not proof. Do not
+                // give a removed or independently replaced name the new digest.
+                match tokio::fs::symlink_metadata(&alias).await {
+                    Ok(m) if m.is_file() => {
+                        let actual = crate::storage::file_store::Stamp::from(&m);
+                        if actual.inode == inode
+                            && actual.device == device
+                            && actual.size == size
+                            && mtime_ns == Some(actual.mtime)
+                        {
+                            linked.push(alias.clone());
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).context("check edited hardlink"),
                 }
             }
-
+            previous.insert(old_id);
+            edited_paths.push(alias);
+        }
+        if !linked.is_empty() {
+            sqlx::query(
+                "UPDATE file_locations SET file_id=?1,mtime_ns=?2,verified_at=datetime('now')
+                        WHERE path IN (SELECT value FROM json_each(?3))",
+            )
+            .bind(file_id)
+            .bind(mtime_ns)
+            .bind(sqlx::types::Json(linked))
+            .execute(&mut *tx)
+            .await?;
+        }
+        for old_id in previous {
             // Preserve paused=1 rows across automatic orphan pruning so pause
             // persists by content until explicit `remove-file` or `unregister --id`.
             sqlx::query(

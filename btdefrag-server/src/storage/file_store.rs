@@ -341,38 +341,25 @@ impl FileStore {
         &self,
         files: &[PreparedFile],
     ) -> Result<std::collections::HashSet<String>> {
-        let paths = files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>();
-        let current = self.db.import_identities(&paths).await?;
+        let paths = files
+            .iter()
+            .map(|f| (f.path.as_str(), f.stamp.inode, f.stamp.device))
+            .collect::<Vec<_>>();
         let mut guarded = std::collections::HashSet::new();
-        for file in files {
-            let Some((id, digest)) = current.get(&file.path) else {
-                continue;
-            };
+        for (n, path, id, digest) in self.db.import_identities(&paths).await? {
+            let file = &files[n];
             let same = match &file.identity {
-                Identity::Known(expected) => id == expected,
+                Identity::Known(expected) => id == *expected,
                 Identity::Hashed(d) | Identity::Shared(d) | Identity::Restored(d) => {
                     digest.as_slice() == d.sha
                 }
             };
             if !same {
-                self.guard_edit(file, &mut guarded).await?;
+                guarded.insert(path);
+                guarded.insert(file.path.clone());
             }
         }
         Ok(guarded)
-    }
-
-    async fn guard_edit(
-        &self,
-        file: &PreparedFile,
-        paths: &mut std::collections::HashSet<String>,
-    ) -> Result<()> {
-        paths.insert(file.path.clone());
-        paths.extend(
-            self.db
-                .edit_aliases(&file.path, file.stamp.inode, file.stamp.device)
-                .await?,
-        );
-        Ok(())
     }
 
     pub(crate) async fn edit_paths(
@@ -381,7 +368,12 @@ impl FileStore {
     ) -> Result<std::collections::HashSet<String>> {
         let mut paths = std::collections::HashSet::new();
         for file in files {
-            self.guard_edit(file, &mut paths).await?;
+            paths.insert(file.path.clone());
+            paths.extend(
+                self.db
+                    .edit_aliases(file.stamp.inode, file.stamp.device)
+                    .await?,
+            );
         }
         Ok(paths)
     }
