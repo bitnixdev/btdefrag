@@ -864,8 +864,11 @@ impl UiState {
         self.navigate(next, false, tx)
     }
 
-    pub fn on_data_changed(&mut self) -> bool {
-        self.request_refresh(false);
+    pub fn invalidate(&mut self, scope: crate::backend::Invalidation) -> bool {
+        match scope {
+            crate::backend::Invalidation::Page => self.request_refresh(false),
+            crate::backend::Invalidation::Scan => self.refresh_scan(),
+        }
         false
     }
 
@@ -889,6 +892,25 @@ impl UiState {
 
     pub fn apply_reply(&mut self, reply: BackendReply, tx: &mut Tx) -> bool {
         match reply {
+            BackendReply::Scan { epoch, result } => {
+                if !self.refresh.finish(epoch) {
+                    return false;
+                }
+                // A mutation, terminal state or replaced lease needs the entire
+                // page, including unfinished runs. Old daemons may lack this URL.
+                if self.refresh.take_pending() {
+                    self.request_refresh(false);
+                    return false;
+                }
+                if let Ok(Some(scan)) = result
+                    && scan.active
+                    && self.replace_scan(scan)
+                {
+                    return true;
+                }
+                self.request_refresh(false);
+                false
+            }
             BackendReply::Dashboard {
                 epoch,
                 initial,
@@ -1082,7 +1104,62 @@ impl UiState {
         }
     }
 
-    /// Bounded periodic refresh strictly while viewing a route with active downloads.
+    fn scan_visible(&self) -> bool {
+        match self.route {
+            Route::Dashboard => self
+                .view
+                .dashboard
+                .ready()
+                .is_some_and(|d| d.has_active_scan()),
+            Route::Files | Route::Browse(_) => self
+                .view
+                .library
+                .ready()
+                .is_some_and(|d| d.scan.as_ref().is_some_and(|s| s.active)),
+            _ => false,
+        }
+    }
+
+    fn refresh_scan(&mut self) {
+        // Do not turn redundant timer ticks into queued full-page reads.
+        if self.scan_visible()
+            && !self.refresh.in_flight
+            && let Some(sink) = self.transport.sink.clone()
+            && let Some(epoch) = self.refresh.try_begin()
+        {
+            self.transport.backend.fetch_scan(epoch, sink);
+        }
+    }
+
+    fn replace_scan(&mut self, scan: btdefrag_web_types::ScanStatusSummary) -> bool {
+        let same = |p: &Option<btdefrag_web_types::ScanPipeline>| {
+            let key = |s: &btdefrag_web_types::ScanPipeline| (s.run_id, s.lease);
+            p.as_ref().map(key) == scan.pipeline.as_ref().map(key)
+        };
+        if matches!(self.route, Route::Dashboard)
+            && let LoadState::Ready(data) = &mut self.view.dashboard
+            && data
+                .scan
+                .as_ref()
+                .is_some_and(|old| old.active && same(&old.pipeline))
+        {
+            Arc::make_mut(data).scan = Some(scan.into());
+        } else if matches!(self.route, Route::Files | Route::Browse(_))
+            && let LoadState::Ready(data) = &mut self.view.library
+            && data
+                .scan
+                .as_ref()
+                .is_some_and(|old| old.active && same(&old.pipeline))
+        {
+            Arc::make_mut(data).scan = Some(scan);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Full reads only for downloads and resolving magnets; scan timers
+    /// update the live card without reloading the surrounding collection.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         if !self.active_has_downloads() {
             self.refresh.next_poll_at = None;
@@ -1097,7 +1174,17 @@ impl UiState {
             Some(due) if now >= due => {
                 self.refresh.next_poll_at = Some(now + DOWNLOAD_POLL_SECS);
                 tx.wake_after(Duration::from_secs_f64(DOWNLOAD_POLL_SECS));
-                self.request_refresh(false);
+                let full = matches!(self.route, Route::Dashboard)
+                    && self
+                        .view
+                        .dashboard
+                        .ready()
+                        .is_some_and(|d| d.has_active_downloads() || d.has_resolving_magnets());
+                if !full && self.scan_visible() {
+                    self.refresh_scan();
+                } else {
+                    self.request_refresh(false);
+                }
                 false
             }
             Some(_) => false,

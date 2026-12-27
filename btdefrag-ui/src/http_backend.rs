@@ -16,6 +16,7 @@ use web_sys::{
 
 use crate::backend::{
     Backend, BackendError, BackendReply, BackendSink, EventSink, EventSubscription, FilePickSink,
+    Invalidation,
 };
 use crate::domain::{
     ActionKind, DashboardViewData, InfoHashHex, TorrentDetailViewData, TrackerListSettingsViewData,
@@ -51,6 +52,7 @@ impl HttpBackend {
 struct SseSubscription {
     source: EventSource,
     on_data_changed: Closure<dyn FnMut(Event)>,
+    on_scan: Closure<dyn FnMut(Event)>,
     on_open: Closure<dyn FnMut(Event)>,
 }
 
@@ -65,6 +67,10 @@ impl Drop for SseSubscription {
         let _ = self
             .source
             .remove_event_listener_with_callback("open", self.on_open.as_ref().unchecked_ref());
+        let _ = self.source.remove_event_listener_with_callback(
+            "scan_progress",
+            self.on_scan.as_ref().unchecked_ref(),
+        );
         self.source.close();
     }
 }
@@ -189,6 +195,12 @@ pub fn pick_torrent_file(expected_gen: u64, sink: FilePickSink) {
 }
 
 impl Backend for HttpBackend {
+    fn fetch_scan(&self, epoch: u64, reply: BackendSink) {
+        spawn_local(async move {
+            let result = request_json("GET", "/api/scans/status").await;
+            reply(BackendReply::Scan { epoch, result });
+        });
+    }
     fn fetch_library(
         &self,
         query: btdefrag_web_types::LibraryQuery,
@@ -444,15 +456,20 @@ impl Backend for HttpBackend {
     }
 
     fn subscribe_events(&self, sink: EventSink) -> Option<Box<dyn EventSubscription>> {
-        let source = EventSource::new("/api/events").ok()?;
+        let source = EventSource::new("/api/events?scan_progress=true").ok()?;
+        let scan_sink = sink.clone();
+        let on_scan =
+            Closure::<dyn FnMut(Event)>::new(move |_ev: Event| scan_sink(Invalidation::Scan));
+        let _ = source
+            .add_event_listener_with_callback("scan_progress", on_scan.as_ref().unchecked_ref());
 
         let data_sink = sink.clone();
         let on_data_changed = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
-            data_sink();
+            data_sink(Invalidation::Page);
         });
         let open_sink = sink;
         let on_open = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
-            open_sink();
+            open_sink(Invalidation::Page);
         });
 
         let _ = source.add_event_listener_with_callback(
@@ -464,6 +481,7 @@ impl Backend for HttpBackend {
         Some(Box::new(SseSubscription {
             source,
             on_data_changed,
+            on_scan,
             on_open,
         }))
     }

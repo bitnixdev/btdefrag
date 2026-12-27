@@ -208,6 +208,8 @@ impl ScanTracker {
         const PROGRESS_EVENT_MIN_INTERVAL: std::time::Duration =
             std::time::Duration::from_millis(500);
         let mut last_phase: Option<u8> = None;
+        let mut last_registered = 0;
+        let mut data_changed = false;
         let mut last_emit: Option<tokio::time::Instant> = None;
         loop {
             // Invalidate even when no producer can send progress (including
@@ -217,14 +219,22 @@ impl ScanTracker {
                     Ok(Some(progress)) => progress,
                     Ok(None) => break,
                     Err(_) => {
-                        let _ = events.send(StateEvent::DataChanged);
+                        let _ = events.send(if std::mem::take(&mut data_changed) {
+                            StateEvent::DataChanged
+                        } else {
+                            StateEvent::ScanProgress
+                        });
                         last_emit = Some(Instant::now());
                         continue;
                     }
                 };
             let phase_id = match &progress {
                 crate::storage::scan::ScanProgress::Walking => 0,
-                crate::storage::scan::ScanProgress::Registering { .. } => 1,
+                crate::storage::scan::ScanProgress::Registering { registered, .. } => {
+                    data_changed |= *registered != last_registered;
+                    last_registered = *registered;
+                    1
+                }
                 crate::storage::scan::ScanProgress::Reconciling { .. } => 2,
             };
             observe(&progress);
@@ -236,7 +246,12 @@ impl ScanTracker {
             if phase_changed || interval_elapsed {
                 last_phase = Some(phase_id);
                 last_emit = Some(now);
-                let _ = events.send(StateEvent::DataChanged);
+                let dirty = std::mem::take(&mut data_changed);
+                let _ = events.send(if phase_changed || dirty {
+                    StateEvent::DataChanged
+                } else {
+                    StateEvent::ScanProgress
+                });
             }
         }
     }

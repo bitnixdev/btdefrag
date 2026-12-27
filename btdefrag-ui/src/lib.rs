@@ -73,8 +73,8 @@ pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -
     let file_sink: FilePickSink = Arc::new(move |expected_gen, result| {
         file_handle.update_if(move |state, _tx| state.apply_picked_file(expected_gen, result));
     });
-    let event_sink: EventSink = Arc::new(move || {
-        event_handle.update_if(|state, _tx| state.on_data_changed());
+    let event_sink: EventSink = Arc::new(move |scope| {
+        event_handle.update_if(move |state, _tx| state.invalidate(scope));
     });
 
     app.on_url_change(|state: &mut UiState, url: &str, tx: &mut Tx| {

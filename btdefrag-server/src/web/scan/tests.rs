@@ -120,6 +120,32 @@ fn paused_is_not_failure_or_success() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn coalesced_registration_still_refreshes_the_library_before_quiet_ticks() {
+    let tracker = ScanTracker::default();
+    tracker.try_start("/library".into()).unwrap();
+    let (events, mut changes) = tokio::sync::broadcast::channel(8);
+    let (tx, rx) = mpsc::channel(4);
+    let task = tokio::spawn(tracker.follow(rx, events));
+    tx.send(sample(8, 3, 1)).await.unwrap();
+    assert!(matches!(
+        changes.recv().await.unwrap(),
+        StateEvent::DataChanged
+    ));
+    tx.send(sample(8, 4, 2)).await.unwrap();
+    tx.send(sample(8, 5, 2)).await.unwrap();
+    assert!(matches!(
+        changes.recv().await.unwrap(),
+        StateEvent::DataChanged
+    ));
+    assert!(matches!(
+        changes.recv().await.unwrap(),
+        StateEvent::ScanProgress
+    ));
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn idle_progress_channel_invalidates_without_faking_work() {
     let tracker = ScanTracker::new();
     tracker.try_start("root".into()).unwrap();
@@ -129,7 +155,10 @@ async fn idle_progress_channel_invalidates_without_faking_work() {
     tx.send(sample(8, 3, 1)).await.ok().unwrap();
     changed.recv().await.unwrap();
     for i in 1..=3 {
-        changed.recv().await.unwrap();
+        assert!(matches!(
+            changed.recv().await.unwrap(),
+            StateEvent::ScanProgress
+        ));
         let status = tracker.snapshot().unwrap();
         let p = status.pipeline.unwrap();
         assert_eq!(p.elapsed_ms, i * 2000);

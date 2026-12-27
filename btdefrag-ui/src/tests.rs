@@ -2340,6 +2340,66 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
 }
 
 #[test]
+fn scan_invalidations_and_timers_do_not_reload_collections_or_lose_mutations() {
+    for route in [Route::Files, Route::Dashboard] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, route.clone(), (1280., 800.), None);
+        let mut scan: ScanStatusSummary = serde_json::from_value(serde_json::json!({
+            "active":true,"phase":"registering","path":"/srv","files_found":12,
+            "files_registered":1,"files_skipped":0,"current_path":"","errors":[],"error":null
+        }))
+        .unwrap();
+        scan.pipeline = Some(btdefrag_web_types::ScanPipeline {
+            run_id: Some(11),
+            lease: Some(7),
+            ..Default::default()
+        });
+        let load = || {
+            if route == Route::Files {
+                let mut page = library_page("/linux.iso", sample_hash().into(), None);
+                Arc::make_mut(&mut page).scan = Some(scan.clone());
+                assert!(fake.reply_next_library(Ok(page)));
+            } else {
+                let mut page = empty_dashboard();
+                Arc::make_mut(&mut page).scan = Some(scan.clone().into());
+                assert!(fake.reply_next_dashboard(Ok(page)));
+            }
+        };
+        load();
+        let _ = rt.frame(0.032);
+        fake.emit_scan_progress();
+        fake.emit_scan_progress();
+        let _ = rt.frame(0.064);
+        assert_eq!(fake.pending_count(), 1);
+        let mut updated = scan.clone();
+        updated.files_found = 12345;
+        assert!(fake.reply_next_scan(Ok(Some(updated))));
+        let _ = rt.frame(0.096);
+        assert!(rt.accessibility_json().to_string().contains("12345 found"));
+        assert_eq!(fake.pending_count(), 0);
+        let _ = rt.frame(3.);
+        assert!(matches!(
+            fake.history().last(),
+            Some(FakeRequest::Scan { .. })
+        ));
+        fake.emit_data_changed();
+        let _ = rt.frame(3.016);
+        assert!(fake.reply_next_scan(Ok(Some(scan.clone()))));
+        let _ = rt.frame(3.032);
+        load();
+        let _ = rt.frame(3.048);
+        fake.emit_scan_progress();
+        let _ = rt.frame(3.064);
+        let mut next = scan.clone();
+        next.pipeline.as_mut().unwrap().lease = Some(8);
+        assert!(fake.reply_next_scan(Ok(Some(next))));
+        let _ = rt.frame(3.08);
+        load();
+        clear_event_subscription();
+    }
+}
+
+#[test]
 fn verification_progress_distinguishes_attempts_from_completed_checks() {
     use btdefrag_web_types::{MatchStep, ScanMatching, ScanPipeline};
     let status: ScanStatusSummary = serde_json::from_value(serde_json::json!({

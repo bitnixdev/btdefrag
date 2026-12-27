@@ -8,6 +8,7 @@ enum Load {
     Tracked,
     Invalidations,
     Poll,
+    Status,
     Baseline,
 }
 
@@ -44,7 +45,11 @@ async fn catalog_scan(
     let read = || async {
         server
             .client
-            .get(server.url("/api/dashboard"))
+            .get(server.url(if load == Load::Status {
+                "/api/scans/status"
+            } else {
+                "/api/dashboard"
+            }))
             .send()
             .await?
             .error_for_status()?
@@ -103,10 +108,12 @@ async fn catalog_scan(
             let bytes = read().await?;
             dashboard.push(now.elapsed());
             if load != Load::Baseline {
-                let snapshot: DashboardSnapshot = serde_json::from_slice(&bytes)?;
-                if snapshot
-                    .scan
-                    .is_some_and(|s| s.active && s.pipeline.is_some_and(|p| p.run_id.is_some()))
+                let scan = if load == Load::Status {
+                    serde_json::from_slice(&bytes)?
+                } else {
+                    serde_json::from_slice::<DashboardSnapshot>(&bytes)?.scan
+                };
+                if scan.is_some_and(|s| s.active && s.pipeline.is_some_and(|p| p.run_id.is_some()))
                 {
                     live += 1;
                 }
@@ -150,6 +157,21 @@ async fn catalog_scan(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual release status overhead: 128 MiB warm files, fresh WAL per trial"]
 async fn scan_status_overhead() -> anyhow::Result<()> {
+    // Balance position and adjacent pairs across rounds.
+    status_trials(
+        &[Load::Bare, Load::Tracked, Load::Poll, Load::Invalidations],
+        &[0, 1, 3, 2],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual release comparison: full dashboard vs bounded status"]
+async fn scan_status_reads() -> anyhow::Result<()> {
+    status_trials(&[Load::Poll, Load::Status], &[0, 1]).await
+}
+
+async fn status_trials(modes: &[Load], order: &[usize]) -> anyhow::Result<()> {
     use rand::{RngCore, SeedableRng};
     fn latency(mut values: Vec<Duration>) -> String {
         if values.is_empty() {
@@ -173,20 +195,18 @@ async fn scan_status_overhead() -> anyhow::Result<()> {
         rng.fill_bytes(&mut bytes);
         std::fs::write(root.join(i.to_string()), &bytes)?;
     }
-    // Balance position and adjacent pairs across rounds.
-    let modes = [Load::Bare, Load::Tracked, Load::Poll, Load::Invalidations];
     for round in 0..4 {
-        for offset in [0, 1, 3, 2] {
-            let mode = modes[(round + offset) % 4];
+        for &offset in order {
+            let mode = modes[(round + offset) % modes.len()];
             let trial = tempfile::tempdir()?;
             let db = OwnDb::connect(&trial.path().join("scan.db")).await?;
             let sample = catalog_scan(db, &root, 20, count, mode).await?;
-            if matches!(mode, Load::Invalidations | Load::Poll) {
+            if matches!(mode, Load::Invalidations | Load::Poll | Load::Status) {
                 assert!(sample.live > 0);
             }
             assert!(!sample.controls.is_empty());
             eprintln!(
-                "status round={round} mode={mode:?} MiB_s={:.2} live={} dashboard={} controls={}",
+                "status round={round} mode={mode:?} MiB_s={:.2} live={} http={} controls={}",
                 128. / sample.elapsed.as_secs_f64(),
                 sample.live,
                 latency(sample.dashboard),

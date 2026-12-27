@@ -230,6 +230,17 @@ pub(super) struct ScanQuery {
     after: Option<i64>,
 }
 
+pub(super) async fn scan_status(
+    State(state): State<AppState>,
+    Extension(tracker): Extension<ScanTracker>,
+) -> Result<Json<Option<btdefrag_web_types::ScanStatusSummary>>, ApiError> {
+    tracker
+        .report(&state.db)
+        .await
+        .map(Json)
+        .map_err(ApiError::db)
+}
+
 pub(super) async fn scans(
     Query(query): Query<ScanQuery>,
     State(state): State<AppState>,
@@ -794,12 +805,25 @@ pub(super) async fn torrent_detail(
 
 // --- SSE invalidation stream ---
 
-pub(super) async fn events(State(state): State<AppState>) -> Response {
+#[derive(Deserialize)]
+pub(super) struct EventOptions {
+    #[serde(default)]
+    scan_progress: bool,
+}
+
+pub(super) async fn events(
+    State(state): State<AppState>,
+    Query(options): Query<EventOptions>,
+) -> Response {
     let mut rx = state.events.subscribe();
 
     let stream = async_stream::stream! {
         loop {
             match rx.recv().await {
+                Ok(StateEvent::ScanProgress) if options.scan_progress=>{
+                    yield Ok::<_,Infallible>(Frame::data(Bytes::from_static(b"event: scan_progress\ndata: {}\n\n")));
+                }
+                // Legacy clients and lagged subscribers need a full refresh.
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     yield Ok::<_, Infallible>(Frame::data(Bytes::from_static(
                         DATA_CHANGED_EVENT.as_bytes(),

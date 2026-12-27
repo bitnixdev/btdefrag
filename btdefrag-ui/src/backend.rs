@@ -46,6 +46,10 @@ impl fmt::Display for BackendError {
 /// Async result delivered back to `UiState` via `BackendSink`.
 #[derive(Clone, Debug)]
 pub enum BackendReply {
+    Scan {
+        epoch: u64,
+        result: Result<Option<btdefrag_web_types::ScanStatusSummary>, BackendError>,
+    },
     Dashboard {
         epoch: u64,
         initial: bool,
@@ -96,7 +100,12 @@ pub enum BackendReply {
 }
 
 pub type BackendSink = Arc<dyn Fn(BackendReply) + Send + Sync + 'static>;
-pub type EventSink = Arc<dyn Fn() + Send + Sync + 'static>;
+#[derive(Clone, Copy)]
+pub enum Invalidation {
+    Page,
+    Scan,
+}
+pub type EventSink = Arc<dyn Fn(Invalidation) + Send + Sync + 'static>;
 pub type FilePickSink = Arc<dyn Fn(u64, Result<(String, Vec<u8>), String>) + Send + Sync + 'static>;
 
 /// Owns a live SSE subscription separately from immutable `Arc` snapshots.
@@ -105,6 +114,7 @@ pub trait EventSubscription: 'static {}
 
 /// Abstraction over daemon HTTP/SSE endpoints so native tests run against `FakeBackend`.
 pub trait Backend: Send + Sync + 'static {
+    fn fetch_scan(&self, epoch: u64, reply: BackendSink);
     fn fetch_library(
         &self,
         query: btdefrag_web_types::LibraryQuery,
@@ -134,6 +144,7 @@ pub trait Backend: Send + Sync + 'static {
 pub struct IdleBackend;
 
 impl Backend for IdleBackend {
+    fn fetch_scan(&self, _epoch: u64, _reply: BackendSink) {}
     fn fetch_dashboard(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
     fn fetch_library(
         &self,
@@ -159,6 +170,9 @@ impl Backend for IdleBackend {
 /// Recorded request captured by `FakeBackend` for deterministic tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FakeRequest {
+    Scan {
+        epoch: u64,
+    },
     Dashboard {
         epoch: u64,
         initial: bool,
@@ -223,8 +237,36 @@ impl FakeBackend {
     pub fn emit_data_changed(&self) {
         let sinks = self.inner.lock().unwrap().event_sinks.clone();
         for sink in sinks {
-            sink();
+            sink(Invalidation::Page);
         }
+    }
+
+    pub fn emit_scan_progress(&self) {
+        let sinks = self.inner.lock().unwrap().event_sinks.clone();
+        for sink in sinks {
+            sink(Invalidation::Scan);
+        }
+    }
+
+    pub fn reply_next_scan(
+        &self,
+        result: Result<Option<btdefrag_web_types::ScanStatusSummary>, BackendError>,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(pos) = inner
+            .pending
+            .iter()
+            .position(|p| matches!(p.request, FakeRequest::Scan { .. }))
+        else {
+            return false;
+        };
+        let PendingRequest { request, reply } = inner.pending.remove(pos);
+        drop(inner);
+        let FakeRequest::Scan { epoch } = request else {
+            unreachable!()
+        };
+        reply(BackendReply::Scan { epoch, result });
+        true
     }
 
     pub fn pick_request_count(&self) -> usize {
@@ -511,6 +553,12 @@ struct FakeSubscription;
 impl EventSubscription for FakeSubscription {}
 
 impl Backend for FakeBackend {
+    fn fetch_scan(&self, epoch: u64, reply: BackendSink) {
+        let request = FakeRequest::Scan { epoch };
+        let mut inner = self.inner.lock().unwrap();
+        inner.history.push(request.clone());
+        inner.pending.push(PendingRequest { request, reply });
+    }
     fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink) {
         let req = FakeRequest::Dashboard { epoch, initial };
         let mut inner = self.inner.lock().unwrap();

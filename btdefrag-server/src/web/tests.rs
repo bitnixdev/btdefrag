@@ -755,6 +755,45 @@ async fn torrent_detail_v2_alignment_and_errors() {
 }
 
 #[tokio::test]
+async fn scan_only_reads_and_invalidations_preserve_legacy_clients() -> anyhow::Result<()> {
+    let tracker = ScanTracker::default();
+    let db = OwnDb::connect_in_memory().await?;
+    let server = TestServer::with_scans(base_state(db, None).await, tracker.clone()).await;
+    let status = || server.client.get(server.url("/api/scans/status")).send();
+    assert!(
+        read_json::<Option<btdefrag_web_types::ScanStatusSummary>>(
+            status().await?.error_for_status()?
+        )
+        .await
+        .is_none()
+    );
+    tracker.try_start("/incoming".into()).unwrap();
+    let mut old = server.client.get(server.url("/api/events")).send().await?;
+    let mut new = server
+        .client
+        .get(server.url("/api/events?scan_progress=true"))
+        .send()
+        .await?;
+    server.events.send(StateEvent::ScanProgress)?;
+    for (response, kind) in [(&mut old, "data_changed"), (&mut new, "scan_progress")] {
+        let bytes = tokio::time::timeout(Duration::from_secs(2), response.chunk())
+            .await??
+            .unwrap();
+        assert_eq!(bytes, format!("event: {kind}\ndata: {{}}\n\n"));
+    }
+    let scan: btdefrag_web_types::ScanStatusSummary =
+        read_json(status().await?.error_for_status()?).await;
+    assert!(scan.active);
+    assert_eq!(scan.path, "/incoming");
+    server.events.send(StateEvent::DataChanged)?;
+    let bytes = tokio::time::timeout(Duration::from_secs(2), new.chunk())
+        .await??
+        .unwrap();
+    assert!(bytes.starts_with(b"event: data_changed"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn events_sse_emits_data_changed_and_survives_lag() {
     let db = OwnDb::connect_in_memory().await.unwrap();
     let server = TestServer::start(base_state(db, None).await).await;
