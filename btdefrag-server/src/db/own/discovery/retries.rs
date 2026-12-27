@@ -61,7 +61,9 @@ impl RetryQueue {
     /// Do not claim a persisted retry until the ordinary keyset walk has
     /// passed its row. Otherwise it could also be dispatched as fresh input.
     pub(crate) fn observe(&mut self, row: &Observation) -> Retry {
-        self.through = Some(self.through.map_or(row.cursor, |id| id.max(row.cursor)));
+        if row.priority_lease != Some(self.run.lease) {
+            self.through = Some(self.through.map_or(row.cursor, |id| id.max(row.cursor)));
+        }
         if let Some(err) = &row.terminal_error {
             Retry::Exhausted(err.clone())
         } else if let Some(at) = row.retry_at_ms {
@@ -86,8 +88,9 @@ impl RetryQueue {
             .then(|| format!("{error:#} (retry limit reached)"));
         let changed = sqlx::query(
             "UPDATE scan_observations SET failures=failures+1, retry_at_ms=?, terminal_error=?
-             WHERE run_id=? AND id=? AND failures=? AND retry_at_ms IS NULL AND terminal_error IS NULL"
-        ).bind(next).bind(terminal).bind(self.run.id).bind(attempt.id).bind(attempt.failures)
+             WHERE run_id=? AND id=? AND failures=? AND retry_at_ms IS NULL AND terminal_error IS NULL
+             AND EXISTS (SELECT 1 FROM scan_runs WHERE id=scan_observations.run_id AND lease=? AND retired=0)"
+        ).bind(next).bind(terminal).bind(self.run.id).bind(attempt.id).bind(attempt.failures).bind(self.run.lease)
             .execute(&self.run.db.pool).await?;
         ensure!(
             changed.rows_affected() == 1,
@@ -106,15 +109,16 @@ impl RetryQueue {
             self.deadline().is_some_and(|at| at <= Instant::now()),
             "scan retry not due"
         );
-        let through = self.through.context("retry before initial dispatch")?;
         let mut tx = self.run.db.begin_scan_batch().await?;
+        super::ensure_lease(&mut tx, self.run.id, self.run.lease).await?;
         let dates = sqlx::query_as::<_, (i64, i64)>(
             "SELECT id,retry_at_ms FROM scan_observations
-             WHERE run_id=? AND retry_at_ms IS NOT NULL AND id<=?
+             WHERE run_id=? AND retry_at_ms IS NOT NULL AND (id<=? OR priority_lease=?)
              ORDER BY retry_at_ms, id LIMIT 2",
         )
         .bind(self.run.id)
-        .bind(through)
+        .bind(self.through)
+        .bind(self.run.lease)
         .fetch_all(&mut *tx)
         .await?;
         let &(id, deadline) = dates.first().context("missing pending scan retry")?;

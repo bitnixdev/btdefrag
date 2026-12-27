@@ -19,9 +19,9 @@ cargo build --workspace --locked --release
 ./target/release/btdefrag-server
 ```
 
-Directory scans start hashing as paths are discovered. The server defaults to one concurrent hash per available CPU (up to 32; four if CPU availability is unknown). Use `--scan-workers N` or `BTDEFRAG_SCAN_WORKERS=N` (1–32) to override it. Start low on spinning disks; concurrent reads can increase seeking. Each active hash of a file at least 8 MiB uses a reader thread and two 256 KiB buffers.
+Directory scans start hashing as paths are discovered. When new paths arrive during a backlog, the scheduler alternates up to eight recent paths with the oldest waiting work. It does not interrupt reads already in progress. The server defaults to one concurrent hash per available CPU (up to 32; four if CPU availability is unknown). Use `--scan-workers N` or `BTDEFRAG_SCAN_WORKERS=N` (1–32) to override it. Start low on spinning disks; concurrent reads can increase seeking. Each active hash of a file at least 8 MiB uses a reader thread and two 256 KiB buffers.
 
-Interrupted scans resume at startup when the original roots are available. If a file changes during hashing, disappears, or hits a transient read error, the server retries after 250 ms, 1 s, then 4 s. Other paths keep moving. Restarting preserves the retry budget. After the final failure, start a new scan once the file is stable.
+Interrupted scans resume at startup when the original roots are available. A resumed scan takes over immediately; late results from the previous attempt cannot register paths. If a file changes during hashing, disappears, or hits a transient read error, the server retries after 250 ms, 1 s, then 4 s. Other paths keep moving. Restarting preserves the retry budget. After the final failure, start a new scan once the file is stable.
 
 The dashboard reports average hashing throughput, file rate, logical bytes remaining and estimated hashing time. Remaining bytes can grow during discovery. Unchanged files and hardlinks that reuse a digest advance logical progress without counting the same bytes again.
 

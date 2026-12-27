@@ -9,24 +9,26 @@ use super::{Discovery, OwnDb};
 pub(crate) struct PendingScan {
     db: OwnDb,
     id: i64,
+    lease: i64,
     paths: Vec<String>,
     include_dotfiles: bool,
 }
 
 impl OwnDb {
     pub(crate) async fn interrupted_scans(&self) -> Result<Vec<PendingScan>> {
-        let rows = sqlx::query_as::<_, (i64, String)>(
-            "SELECT id, request FROM scan_runs WHERE retired=0 ORDER BY id",
+        let rows = sqlx::query_as::<_, (i64, i64, String)>(
+            "SELECT id, lease, request FROM scan_runs WHERE retired=0 ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|(id, request)| {
+            .map(|(id, lease, request)| {
                 let (paths, include_dotfiles) = serde_json::from_str(&request)
                     .with_context(|| format!("invalid stored scan request {id}"))?;
                 Ok(PendingScan {
                     db: self.clone(),
                     id,
+                    lease,
                     paths,
                     include_dotfiles,
                 })
@@ -63,7 +65,15 @@ impl PendingScan {
                 "cannot confirm original scan root; pending work retained, check mount before rescanning: {path}"
             );
         }
+        let lease = sqlx::query_scalar(
+            "UPDATE scan_runs SET lease=lease+1 WHERE id=? AND retired=0 AND lease=? RETURNING lease",
+        )
+        .bind(self.id).bind(self.lease)
+        .fetch_optional(&self.db.pool)
+        .await?
+        .context("scan retired during recovery")?;
         Ok(Discovery {
+            lease,
             db: self.db,
             id: self.id,
             include_dotfiles: self.include_dotfiles,

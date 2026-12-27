@@ -532,6 +532,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn takeover_blocks_late_receipts_even_when_the_file_is_unchanged() -> Result<()> {
+        use futures::TryStreamExt;
+        let f = tempfile::NamedTempFile::new()?;
+        std::fs::write(f.path(), b"stable")?;
+        let roots = [f.path().display().to_string()];
+        let db = OwnDb::connect_in_memory().await?;
+        let store = FileStore::new(db.clone());
+        let old = db.discovery(&roots, false).await?;
+        let mut input: Vec<_> = old.start().1.try_collect().await?;
+        let stale = store
+            .prepare_observed(f.path(), None, input.pop().unwrap().2)
+            .await?;
+        let range = store.stage(std::slice::from_ref(&stale)).await?;
+        let current = db.discovery(&roots, false).await?;
+        assert!(current.receipts(range).await?.is_empty());
+        let mut input: Vec<_> = current.start().1.try_collect().await?;
+        let fresh = store
+            .prepare_observed(f.path(), None, input.pop().unwrap().2)
+            .await?;
+        assert_eq!(fresh.hashed_bytes(), 0);
+        let range = store.stage(&[fresh]).await?;
+        assert!(store.stage(std::slice::from_ref(&stale)).await.is_err());
+        assert!(store.commit_batch(vec![stale]).await?[0].is_err());
+        let valid = PreparedFile::from_receipt(current.receipts(range).await?.remove(0))?;
+        store.commit_batch(vec![valid]).await?.remove(0)?;
+        assert_eq!(db.count_managed_files().await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn detach_invalidates_queued_cache_hit_and_reconciliation_candidate() -> Result<()> {
         let f = tempfile::NamedTempFile::new()?;
         let db = OwnDb::connect_in_memory().await?;

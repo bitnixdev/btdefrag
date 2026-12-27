@@ -10,6 +10,7 @@ use crate::storage::file_store::Stamp;
 pub(crate) struct Observation {
     pub(super) cursor: i64,
     pub(super) observed_size: i64,
+    pub(super) priority_lease: Option<i64>,
     pub(super) failures: u32,
     pub(super) retry_at_ms: Option<i64>,
     pub(super) terminal_error: Option<String>,
@@ -24,6 +25,7 @@ pub(crate) struct Observation {
 #[derive(sqlx::FromRow)]
 pub(crate) struct Claim {
     pub(super) run_id: i64,
+    pub(super) lease: i64,
     pub(super) path: String,
     pub(super) generation: i64,
 }
@@ -52,9 +54,9 @@ impl Observation {
             // completely enumerated. Never carry the old digest across that edit.
             claim.generation = sqlx::query_scalar(
                 "UPDATE scan_inputs SET generation=generation+1, device=?, inode=?, size=?, mtime_ns=?,
-                        sha256=NULL, pieces_root=NULL WHERE path=? AND generation=? RETURNING generation"
+                        sha256=NULL, pieces_root=NULL WHERE path=? AND generation=? AND EXISTS (SELECT 1 FROM scan_runs WHERE id=? AND lease=? AND retired=0) RETURNING generation"
             ).bind(stamp.device).bind(stamp.inode).bind(stamp.size).bind(stamp.mtime)
-             .bind(&claim.path).bind(claim.generation).fetch_optional(&mut *conn).await?
+             .bind(&claim.path).bind(claim.generation).bind(claim.run_id).bind(claim.lease).fetch_optional(&mut *conn).await?
              .context("scan observation changed during validation")?;
             return Ok((claim, None));
         }
@@ -87,7 +89,7 @@ impl Claim {
     const ACTIVE: &'static str = "
         i.path = w.path AND i.generation = w.generation
         AND EXISTS (SELECT 1 FROM scan_observations o JOIN scan_runs r ON r.id=o.run_id
-                    WHERE o.run_id=w.run_id AND o.path=w.path AND r.retired=0)
+                    WHERE o.run_id=w.run_id AND o.path=w.path AND r.retired=0 AND r.lease=w.lease)
         AND NOT EXISTS (SELECT 1 FROM scan_exclusions e WHERE e.run_id=w.run_id
                         AND e.subtree=0 AND e.path IN (w.path,w.canonical))
         AND NOT EXISTS (SELECT 1 FROM scan_exclusions e WHERE e.run_id=w.run_id
@@ -101,13 +103,14 @@ impl Claim {
     ) -> Result<bool> {
         static CURRENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             format!(
-                "WITH w(run_id,path,generation,canonical) AS (VALUES (?,?,?,?))
+                "WITH w(run_id,lease,path,generation,canonical) AS (VALUES (?,?,?,?,?))
              SELECT EXISTS (SELECT 1 FROM w CROSS JOIN scan_inputs i WHERE {})",
                 Claim::ACTIVE
             )
         });
         Ok(sqlx::query_scalar(&CURRENT)
             .bind(self.run_id)
+            .bind(self.lease)
             .bind(&self.path)
             .bind(self.generation)
             .bind(canonical)
@@ -125,9 +128,10 @@ impl Claim {
         // One writer round trip per batch. The catalog will reject revoked
         // receipts individually, so a stale claim cannot roll back its peers.
         let mut query =
-            sqlx::QueryBuilder::new("WITH w(run_id,path,generation,canonical,sha,root) AS (");
+            sqlx::QueryBuilder::new("WITH w(run_id,lease,path,generation,canonical,sha,root) AS (");
         query.push_values(digests, |mut row, (claim, canonical, digest)| {
             row.push_bind(claim.run_id)
+                .push_bind(claim.lease)
                 .push_bind(&claim.path)
                 .push_bind(claim.generation)
                 .push_bind(*canonical)

@@ -203,6 +203,7 @@ impl DirectoryScan {
                 let totals = crate::db::own::discovery::Totals {
                     files: paths.len() as u64,
                     bytes: paths.iter().map(|(_, len)| *len).sum(),
+                    ..Default::default()
                 };
                 (
                     None,

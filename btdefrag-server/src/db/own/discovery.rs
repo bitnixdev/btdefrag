@@ -18,6 +18,7 @@ use crate::storage::file_store::metadata_mtime_ns;
 mod observation;
 mod ready;
 mod retries;
+mod schedule;
 pub(crate) use retries::{Retry, RetryQueue};
 mod recovery;
 pub(crate) use observation::{Claim, Digest, Observation};
@@ -33,6 +34,7 @@ const PAGE: usize = 128;
 pub(crate) struct Discovery {
     db: OwnDb,
     id: i64,
+    lease: i64,
     include_dotfiles: bool,
 }
 
@@ -40,6 +42,7 @@ pub(crate) struct Discovery {
 pub(crate) struct Totals {
     pub files: u64,
     pub bytes: u64,
+    pub(crate) latest: Option<i64>,
 }
 
 #[derive(Default)]
@@ -47,6 +50,16 @@ struct Batch {
     files: Vec<(String, Metadata)>,
     children: Vec<String>,
     errors: Vec<String>,
+}
+
+async fn ensure_lease(conn: &mut sqlx::SqliteConnection, id: i64, lease: i64) -> Result<()> {
+    sqlx::query_scalar::<_, i64>("SELECT id FROM scan_runs WHERE id=? AND lease=? AND retired=0")
+        .bind(id)
+        .bind(lease)
+        .fetch_optional(conn)
+        .await?
+        .context("scan lease superseded")?;
+    Ok(())
 }
 
 impl OwnDb {
@@ -113,8 +126,8 @@ impl OwnDb {
             identities.push(identity);
         }
         let mut tx = self.begin_scan_batch().await?;
-        let id = sqlx::query_scalar(
-            "INSERT INTO scan_runs(request) VALUES (?) ON CONFLICT(request) DO UPDATE SET request=excluded.request RETURNING id"
+        let (id,lease) = sqlx::query_as::<_,(i64,i64)>(
+            "INSERT INTO scan_runs(request) VALUES (?) ON CONFLICT(request) DO UPDATE SET lease=lease+1 WHERE retired=0 RETURNING id,lease"
         ).bind(request).fetch_one(&mut *tx).await?;
         for (root, identity) in roots.into_iter().zip(identities) {
             sqlx::query(
@@ -132,6 +145,7 @@ impl OwnDb {
         Ok(Discovery {
             db: self.clone(),
             id,
+            lease,
             include_dotfiles,
         })
     }
@@ -182,6 +196,7 @@ impl Batch {
 impl Discovery {
     async fn persist(&self, batch: Batch, finished: Option<i64>) -> Result<Totals> {
         let mut tx = self.db.begin_scan_batch().await?;
+        ensure_lease(&mut tx, self.id, self.lease).await?;
         let mut added = Totals::default();
         if !batch.files.is_empty() {
             let mut query = QueryBuilder::new(
@@ -195,12 +210,13 @@ impl Discovery {
                     .push_bind(m.len() as i64)
                     .push_bind(metadata_mtime_ns(m));
             });
-            query.push(" ON CONFLICT(run_id,path) DO NOTHING RETURNING size");
-            for size in query
-                .build_query_scalar::<i64>()
+            query.push(" ON CONFLICT(run_id,path) DO NOTHING RETURNING id,size");
+            for (id, size) in query
+                .build_query_as::<(i64, i64)>()
                 .fetch_all(&mut *tx)
                 .await?
             {
+                added.latest = added.latest.max(Some(id));
                 added.files += 1;
                 added.bytes += size as u64;
             }
@@ -235,13 +251,14 @@ impl Discovery {
     }
 
     async fn walk(&self, tx: &watch::Sender<Totals>) -> Result<()> {
-        let (files, bytes): (i64, i64) = sqlx::query_as(
-            "SELECT count(*), coalesce(sum(size),0) FROM scan_observations WHERE run_id=?",
+        let (files, bytes, latest): (i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT count(*), coalesce(sum(size),0), max(id) FROM scan_observations WHERE run_id=?",
         )
         .bind(self.id)
         .fetch_one(&self.db.pool)
         .await?;
         let mut totals = Totals {
+            latest,
             files: files as u64,
             bytes: bytes as u64,
         };
@@ -254,6 +271,7 @@ impl Discovery {
             let task = tokio::task::spawn_blocking(move || Batch::enumerate(path, root, hidden, sender));
             while let Some((batch,last)) = batches.recv().await {
                 let added = self.persist(batch, last.then_some(dir)).await?;
+                totals.latest = totals.latest.max(added.latest);
                 totals.files += added.files;
                 totals.bytes += added.bytes;
                 tx.send_replace(totals);
@@ -261,22 +279,6 @@ impl Discovery {
             task.await?;
         }
         Ok(())
-    }
-
-    async fn page(&self, cursor: i64, remaining: u64) -> Result<Vec<Observation>> {
-        Ok(sqlx::query_as(
-            "SELECT o.id AS cursor, o.run_id, o.path, o.size AS observed_size,
-                    o.failures, o.retry_at_ms, o.terminal_error,
-                    i.generation, i.device, i.inode, i.size, i.mtime_ns AS mtime,
-                    i.sha256, i.pieces_root
-             FROM scan_observations o JOIN scan_inputs i USING(path)
-             WHERE o.run_id=? AND o.id>? ORDER BY o.id LIMIT ?",
-        )
-        .bind(self.id)
-        .bind(cursor)
-        .bind(remaining.min(PAGE as u64) as i64)
-        .fetch_all(&self.db.pool)
-        .await?)
     }
 
     pub(crate) fn start(
@@ -296,26 +298,12 @@ impl Discovery {
         });
         let progress = rx.clone();
         let stream = async_stream::try_stream! {
-            let mut cursor = 0;
-            let mut consumed = 0;
+            let mut jobs=schedule::Jobs::new(reader);
             loop {
-                let available = rx.borrow_and_update().files;
-                if consumed == available {
-                    if rx.changed().await.is_err() { break; }
-                    continue;
-                }
-                // The catalog can stop polling this stream to commit a hash batch.
-                // Don't park a pooled connection in a partially polled SQL future.
-                let db = reader.clone();
-                let rows = tokio::spawn(async move {
-                    db.page(cursor, available - consumed).await
-                }).await??;
-                if rows.is_empty() { Err(anyhow::anyhow!("missing scan observations"))?; }
-                for row in rows {
-                    cursor = row.cursor;
-                    consumed += 1;
-                    yield (PathBuf::from(&row.claim.path), row.observed_size as u64, Some(row));
-                }
+                let totals=*rx.borrow_and_update();
+                if let Some(row)=jobs.next(totals).await? {
+                    yield (PathBuf::from(&row.claim.path),row.observed_size as u64,Some(row));
+                } else if rx.changed().await.is_err() {break;}
             }
             task.await??;
         };
@@ -327,10 +315,14 @@ impl Discovery {
             .bind(self.id)
             .fetch_all(&self.db.pool)
             .await?;
-        sqlx::query("UPDATE scan_runs SET retired=1 WHERE id=?")
-            .bind(self.id)
-            .execute(&self.db.pool)
-            .await?;
+        sqlx::query_scalar::<_, i64>(
+            "UPDATE scan_runs SET retired=1 WHERE id=? AND lease=? AND retired=0 RETURNING id",
+        )
+        .bind(self.id)
+        .bind(self.lease)
+        .fetch_optional(&self.db.pool)
+        .await?
+        .context("scan lease superseded")?;
         self.db.reclaim_scan(self.id).await?;
         Ok(errors)
     }

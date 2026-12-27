@@ -40,11 +40,20 @@ impl Receipt {
         tx: &mut SqliteConnection,
         rows: &[(&Claim, &str, Option<i64>, bool)],
     ) -> Result<RangeInclusive<i64>> {
+        // Do not let a delayed batch overwrite the new dispatcher's receipts.
+        let first = rows.first().context("empty receipt batch")?.0;
+        anyhow::ensure!(
+            rows.iter()
+                .all(|(claim, ..)| (claim.run_id, claim.lease) == (first.run_id, first.lease)),
+            "mixed scan leases"
+        );
+        super::ensure_lease(tx, first.run_id, first.lease).await?;
         let mut query = QueryBuilder::new(
-            "INSERT INTO scan_ready(run_id,path,generation,canonical,known_id,hashed) ",
+            "INSERT INTO scan_ready(run_id,lease,path,generation,canonical,known_id,hashed) ",
         );
         query.push_values(rows, |mut row, (claim, path, known, hashed)| {
             row.push_bind(claim.run_id)
+                .push_bind(claim.lease)
                 .push_bind(&claim.path)
                 .push_bind(claim.generation)
                 .push_bind(*path)
@@ -56,7 +65,7 @@ impl Receipt {
         let ids: Vec<i64> = query
             .push(
                 " ON CONFLICT(run_id,path) DO UPDATE SET id=excluded.id,
-             generation=excluded.generation, canonical=excluded.canonical,
+             lease=excluded.lease, generation=excluded.generation, canonical=excluded.canonical,
              known_id=excluded.known_id, hashed=excluded.hashed RETURNING id",
             )
             .build_query_scalar()
@@ -70,12 +79,13 @@ impl Receipt {
 impl Discovery {
     pub(crate) async fn receipts(&self, range: RangeInclusive<i64>) -> Result<Vec<Receipt>> {
         Ok(sqlx::query_as(
-            "SELECT r.id,r.run_id,r.path,r.generation,r.canonical,r.known_id,r.hashed,
+            "SELECT r.id,r.run_id,r.lease,r.path,r.generation,r.canonical,r.known_id,r.hashed,
                     i.generation AS current_generation,i.device,i.inode,i.size,i.mtime_ns AS mtime,
                     i.sha256,i.pieces_root
              FROM scan_ready r JOIN scan_inputs i USING(path)
-             WHERE r.run_id=? AND r.id BETWEEN ? AND ? ORDER BY r.id LIMIT 32",
+             WHERE r.lease=? AND r.run_id=? AND r.id BETWEEN ? AND ? ORDER BY r.id LIMIT 32",
         )
+        .bind(self.lease)
         .bind(self.id)
         .bind(*range.start())
         .bind(*range.end())
