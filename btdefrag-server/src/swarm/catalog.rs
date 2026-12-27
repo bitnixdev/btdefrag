@@ -1260,14 +1260,17 @@ impl SeedCatalog {
             .await?
             .evaluate()
             .await?;
-        self.finish_manifest(evidence, data_directory).await
+        self.finish_manifest(evidence, data_directory, manifest::ReadTurn::Initial)
+            .await
+            .map(|(result, _)| result)
     }
 
     pub(super) async fn finish_manifest(
         &mut self,
         evidence: manifest::ResolvedManifest,
         data_directory: Option<&str>,
-    ) -> Result<AddTorrentResult> {
+        turn: manifest::ReadTurn,
+    ) -> Result<(AddTorrentResult, Option<crate::db::own::matching::Attempt>)> {
         let manifest::ResolvedManifest {
             search,
             proof,
@@ -1455,15 +1458,20 @@ impl SeedCatalog {
             .await;
 
         if bindings.is_empty() && failures.needs_retry() {
-            if attempt.defer_read_failure(&self.db).await? {
-                warn!("deferred incomplete local match for {info_hash_hex} until restart");
-                return Ok(AddTorrentResult {
-                    info_hash: info_hash_hex,
-                    name: meta.name,
-                    pieces_total: total_pieces,
-                    pieces_have: 0,
-                    state: "registered".into(),
-                });
+            // A delayed pass already has a durable retry reservation. If
+            // it fails too, leave the remaining restart budget untouched.
+            if turn == manifest::ReadTurn::Delayed || attempt.defer_read_failure(&self.db).await? {
+                warn!("deferred incomplete local match for {info_hash_hex}");
+                return Ok((
+                    AddTorrentResult {
+                        info_hash: info_hash_hex,
+                        name: meta.name,
+                        pieces_total: total_pieces,
+                        pieces_have: 0,
+                        state: "registered".into(),
+                    },
+                    (turn == manifest::ReadTurn::Initial).then_some(attempt),
+                ));
             }
             warn!("local match read retry limit reached for {info_hash_hex}");
         }
@@ -1556,13 +1564,16 @@ impl SeedCatalog {
             "registered"
         };
 
-        Ok(AddTorrentResult {
-            info_hash: info_hash_hex,
-            name,
-            pieces_total: total_pieces,
-            pieces_have,
-            state: state.to_string(),
-        })
+        Ok((
+            AddTorrentResult {
+                info_hash: info_hash_hex,
+                name,
+                pieces_total: total_pieces,
+                pieces_have,
+                state: state.to_string(),
+            },
+            None,
+        ))
     }
 
     async fn verify_stored_pieces(

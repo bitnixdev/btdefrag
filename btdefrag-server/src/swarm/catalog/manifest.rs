@@ -27,6 +27,17 @@ pub(super) struct ManagedCandidates {
     scope: crate::db::own::candidates::Scope,
 }
 
+pub(in crate::swarm) enum Recovery {
+    Startup(i64),
+    Delayed(Attempt),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::swarm) enum ReadTurn {
+    Initial,
+    Delayed,
+}
+
 pub(in crate::swarm) struct InterruptedManifest {
     candidates: ManagedCandidates,
     topic: [u8; 20],
@@ -69,22 +80,22 @@ impl SeedCatalog {
 
     pub(in crate::swarm) async fn reclaim_match(
         &self,
-        through: i64,
+        source: Recovery,
     ) -> Result<Option<([u8; 20], InterruptedManifest)>> {
-        Ok(self
-            .db
-            .reclaim_match(through)
-            .await?
-            .map(|(topic, attempt)| {
-                (
+        let claimed = match source {
+            Recovery::Startup(through) => self.db.reclaim_match(through).await?,
+            Recovery::Delayed(attempt) => attempt.retry(&self.db).await?,
+        };
+        Ok(claimed.map(|(topic, attempt)| {
+            (
+                topic,
+                InterruptedManifest {
                     topic,
-                    InterruptedManifest {
-                        topic,
-                        attempt,
-                        candidates: self.managed_candidates(),
-                    },
-                )
-            }))
+                    attempt,
+                    candidates: self.managed_candidates(),
+                },
+            )
+        }))
     }
 
     pub(super) fn managed_candidates(&self) -> ManagedCandidates {

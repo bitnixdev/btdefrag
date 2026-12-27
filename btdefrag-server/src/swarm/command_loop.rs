@@ -193,11 +193,18 @@ impl SeedingLoop {
                     self.complete_attach(result).await;
                     continue;
                 }
+                _=self.manifests.wakeup(),if self.manifests.waiting()&&!self.rx.is_closed()=>{
+                    self.resume_manifest().await;
+                    continue;
+                }
                 result = self.manifests.completed(), if self.manifests.running() => {
                     self.complete_manifest(result).await;
                     continue;
                 }
-                Some(cmd) = self.rx.recv() => cmd,
+                cmd=self.rx.recv(),if !self.rx.is_closed()||!self.rx.is_empty()=>{
+                    let Some(cmd)=cmd else{continue;};
+                    cmd
+                }
                 else => break,
             };
             if let Command::Scan {
@@ -286,6 +293,9 @@ impl SeedingLoop {
                 result=self.attachments.completed(),if self.attachments.running()=>{
                     early.invalidate();
                     self.complete_attach(result).await;
+                }
+                _=self.manifests.wakeup(),if self.manifests.waiting()&&!self.rx.is_closed()=>{
+                    self.resume_manifest().await;
                 }
                 result = self.manifests.completed(), if self.manifests.running() => {
                     early.invalidate();
@@ -418,6 +428,9 @@ impl SeedingLoop {
                 result=self.attachments.completed(),if self.attachments.running()=>{
                     self.complete_attach(result).await;
                     overlap.library=true;
+                }
+                _=self.manifests.wakeup(),if self.manifests.waiting()&&!self.rx.is_closed()=>{
+                    self.resume_manifest().await;
                 }
                 result=self.manifests.completed(),if self.manifests.running()=>{
                     self.complete_manifest(result).await;

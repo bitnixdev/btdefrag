@@ -507,17 +507,22 @@ impl OwnDb {
     /// Rotate the attempt id above the startup horizon before doing any work.
     /// This fences a prior worker and avoids spinning on a failed restoration.
     pub(crate) async fn reclaim_match(&self, through: i64) -> Result<Option<([u8; 20], Attempt)>> {
+        self.claim_match(i64::MIN, through).await
+    }
+
+    async fn claim_match(&self, first: i64, through: i64) -> Result<Option<([u8; 20], Attempt)>> {
         // Drive the ordered receipt index. A state-first join sorts the entire
         // registered catalog for every single claim under SQLite's writer lock.
         let row = sqlx::query_as::<_, (Vec<u8>, i64, Option<i64>)>(
             "INSERT OR REPLACE INTO manifest_matches(info_hash,last_location,recoverable,read_retries,candidate_checkpoint)
              SELECT m.info_hash,m.last_location,1,m.read_retries,m.candidate_checkpoint FROM manifest_matches m
              CROSS JOIN torrents t ON t.info_hash=m.info_hash
-             WHERE m.recoverable=1 AND m.id<=? AND t.state='registered'
+             WHERE m.recoverable=1 AND m.id BETWEEN ? AND ? AND t.state='registered'
                AND NOT EXISTS(SELECT 1 FROM download_sources ds CROSS JOIN downloads d ON d.id=ds.download_id
                    WHERE ds.info_hash=m.info_hash AND d.state IN ('pending','downloading'))
              ORDER BY m.id LIMIT 1 RETURNING info_hash,id,last_location",
         )
+        .bind(first)
         .bind(through)
         .fetch_optional(&self.pool)
         .await?;
@@ -678,6 +683,12 @@ impl Attempt {
             "candidate detached, withdrawn, paused or superseded"
         );
         Ok(())
+    }
+
+    /// Claim precisely the deferred receipt, never an older pending job
+    /// or a newer registration for the same topic. Rotate the lease as at boot.
+    pub(crate) async fn retry(self, db: &OwnDb) -> Result<Option<([u8; 20], Attempt)>> {
+        db.claim_match(self.id, self.id).await
     }
 
     /// Preserve a metadata-only match for another boot. The startup horizon

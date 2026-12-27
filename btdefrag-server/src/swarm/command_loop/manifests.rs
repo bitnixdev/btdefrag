@@ -1,9 +1,14 @@
+use crate::db::own::matching::Attempt;
 use std::collections::VecDeque;
+use tokio::time::{Duration, Instant};
+
+const RETRY_DELAY: Duration = Duration::from_millis(250);
+const RETRY_LIMIT: usize = 32;
 
 use super::SeedingLoop;
 use crate::swarm::catalog::{
     CatalogError,
-    manifest::{ManifestSearch, ResolvedManifest},
+    manifest::{ManifestSearch, ReadTurn, Recovery, ResolvedManifest},
 };
 use crate::torrent::Metainfo;
 use anyhow::Result;
@@ -20,6 +25,7 @@ struct Request {
     topic: [u8; 20],
     directory: Result<Option<String>>,
     reply: Option<ManifestReply>,
+    turn: ReadTurn,
 }
 
 /// One evaluation at a time, retaining FIFO among manifests and bounding
@@ -31,11 +37,35 @@ pub(super) struct Manifests {
     queued: VecDeque<(ManifestSearch, Request)>,
     active: Option<Request>,
     work: JoinSet<Result<ResolvedManifest>>,
+    delayed: VecDeque<(Instant, Attempt)>,
+    prefer_delayed: bool,
 }
 
 impl Manifests {
     pub(super) fn running(&self) -> bool {
         self.active.is_some()
+    }
+
+    fn defer(&mut self, attempt: Attempt) {
+        if self.delayed.len() < RETRY_LIMIT {
+            self.delayed
+                .push_back((Instant::now() + RETRY_DELAY, attempt));
+        } else {
+            log::debug!("manifest retry queue full; receipt remains pending for startup");
+        }
+    }
+
+    pub(super) fn waiting(&self) -> bool {
+        !self.running() && !self.delayed.is_empty()
+    }
+
+    pub(super) fn wakeup(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let deadline = self.delayed.front().map(|(at, _)| *at);
+        async move {
+            if let Some(at) = deadline {
+                tokio::time::sleep_until(at).await;
+            }
+        }
     }
 
     fn start(&mut self) {
@@ -77,22 +107,54 @@ impl SeedingLoop {
         if self.manifests.running() {
             return;
         }
-        let Some(through) = self.manifests.recover_through else {
-            return;
-        };
-        match self.catalog.reclaim_match(through).await {
-            Ok(Some((topic, job))) => {
-                self.manifests.active = Some(Request {
-                    topic,
-                    directory: Ok(None),
-                    reply: None,
-                });
-                self.manifests.work.spawn(job.evaluate());
-            }
-            Ok(None) => self.manifests.recover_through = None,
-            Err(e) => {
-                log::warn!("failed to reclaim interrupted manifest: {e:#}");
-                self.manifests.recover_through = None;
+        // Alternate within the recovery turn. A stale deferred token
+        // must not strand the startup backlog, or vice versa.
+        let mut turns = [ReadTurn::Initial, ReadTurn::Delayed];
+        if self.manifests.prefer_delayed {
+            turns.reverse();
+        }
+        for turn in turns {
+            let source = match turn {
+                ReadTurn::Initial => {
+                    let Some(through) = self.manifests.recover_through else {
+                        continue;
+                    };
+                    Recovery::Startup(through)
+                }
+                ReadTurn::Delayed => {
+                    if self.rx.is_closed() {
+                        continue;
+                    }
+                    let Some((_, attempt)) = self
+                        .manifests
+                        .delayed
+                        .pop_front_if(|(at, _)| *at <= Instant::now())
+                    else {
+                        continue;
+                    };
+                    Recovery::Delayed(attempt)
+                }
+            };
+            match self.catalog.reclaim_match(source).await {
+                Ok(Some((topic, job))) => {
+                    self.manifests.prefer_delayed = turn == ReadTurn::Initial;
+                    self.manifests.active = Some(Request {
+                        topic,
+                        directory: Ok(None),
+                        reply: None,
+                        turn,
+                    });
+                    self.manifests.work.spawn(job.evaluate());
+                    return;
+                }
+                result => {
+                    if let Err(e) = result {
+                        log::warn!("failed to reclaim interrupted manifest: {e:#}");
+                    }
+                    if turn == ReadTurn::Initial {
+                        self.manifests.recover_through = None;
+                    }
+                }
             }
         }
     }
@@ -126,6 +188,7 @@ impl SeedingLoop {
                         topic,
                         directory: Ok(directory),
                         reply: Some(reply),
+                        turn: ReadTurn::Initial,
                     },
                 ));
                 self.manifests.start();
@@ -144,11 +207,16 @@ impl SeedingLoop {
             .take()
             .expect("active manifest request");
         let result = match (evidence, request.directory) {
-            (Ok(evidence), Ok(directory)) => {
-                self.catalog
-                    .finish_manifest(evidence, directory.as_deref())
-                    .await
-            }
+            (Ok(evidence), Ok(directory)) => self
+                .catalog
+                .finish_manifest(evidence, directory.as_deref(), request.turn)
+                .await
+                .map(|(result, deferred)| {
+                    if let Some(attempt) = deferred {
+                        self.manifests.defer(attempt);
+                    }
+                    result
+                }),
             (Err(err), _) | (_, Err(err)) => Err(err),
         };
         self.emit_event();
