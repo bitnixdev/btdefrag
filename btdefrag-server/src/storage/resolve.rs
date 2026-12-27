@@ -797,6 +797,15 @@ pub(crate) struct PieceIndex {
     v1_short_buckets: BTreeMap<u64, V1ShortOffsetGroup>,
 }
 
+/// Logical input to piece digests vs bytes read, including sparse zeros.
+#[derive(Default, Debug)]
+struct CandidateCost {
+    read: u64,
+    hashed: u64,
+    full_piece_lengths: usize,
+    alignments: usize,
+}
+
 impl PieceIndex {
     pub(crate) fn build(targets: &[IndexedTarget]) -> Self {
         let mut v2_roots: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
@@ -1004,6 +1013,24 @@ impl PieceIndex {
         disk_size: i64,
         v2_root: Option<&[u8]>,
     ) -> std::io::Result<Vec<usize>> {
+        let start = std::time::Instant::now();
+        let mut cost = CandidateCost::default();
+        let result = self.measure_candidate(disk_path, disk_size, v2_root, &mut cost);
+        log::debug!(
+            "ingest candidate size={disk_size} {cost:?} hits={:?} elapsed_us={}",
+            result.as_ref().ok().map(Vec::len),
+            start.elapsed().as_micros()
+        );
+        result
+    }
+
+    fn measure_candidate(
+        &self,
+        disk_path: &Path,
+        disk_size: i64,
+        v2_root: Option<&[u8]>,
+        cost: &mut CandidateCost,
+    ) -> std::io::Result<Vec<usize>> {
         let mut hits = BTreeSet::new();
 
         if let Some(root) = v2_root
@@ -1061,13 +1088,17 @@ impl PieceIndex {
             }
             file.seek(SeekFrom::Start(0))?;
             let scan_limit = disk_size_u64.min(bucket.max_read_end);
+            cost.full_piece_lengths += 1;
+            cost.alignments += 1;
             let full_chunks = scan_limit / piece_len;
             let mut buf = vec![0u8; piece_len as usize];
             for chunk_idx in 0..full_chunks {
                 file.read_exact(&mut buf)?;
+                cost.read += buf.len() as u64;
                 if is_all_zero(&buf) {
                     continue;
                 }
+                cost.hashed += buf.len() as u64;
                 let hash = MerkleTree::from_data(&buf, piece_len, piece_len * 2).root();
                 if let Some(entries) = bucket.hashes.get(&hash) {
                     for &(target_id, expected_idx, max_cand) in entries {
@@ -1100,6 +1131,7 @@ impl PieceIndex {
             file.seek(SeekFrom::Start(offset))?;
             let mut buf = vec![0u8; max_len];
             file.read_exact(&mut buf)?;
+            cost.read += buf.len() as u64;
             if is_all_zero(&buf) {
                 continue;
             }
@@ -1113,6 +1145,7 @@ impl PieceIndex {
                 } else {
                     piece_len.saturating_add(1)
                 };
+                cost.hashed += slice.len() as u64;
                 let hash = MerkleTree::from_data(slice, piece_len, logical_file_size).root();
                 if let Some(entries) = bucket.hashes.get(&hash) {
                     for &(target_id, max_cand) in entries {
@@ -1144,6 +1177,8 @@ impl PieceIndex {
                 continue;
             }
 
+            cost.full_piece_lengths += 1;
+            cost.alignments += active.len();
             let plen = piece_len as usize;
             if active.len() == 1 && active[0].0 == 0 {
                 // Fast path: single aligned offset 0 bucket.
@@ -1154,7 +1189,9 @@ impl PieceIndex {
                 let mut buf = vec![0u8; plen];
                 while offset.saturating_add(piece_len) <= scan_limit {
                     file.read_exact(&mut buf)?;
+                    cost.read += buf.len() as u64;
                     if !is_all_zero(&buf) {
+                        cost.hashed += buf.len() as u64;
                         let digest: [u8; 20] = Sha1::digest(&buf).into();
                         if let Some(entries) = ob.hashes.get(&digest) {
                             for &(target_id, expected_offset, max_cand) in entries {
@@ -1192,6 +1229,7 @@ impl PieceIndex {
                             "candidate file truncated during piece-index scan",
                         ));
                     }
+                    cost.read += n as u64;
                     valid_len += n;
                 }
                 if valid_len < plen {
@@ -1206,6 +1244,7 @@ impl PieceIndex {
                         {
                             let slice = &win[rel..rel + plen];
                             if !is_all_zero(slice) {
+                                cost.hashed += slice.len() as u64;
                                 let digest: [u8; 20] = Sha1::digest(slice).into();
                                 if let Some(entries) = ob.hashes.get(&digest) {
                                     for &(target_id, expected_offset, max_cand) in entries {
@@ -1248,6 +1287,7 @@ impl PieceIndex {
             file.seek(SeekFrom::Start(offset))?;
             let mut buf = vec![0u8; max_len];
             file.read_exact(&mut buf)?;
+            cost.read += buf.len() as u64;
             if is_all_zero(&buf) {
                 continue;
             }
@@ -1256,6 +1296,7 @@ impl PieceIndex {
                 if is_all_zero(slice) {
                     continue;
                 }
+                cost.hashed += slice.len() as u64;
                 let digest: [u8; 20] = Sha1::digest(slice).into();
                 if let Some(entries) = bucket.hashes.get(&digest) {
                     for &(target_id, max_cand) in entries {
@@ -2080,8 +2121,13 @@ mod tests {
         assert_eq!(index.v1_buckets[&(PIECE_LEN as u64)].offsets.len(), 3);
 
         for (expected_tid, path, size) in files {
+            let mut cost = CandidateCost::default();
+            let hits = index.measure_candidate(&path, size, None, &mut cost)?;
+            assert_eq!(cost.full_piece_lengths, 1);
+            assert_eq!(cost.alignments, 3);
+            assert!(cost.hashed > cost.read, "{cost:?}");
             assert_eq!(
-                index.match_candidate_sync(&path, size, None),
+                hits,
                 vec![expected_tid],
                 "sliding window must match unaligned target {expected_tid}"
             );

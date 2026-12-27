@@ -146,7 +146,9 @@ impl FileStore {
             return Ok(rows);
         }
         // Hashes can wait behind another catalog command. Never publish stale evidence.
-        let mut tx = self.db.begin_scan_batch().await?;
+        use crate::storage::scan::observe_ingest;
+        let mut tx = observe_ingest("registration.begin", self.db.begin_scan_batch()).await?;
+        let started = std::time::Instant::now();
         for file in files {
             let PreparedFile {
                 path,
@@ -213,7 +215,12 @@ impl FileStore {
                 edited,
             }));
         }
-        tx.commit().await?;
+        observe_ingest("registration.commit", tx.commit()).await?;
+        log::debug!(
+            "ingest registration rows={} transaction_us={}",
+            rows.len(),
+            started.elapsed().as_micros()
+        );
         Ok(rows)
     }
 
@@ -302,7 +309,7 @@ impl FileDigest<'_> {
         self.hash_counted(None)
     }
 
-    fn hash_counted(
+    pub(super) fn hash_counted(
         &self,
         bytes: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<([u8; 32], Option<[u8; 32]>, i64, i64, i64, i64)> {

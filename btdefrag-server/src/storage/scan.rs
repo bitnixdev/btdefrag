@@ -15,6 +15,28 @@ use walkdir::WalkDir;
 
 use crate::storage::file_store::{FileStore, PreparedFile, RegisterResult, Registration};
 
+/// Sample the wait independently of the operation's own progress notifications.
+/// Keep polling the same future: a slow operation is never cancelled or restarted.
+pub(crate) async fn observe_ingest<T>(stage: &'static str, work: impl Future<Output = T>) -> T {
+    let start = tokio::time::Instant::now();
+    tokio::pin!(work);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(30), &mut work).await {
+            Ok(result) => {
+                log::debug!(
+                    "ingest stage={stage} elapsed_ms={}",
+                    start.elapsed().as_millis()
+                );
+                return result;
+            }
+            Err(_) => log::warn!(
+                "ingest waiting stage={stage} elapsed_s={}",
+                start.elapsed().as_secs()
+            ),
+        }
+    }
+}
+
 /// Progress while a directory scan is walking or registering files.
 pub enum ScanProgress {
     Walking,
@@ -272,29 +294,86 @@ mod tests {
     use super::*;
     use crate::db::own::OwnDb;
 
-    /// Compare worker counts on the same warm files, with a fresh index each run.
-    #[tokio::test]
-    #[ignore = "manual throughput probe; writes 128 MiB to a temporary directory"]
-    async fn scan_throughput() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut data = vec![0u8; 8 * 1024 * 1024];
-        for i in 0..16 {
-            data[0] = i;
-            std::fs::write(dir.path().join(i.to_string()), &data)?;
+    #[tokio::test(start_paused = true)]
+    async fn slow_operation_survives_multiple_observation_intervals() {
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(observe_ingest("matching.non_exact", rx));
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            assert!(!task.is_finished());
         }
-        for n in [1, 4] {
-            let db = OwnDb::connect_in_memory().await?;
-            let scan = DirectoryScan::new(FileStore::new(db)).with_workers(Some(n));
-            let (tx, _) = mpsc::channel(1);
-            let start = Instant::now();
-            let result = scan
-                .scan_directories(&[dir.path().display().to_string()], false, &tx)
-                .await?;
-            assert_eq!(result.seen_files.len(), 16, "{:?}", result.errors);
-            eprintln!(
-                "{n} workers: {:.1} MiB/s",
-                128.0 / start.elapsed().as_secs_f64()
-            );
+        tx.send(42).unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), 42);
+    }
+
+    /// Compare the same warm files with and without discovery and SQLite registration.
+    /// Run with --release --ignored --nocapture; use a fresh WAL database per scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "manual ingest baseline; writes up to 384 MiB to a temporary directory"]
+    async fn scan_throughput() -> Result<()> {
+        use crate::storage::file_store::FileDigest;
+        use rand::{RngCore, SeedableRng};
+
+        for (workload, count, sizes) in [
+            ("small", 2048, &[4096, 16384, 65536][..]),
+            ("large", 48, &[8 << 20][..]),
+            (
+                "mixed",
+                288,
+                &[1024, 16384, 65536, 1 << 20, 8 << 20, 4096, 8192, 32768][..],
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().join("input");
+            std::fs::create_dir(&root)?;
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x51ca);
+            let mut paths = Vec::new();
+            let mut total = 0u64;
+            for i in 0..count {
+                let mut data = vec![0; sizes[i % sizes.len()]];
+                rng.fill_bytes(&mut data);
+                let path = root.join(i.to_string());
+                std::fs::write(&path, &data)?;
+                paths.push(path);
+                total += data.len() as u64;
+            }
+
+            for n in [4, 8, 12, 16, 24] {
+                let bytes = Arc::new(AtomicU64::new(0));
+                let start = Instant::now();
+                let mut hashes = futures::stream::iter(paths.iter().cloned())
+                    .map(|path| {
+                        let bytes = bytes.clone();
+                        tokio::task::spawn_blocking(move || {
+                            FileDigest::new(&path).hash_counted(Some(&bytes))
+                        })
+                    })
+                    .buffer_unordered(n);
+                while let Some(result) = hashes.next().await {
+                    result??;
+                }
+                let standalone = start.elapsed();
+                assert_eq!(bytes.load(Ordering::Relaxed), total);
+
+                let db = OwnDb::connect(&dir.path().join(format!("{n}.db"))).await?;
+                let scan = DirectoryScan::new(FileStore::new(db)).with_workers(Some(n as u8));
+                let (tx, _) = mpsc::channel(1);
+                let start = Instant::now();
+                let result = scan
+                    .scan_directories(&[root.display().to_string()], false, &tx)
+                    .await?;
+                let elapsed = start.elapsed();
+                assert!(result.errors.is_empty(), "{:?}", result.errors);
+                assert_eq!(result.files_registered, count as u64);
+                assert_eq!(result.seen_files.len(), count);
+                let mib = total as f64 / 1048576.0;
+                eprintln!(
+                    "{workload} workers={n} files={count} MiB={mib:.1} standalone_MiB_s={:.1} scan_MiB_s={:.1} efficiency={:.1}%",
+                    mib / standalone.as_secs_f64(),
+                    mib / elapsed.as_secs_f64(),
+                    100.0 * standalone.as_secs_f64() / elapsed.as_secs_f64()
+                );
+            }
         }
         Ok(())
     }

@@ -8,6 +8,7 @@
 use log::{info, warn};
 use tokio::sync::mpsc;
 
+use crate::storage::scan::observe_ingest;
 use crate::swarm::catalog::SeedCatalog;
 use crate::swarm::commands::Command;
 use crate::web::events::{EventTx, StateEvent};
@@ -90,10 +91,18 @@ impl SeedingLoop {
                         tokio::select! {
                             result = &mut work => break result,
                             Some(batch) = batches.recv() => {
-                                let result = self.catalog.commit_scan_batch(batch.files).await;
+                                let result = observe_ingest("catalog.registration", self.catalog.commit_scan_batch(batch.files)).await;
                                 let _ = batch.reply.send(result);
                             }
-                            Some(other) = self.rx.recv() => self.handle_command(other).await,
+                            Some(other) = self.rx.recv() => {
+                                let stage = match &other {
+                                    Command::AddTorrent { .. } => "scan.blocked_by_add_torrent",
+                                    Command::RegisterMetainfo { .. } => "scan.blocked_by_registration",
+                                    Command::AttachPaths { .. } => "scan.blocked_by_attach",
+                                    _ => "scan.blocked_by_catalog_command",
+                                };
+                                observe_ingest(stage, self.handle_command(other)).await;
+                            }
                         }
                     }
                 };
@@ -280,6 +289,76 @@ mod tests {
     use crate::bep::bep_0052::metainfo::TorrentVersion;
     use crate::swarm::inbound::SwarmRoutes;
     use crate::tracker::TrackerClient;
+
+    /// Hold a real catalog command at its progress send, not with a slow disk
+    /// or a timing-dependent large torrent. Compare before/after scheduling changes.
+    #[tokio::test]
+    #[ignore = "manual catalog starvation baseline"]
+    async fn scan_during_blocked_catalog_command() -> anyhow::Result<()> {
+        use crate::storage::scan::ScanProgress;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("library");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("new.bin"), [17; 32768])?;
+        let torrent = dir.path().join("example.torrent");
+        std::fs::write(
+            &torrent,
+            b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee",
+        )?;
+        let catalog = SeedCatalog::new(
+            crate::db::own::OwnDb::connect_in_memory().await?,
+            SwarmRoutes::default(),
+            [1; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (tx, rx) = mpsc::channel(2);
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let actor = tokio::spawn(SeedingLoop::new(catalog, rx, events).run_catalog());
+        // Prevent even the first Walking notification until the actor takes AddTorrent.
+        let (progress_tx, mut progress) = mpsc::channel(16);
+        let gate = progress_tx.reserve_many(16).await.unwrap();
+        let (reply, scan) = oneshot::channel();
+        tx.send(Command::Scan {
+            paths: vec![root.display().to_string()],
+            include_dotfiles: false,
+            progress_tx: progress_tx.clone(),
+            reply,
+        })
+        .await
+        .unwrap();
+        let (add_tx, add_rx) = mpsc::channel(1);
+        let (reply, mut added) = oneshot::channel();
+        tx.send(Command::AddTorrent {
+            torrent_path: torrent.display().to_string(),
+            data_directory: None,
+            progress_tx: add_tx,
+            reply,
+        })
+        .await
+        .unwrap();
+        let limit = Duration::from_secs(5);
+        drop(timeout(limit, tx.reserve_many(2)).await?.unwrap());
+        drop(gate);
+        let first = timeout(Duration::from_millis(250), progress.recv()).await;
+        eprintln!(
+            "scan advanced during blocked command: {}",
+            matches!(first, Ok(Some(ScanProgress::Walking)))
+        );
+        assert!(matches!(
+            added.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(add_rx);
+        timeout(limit, added).await???;
+        assert_eq!(timeout(limit, scan).await???.files_registered, 1);
+        drop(tx);
+        timeout(limit, actor).await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn registration_completes_while_scan_progress_is_backpressured() -> anyhow::Result<()> {

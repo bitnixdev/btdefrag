@@ -1807,7 +1807,12 @@ impl SeedCatalog {
             return Ok(HashMap::new());
         }
         let check_proof = Arc::clone(proof);
-        let matches = tokio::task::spawn_blocking(move || {
+        log::debug!(
+            "ingest non_exact targets={} candidates={}",
+            indexed.len(),
+            ranged.len()
+        );
+        let matching = tokio::task::spawn_blocking(move || {
             let mut winners: HashMap<i32, (i64, String, MatchOutcome)> = HashMap::new();
             for cand in ranged {
                 let path = PathBuf::from(&cand.disk_path);
@@ -1833,8 +1838,8 @@ impl SeedCatalog {
                 }
             }
             winners
-        })
-        .await?;
+        });
+        let matches = crate::storage::scan::observe_ingest("matching.non_exact", matching).await?;
         Ok(matches)
     }
 
