@@ -30,7 +30,7 @@ pub(super) fn walk(
 
 impl DirectoryScan {
     pub(crate) fn import(self, dirs: Vec<String>) -> Result<Import> {
-        let concurrency = self.concurrency()?;
+        let concurrency = self.capacity.concurrency()?;
         // Return the iterator after each page. Never park a blocking thread
         // on a full channel: hashing can require the very same thread.
         let paths = async_stream::try_stream! {
@@ -53,7 +53,7 @@ impl DirectoryScan {
         let work = work::scheduled(
             paths.boxed(),
             self.file_store,
-            Arc::new(ScanHashes::default()),
+            Arc::new(ScanHashes::new(self.capacity)),
             concurrency,
             None,
         );

@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::sync::OnceCell;
 
 use super::{FileDigest, Identity, ScanDigest, Stamp};
+use crate::storage::capacity::IngestCapacity;
 
 /// Per-scan, never a persistent source of identity. A link-count or ctime
 /// change also separates reads even when an editor restores the old mtime.
@@ -22,13 +23,21 @@ struct Link {
     change: (i64, i64),
 }
 
-#[derive(Default)]
 pub(crate) struct ScanHashes {
+    capacity: IngestCapacity,
     bytes: AtomicU64,
     links: Mutex<HashMap<Link, Arc<OnceCell<ScanDigest>>>>,
 }
 
 impl ScanHashes {
+    pub(crate) fn new(capacity: IngestCapacity) -> Self {
+        Self {
+            capacity,
+            bytes: AtomicU64::new(0),
+            links: Mutex::default(),
+        }
+    }
+
     pub(crate) fn counted_bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
     }
@@ -63,7 +72,14 @@ impl Identity {
             .filter(|_| meta.nlink() > 1)
             .map(|scan| scan.link(stamp, meta));
         let read = async move {
+            // Only the digest owner competes for CPU. Waiting aliases,
+            // persisted hits and delayed retries occupy no permit.
+            let permit = match &scan {
+                Some(scan) => Some(scan.capacity.hash().await?),
+                None => None,
+            };
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let (sha, root, size, inode, device, mtime) = FileDigest::new(&canonical)
                     .hash_counted(scan.as_ref().map(|scan| &scan.bytes))?;
                 ensure!(

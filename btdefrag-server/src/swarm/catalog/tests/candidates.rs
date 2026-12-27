@@ -92,6 +92,61 @@ async fn exact_pages_preserve_hint_order_fallback_and_stronger_late_proofs() -> 
 }
 
 #[tokio::test]
+async fn catalog_scans_and_imports_share_hash_capacity_but_hits_and_probes_progress() -> Result<()>
+{
+    use futures::StreamExt;
+    use tokio::time::{Duration, timeout};
+    let catalog = test_catalog().await.with_scan_workers(Some(1));
+    let root = TempDir::new()?;
+    let cached = root.path().join("existing");
+    let new = root.path().join("added");
+    let import = root.path().join("attachment");
+    std::fs::write(&cached, [7; 16384])?;
+    std::fs::write(&new, [8; 16384])?;
+    std::fs::write(&import, [9; 16384])?;
+    catalog.register_file(&cached).await?;
+    let slot = catalog.capacity.hash().await?;
+    let (progress, _) = tokio::sync::mpsc::channel(1);
+    let scan = catalog.directory_scan();
+    let limit = Duration::from_secs(4);
+    let hit = timeout(
+        limit,
+        scan.scan_directories(&[cached.display().to_string()], false, &progress),
+    )
+    .await??;
+    assert_eq!(hit.files_skipped, 1);
+    let proof = Arc::new(CandidateProof::v1(
+        16384,
+        32768,
+        vec![sha1_hash(&[7; 16384]); 2],
+    ));
+    let found = timeout(
+        limit,
+        catalog
+            .managed_candidates()
+            .resolve_non_exact_batch(&proof, &[(0, 0, 32768)]),
+    )
+    .await??;
+    assert_eq!(found[&0].2.verified_pieces(), 1);
+
+    let dirs = [new.display().to_string()];
+    let mut added = Box::pin(scan.scan_directories(&dirs, false, &progress));
+    let mut pages = catalog
+        .directory_scan()
+        .import(vec![import.display().to_string()])?;
+    tokio::select! {
+        _=&mut added=>panic!("scan bypassed the shared slot"),
+        _=pages.next()=>panic!("import bypassed the shared slot"),
+        _=tokio::time::sleep(Duration::from_millis(100))=>{}
+    }
+    drop(slot);
+    let (done, page) = timeout(limit, async { tokio::join!(added, pages.next()) }).await?;
+    assert_eq!(done?.files_registered, 1);
+    assert_eq!(page.unwrap()?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn non_exact_pages_preserve_rank_alias_order_and_cross_size_hits() -> Result<()> {
     let catalog = test_catalog().await;
     let dir = TempDir::new()?;
@@ -134,6 +189,7 @@ async fn non_exact_pages_preserve_rank_alias_order_and_cross_size_hits() -> Resu
             &proof,
             &targets,
             workers,
+            &catalog.capacity,
             crate::db::own::candidates::Scope::Current,
             Arc::default(),
         )
@@ -197,6 +253,7 @@ async fn non_exact_throughput() -> Result<()> {
             &proof,
             &targets,
             workers,
+            &catalog.capacity,
             crate::db::own::candidates::Scope::Current,
             Arc::default(),
         )

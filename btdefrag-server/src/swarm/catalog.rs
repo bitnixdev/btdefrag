@@ -14,6 +14,7 @@ use crate::bep::{
     bep_0052::{layers::PieceLayers, layout::VerificationPlan, metainfo::TorrentVersion},
 };
 use crate::db::own::{OwnDb, TorrentState};
+use crate::storage::capacity::IngestCapacity;
 use crate::storage::file_store::{FileStore, RegisterResult, ScanWithdrawals};
 use crate::storage::layout::{TorrentFile, TorrentLayout};
 use crate::storage::resolve::{
@@ -138,7 +139,7 @@ pub struct SeedCatalog {
     /// deterministically produced zero hits, avoiding repeated disk hashing on
     /// unchanged rescans.
     scan_miss_cache: Arc<HashMap<i64, u64>>,
-    scan_workers: Option<u8>,
+    capacity: IngestCapacity,
 }
 
 impl SeedCatalog {
@@ -161,7 +162,7 @@ impl SeedCatalog {
             listen_port,
             active_swarms: HashMap::new(),
             scan_miss_cache: Arc::default(),
-            scan_workers: None,
+            capacity: IngestCapacity::configured(None),
             super_seed: false,
             http_seed: false,
         }
@@ -169,7 +170,7 @@ impl SeedCatalog {
 
     pub fn with_scan_workers(self, scan_workers: Option<u8>) -> Self {
         Self {
-            scan_workers,
+            capacity: IngestCapacity::configured(scan_workers),
             ..self
         }
     }
@@ -250,7 +251,7 @@ impl SeedCatalog {
     }
 
     pub(super) fn directory_scan(&self) -> DirectoryScan {
-        DirectoryScan::new(self.file_store.clone()).with_workers(self.scan_workers)
+        DirectoryScan::using(self.file_store.clone(), self.capacity.clone())
     }
 
     pub(super) async fn commit_scan_batch(

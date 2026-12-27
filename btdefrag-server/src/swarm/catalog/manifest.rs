@@ -21,7 +21,7 @@ pub(in crate::swarm) struct ResolvedManifest {
 
 pub(super) struct ManagedCandidates {
     db: OwnDb,
-    scan_workers: Option<u8>,
+    capacity: IngestCapacity,
     failures: Arc<ReadFailures>,
     excluded: Option<Arc<scan_match::Excluded>>,
     scope: crate::db::own::candidates::Scope,
@@ -90,7 +90,7 @@ impl SeedCatalog {
     pub(super) fn managed_candidates(&self) -> ManagedCandidates {
         ManagedCandidates {
             db: self.db.clone(),
-            scan_workers: self.scan_workers,
+            capacity: self.capacity.clone(),
             failures: Arc::default(),
             scope: crate::db::own::candidates::Scope::Current,
             excluded: None,
@@ -266,18 +266,15 @@ impl ManagedCandidates {
         proof: &Arc<CandidateProof>,
         targets: &[(i32, i64, i64)],
     ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
-        // Until matching and hashing share permits, cap concurrent candidate
-        // buffers (individual pieces can be 64 MiB). Respect single-worker scans.
-        let workers = self
-            .scan_workers
-            .map(usize::from)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
-            .clamp(1, 2);
+        // Each search still has at most two candidate buffers (individual
+        // pieces can be 64 MiB), even on hosts with many CPUs.
+        let workers = self.capacity.concurrency()?.min(2);
         let matching = candidates::resolve(
             &self.db,
             proof,
             targets,
             workers,
+            &self.capacity,
             self.scope,
             self.failures.clone(),
         );

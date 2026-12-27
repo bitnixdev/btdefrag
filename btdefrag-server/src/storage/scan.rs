@@ -1,3 +1,4 @@
+use crate::storage::capacity::IngestCapacity;
 mod imports;
 pub(crate) use imports::Import;
 mod queue;
@@ -105,15 +106,19 @@ impl ScanResult {
 pub struct DirectoryScan {
     matching: Option<mpsc::Sender<Discovery>>,
     file_store: FileStore,
-    workers: Option<u8>,
+    capacity: IngestCapacity,
 }
 
 impl DirectoryScan {
     pub fn new(file_store: FileStore) -> Self {
+        Self::using(file_store, IngestCapacity::configured(None))
+    }
+
+    pub(crate) fn using(file_store: FileStore, capacity: IngestCapacity) -> Self {
         Self {
             file_store,
             matching: None,
-            workers: None,
+            capacity,
         }
     }
 
@@ -124,8 +129,12 @@ impl DirectoryScan {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_workers(self, workers: Option<u8>) -> Self {
-        Self { workers, ..self }
+        Self {
+            capacity: IngestCapacity::configured(workers),
+            ..self
+        }
     }
 
     /// Scan the given directories, registering all regular files.
@@ -173,20 +182,6 @@ impl DirectoryScan {
         .await
     }
 
-    fn concurrency(&self) -> Result<usize> {
-        let concurrency = self.workers.map(usize::from).unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .min(32)
-        });
-        anyhow::ensure!(
-            (1..=32).contains(&concurrency),
-            "scan workers must be 1..=32"
-        );
-
-        Ok(concurrency)
-    }
-
     async fn process(
         &self,
         input: ScanInput<'_>,
@@ -194,7 +189,7 @@ impl DirectoryScan {
         batches: Option<mpsc::Sender<ScanBatch>>,
         include_paths: bool,
     ) -> Result<ScanResult> {
-        let concurrency = self.concurrency()?;
+        let concurrency = self.capacity.concurrency()?;
         let _ = progress_tx.send(ScanProgress::Walking).await;
         let (discovery, totals, paths, mut errors) = match input {
             ScanInput::Durable(run) => {
@@ -244,7 +239,7 @@ impl DirectoryScan {
         let mut edited_paths = Vec::new();
         let mut current = PathBuf::new();
         let started = Instant::now();
-        let hashes = Arc::new(ScanHashes::default());
+        let hashes = Arc::new(ScanHashes::new(self.capacity.clone()));
         let mut accounted = 0u64;
         let mut hashed_done = 0u64;
         let work = work::scheduled(

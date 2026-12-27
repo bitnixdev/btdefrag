@@ -108,13 +108,13 @@ pub(super) async fn resolve(
     proof: &Arc<CandidateProof>,
     targets: &[(i32, i64, i64)],
     workers: usize,
+    capacity: &crate::storage::capacity::IngestCapacity,
     scope: crate::db::own::candidates::Scope,
     failures: Arc<ReadFailures>,
 ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
     let specs = targets.to_vec();
     let proof = proof.clone();
-    let Some((search, min, max)) =
-        tokio::task::spawn_blocking(move || Search::build(proof, specs)).await?
+    let Some((search, min, max)) = capacity.probe(move || Search::build(proof, specs)).await?
     else {
         return Ok(HashMap::new());
     };
@@ -166,7 +166,7 @@ pub(super) async fn resolve(
             .map(|candidate| {
                 let search = search.clone();
                 let failures = failures.clone();
-                tokio::task::spawn_blocking(move || search.check(candidate, &failures))
+                capacity.probe(move || search.check(candidate, &failures))
             })
             .buffer_unordered(workers);
         while let Some(result) = work.next().await {

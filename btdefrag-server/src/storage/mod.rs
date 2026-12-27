@@ -1,3 +1,4 @@
+pub(crate) mod capacity;
 pub mod deduplication;
 pub mod file_store;
 pub mod layout;
