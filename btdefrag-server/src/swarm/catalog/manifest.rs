@@ -2,6 +2,7 @@
 //! The catalog remains the only owner of binding and swarm mutations.
 use super::*;
 use crate::db::own::matching::Attempt;
+use crate::storage::resolve::ReadFailures;
 
 pub(in crate::swarm) struct ManifestSearch {
     candidates: ManagedCandidates,
@@ -20,6 +21,7 @@ pub(in crate::swarm) struct ResolvedManifest {
 pub(super) struct ManagedCandidates {
     db: OwnDb,
     scan_workers: Option<u8>,
+    failures: Arc<ReadFailures>,
     scope: crate::db::own::candidates::Scope,
 }
 
@@ -86,6 +88,7 @@ impl SeedCatalog {
         ManagedCandidates {
             db: self.db.clone(),
             scan_workers: self.scan_workers,
+            failures: Arc::default(),
             scope: crate::db::own::candidates::Scope::Current,
         }
     }
@@ -181,8 +184,20 @@ impl ManifestSearch {
         })
     }
 
-    pub(super) fn into_parts(self) -> (Metainfo, Attempt, mpsc::Sender<AddTorrentProgress>) {
-        (self.meta, self.attempt, self.progress_tx)
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        Metainfo,
+        Attempt,
+        mpsc::Sender<AddTorrentProgress>,
+        Arc<ReadFailures>,
+    ) {
+        (
+            self.meta,
+            self.attempt,
+            self.progress_tx,
+            self.candidates.failures,
+        )
     }
 }
 
@@ -205,12 +220,13 @@ impl ManagedCandidates {
             if !by_root.is_empty() {
                 let ordered: Vec<&(i64, String)> = by_root.iter().collect();
                 if let Some(((id, path), outcome)) = proof
-                    .select_candidate_with_outcome(
+                    .select_reporting(
                         file_index,
                         file_offset,
                         file_size,
                         &ordered,
                         false,
+                        self.failures.clone(),
                     )
                     .await?
                     && outcome.is_complete()
@@ -227,7 +243,14 @@ impl ManagedCandidates {
             None => exact_candidates.iter().collect(),
         };
         let best: Option<(i64, String, MatchOutcome)> = proof
-            .select_candidate_with_outcome(file_index, file_offset, file_size, &ordered, false)
+            .select_reporting(
+                file_index,
+                file_offset,
+                file_size,
+                &ordered,
+                false,
+                self.failures.clone(),
+            )
             .await?
             .map(|((id, path), outcome)| (*id, path.clone(), outcome));
 
@@ -240,12 +263,13 @@ impl ManagedCandidates {
             let hinted_only: Vec<&(i64, String)> =
                 ordered.into_iter().filter(|c| h.is_hinted(c)).collect();
             if let Some(((id, path), outcome)) = proof
-                .select_candidate_with_outcome(
+                .select_reporting(
                     file_index,
                     file_offset,
                     file_size,
                     &hinted_only,
                     true,
+                    self.failures.clone(),
                 )
                 .await?
             {
@@ -271,7 +295,14 @@ impl ManagedCandidates {
             .map(usize::from)
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
             .clamp(1, 2);
-        let matching = candidates::resolve(&self.db, proof, targets, workers, self.scope);
+        let matching = candidates::resolve(
+            &self.db,
+            proof,
+            targets,
+            workers,
+            self.scope,
+            self.failures.clone(),
+        );
         crate::storage::scan::observe_ingest("matching.non_exact", matching).await
     }
 }

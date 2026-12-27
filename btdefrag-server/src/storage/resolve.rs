@@ -27,7 +27,7 @@ pub(crate) enum MatchOutcome {
     /// At least one non-zero cryptographic piece matched, while some pieces are
     /// missing, zero-holes, or differ (swiss cheese / truncated / modified boundary).
     Partial { verified: u32, total: u32 },
-    /// Zero pieces matched (or non-regular/synthetic/unreadable file, or sparse zero hole only).
+    /// Zero pieces matched (or non-regular/synthetic file, or sparse zero hole only).
     Mismatch,
     /// No wholly-contained piece or per-file digest is available for this entry.
     Unverifiable,
@@ -88,6 +88,46 @@ fn zero_merkle_slice(len: usize, piece_length: u64, file_size: u64) -> [u8; 32] 
     }
     let zeros = vec![0u8; len];
     MerkleTree::from_data(&zeros, piece_length, file_size).root()
+}
+
+/// Bounded accounting shared by exact lookup, the index, and hit verification.
+/// An inaccessible alias must not prevent checking a healthy alternative.
+#[derive(Default)]
+pub(crate) struct ReadFailures {
+    retryable: std::sync::atomic::AtomicUsize,
+    permanent: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadFailures {
+    pub(crate) fn checked<T>(&self, path: &Path, result: std::io::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.record(path, &error);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn record(&self, path: &Path, error: &std::io::Error) {
+        let retryable = super::transient_read(error.kind())
+            || error.kind() == std::io::ErrorKind::UnexpectedEof;
+        let count = if retryable {
+            &self.retryable
+        } else {
+            &self.permanent
+        };
+        if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            log::warn!(
+                "candidate read failed (retryable={retryable}) {}: {error}",
+                path.display()
+            );
+        }
+    }
+
+    pub(crate) fn needs_retry(&self) -> bool {
+        self.retryable.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
 }
 
 /// Cryptographic evidence carried by a torrent for selecting among disk candidates.
@@ -367,37 +407,48 @@ impl CandidateProof {
     ///
     /// To prevent false matches on sparse all-zero holes, a `Partial` match requires
     /// at least one verified NON-ZERO piece.
-    pub(crate) fn verify_path_sync(
+    pub(crate) fn try_verify_path_sync(
         &self,
         file_index: i32,
         file_offset: i64,
         file_size: i64,
         disk_path: &Path,
-    ) -> MatchOutcome {
+    ) -> std::io::Result<MatchOutcome> {
         if self.is_synthetic(file_index) {
-            return MatchOutcome::Mismatch;
+            return Ok(MatchOutcome::Mismatch);
         }
-        let Ok(meta) = std::fs::symlink_metadata(disk_path) else {
-            return MatchOutcome::Mismatch;
-        };
+        let meta = std::fs::symlink_metadata(disk_path)?;
         if !meta.is_file() {
-            return MatchOutcome::Mismatch;
+            return Ok(MatchOutcome::Mismatch);
         }
         let Ok(disk_size) = i64::try_from(meta.len()) else {
-            return MatchOutcome::Mismatch;
+            return Ok(MatchOutcome::Mismatch);
         };
+        self.verify_extent(file_index, file_offset, file_size, disk_path, disk_size)
+    }
+
+    // A short file is a valid candidate. A short read *within* its observed
+    // extent is a failed check, never evidence for a lower-ranked partial.
+    fn verify_extent(
+        &self,
+        file_index: i32,
+        file_offset: i64,
+        file_size: i64,
+        disk_path: &Path,
+        disk_size: i64,
+    ) -> std::io::Result<MatchOutcome> {
         if file_size == 0 {
-            return if disk_size == 0 {
+            return Ok(if disk_size == 0 {
                 MatchOutcome::Complete {
                     verified: 0,
                     total: 0,
                 }
             } else {
                 MatchOutcome::Mismatch
-            };
+            });
         }
         if disk_size == 0 {
-            return MatchOutcome::Mismatch;
+            return Ok(MatchOutcome::Mismatch);
         }
 
         let exact_size = disk_size == file_size;
@@ -412,16 +463,14 @@ impl CandidateProof {
             let count = v2.verification.num_pieces();
             let is_hybrid = !self.v1_hashes.is_empty();
             if is_hybrid && file_offset % self.piece_length != 0 {
-                return MatchOutcome::Mismatch;
+                return Ok(MatchOutcome::Mismatch);
             }
             let v1_start_piece = if is_hybrid {
                 (file_offset / self.piece_length) as u32
             } else {
                 0
             };
-            let Ok(mut file) = std::fs::File::open(disk_path) else {
-                return MatchOutcome::Mismatch;
-            };
+            let mut file = std::fs::File::open(disk_path)?;
             let mut verified = 0u32;
             let mut verified_nonzero = 0u32;
             for local_idx in 0..count {
@@ -429,15 +478,13 @@ impl CandidateProof {
                 let remaining = (file_size as u64).saturating_sub(piece_start);
                 let len = remaining.min(piece_len) as usize;
                 if len == 0 || len > MAX_PIECE as usize {
-                    return MatchOutcome::Mismatch;
+                    return Ok(MatchOutcome::Mismatch);
                 }
                 if piece_start.saturating_add(len as u64) > disk_size as u64 {
                     break;
                 }
                 let mut buf = vec![0u8; len];
-                if file.read_exact(&mut buf).is_err() {
-                    break;
-                }
+                file.read_exact(&mut buf)?;
                 let zero = is_all_zero(&buf);
                 let ok = if is_hybrid {
                     let v1_idx = v1_start_piece + local_idx;
@@ -470,9 +517,7 @@ impl CandidateProof {
         if piece_result.is_none() && !self.v1_hashes.is_empty() {
             let contained = self.contained_pieces(file_offset, file_size);
             if !contained.is_empty() {
-                let Ok(mut file) = std::fs::File::open(disk_path) else {
-                    return MatchOutcome::Mismatch;
-                };
+                let mut file = std::fs::File::open(disk_path)?;
                 let total = contained.len() as u32;
                 let covered_bytes: u64 = contained.iter().map(|&(_, _, len)| len as u64).sum();
                 let covers_entire_file = covered_bytes == file_size as u64;
@@ -485,13 +530,9 @@ impl CandidateProof {
                     let Some(&expected_hash) = self.v1_hashes.get(piece_idx as usize) else {
                         continue;
                     };
-                    if file.seek(SeekFrom::Start(read_offset)).is_err() {
-                        continue;
-                    }
+                    file.seek(SeekFrom::Start(read_offset))?;
                     let mut buf = vec![0u8; len];
-                    if file.read_exact(&mut buf).is_err() {
-                        continue;
-                    }
+                    file.read_exact(&mut buf)?;
                     let zero = is_all_zero(&buf);
                     if PieceHash::from(expected_hash).matches(&buf) {
                         verified += 1;
@@ -514,29 +555,23 @@ impl CandidateProof {
             if file_offset == 0 && file_size == self.total_size && exact_size {
                 let piece_len = self.piece_length as usize;
                 if piece_len == 0 || piece_len > MAX_PIECE as usize {
-                    return MatchOutcome::Mismatch;
+                    return Ok(MatchOutcome::Mismatch);
                 }
-                let Ok(mut file) = std::fs::File::open(disk_path) else {
-                    return MatchOutcome::Mismatch;
-                };
+                let mut file = std::fs::File::open(disk_path)?;
                 let mut leaves = Vec::with_capacity(tree.piece_count() as usize);
                 let mut remaining = file_size as usize;
-                let mut read_ok = true;
                 let mut any_nonzero = false;
                 while remaining > 0 {
                     let len = remaining.min(piece_len);
                     let mut buf = vec![0u8; len];
-                    if file.read_exact(&mut buf).is_err() {
-                        read_ok = false;
-                        break;
-                    }
+                    file.read_exact(&mut buf)?;
                     if !is_all_zero(&buf) {
                         any_nonzero = true;
                     }
                     leaves.push(Sha1::digest(&buf).into());
                     remaining -= len;
                 }
-                if read_ok && tree.clone().install(&leaves) {
+                if tree.clone().install(&leaves) {
                     let total = tree.piece_count();
                     piece_result = Some((total, if any_nonzero { total } else { 0 }, total, true));
                 }
@@ -555,9 +590,7 @@ impl CandidateProof {
                     .filter(|(idx, _, _)| tree.authenticated_leaf(*idx).is_some())
                     .collect();
                 if !auth_contained.is_empty() {
-                    let Ok(mut file) = std::fs::File::open(disk_path) else {
-                        return MatchOutcome::Mismatch;
-                    };
+                    let mut file = std::fs::File::open(disk_path)?;
                     let mut verified = 0u32;
                     let mut verified_nonzero = 0u32;
                     for (piece_idx, read_offset, len) in auth_contained {
@@ -567,13 +600,9 @@ impl CandidateProof {
                         let Some(expected_hash) = tree.authenticated_leaf(piece_idx) else {
                             continue;
                         };
-                        if file.seek(SeekFrom::Start(read_offset)).is_err() {
-                            continue;
-                        }
+                        file.seek(SeekFrom::Start(read_offset))?;
                         let mut buf = vec![0u8; len];
-                        if file.read_exact(&mut buf).is_err() {
-                            continue;
-                        }
+                        file.read_exact(&mut buf)?;
                         let zero = is_all_zero(&buf);
                         if PieceHash::from(expected_hash).matches(&buf) {
                             verified += 1;
@@ -589,44 +618,42 @@ impl CandidateProof {
                         covers_entire_file,
                     ));
                 } else if file_offset == 0 && file_size == self.total_size {
-                    return MatchOutcome::Mismatch;
+                    return Ok(MatchOutcome::Mismatch);
                 }
             }
         }
 
         // 4. BEP 47 per-file SHA-1 attribute hint (if present).
         if let Some(&expected_sha1) = self.sha1_hints.get(&file_index) {
-            let hint_matches = exact_size
-                && file_sha1(disk_path)
-                    .map(|actual| actual == expected_sha1)
-                    .unwrap_or(false);
+            let hint_matches =
+                exact_size && file_sha1(disk_path, disk_size as u64)? == expected_sha1;
             match piece_result {
                 Some((verified, verified_nonzero, total, _)) => {
                     if verified == total && total > 0 && hint_matches {
-                        return MatchOutcome::Complete { verified, total };
+                        return Ok(MatchOutcome::Complete { verified, total });
                     }
                     if verified_nonzero > 0 {
-                        return MatchOutcome::Partial { verified, total };
+                        return Ok(MatchOutcome::Partial { verified, total });
                     }
-                    return MatchOutcome::Mismatch;
+                    return Ok(MatchOutcome::Mismatch);
                 }
                 None => {
-                    return if hint_matches {
+                    return Ok(if hint_matches {
                         MatchOutcome::Complete {
                             verified: 1,
                             total: 1,
                         }
                     } else {
                         MatchOutcome::Mismatch
-                    };
+                    });
                 }
             }
         }
 
-        match piece_result {
+        Ok(match piece_result {
             Some((verified, verified_nonzero, total, covers_entire_file)) => {
                 if total == 0 {
-                    return MatchOutcome::Unverifiable;
+                    return Ok(MatchOutcome::Unverifiable);
                 }
                 if verified == total && exact_size {
                     if covers_entire_file {
@@ -649,7 +676,7 @@ impl CandidateProof {
                     MatchOutcome::Mismatch
                 }
             }
-        }
+        })
     }
 
     /// Select the best candidate in `candidates` that cryptographically verifies.
@@ -675,6 +702,19 @@ impl CandidateProof {
             .map(|(candidate, _)| candidate))
     }
 
+    #[cfg(test)]
+    fn verify_path_sync(
+        &self,
+        file_index: i32,
+        file_offset: i64,
+        file_size: i64,
+        path: &Path,
+    ) -> MatchOutcome {
+        self.try_verify_path_sync(file_index, file_offset, file_size, path)
+            .expect("read test candidate")
+    }
+
+    #[cfg(test)]
     pub(crate) async fn select_candidate_with_outcome<'a>(
         self: &Arc<Self>,
         file_index: i32,
@@ -682,6 +722,26 @@ impl CandidateProof {
         file_size: i64,
         candidates: &[&'a (i64, String)],
         allow_unverifiable: bool,
+    ) -> Result<Option<(&'a (i64, String), MatchOutcome)>> {
+        self.select_reporting(
+            file_index,
+            file_offset,
+            file_size,
+            candidates,
+            allow_unverifiable,
+            Arc::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn select_reporting<'a>(
+        self: &Arc<Self>,
+        file_index: i32,
+        file_offset: i64,
+        file_size: i64,
+        candidates: &[&'a (i64, String)],
+        allow_unverifiable: bool,
+        failures: Arc<ReadFailures>,
     ) -> Result<Option<(&'a (i64, String), MatchOutcome)>> {
         if candidates.is_empty() || self.is_synthetic(file_index) {
             return Ok(None);
@@ -692,7 +752,12 @@ impl CandidateProof {
             let mut best: Option<(usize, MatchOutcome)> = None;
             let mut first_unverifiable: Option<usize> = None;
             for (idx, path) in paths.iter().enumerate() {
-                let outcome = proof.verify_path_sync(file_index, file_offset, file_size, path);
+                let Some(outcome) = failures.checked(
+                    path,
+                    proof.try_verify_path_sync(file_index, file_offset, file_size, path),
+                ) else {
+                    continue;
+                };
                 match outcome {
                     MatchOutcome::Complete { .. } => return Some((idx, outcome)),
                     MatchOutcome::InteriorVerified { .. } | MatchOutcome::Partial { .. } => {
@@ -994,6 +1059,7 @@ impl PieceIndex {
 
     /// Find all `target_id`s that may match the candidate file at `disk_path`.
     /// Callers confirm and rank each hit with `CandidateProof::verify_path_sync`.
+    #[cfg(test)]
     pub(crate) fn match_candidate_sync(
         &self,
         disk_path: &Path,
@@ -1001,7 +1067,7 @@ impl PieceIndex {
         v2_root: Option<&[u8]>,
     ) -> Vec<usize> {
         self.try_match_candidate_sync(disk_path, disk_size, v2_root)
-            .unwrap_or_default()
+            .expect("index test candidate")
     }
 
     /// Like `match_candidate_sync`, returning `Err` on any open, seek, or read
@@ -1312,7 +1378,8 @@ impl PieceIndex {
     }
 }
 
-fn file_sha1(path: &Path) -> std::io::Result<[u8; 20]> {
+fn file_sha1(path: &Path, expected: u64) -> std::io::Result<[u8; 20]> {
+    let mut bytes = 0;
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha1::new();
     let mut buf = [0u8; 64 * 1024];
@@ -1321,7 +1388,11 @@ fn file_sha1(path: &Path) -> std::io::Result<[u8; 20]> {
         if n == 0 {
             break;
         }
+        bytes += n as u64;
         hasher.update(&buf[..n]);
+    }
+    if bytes != expected {
+        return Err(std::io::ErrorKind::ResourceBusy.into());
     }
     Ok(hasher.finalize().into())
 }
@@ -1333,6 +1404,85 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{RngCore, SeedableRng};
     use std::sync::Arc;
+
+    #[test]
+    fn short_read_is_not_a_truncated_match_or_a_digest_miss() -> Result<()> {
+        use std::io::ErrorKind;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("short");
+        let data = vec![0x42; 32768];
+        let hashes = sha1_pieces(&data, 16384);
+        let root: [u8; 20] = Sha1::digest(hashes.concat()).into();
+        let tree = MerkleTorrent::from_layout(&root, 16384, 32768)?;
+        assert!(tree.install(&hashes));
+        let layer = data
+            .chunks(16384)
+            .map(merkle_root)
+            .collect::<Vec<_>>()
+            .concat();
+        let proofs = [
+            CandidateProof::v1(16384, 32768, hashes.clone()),
+            CandidateProof::v2(16384, 32768).with_v2_file(
+                0,
+                32768,
+                merkle_root(&data),
+                Some(&layer),
+            ),
+            CandidateProof::v1(16384, 32768, hashes).with_v2_file(
+                0,
+                32768,
+                merkle_root(&data),
+                Some(&layer),
+            ),
+            CandidateProof::merkle(16384, 32768, Some(tree)),
+        ];
+        std::fs::write(&path, &data[..16384])?;
+        for proof in proofs {
+            assert_eq!(
+                proof.try_verify_path_sync(0, 0, 32768, &path)?,
+                MatchOutcome::Partial {
+                    verified: 1,
+                    total: 2
+                }
+            );
+            // Same physical bytes after a stat of the original full file.
+            assert_eq!(
+                proof
+                    .verify_extent(0, 0, 32768, &path, 32768)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+        let hint =
+            CandidateProof::v1(16384, 32768, vec![]).with_sha1_hint(0, Sha1::digest(&data).into());
+        assert_eq!(
+            hint.verify_extent(0, 0, 32768, &path, 32768)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ResourceBusy
+        );
+        assert_eq!(
+            hint.try_verify_path_sync(0, 0, 32768, &dir.path().join("gone"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        let failures = ReadFailures::default();
+        assert!(
+            failures
+                .checked::<()>(&path, Err(ErrorKind::PermissionDenied.into()))
+                .is_none()
+        );
+        assert!(!failures.needs_retry());
+        assert!(
+            failures
+                .checked::<()>(&path, Err(ErrorKind::UnexpectedEof.into()))
+                .is_none()
+        );
+        assert!(failures.needs_retry());
+        Ok(())
+    }
 
     fn sha1_pieces(stream: &[u8], piece_len: usize) -> Vec<[u8; 20]> {
         stream

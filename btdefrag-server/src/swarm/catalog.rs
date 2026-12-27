@@ -1159,7 +1159,7 @@ impl SeedCatalog {
             Vec<i64>,
             Vec<String>,
         ) = tokio::task::spawn_blocking(move || {
-            let mut current_ranks: HashMap<usize, Option<(u8, u32)>> = HashMap::new();
+            let mut current_ranks = HashMap::new();
             let mut best_by_target: HashMap<usize, ((u8, u32), Vec<(usize, MatchOutcome)>)> =
                 HashMap::new();
             let mut tied_with_current: HashMap<usize, Vec<(usize, MatchOutcome)>> = HashMap::new();
@@ -1189,27 +1189,48 @@ impl SeedCatalog {
                 }
                 for target_id in hits {
                     let spec = &verify_specs[target_id];
-                    let outcome = spec.proof.verify_path_sync(
+                    let outcome = match spec.proof.try_verify_path_sync(
                         spec.file_index,
                         spec.file_offset,
                         spec.file_size,
                         &path,
-                    );
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            io_errors.push(format!(
+                                "{}: candidate verification failed: {error}",
+                                cand.disk_path
+                            ));
+                            continue;
+                        }
+                    };
                     let Some(rank) = outcome.rank() else {
                         continue;
                     };
-                    let current_rank = *current_ranks.entry(target_id).or_insert_with(|| {
-                        spec.current_disk_path.as_deref().and_then(|cur_path| {
-                            spec.proof
-                                .verify_path_sync(
-                                    spec.file_index,
-                                    spec.file_offset,
-                                    spec.file_size,
-                                    std::path::Path::new(cur_path),
-                                )
-                                .rank()
-                        })
-                    });
+                    // A missing binding can be relocated. Any other failed
+                    // read leaves its rank unknown, not worse than a partial.
+                    let Ok(current_rank) = *current_ranks.entry(target_id).or_insert_with(|| {
+                        let Some(path) = spec.current_disk_path.as_deref() else {
+                            return Ok(None);
+                        };
+                        match spec.proof.try_verify_path_sync(
+                            spec.file_index,
+                            spec.file_offset,
+                            spec.file_size,
+                            std::path::Path::new(path),
+                        ) {
+                            Ok(outcome) => Ok(outcome.rank()),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                            Err(e) => {
+                                io_errors.push(format!(
+                                    "{path}: bound candidate verification failed: {e}"
+                                ));
+                                Err(())
+                            }
+                        }
+                    }) else {
+                        continue;
+                    };
 
                     if let Some(cur) = current_rank {
                         if rank < cur {
@@ -1719,13 +1740,17 @@ impl SeedCatalog {
             let file_index = u.file_index;
             let file_offset = u.file_offset;
             let outcome = tokio::task::spawn_blocking(move || {
-                proof.verify_path_sync(file_index, file_offset, size, &disk_path)
+                proof.try_verify_path_sync(file_index, file_offset, size, &disk_path)
             })
-            .await;
-
-            if let Ok(outcome) = outcome
-                && let Some(rank) = outcome.rank()
-            {
+            .await?;
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    warn!("candidate verification failed for {}: {e}", u.disk_path);
+                    continue;
+                }
+            };
+            if let Some(rank) = outcome.rank() {
                 let key = (u.info_hash.clone(), u.file_index);
                 let replace = best_by_entry
                     .get(&key)
@@ -2340,7 +2365,7 @@ impl SeedCatalog {
             mut exact_matches,
             file_offsets,
         } = evidence;
-        let (meta, attempt, progress_tx) = search.into_parts();
+        let (meta, attempt, progress_tx, failures) = search.into_parts();
         if self.active_swarms.contains_key(&meta.info_hash) {
             return Err(CatalogError::conflict("torrent already seeding").into());
         }
@@ -2390,7 +2415,7 @@ impl SeedCatalog {
                     let file_index = fm.file_index;
                     let file_size = fm.size;
                     let outcome = tokio::task::spawn_blocking(move || {
-                        check_proof.verify_path_sync(
+                        check_proof.try_verify_path_sync(
                             file_index,
                             current_offset,
                             file_size,
@@ -2398,23 +2423,29 @@ impl SeedCatalog {
                         )
                     })
                     .await?;
-                    let allow_fallback =
-                        if outcome == crate::storage::resolve::MatchOutcome::Mismatch {
-                            matches!(meta.verification, Verification::Merkle(_))
-                                && tokio::fs::symlink_metadata(&fallback)
+                    match outcome {
+                        // Unverified explicit Merkle candidates may proceed to
+                        // full-root verification; a failed read cannot.
+                        Ok(MatchOutcome::Mismatch)
+                            if !matches!(meta.verification, Verification::Merkle(_))
+                                || !tokio::fs::symlink_metadata(&fallback)
                                     .await
-                                    .is_ok_and(|m| m.is_file() && m.len() as i64 <= fm.size)
-                        } else {
-                            true
-                        };
-                    if allow_fallback {
-                        Some((fallback, outcome))
-                    } else {
-                        warn!(
-                            "rejected data_directory fallback {:?} for {:?}: content verification failed",
-                            fallback, fm.path
-                        );
-                        None
+                                    .is_ok_and(|m| m.is_file() && m.len() as i64 <= fm.size) =>
+                        {
+                            warn!(
+                                "rejected data_directory fallback {:?} for {:?}: content verification failed",
+                                fallback, fm.path
+                            );
+                            None
+                        }
+                        Ok(outcome) => Some((fallback, outcome)),
+                        Err(error) => {
+                            warn!(
+                                "cannot verify data_directory fallback {:?}: {error}",
+                                fallback
+                            );
+                            None
+                        }
                     }
                 } else {
                     None
@@ -2456,14 +2487,14 @@ impl SeedCatalog {
                             let index = fm.file_index;
                             let size = fm.size;
                             let refreshed = tokio::task::spawn_blocking(move || {
-                                check.verify_path_sync(
+                                check.try_verify_path_sync(
                                     index,
                                     current_offset,
                                     size,
                                     std::path::Path::new(&path),
                                 )
                             })
-                            .await?;
+                            .await??;
                             anyhow::ensure!(
                                 refreshed == outcome,
                                 "candidate evidence changed during refresh"
@@ -2477,7 +2508,13 @@ impl SeedCatalog {
                         resolved
                     }
                     Err(e) => {
-                        warn!("failed to refresh matched file {path}: {e}");
+                        if expected.is_some()
+                            && let Some(io) = e.downcast_ref::<std::io::Error>()
+                        {
+                            failures.record(std::path::Path::new(&path), io);
+                        } else {
+                            warn!("failed to refresh matched file {path}: {e}");
+                        }
                         String::new()
                     }
                 }
@@ -2508,6 +2545,19 @@ impl SeedCatalog {
             })
             .await;
 
+        if bindings.is_empty() && failures.needs_retry() {
+            if attempt.defer_read_failure(&self.db).await? {
+                warn!("deferred incomplete local match for {info_hash_hex} until restart");
+                return Ok(AddTorrentResult {
+                    info_hash: info_hash_hex,
+                    name: meta.name,
+                    pieces_total: total_pieces,
+                    pieces_have: 0,
+                    state: "registered".into(),
+                });
+            }
+            warn!("local match read retry limit reached for {info_hash_hex}");
+        }
         attempt.publish(&self.db, &bindings).await?;
 
         // Warn about files that have a disk_path set but the file is missing on disk

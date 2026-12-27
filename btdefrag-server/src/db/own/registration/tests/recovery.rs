@@ -136,6 +136,70 @@ async fn interrupted_matches_preserve_location_fence_and_exclude_live_admissions
 }
 
 #[tokio::test]
+async fn candidate_read_retries_survive_restart_without_blocking_healthy_copies() -> Result<()> {
+    for length in [16384, 32768] {
+        let dir = tempfile::tempdir()?;
+        let database = dir.path().join("own.sqlite");
+        let path = dir.path().join("candidate");
+        let offline = dir.path().join("offline");
+        let db = OwnDb::connect(&database).await?;
+        std::fs::write(&path, vec![7; length])?;
+        FileStore::new(db.clone()).register_file(&path).await?;
+        std::fs::rename(&path, &offline)?;
+        let meta = partial("recover")?;
+        db.register_manifest(&meta, &[3; 20], None, None).await?;
+        boot(&db).await?;
+        assert_eq!(db.count_have_pieces(&meta.info_hash).await?.0, 0);
+        assert!(db.interrupted_matches().await?.is_some());
+        db.pool.close().await;
+        std::fs::rename(&offline, &path)?;
+        let db = OwnDb::connect(&database).await?;
+        boot(&db).await?;
+        assert_eq!(
+            db.count_have_pieces(&meta.info_hash).await?.0,
+            length as u32 / 16384
+        );
+        assert!(db.interrupted_matches().await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn candidate_read_retries_are_bounded_and_decoys_finish_immediately() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("candidate");
+    let db = OwnDb::connect_in_memory().await?;
+    let store = FileStore::new(db.clone());
+    let meta = partial("budget")?;
+    std::fs::write(&path, [8; 16384])?;
+    store.register_file(&path).await?;
+    db.register_manifest(&meta, &[3; 20], None, None).await?;
+    boot(&db).await?;
+    assert!(db.interrupted_matches().await?.is_none());
+    std::fs::remove_file(&path)?;
+    db.register_manifest(&meta, &[3; 20], None, None).await?;
+    for retries in 1..=3 {
+        boot(&db).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT read_retries FROM manifest_matches")
+                .fetch_one(&db.pool)
+                .await?,
+            retries
+        );
+    }
+    boot(&db).await?;
+    assert!(db.interrupted_matches().await?.is_none());
+    let good = dir.path().join("good");
+    std::fs::write(&good, [7; 16384])?;
+    store.register_file(&good).await?;
+    db.register_manifest(&meta, &[3; 20], None, None).await?;
+    boot(&db).await?;
+    assert_eq!(db.count_have_pieces(&meta.info_hash).await?, (1, 2));
+    assert!(db.interrupted_matches().await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_matches_are_atomic_and_skip_active_downloads() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let meta = Metainfo::parse(&torrent(0, false)?)?;

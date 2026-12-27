@@ -1,5 +1,5 @@
 //! Keep a bounded set of reads moving even while SQLite commits the previous batch.
-use std::{io::ErrorKind, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use futures::{Stream, StreamExt};
@@ -12,17 +12,9 @@ type Input = Result<(PathBuf, u64, Option<Observation>)>;
 type Completed = (PathBuf, u64, Result<PreparedFile>);
 
 fn transient(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-        matches!(
-            e.kind(),
-            ErrorKind::NotFound
-                | ErrorKind::Interrupted
-                | ErrorKind::WouldBlock
-                | ErrorKind::TimedOut
-                | ErrorKind::ResourceBusy
-                | ErrorKind::StaleNetworkFileHandle
-        )
-    })
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| crate::storage::transient_read(e.kind()))
 }
 
 pub(super) fn scheduled(

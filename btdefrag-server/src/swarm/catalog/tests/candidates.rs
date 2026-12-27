@@ -44,6 +44,7 @@ async fn non_exact_pages_preserve_rank_alias_order_and_cross_size_hits() -> Resu
             &targets,
             workers,
             crate::db::own::candidates::Scope::Current,
+            Arc::default(),
         )
         .await?;
         assert_eq!(found.len(), 2);
@@ -106,6 +107,7 @@ async fn non_exact_throughput() -> Result<()> {
             &targets,
             workers,
             crate::db::own::candidates::Scope::Current,
+            Arc::default(),
         )
         .await?;
         let seconds = start.elapsed().as_secs_f64();

@@ -5,6 +5,7 @@ use super::{
     max_partial_candidate_size,
 };
 use crate::db::own::candidates::Candidate;
+use crate::storage::resolve::ReadFailures;
 use futures::{StreamExt, stream};
 use std::cmp::Reverse;
 use std::path::Path;
@@ -48,21 +49,33 @@ impl Search {
         ))
     }
 
-    fn check(&self, candidate: Candidate) -> (Arc<Candidate>, Vec<(i32, MatchOutcome)>) {
+    fn check(
+        &self,
+        candidate: Candidate,
+        failures: &ReadFailures,
+    ) -> (Arc<Candidate>, Vec<(i32, MatchOutcome)>) {
         let path = Path::new(&candidate.path);
         let mut matches = Vec::new();
-        for id in self.index.match_candidate_sync(
+        let hits = self.index.try_match_candidate_sync(
             path,
             candidate.size,
             candidate.v2_pieces_root.as_deref(),
-        ) {
+        );
+        let Some(hits) = failures.checked(path, hits) else {
+            return (Arc::new(candidate), matches);
+        };
+        for id in hits {
             let t = &self.targets[id];
             if candidate.size == t.file_size {
                 continue;
             }
-            let outcome = t
-                .proof
-                .verify_path_sync(t.file_index, t.file_offset, t.file_size, path);
+            let Some(outcome) = failures.checked(
+                path,
+                t.proof
+                    .try_verify_path_sync(t.file_index, t.file_offset, t.file_size, path),
+            ) else {
+                continue;
+            };
             if outcome.rank().is_some() {
                 matches.push((t.file_index, outcome));
             }
@@ -95,6 +108,7 @@ pub(super) async fn resolve(
     targets: &[(i32, i64, i64)],
     workers: usize,
     scope: crate::db::own::candidates::Scope,
+    failures: Arc<ReadFailures>,
 ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
     let specs = targets.to_vec();
     let proof = proof.clone();
@@ -121,7 +135,8 @@ pub(super) async fn resolve(
         let mut work = stream::iter(candidates)
             .map(|candidate| {
                 let search = search.clone();
-                tokio::task::spawn_blocking(move || search.check(candidate))
+                let failures = failures.clone();
+                tokio::task::spawn_blocking(move || search.check(candidate, &failures))
             })
             .buffer_unordered(workers);
         while let Some(result) = work.next().await {
