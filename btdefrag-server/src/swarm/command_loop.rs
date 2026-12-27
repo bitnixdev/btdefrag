@@ -147,7 +147,7 @@ impl SeedingLoop {
                     self.complete_manifest(result).await;
                     continue;
                 }
-                Some(cmd) = self.rx.recv(), if self.manifests.has_room(self.rx.max_capacity()) => cmd,
+                Some(cmd) = self.rx.recv() => cmd,
                 else => break,
             };
             if let Command::Scan {
@@ -211,7 +211,7 @@ impl SeedingLoop {
                     let _ = batch.reply.send(result);
                 }
                 result = self.manifests.completed(), if self.manifests.running() => self.complete_manifest(result).await,
-                Some(other) = self.rx.recv(), if self.manifests.has_room(self.rx.max_capacity()) => {
+                Some(other) = self.rx.recv() => {
                     let stage = match &other {
                         Command::AddTorrent { .. } => "catalog.scan_edits.blocked_by_add_torrent",
                         Command::RegisterMetainfo { .. } => "catalog.scan_edits.blocked_by_registration",
@@ -389,6 +389,7 @@ impl SeedingLoop {
 mod tests {
     mod matching;
     use super::*;
+    use crate::swarm::commands::CommandQueue;
     use std::sync::Arc;
     use tokio::sync::oneshot;
 
@@ -424,7 +425,7 @@ mod tests {
             None,
             Arc::new(TrackerClient::new()),
         );
-        let (tx, rx) = mpsc::channel(2);
+        let (tx, rx) = CommandQueue::channel(1);
         let (events, _) = tokio::sync::broadcast::channel(8);
         let actor = tokio::spawn(SeedingLoop::new(catalog, rx, events).run_catalog());
         // Prevent even the first Walking notification until the actor takes AddTorrent.
@@ -441,7 +442,7 @@ mod tests {
         .await
         .unwrap();
         let (add_tx, add_rx) = mpsc::channel(1);
-        let (reply, mut added) = oneshot::channel();
+        let (reply, mut added) = tx.manifest_reply().await;
         tx.send(Command::AddTorrent {
             torrent_path: torrent.display().to_string(),
             data_directory: None,
@@ -451,7 +452,16 @@ mod tests {
         .await
         .unwrap();
         let limit = Duration::from_secs(5);
-        drop(timeout(limit, tx.reserve_many(2)).await?.unwrap());
+        // A control behind the upload must still reach the actor while the
+        // only manifest slot is occupied and scan progress cannot drain.
+        let (reply, removed) = oneshot::channel();
+        tx.send(Command::UnregisterFile {
+            file: crate::swarm::commands::FileRef::Id(999),
+            reply,
+        })
+        .await
+        .unwrap();
+        assert!(!timeout(limit, removed).await???.0);
         drop(gate);
         timeout(limit, async {
             while let Some(event) = progress.recv().await {
@@ -495,7 +505,7 @@ mod tests {
             None,
             Arc::new(TrackerClient::new()),
         );
-        let (tx, rx) = mpsc::channel(4);
+        let (tx, rx) = CommandQueue::channel(4);
         let (events, _) = tokio::sync::broadcast::channel(8);
         let actor = tokio::spawn(SeedingLoop::new(catalog, rx, events).run());
         let (progress_tx, mut progress) = mpsc::channel(1);
@@ -514,7 +524,7 @@ mod tests {
             vec![],
             vec![],
         )?;
-        let (reply, registered) = oneshot::channel();
+        let (reply, registered) = tx.manifest_reply().await;
         tx.send(Command::RegisterMetainfo {
             meta: Box::new(meta),
             data_directory: None,

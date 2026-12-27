@@ -9,10 +9,9 @@ use std::sync::Arc;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post};
 use axum::{Extension, Router};
-use tokio::sync::mpsc;
 
 use crate::db::own::OwnDb;
-use crate::swarm::commands::Command;
+use crate::swarm::commands::CommandQueue;
 use crate::swarm::downloads::Downloads;
 use crate::swarm::pending_magnets::PendingMagnets;
 use crate::tracker::ExtraTrackers;
@@ -26,7 +25,7 @@ const MAX_TORRENT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 pub struct AppState {
     pub db: OwnDb,
     pub events: EventTx,
-    pub command_tx: Option<mpsc::Sender<Command>>,
+    pub command_tx: Option<CommandQueue>,
     pub downloads: Option<Arc<tokio::sync::Mutex<Downloads>>>,
     pub pending_magnets: Option<Arc<PendingMagnets>>,
     pub extra_trackers: Option<ExtraTrackers>,

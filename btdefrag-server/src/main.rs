@@ -19,7 +19,7 @@ use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
 use crate::swarm::catalog::SeedCatalog;
 use crate::swarm::command_loop::SeedingLoop;
-use crate::swarm::commands::Command;
+use crate::swarm::commands::CommandQueue;
 use crate::swarm::downloads::Downloads;
 use crate::swarm::inbound::{InboundPeers, SwarmRoutes};
 
@@ -495,7 +495,7 @@ async fn main() -> Result<()> {
         .http_seeding(args.http_seed_listen.is_some());
 
         // Create command channel (buffer 64 for natural backpressure)
-        let (tx, rx) = tokio::sync::mpsc::channel::<Command>(64);
+        let (tx, rx) = CommandQueue::channel(64);
 
         // Spawn the seeding loop actor — it resumes seeding on startup
         let seeding = SeedingLoop::new(coordinator, rx, event_tx.clone())

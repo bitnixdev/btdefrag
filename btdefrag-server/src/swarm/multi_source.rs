@@ -112,7 +112,7 @@ pub struct MultiSourceDownload {
     sources: Vec<Arc<DownloadSource>>,
     transfer: Transfer,
     bytes_downloaded: i64,
-    seeding_tx: Option<tokio::sync::mpsc::Sender<crate::swarm::commands::Command>>,
+    seeding_tx: Option<crate::swarm::commands::CommandQueue>,
 }
 
 /// A magnet may select thousands of files. Compute the wire offsets,
@@ -423,7 +423,7 @@ impl MultiSourceDownload {
 
     pub(super) fn with_seeding(
         mut self,
-        seeding_tx: Option<tokio::sync::mpsc::Sender<crate::swarm::commands::Command>>,
+        seeding_tx: Option<crate::swarm::commands::CommandQueue>,
     ) -> Self {
         self.seeding_tx = seeding_tx;
         self

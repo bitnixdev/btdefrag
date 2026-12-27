@@ -90,6 +90,57 @@ impl RegistrationGate {
     }
 }
 
+/// Reserve manifest capacity before entering the common command channel.
+/// Waiting uploads cannot occupy the actor's control or scan intake.
+#[derive(Clone)]
+pub struct CommandQueue {
+    tx: mpsc::Sender<Command>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl CommandQueue {
+    pub fn channel(capacity: usize) -> (Self, mpsc::Receiver<Command>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (
+            Self {
+                tx,
+                slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
+            },
+            rx,
+        )
+    }
+
+    pub async fn send(&self, command: Command) -> Result<(), mpsc::error::SendError<Command>> {
+        self.tx.send(command).await
+    }
+
+    pub async fn manifest_reply(
+        &self,
+    ) -> (ManifestReply, oneshot::Receiver<Result<AddTorrentResult>>) {
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("manifest semaphore is never closed");
+        let (tx, rx) = oneshot::channel();
+        (ManifestReply { tx, _slot: slot }, rx)
+    }
+}
+
+/// Capacity follows the work, not the caller. A disconnected client must
+/// not free a slot while its admitted search is still running.
+pub struct ManifestReply {
+    tx: oneshot::Sender<Result<AddTorrentResult>>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl ManifestReply {
+    pub fn send(self, result: Result<AddTorrentResult>) -> Result<(), Result<AddTorrentResult>> {
+        self.tx.send(result)
+    }
+}
+
 /// Commands that mutate seeding state. Each variant carries a oneshot sender
 /// for the reply so the API handler can await the result.
 pub enum Command {
@@ -97,14 +148,14 @@ pub enum Command {
         torrent_path: String,
         data_directory: Option<String>,
         progress_tx: mpsc::Sender<AddTorrentProgress>,
-        reply: oneshot::Sender<Result<AddTorrentResult>>,
+        reply: ManifestReply,
     },
     RegisterMetainfo {
         meta: Box<Metainfo>,
         data_directory: Option<String>,
         preferred_topic: Option<[u8; 20]>,
         gate: RegistrationGate,
-        reply: oneshot::Sender<Result<AddTorrentResult>>,
+        reply: ManifestReply,
     },
     AttachPaths {
         info_hash: [u8; 20],

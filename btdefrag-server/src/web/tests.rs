@@ -18,7 +18,7 @@ use crate::bep::bep_0052::metainfo::TorrentVersion;
 use crate::db::own::{OwnDb, TorrentState};
 use crate::storage::layout::TorrentFile;
 use crate::swarm::catalog::DetachResult;
-use crate::swarm::commands::{Command, FileRef};
+use crate::swarm::commands::{Command, CommandQueue, FileRef};
 use crate::swarm::downloads::Downloads;
 use crate::tracker::TrackerClient;
 
@@ -541,7 +541,7 @@ async fn mutations_handle_unavailable_and_success_and_errors() {
     }
 
     // With command_tx wired -> test success, missing file (404), empty paths (400), bad hash (400).
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(8);
+    let (cmd_tx, mut cmd_rx) = CommandQueue::channel(8);
     let (events, _) = broadcast::channel(8);
     let mut events_rx = events.subscribe();
     let state = AppState {
@@ -669,7 +669,7 @@ async fn authenticated_files_are_downloadable_while_catalog_is_busy() -> anyhow:
         .await?;
     let trackers = Arc::new(TrackerClient::new());
     let mut state = base_state(db.clone(), None).await;
-    let (tx, rx) = mpsc::channel(8);
+    let (tx, rx) = CommandQueue::channel(8);
     let mut events = state.events.subscribe();
     let catalog = SeedCatalog::new(
         db.clone(),
@@ -692,7 +692,7 @@ async fn authenticated_files_are_downloadable_while_catalog_is_busy() -> anyhow:
     // can run until the permit is released.
     let (progress_tx, _progress) = mpsc::channel(1);
     let held = progress_tx.clone().reserve_owned().await.unwrap();
-    let (reply, _blocked) = oneshot::channel();
+    let (reply, _blocked) = tx.manifest_reply().await;
     tx.send(Command::AddTorrent {
         torrent_path: dir.path().join("absent.torrent").display().to_string(),
         data_directory: None,
@@ -714,7 +714,7 @@ async fn authenticated_files_are_downloadable_while_catalog_is_busy() -> anyhow:
         None,
     )
     .await?;
-    let (reply, mut matching) = oneshot::channel();
+    let (reply, mut matching) = tx.manifest_reply().await;
     tx.send(Command::RegisterMetainfo {
         meta: Box::new(meta),
         data_directory: None,
@@ -1355,7 +1355,7 @@ async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
     }
 
     // Wire command_tx + downloads to verify validation, error mapping, and dispatch.
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(16);
+    let (cmd_tx, mut cmd_rx) = CommandQueue::channel(16);
     let downloads = Arc::new(Mutex::new(Downloads::new(
         db.clone(),
         Arc::new(TrackerClient::new()),
@@ -1722,7 +1722,7 @@ async fn upload_torrent_closed_command_receiver_returns_503_without_hanging() {
     use sha1::{Digest, Sha1};
 
     let db = OwnDb::connect_in_memory().await.unwrap();
-    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(1);
+    let (cmd_tx, cmd_rx) = CommandQueue::channel(1);
     drop(cmd_rx);
     let (events, _) = broadcast::channel(4);
     let server = TestServer::start(AppState {
@@ -1767,7 +1767,7 @@ async fn transfer_control_maps_catalog_errors_to_http_statuses() {
     use sha1::{Digest, Sha1};
 
     let db = OwnDb::connect_in_memory().await.unwrap();
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(8);
+    let (cmd_tx, mut cmd_rx) = CommandQueue::channel(8);
     let (events, _) = broadcast::channel(4);
     let server = TestServer::start(AppState {
         db,
@@ -2014,7 +2014,7 @@ async fn resume_modified_managed_file_returns_conflict() {
         None,
         Arc::new(TrackerClient::new()),
     );
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (cmd_tx, cmd_rx) = CommandQueue::channel(8);
     let (events, _) = broadcast::channel(8);
     let actor = tokio::spawn(
         crate::swarm::command_loop::SeedingLoop::new(catalog, cmd_rx, events.clone()).run(),
@@ -2205,7 +2205,7 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
 
     let db = OwnDb::connect_in_memory().await.unwrap();
     let (events, _) = broadcast::channel(16);
-    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (cmd_tx, cmd_rx) = CommandQueue::channel(16);
 
     let catalog = SeedCatalog::new(
         db.clone(),
@@ -2453,7 +2453,7 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
 async fn scan_directory_closed_command_channel_transitions_to_error_and_unblocks() {
     let db = OwnDb::connect_in_memory().await.unwrap();
     let (events, _) = broadcast::channel(16);
-    let (cmd_tx, cmd_rx) = mpsc::channel(4);
+    let (cmd_tx, cmd_rx) = CommandQueue::channel(4);
     // Drop receiver so command_tx.send fails immediately.
     drop(cmd_rx);
 

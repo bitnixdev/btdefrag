@@ -9,7 +9,7 @@ use btdefrag_proto::btdefrag::*;
 use crate::db::bitmagnet::BitmagnetDb;
 use crate::db::own::OwnDb;
 use crate::storage::file_store::FileStore;
-use crate::swarm::commands::{Command, FileRef};
+use crate::swarm::commands::{Command, CommandQueue, FileRef};
 use crate::swarm::downloads::Downloads;
 
 /// Shared server state accessible to all API handlers.
@@ -19,7 +19,7 @@ pub struct ServerState {
     pub bitmagnet: Option<BitmagnetDb>,
     pub own_db: Option<OwnDb>,
     pub file_store: Option<FileStore>,
-    pub command_tx: Option<mpsc::Sender<Command>>,
+    pub command_tx: Option<CommandQueue>,
     pub downloads: Option<Arc<tokio::sync::Mutex<Downloads>>>,
 }
 
@@ -28,9 +28,7 @@ pub struct BtDefragRpc {
 }
 
 /// Helper to get the command sender from state.
-async fn get_command_tx(
-    state: &tokio::sync::RwLock<ServerState>,
-) -> Result<mpsc::Sender<Command>, Status> {
+async fn get_command_tx(state: &tokio::sync::RwLock<ServerState>) -> Result<CommandQueue, Status> {
     let s = state.read().await;
     s.command_tx.clone().ok_or_else(|| {
         Status::unavailable("seeding not configured (requires --db and --bt-listen)")
@@ -556,6 +554,7 @@ impl BtDefrag for BtDefragRpc {
 
         let command_tx = get_command_tx(&self.state).await?;
 
+        let (reply_tx, reply_rx) = command_tx.manifest_reply().await;
         let (resp_tx, resp_rx) = mpsc::channel(64);
 
         tokio::spawn(async move {
@@ -571,7 +570,6 @@ impl BtDefrag for BtDefragRpc {
                 }
             });
 
-            let (reply_tx, reply_rx) = oneshot::channel();
             let data_directory = (!req.data_directory.is_empty()).then_some(req.data_directory);
             let send_result = command_tx
                 .send(Command::AddTorrent {
@@ -582,7 +580,8 @@ impl BtDefrag for BtDefragRpc {
                 })
                 .await;
 
-            let result = if send_result.is_err() {
+            let result = if let Err(err) = send_result {
+                drop(err); // Close progress and release the manifest slot before waiting for fwd.
                 Err(anyhow::anyhow!("seeding loop unavailable"))
             } else {
                 match reply_rx.await {

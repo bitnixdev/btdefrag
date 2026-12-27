@@ -38,7 +38,7 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                     Arc::new(TrackerClient::new()),
                 );
                 catalog.register_file(&path).await?;
-                let (tx, rx) = mpsc::channel(4);
+                let (tx, rx) = CommandQueue::channel(2);
                 let (events, _) = tokio::sync::broadcast::channel(8);
                 let actor = tokio::spawn(SeedingLoop::new(catalog, rx, events).run());
                 let (release, held) = oneshot::channel::<()>();
@@ -49,7 +49,7 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                 });
                 timeout(LIMIT, started).await??;
                 let (progress_tx, mut progress) = mpsc::channel(16);
-                let (reply, mut added) = oneshot::channel();
+                let (reply, mut added) = tx.manifest_reply().await;
                 tx.send(Command::AddTorrent {
                     torrent_path: torrent.display().to_string(),
                     data_directory: explicit.then(|| root.display().to_string()),
@@ -67,7 +67,7 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                 let pos = raw.windows(7).position(|s| s == b"name1:x").unwrap();
                 raw[pos + 6] = b'y';
                 std::fs::write(&second, raw)?;
-                let (reply, mut queued) = oneshot::channel();
+                let (reply, mut queued) = tx.manifest_reply().await;
                 let (progress_tx, mut later) = mpsc::channel(16);
                 tx.send(Command::AddTorrent {
                     torrent_path: second.display().to_string(),
@@ -81,6 +81,11 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                     timeout(LIMIT, later.recv()).await?.unwrap().phase,
                     "parsing"
                 );
+                // Both slots are occupied. An additional producer must wait
+                // outside the command queue while unrelated controls run.
+                let waiting = tx.clone();
+                let mut third = Box::pin(waiting.manifest_reply());
+                assert!(futures::poll!(&mut third).is_pending());
                 let (reply, removed) = oneshot::channel();
                 tx.send(Command::UnregisterFile {
                     file: FileRef::Path(path),
@@ -101,6 +106,9 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                     later.try_recv(),
                     Err(mpsc::error::TryRecvError::Empty)
                 ));
+                assert!(futures::poll!(&mut third).is_pending());
+                drop(third);
+                drop(waiting);
                 drop(tx);
                 release.send(()).unwrap();
                 block.await?;

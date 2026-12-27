@@ -2,21 +2,24 @@ use std::collections::VecDeque;
 
 use super::SeedingLoop;
 use crate::swarm::catalog::{
-    AddTorrentResult, CatalogError,
+    CatalogError,
     manifest::{ManifestSearch, ResolvedManifest},
 };
 use crate::torrent::Metainfo;
 use anyhow::Result;
 use btdefrag_proto::btdefrag::AddTorrentProgress;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-type Reply = oneshot::Sender<Result<AddTorrentResult>>;
+use crate::swarm::commands::ManifestReply;
+
+#[cfg(test)]
+mod tests;
 
 struct Request {
     topic: [u8; 20],
     directory: Result<Option<String>>,
-    reply: Option<Reply>,
+    reply: Option<ManifestReply>,
 }
 
 /// One evaluation at a time, retaining FIFO among manifests and bounding
@@ -31,10 +34,6 @@ pub(super) struct Manifests {
 }
 
 impl Manifests {
-    pub(super) fn has_room(&self, capacity: usize) -> bool {
-        self.queued.len() < capacity
-    }
-
     pub(super) fn running(&self) -> bool {
         self.active.is_some()
     }
@@ -72,7 +71,7 @@ impl Manifests {
 }
 
 impl SeedingLoop {
-    /// Pull only one stored manifest when the foreground queue is idle.
+    /// Pull at most one stored manifest per recovery turn.
     /// A failed restore leaves its rotated token for the next startup.
     pub(super) async fn resume_manifest(&mut self) {
         if self.manifests.running() {
@@ -103,7 +102,7 @@ impl SeedingLoop {
         meta: Metainfo,
         directory: Option<String>,
         progress: mpsc::Sender<AddTorrentProgress>,
-        reply: Reply,
+        reply: ManifestReply,
     ) {
         let topic = meta.info_hash;
         if self
@@ -153,6 +152,7 @@ impl SeedingLoop {
             (Err(err), _) | (_, Err(err)) => Err(err),
         };
         self.emit_event();
+        let foreground = request.reply.is_some();
         if let Some(reply) = request.reply {
             let _ = reply.send(result);
         } else if let Err(e) = result {
@@ -161,7 +161,14 @@ impl SeedingLoop {
                 hex::encode(request.topic)
             );
         }
-        self.manifests.start();
-        self.resume_manifest().await;
+        // Alternate when both sources have work. Neither side waits for
+        // the other to drain, and foreground requests retain FIFO order.
+        if foreground {
+            self.resume_manifest().await;
+            self.manifests.start();
+        } else {
+            self.manifests.start();
+            self.resume_manifest().await;
+        }
     }
 }

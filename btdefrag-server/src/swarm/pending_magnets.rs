@@ -12,7 +12,7 @@ use std::sync::{
 
 use anyhow::{Context, Result, ensure};
 use log::{info, warn};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -20,7 +20,7 @@ use url::Url;
 use crate::bep::bep_0009::{Magnet, MetadataIdentity};
 use crate::db::own::{OwnDb, PendingMagnetState, TorrentRow, TorrentState};
 use crate::swarm::catalog::CatalogError;
-use crate::swarm::commands::{Command, RegistrationGate};
+use crate::swarm::commands::{Command, CommandQueue, RegistrationGate};
 use crate::swarm::magnet::{DiscoveryPolicy, MagnetLookup, MetadataProgress};
 use crate::web::events::{EventTx, StateEvent};
 
@@ -56,7 +56,7 @@ struct ActiveMagnet {
 pub struct PendingMagnets {
     db: OwnDb,
     lookup: MagnetLookup,
-    command_tx: mpsc::Sender<Command>,
+    command_tx: CommandQueue,
     events: EventTx,
     lifecycle: Arc<AsyncMutex<()>>,
     next_gen: AtomicU64,
@@ -64,12 +64,7 @@ pub struct PendingMagnets {
 }
 
 impl PendingMagnets {
-    pub fn new(
-        db: OwnDb,
-        lookup: MagnetLookup,
-        command_tx: mpsc::Sender<Command>,
-        events: EventTx,
-    ) -> Self {
+    pub fn new(db: OwnDb, lookup: MagnetLookup, command_tx: CommandQueue, events: EventTx) -> Self {
         Self {
             db,
             lookup,
@@ -279,7 +274,10 @@ impl PendingMagnets {
                 Ok(resolved) => {
                     let (meta, hints) = resolved.into_parts();
                     let preferred_topic = (hints.topic() != meta.info_hash).then(|| hints.topic());
-                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let (reply_tx, reply_rx) = tokio::select! {
+                        _ = task_cancel.cancelled() => return,
+                        slots = command_tx.manifest_reply() => slots,
+                    };
                     let send_res = command_tx
                         .send(Command::RegisterMetainfo {
                             meta: Box::new(meta),
@@ -567,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn submit_is_non_blocking_idempotent_and_cancellable() -> Result<()> {
         let db = OwnDb::connect_in_memory().await?;
-        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (cmd_tx, _cmd_rx) = CommandQueue::channel(8);
         let (events, _) = broadcast::channel(16);
         let lookup = MagnetLookup::new(
             SwarmRoutes::default(),
@@ -633,7 +631,7 @@ mod tests {
         let catalog = SeedCatalog::new(db.clone(), routes.clone(), [2; 20], None, trackers.clone());
         catalog.register_file(&disk_a).await?;
 
-        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = CommandQueue::channel(16);
         let (events, mut events_rx) = broadcast::channel(16);
         let seeding_task = tokio::spawn(SeedingLoop::new(catalog, cmd_rx, events.clone()).run());
 
@@ -723,7 +721,7 @@ mod tests {
         let routes = SwarmRoutes::default();
         let trackers = Arc::new(TrackerClient::new());
         let catalog = SeedCatalog::new(db.clone(), routes.clone(), [4; 20], None, trackers.clone());
-        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = CommandQueue::channel(16);
         let (events, _) = broadcast::channel(16);
         let seeding_task = tokio::spawn(SeedingLoop::new(catalog, cmd_rx, events.clone()).run());
 
@@ -818,7 +816,7 @@ mod tests {
         use std::collections::HashSet;
 
         let db = OwnDb::connect_in_memory().await?;
-        let (cmd_tx, _cmd_rx) = mpsc::channel(16);
+        let (cmd_tx, _cmd_rx) = CommandQueue::channel(16);
         let (events, _) = broadcast::channel(64);
         let lookup = MagnetLookup::new(
             SwarmRoutes::default(),
@@ -892,7 +890,7 @@ mod tests {
         let peer_task = tokio::spawn(serve_metadata_once(peer_listener, info));
 
         // Do NOT spawn SeedingLoop yet so Command::RegisterMetainfo stays queued.
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let (cmd_tx, mut cmd_rx) = CommandQueue::channel(16);
         let (events, _) = broadcast::channel(16);
         let routes = SwarmRoutes::default();
         let trackers = Arc::new(TrackerClient::new());
@@ -944,7 +942,7 @@ mod tests {
         let peer_addr = peer_listener.local_addr()?;
         let peer_task = tokio::spawn(serve_metadata_once(peer_listener, info));
 
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let (cmd_tx, mut cmd_rx) = CommandQueue::channel(16);
         let (events, _) = broadcast::channel(16);
         let pm = PendingMagnets::new(
             db.clone(),
@@ -998,7 +996,7 @@ mod tests {
         db.update_torrent_state(&v1_hash, TorrentState::Registered)
             .await?;
 
-        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (cmd_tx, _cmd_rx) = CommandQueue::channel(8);
         let (events, _) = broadcast::channel(8);
         let pm = PendingMagnets::new(
             db.clone(),

@@ -43,7 +43,7 @@ pub struct Downloads {
     routes: SwarmRoutes,
     active_downloads: HashMap<i64, ActiveDownload>,
     swarms: SwarmPool,
-    seeding_tx: Option<tokio::sync::mpsc::Sender<crate::swarm::commands::Command>>,
+    seeding_tx: Option<crate::swarm::commands::CommandQueue>,
 }
 
 /// Info about a download for listing.
@@ -478,10 +478,7 @@ impl Downloads {
         }
     }
 
-    pub fn with_seeding(
-        mut self,
-        seeding_tx: tokio::sync::mpsc::Sender<crate::swarm::commands::Command>,
-    ) -> Self {
+    pub fn with_seeding(mut self, seeding_tx: crate::swarm::commands::CommandQueue) -> Self {
         self.seeding_tx = Some(seeding_tx);
         self
     }

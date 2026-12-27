@@ -24,7 +24,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 use crate::db::own::{PendingMagnetState, TorrentState};
 use crate::swarm::catalog::CatalogError;
-use crate::swarm::commands::{Command, FileRef};
+use crate::swarm::commands::{Command, CommandQueue, FileRef};
 use crate::swarm::pending_magnets::{
     SubmitMagnetOutcome, sanitize_tracker_url, sanitized_trackers,
 };
@@ -186,7 +186,7 @@ pub(super) struct UploadQuery {
     data_directory: Option<String>,
 }
 
-fn require_command_tx(state: &AppState) -> Result<mpsc::Sender<Command>, ApiError> {
+fn require_command_tx(state: &AppState) -> Result<CommandQueue, ApiError> {
     state
         .command_tx
         .clone()
@@ -1090,6 +1090,8 @@ pub(super) async fn upload_torrent(
             format!("failed to flush temp file: {e}"),
         )
     })?;
+    drop(body);
+    let (reply_tx, reply_rx) = command_tx.manifest_reply().await;
     let torrent_path = temp.path().to_string_lossy().into_owned();
     let data_directory = query
         .data_directory
@@ -1098,7 +1100,6 @@ pub(super) async fn upload_torrent(
 
     let (progress_tx, mut progress_rx) = mpsc::channel(64);
     let drain = tokio::spawn(async move { while progress_rx.recv().await.is_some() {} });
-    let (reply_tx, reply_rx) = oneshot::channel();
     if let Err(send_err) = command_tx
         .send(Command::AddTorrent {
             torrent_path,
