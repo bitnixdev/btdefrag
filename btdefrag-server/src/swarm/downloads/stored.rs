@@ -29,31 +29,7 @@ impl StoredLayout {
                     .dictionary_value(b"meta version")?
                     .is_some())
         {
-            let layers = if version.has_v2() {
-                db.get_all_piece_layers(&hash).await?
-            } else {
-                Vec::new()
-            };
-            let meta = Metainfo::restore(info, layers, torrent.tracker_url_tiers)?
-                .with_web_seeds(db.web_seeds(&hash).await?);
-            ensure!(
-                meta.info_hash == hash
-                    && meta.version() == version
-                    && meta.total_size() == torrent.total_size
-                    && meta.piece_length == torrent.piece_length
-                    && meta.v2().map(|v| v.identity_bytes()) == torrent.info_hash_v2.as_deref(),
-                "persisted torrent identity mismatch"
-            );
-            ensure!(
-                meta.file_metas
-                    .iter()
-                    .map(|f| (f.file_index, f.size, f.is_padding()))
-                    .eq(files),
-                "persisted torrent layout mismatch"
-            );
-            if let crate::torrent::Verification::Merkle(tree) = &meta.verification {
-                db.load_merkle_proofs(&hash, tree).await?;
-            }
+            let meta = db.restore_manifest(hash, torrent, &files).await?;
             return Ok(Self::Authenticated(SourceLayout::index(meta)?));
         }
         // Some older catalogs lack raw v1 info. Legacy hybrids may contain a

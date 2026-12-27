@@ -94,6 +94,7 @@ pub(super) async fn resolve(
     proof: &Arc<CandidateProof>,
     targets: &[(i32, i64, i64)],
     workers: usize,
+    scope: crate::db::own::candidates::Scope,
 ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
     let specs = targets.to_vec();
     let proof = proof.clone();
@@ -102,7 +103,7 @@ pub(super) async fn resolve(
     else {
         return Ok(HashMap::new());
     };
-    let Some(mut range) = db.candidate_range(min, max).await? else {
+    let Some(mut range) = db.candidate_range(min, max, scope).await? else {
         return Ok(HashMap::new());
     };
     let search = Arc::new(search);

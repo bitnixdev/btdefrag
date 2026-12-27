@@ -48,6 +48,11 @@ impl SeedingLoop {
     /// Commit authenticated metadata independently of startup reconciliation,
     /// directory scans and local piece matching. Preserve FIFO for swarm mutations.
     pub async fn run(mut self) {
+        // Snapshot the prior process's work before intake can admit a live command.
+        match self.catalog.interrupted_matches().await {
+            Ok(through) => self.manifests.recover_through = through,
+            Err(e) => warn!("cannot inspect interrupted manifests: {e:#}"),
+        }
         let admission = self.catalog.admission();
         let events = self.event_tx.clone();
         let (forward, rx) = mpsc::channel(self.rx.max_capacity());
@@ -106,6 +111,7 @@ impl SeedingLoop {
         if let Err(e) = self.catalog.resume_seeding().await {
             warn!("failed to resume seeding: {e}");
         }
+        self.resume_manifest().await;
     }
 
     async fn run_catalog(mut self) {

@@ -38,8 +38,14 @@ async fn non_exact_pages_preserve_rank_alias_order_and_cross_size_hits() -> Resu
     assert_eq!(ordered.len(), 143);
     let expected = ordered.iter().find(|c| c.size == 3 * piece as i64).unwrap();
     for workers in [1, 2, 4] {
-        let found =
-            super::super::candidates::resolve(&catalog.db, &proof, &targets, workers).await?;
+        let found = super::super::candidates::resolve(
+            &catalog.db,
+            &proof,
+            &targets,
+            workers,
+            crate::db::own::candidates::Scope::Current,
+        )
+        .await?;
         assert_eq!(found.len(), 2);
         assert_eq!(
             found[&0],
@@ -94,8 +100,14 @@ async fn non_exact_throughput() -> Result<()> {
     catalog.file_store.register_file(&hit).await?;
     for workers in [1, 2, 2, 1, 1, 2] {
         let start = std::time::Instant::now();
-        let found =
-            super::super::candidates::resolve(&catalog.db, &proof, &targets, workers).await?;
+        let found = super::super::candidates::resolve(
+            &catalog.db,
+            &proof,
+            &targets,
+            workers,
+            crate::db::own::candidates::Scope::Current,
+        )
+        .await?;
         let seconds = start.elapsed().as_secs_f64();
         assert_eq!(PathBuf::from(&found[&0].1), hit.canonicalize()?);
         assert_eq!(found[&0].2.verified_pieces(), 16);

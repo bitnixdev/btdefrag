@@ -20,13 +20,73 @@ pub(in crate::swarm) struct ResolvedManifest {
 pub(super) struct ManagedCandidates {
     db: OwnDb,
     scan_workers: Option<u8>,
+    scope: crate::db::own::candidates::Scope,
+}
+
+pub(in crate::swarm) struct InterruptedManifest {
+    candidates: ManagedCandidates,
+    topic: [u8; 20],
+    attempt: Attempt,
+}
+
+impl InterruptedManifest {
+    pub(in crate::swarm) async fn evaluate(self) -> Result<ResolvedManifest> {
+        let Self {
+            candidates,
+            topic,
+            attempt,
+        } = self;
+        let db = &candidates.db;
+        let torrent = db
+            .get_torrent_info(&topic)
+            .await?
+            .context("interrupted manifest removed")?;
+        let files = db.download_layout(&topic).await?;
+        let meta = db.restore_manifest(topic, torrent, &files).await?;
+        // Only managed paths are authorized after restart. An explicit
+        // directory import needs fresh user intent and mount validation.
+        let (progress_tx, _) = mpsc::channel(1);
+        ManifestSearch {
+            candidates,
+            meta,
+            attempt,
+            progress_tx,
+        }
+        .evaluate()
+        .await
+    }
 }
 
 impl SeedCatalog {
+    pub(in crate::swarm) async fn interrupted_matches(&self) -> Result<Option<i64>> {
+        self.db.interrupted_matches().await
+    }
+
+    pub(in crate::swarm) async fn reclaim_match(
+        &self,
+        through: i64,
+    ) -> Result<Option<([u8; 20], InterruptedManifest)>> {
+        Ok(self
+            .db
+            .reclaim_match(through)
+            .await?
+            .map(|(topic, attempt)| {
+                (
+                    topic,
+                    InterruptedManifest {
+                        topic,
+                        attempt,
+                        candidates: self.managed_candidates(),
+                    },
+                )
+            }))
+    }
+
     pub(super) fn managed_candidates(&self) -> ManagedCandidates {
         ManagedCandidates {
             db: self.db.clone(),
             scan_workers: self.scan_workers,
+            scope: crate::db::own::candidates::Scope::Current,
         }
     }
 
@@ -49,7 +109,8 @@ impl SeedCatalog {
 }
 
 impl ManifestSearch {
-    pub(in crate::swarm) async fn evaluate(self) -> Result<ResolvedManifest> {
+    pub(in crate::swarm) async fn evaluate(mut self) -> Result<ResolvedManifest> {
+        self.candidates.scope = self.attempt.candidates();
         let meta = &self.meta;
         let progress_tx = &self.progress_tx;
         let info_hash_hex = hex::encode(meta.info_hash);
@@ -140,7 +201,7 @@ impl ManagedCandidates {
     ) -> Result<Option<(i64, String, MatchOutcome)>> {
         // 1. Exact BEP 52 v2 Merkle root (O(1) lookup, filename-independent).
         if let Some(root) = proof.v2_root(file_index) {
-            let by_root = self.db.find_managed_files_by_v2_root(&root).await?;
+            let by_root = self.db.candidates_by_root(&root, self.scope).await?;
             if !by_root.is_empty() {
                 let ordered: Vec<&(i64, String)> = by_root.iter().collect();
                 if let Some(((id, path), outcome)) = proof
@@ -160,7 +221,7 @@ impl ManagedCandidates {
         }
 
         // 2. Exact-size candidates (complete v1/v2 or sparse/preallocated swiss-cheese).
-        let exact_candidates = self.db.find_managed_files_by_size(file_size).await?;
+        let exact_candidates = self.db.candidates_by_size(file_size, self.scope).await?;
         let ordered: Vec<&(i64, String)> = match hinted {
             Some((h, path_in_torrent)) => h.ordered(path_in_torrent, &exact_candidates),
             None => exact_candidates.iter().collect(),
@@ -210,7 +271,7 @@ impl ManagedCandidates {
             .map(usize::from)
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
             .clamp(1, 2);
-        let matching = candidates::resolve(&self.db, proof, targets, workers);
+        let matching = candidates::resolve(&self.db, proof, targets, workers, self.scope);
         crate::storage::scan::observe_ingest("matching.non_exact", matching).await
     }
 }

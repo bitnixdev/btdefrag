@@ -11,6 +11,26 @@ pub(crate) struct Candidate {
     pub v2_pieces_root: Option<Vec<u8>>,
 }
 
+/// A restored winner must be eligible for refresh. Filter before ranking
+/// so a newly attached copy cannot hide a surviving, eligible alias.
+#[derive(Clone, Copy)]
+pub(crate) enum Scope {
+    Current,
+    Admitted(Option<i64>),
+}
+
+impl Scope {
+    pub(super) fn all(self) -> bool {
+        matches!(self, Self::Current)
+    }
+    pub(super) fn ceiling(self) -> Option<i64> {
+        match self {
+            Self::Current => None,
+            Self::Admitted(last) => last,
+        }
+    }
+}
+
 pub(crate) struct Range {
     after: (i64, i64, i64),
     max_size: i64,
@@ -23,10 +43,16 @@ impl OwnDb {
         &self,
         min_size: i64,
         max_size: i64,
+        scope: Scope,
     ) -> Result<Option<Range>> {
-        let last: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM file_locations")
-            .fetch_one(&self.pool)
-            .await?;
+        let last: Option<i64> = match scope {
+            Scope::Current => {
+                sqlx::query_scalar("SELECT max(id) FROM file_locations")
+                    .fetch_one(&self.pool)
+                    .await?
+            }
+            Scope::Admitted(last) => last,
+        };
         Ok(last.map(|last_location| Range {
             after: (min_size, i64::MIN, i64::MIN),
             max_size,
@@ -80,7 +106,7 @@ async fn candidate_pages_cover_exactly_the_original_unpaused_range() -> Result<(
         .into_iter()
         .map(|c| (c.file_id, c.disk_path))
         .collect::<Vec<_>>();
-    let mut range = db.candidate_range(101, 103).await?.unwrap();
+    let mut range = db.candidate_range(101, 103, Scope::Current).await?.unwrap();
     let mut actual = Vec::new();
     loop {
         let page = range.page(&db).await?;

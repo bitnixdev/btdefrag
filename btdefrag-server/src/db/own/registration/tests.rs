@@ -13,6 +13,7 @@ use sha2::Sha256;
 use std::{collections::HashMap, sync::Arc};
 
 mod matching;
+mod recovery;
 
 fn torrent(format: u8, web: bool) -> Result<Vec<u8>> {
     let mut info = HashMap::from([

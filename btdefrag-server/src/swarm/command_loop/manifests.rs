@@ -16,7 +16,7 @@ type Reply = oneshot::Sender<Result<AddTorrentResult>>;
 struct Request {
     topic: [u8; 20],
     directory: Result<Option<String>>,
-    reply: Reply,
+    reply: Option<Reply>,
 }
 
 /// One evaluation at a time, retaining FIFO among manifests and bounding
@@ -24,6 +24,7 @@ struct Request {
 /// so worker failures cannot strand an admitted caller.
 #[derive(Default)]
 pub(super) struct Manifests {
+    pub(super) recover_through: Option<i64>,
     queued: VecDeque<(ManifestSearch, Request)>,
     active: Option<Request>,
     work: JoinSet<Result<ResolvedManifest>>,
@@ -71,6 +72,32 @@ impl Manifests {
 }
 
 impl SeedingLoop {
+    /// Pull only one stored manifest when the foreground queue is idle.
+    /// A failed restore leaves its rotated token for the next startup.
+    pub(super) async fn resume_manifest(&mut self) {
+        if self.manifests.running() {
+            return;
+        }
+        let Some(through) = self.manifests.recover_through else {
+            return;
+        };
+        match self.catalog.reclaim_match(through).await {
+            Ok(Some((topic, job))) => {
+                self.manifests.active = Some(Request {
+                    topic,
+                    directory: Ok(None),
+                    reply: None,
+                });
+                self.manifests.work.spawn(job.evaluate());
+            }
+            Ok(None) => self.manifests.recover_through = None,
+            Err(e) => {
+                log::warn!("failed to reclaim interrupted manifest: {e:#}");
+                self.manifests.recover_through = None;
+            }
+        }
+    }
+
     pub(super) async fn schedule_manifest(
         &mut self,
         meta: Metainfo,
@@ -99,7 +126,7 @@ impl SeedingLoop {
                     Request {
                         topic,
                         directory: Ok(directory),
-                        reply,
+                        reply: Some(reply),
                     },
                 ));
                 self.manifests.start();
@@ -126,7 +153,15 @@ impl SeedingLoop {
             (Err(err), _) | (_, Err(err)) => Err(err),
         };
         self.emit_event();
-        let _ = request.reply.send(result);
+        if let Some(reply) = request.reply {
+            let _ = reply.send(result);
+        } else if let Err(e) = result {
+            log::warn!(
+                "manifest recovery failed for {}: {e:#}",
+                hex::encode(request.topic)
+            );
+        }
         self.manifests.start();
+        self.resume_manifest().await;
     }
 }

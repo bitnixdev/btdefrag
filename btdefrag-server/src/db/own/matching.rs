@@ -1,7 +1,7 @@
 //! Compare-and-publish for the gap between manifest admission and verification.
 use super::OwnDb;
 use crate::storage::file_store::Stamp;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use sqlx::{SqliteConnection, types::Json};
 
 pub(crate) struct Attempt {
@@ -22,19 +22,101 @@ pub(crate) struct Binding {
 }
 
 impl OwnDb {
+    /// Restore only authenticated manifests, never a guessed layout or v1
+    /// compatibility fallback. Downloads and matching share this boundary.
+    pub(crate) async fn restore_manifest(
+        &self,
+        hash: [u8; 20],
+        torrent: super::TorrentRow,
+        files: &[(i32, i64, bool)],
+    ) -> Result<crate::torrent::Metainfo> {
+        use crate::torrent::Metainfo;
+        let version = torrent.meta_version;
+        let info = torrent
+            .info_dict
+            .as_deref()
+            .context("missing manifest info")?;
+        let layers = if version.has_v2() {
+            self.get_all_piece_layers(&hash).await?
+        } else {
+            Vec::new()
+        };
+        let meta = Metainfo::restore(info, layers, torrent.tracker_url_tiers)?
+            .with_web_seeds(self.web_seeds(&hash).await?);
+        ensure!(
+            meta.info_hash == hash
+                && meta.version() == version
+                && meta.total_size() == torrent.total_size
+                && meta.piece_length == torrent.piece_length
+                && meta.v2().map(|v| v.identity_bytes()) == torrent.info_hash_v2.as_deref(),
+            "persisted torrent identity mismatch"
+        );
+        ensure!(
+            meta.file_metas
+                .iter()
+                .map(|f| (f.file_index, f.size, f.is_padding()))
+                .eq(files.iter().copied()),
+            "persisted torrent layout mismatch"
+        );
+        if let crate::torrent::Verification::Merkle(tree) = &meta.verification {
+            self.load_merkle_proofs(&hash, tree).await?;
+        }
+
+        Ok(meta)
+    }
+
+    pub(crate) async fn interrupted_matches(&self) -> Result<Option<i64>> {
+        Ok(
+            sqlx::query_scalar("SELECT max(id) FROM manifest_matches WHERE recoverable=1")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Rotate the attempt id above the startup horizon before doing any work.
+    /// This fences a prior worker and avoids spinning on a failed restoration.
+    pub(crate) async fn reclaim_match(&self, through: i64) -> Result<Option<([u8; 20], Attempt)>> {
+        // Drive the ordered receipt index. A state-first join sorts the entire
+        // registered catalog for every single claim under SQLite's writer lock.
+        let row = sqlx::query_as::<_, (Vec<u8>, i64, Option<i64>)>(
+            "INSERT OR REPLACE INTO manifest_matches(info_hash,last_location,recoverable)
+             SELECT m.info_hash,m.last_location,1 FROM manifest_matches m
+             CROSS JOIN torrents t ON t.info_hash=m.info_hash
+             WHERE m.recoverable=1 AND m.id<=? AND t.state='registered'
+               AND NOT EXISTS(SELECT 1 FROM download_sources ds CROSS JOIN downloads d ON d.id=ds.download_id
+                   WHERE ds.info_hash=m.info_hash AND d.state IN ('pending','downloading'))
+             ORDER BY m.id LIMIT 1 RETURNING info_hash,id,last_location",
+        )
+        .bind(through)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((raw, id, last_location)) = row else {
+            return Ok(None);
+        };
+        let topic = raw
+            .as_slice()
+            .try_into()
+            .context("invalid interrupted manifest topic")?;
+        Ok(Some((
+            topic,
+            Attempt {
+                topic,
+                id,
+                last_location,
+            },
+        )))
+    }
+
     pub(crate) async fn begin_matching(&self, topic: [u8; 20]) -> Result<Attempt> {
         let mut tx = self.begin_scan_batch().await?;
-        let id = sqlx::query_scalar(
-            "INSERT OR REPLACE INTO manifest_matches(info_hash)
-            SELECT info_hash FROM torrents WHERE info_hash=? AND state NOT IN ('stopped','seeding')
-            RETURNING id",
+        let (id, last_location) = sqlx::query_as(
+            "INSERT OR REPLACE INTO manifest_matches(info_hash,last_location,recoverable)
+            SELECT info_hash,(SELECT max(id) FROM file_locations),1 FROM torrents WHERE info_hash=? AND state NOT IN ('stopped','seeding')
+            RETURNING id,last_location",
         )
         .bind(topic.as_slice())
         .fetch_one(&mut *tx)
         .await?;
-        let last_location = sqlx::query_scalar("SELECT max(id) FROM file_locations")
-            .fetch_one(&mut *tx)
-            .await?;
         tx.commit().await?;
         Ok(Attempt {
             topic,
@@ -84,6 +166,10 @@ impl Binding {
 }
 
 impl Attempt {
+    pub(crate) fn candidates(&self) -> super::candidates::Scope {
+        super::candidates::Scope::Admitted(self.last_location)
+    }
+
     pub(crate) async fn check(
         &self,
         conn: &mut SqliteConnection,

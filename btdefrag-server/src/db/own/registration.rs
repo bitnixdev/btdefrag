@@ -99,6 +99,16 @@ impl OwnDb {
         .bind(preferred_topic.as_ref().map(|h| h.as_slice()))
         .execute(&mut *tx)
         .await?;
+        // Admission may outlive the command channel. A repeated announcement
+        // must not invalidate another worker's live publication token.
+        sqlx::query(
+            "INSERT OR IGNORE INTO manifest_matches(info_hash,last_location,recoverable)
+            SELECT info_hash,(SELECT max(id) FROM file_locations),1 FROM torrents
+            WHERE info_hash=? AND state='registered'",
+        )
+        .bind(meta.info_hash.as_slice())
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }

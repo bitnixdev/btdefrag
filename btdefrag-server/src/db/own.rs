@@ -905,6 +905,7 @@ impl OwnDb {
              LEFT JOIN torrent_memberships tm
                  ON tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index
              WHERE tm.id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM manifest_matches m WHERE m.info_hash=tf.info_hash AND m.recoverable=1)
                AND mf.paused = 0
                AND COALESCE(tf.disk_path, '') = ''
                AND tf.is_padding = 0
@@ -1296,15 +1297,27 @@ impl OwnDb {
     /// Find managed files by size, returning (file_id, disk_path) pairs.
     /// Used for content-based file resolution when adding torrents.
     pub async fn find_managed_files_by_size(&self, size: i64) -> Result<Vec<(i64, String)>> {
+        self.candidates_by_size(size, candidates::Scope::Current)
+            .await
+    }
+
+    pub(crate) async fn candidates_by_size(
+        &self,
+        size: i64,
+        scope: candidates::Scope,
+    ) -> Result<Vec<(i64, String)>> {
         let rows = sqlx::query_as::<_, (i64, String)>(
             "SELECT mf.id, fl.path
              FROM managed_files mf
              JOIN file_locations fl ON fl.file_id = mf.id
              WHERE mf.size = ?1
                AND mf.paused = 0
+               AND (?2 OR fl.id<=?3)
              ORDER BY fl.verified_at DESC",
         )
         .bind(size)
+        .bind(scope.all())
+        .bind(scope.ceiling())
         .fetch_all(&self.pool)
         .await
         .context("find_managed_files_by_size failed")?;
@@ -1317,15 +1330,27 @@ impl OwnDb {
         &self,
         v2_root: &[u8],
     ) -> Result<Vec<(i64, String)>> {
+        self.candidates_by_root(v2_root, candidates::Scope::Current)
+            .await
+    }
+
+    pub(crate) async fn candidates_by_root(
+        &self,
+        v2_root: &[u8],
+        scope: candidates::Scope,
+    ) -> Result<Vec<(i64, String)>> {
         let rows = sqlx::query_as::<_, (i64, String)>(
             "SELECT mf.id, fl.path
              FROM managed_files mf
              JOIN file_locations fl ON fl.file_id = mf.id
              WHERE mf.v2_pieces_root = ?1
                AND mf.paused = 0
+               AND (?2 OR fl.id<=?3)
              ORDER BY fl.verified_at DESC",
         )
         .bind(v2_root)
+        .bind(scope.all())
+        .bind(scope.ceiling())
         .fetch_all(&self.pool)
         .await
         .context("find_managed_files_by_v2_root failed")?;
@@ -1720,6 +1745,7 @@ impl OwnDb {
         let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
             "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
              FROM torrents WHERE state NOT IN ('seeding', 'verifying', 'stopped')
+               AND NOT EXISTS(SELECT 1 FROM manifest_matches m WHERE m.info_hash=torrents.info_hash AND m.recoverable=1)
                AND info_hash NOT IN (
                    SELECT ds.info_hash FROM download_sources ds
                    JOIN downloads d ON d.id = ds.download_id

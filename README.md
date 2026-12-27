@@ -23,6 +23,8 @@ Directory scans start hashing as paths are discovered. When new paths arrive dur
 
 Interrupted scans resume at startup when the original roots are available. A resumed scan takes over immediately; late results from the previous attempt cannot register paths. If a file changes during hashing, disappears, or hits a transient read error, the server retries after 250 ms, 1 s, then 4 s. Other paths keep moving. Restarting preserves the retry budget. After the final failure, start a new scan once the file is stable.
 
+Uploads and resolved magnets queue local matching when the server saves their metadata. After a restart, the server retries interrupted matches one manifest at a time against previously managed locations. It starts each interrupted search over, not at its last candidate. If you supplied an explicit data directory, submit it again to import unregistered files. Startup never assumes the same directory still points to the same storage.
+
 The dashboard reports average hashing throughput, file rate, logical bytes remaining and estimated hashing time. Remaining bytes can grow during discovery. Unchanged files and hardlinks that reuse a digest advance logical progress without counting the same bytes again.
 
 State lives in SQLite under the platform data directory (`btdefrag/btdefrag.db`; override with `--db` / `BTDEFRAG_DB`). Set `BITMAGNET_DB` to a PostgreSQL connection string for Bitmagnet search and alternative lookup.
