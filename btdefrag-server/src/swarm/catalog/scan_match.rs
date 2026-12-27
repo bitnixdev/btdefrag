@@ -32,7 +32,22 @@ impl Excluded {
     }
 }
 
+/// A failed DB operation can leave a winner with no verification receipt.
+/// Keep the original run in that case, but never retain it just because a
+/// candidate disappeared, a binding lost a race or a proof did not match.
+#[derive(Default)]
+struct Interruption(Option<anyhow::Error>);
+
+impl Interruption {
+    fn infrastructure(&mut self, error: anyhow::Error) {
+        if error.is::<sqlx::Error>() || error.is::<tokio::task::JoinError>() {
+            self.0.get_or_insert(error);
+        }
+    }
+}
+
 pub(in crate::swarm) struct Reconciliation {
+    interrupted: Interruption,
     result: ScanResult,
     early: bool,
     changed: Vec<Refresh>,
@@ -56,6 +71,7 @@ impl Reconciliation {
         let mut pass = Self {
             result,
             early,
+            interrupted: Default::default(),
             changed: Vec::new(),
             detached: HashMap::new(),
         };
@@ -109,6 +125,7 @@ pub(in crate::swarm) struct Search {
 }
 
 pub(in crate::swarm) struct Evidence {
+    interrupted: Interruption,
     candidates: Arc<Vec<ScanCandidate>>,
     metas: Arc<Vec<TargetMeta>>,
     winners: HashMap<usize, (usize, MatchOutcome)>,
@@ -276,6 +293,7 @@ impl SeedCatalog {
                                         hex::encode(hash_arr),
                                         entry.file_index
                                     ));
+                                    pass.interrupted.infrastructure(e);
                                 }
                             }
                         }
@@ -299,6 +317,7 @@ impl SeedCatalog {
                         "torrent {}: failed to load file sizes: {err:#}",
                         hex::encode(hash_arr)
                     ));
+                    pass.interrupted.infrastructure(err);
                     proofs.insert(hash_arr, None);
                     continue;
                 }
@@ -314,6 +333,7 @@ impl SeedCatalog {
                         "torrent {}: failed to load metadata: {err:#}",
                         hex::encode(hash_arr)
                     ));
+                    pass.interrupted.infrastructure(err);
                     proofs.insert(hash_arr, None);
                     continue;
                 }
@@ -332,6 +352,7 @@ impl SeedCatalog {
                     "torrent {}: hybrid identity validation failed: {err:#}",
                     hex::encode(hash_arr)
                 ));
+                pass.interrupted.infrastructure(err);
                 proofs.insert(hash_arr, None);
                 continue;
             }
@@ -353,6 +374,7 @@ impl SeedCatalog {
                         "torrent {}: failed to build verification proof: {err:#}",
                         hex::encode(hash_arr)
                     ));
+                    pass.interrupted.infrastructure(err);
                     proofs.insert(hash_arr, None);
                 }
             }
@@ -516,6 +538,9 @@ impl SeedCatalog {
             errors: read_errors,
             ..
         } = evidence;
+        if let Some(error) = evidence.interrupted.0.take() {
+            pass.interrupted.0.get_or_insert(error);
+        }
         let changed_topics = &mut pass.changed;
         let errors = &mut pass.result.errors;
         errors.append(read_errors);
@@ -554,6 +579,7 @@ impl SeedCatalog {
                         hex::encode(meta.info_hash),
                         meta.slot.file_index
                     ));
+                    pass.interrupted.infrastructure(e);
                     continue;
                 }
             };
@@ -810,6 +836,7 @@ impl Search {
         })
         .await?;
         let mut errors = io_errors;
+        let mut interrupted = Interruption::default();
         let mut winners: HashMap<usize, (usize, MatchOutcome)> = HashMap::new();
         let mut boundary_ties: Vec<(usize, bool, Vec<(usize, MatchOutcome)>)> = Vec::new();
         for (target_id, selection) in selections {
@@ -870,6 +897,7 @@ impl Search {
                                 "torrent {}: failed to load layout for boundary scoring: {err:#}",
                                 hex::encode(meta.info_hash)
                             ));
+                            interrupted.infrastructure(err);
                             continue;
                         }
                     }
@@ -959,6 +987,7 @@ impl Search {
             winners.retain(|&id, _| !incomplete.contains(&metas[id].info_hash));
         }
         Ok(Evidence {
+            interrupted,
             neighbors,
             changes,
             boundaries,
@@ -1123,7 +1152,7 @@ impl SeedCatalog {
             .await;
             pending.record(refresh, outcome).await?;
         }
-        Ok(pending.finish())
+        pending.finish()
     }
 
     pub(in crate::swarm) async fn apply_scan(
@@ -1139,11 +1168,13 @@ impl SeedCatalog {
             Err(e) => {
                 warn!("post-scan hash-indexed matching failed: {e}");
                 pass.result.errors.push(format!("matching failed: {e:#}"));
+                pass.interrupted.0.get_or_insert(e);
             }
         }
         let Reconciliation {
             mut result,
             changed: affected_topics,
+            mut interrupted,
             ..
         } = pass;
         if let Err(e) = self.db.reconcile_memberships_by_disk_path().await {
@@ -1151,6 +1182,7 @@ impl SeedCatalog {
             result
                 .errors
                 .push(format!("membership reconciliation failed: {e:#}"));
+            interrupted.0.get_or_insert(e);
         }
 
         let mut seen = HashSet::new();
@@ -1159,6 +1191,7 @@ impl SeedCatalog {
             .filter(|refresh| seen.insert(refresh.topic))
             .collect::<Vec<_>>();
         FinalScan {
+            interrupted,
             result,
             topics: topics.into_iter(),
             started: std::time::Instant::now(),
@@ -1169,6 +1202,7 @@ impl SeedCatalog {
 }
 
 pub(in crate::swarm) struct FinalScan {
+    interrupted: Interruption,
     result: ScanResult,
     topics: std::vec::IntoIter<Refresh>,
     after: Option<i64>,
@@ -1204,12 +1238,19 @@ impl FinalScan {
         }
         Ok(())
     }
-    pub(in crate::swarm) fn finish(self) -> ScanResult {
+    pub(in crate::swarm) fn finish(self) -> Result<ScanResult> {
         log::debug!(
             "final topics={} refresh_us={}",
             self.count,
             self.started.elapsed().as_micros()
         );
-        self.result
+        // Drain successful topics first. A failed search must not suppress
+        // verification already owed by this run or a prior process.
+        if self.result.pending.is_some()
+            && let Some(error) = self.interrupted.0
+        {
+            return Err(error.context("scan matching interrupted; retry scan or restart"));
+        }
+        Ok(self.result)
     }
 }

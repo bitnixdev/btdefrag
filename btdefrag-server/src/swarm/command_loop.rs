@@ -290,7 +290,7 @@ impl SeedingLoop {
             pending.record(refresh, outcome).await?;
             self.emit_event();
         }
-        pending.finish().reconciled().await
+        pending.finish()?.reconciled().await
     }
 
     async fn publish_turn(

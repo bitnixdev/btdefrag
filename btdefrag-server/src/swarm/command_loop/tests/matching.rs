@@ -5,6 +5,59 @@ use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn interrupted_search_retains_run_but_a_disappeared_candidate_does_not() -> anyhow::Result<()>
+{
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let file = root.join("candidate");
+    use sha1::{Digest, Sha1};
+    fs::write(&file, [7; 16384])?;
+    let db = OwnDb::connect_in_memory().await?;
+    let mut raw = b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+    raw.extend(Sha1::digest([7; 16384]));
+    raw.extend(b"ee");
+    let meta = crate::torrent::Metainfo::parse(&raw)?;
+    db.register_manifest(&meta, &[1; 20], None, None).await?;
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        std::sync::Arc::new(TrackerClient::new()),
+    );
+    let roots = [root.display().to_string()];
+    let (progress, _) = mpsc::channel(1);
+    for fail in [true, false] {
+        let (tx, _) = mpsc::channel(1);
+        let result = catalog
+            .directory_scan()
+            .run(&roots, false, &progress, Some(tx), false)
+            .await?;
+        let mut pass = catalog.begin_reconciliation(result, &progress).await?;
+        if fail {
+            let failed = catalog
+                .finish_scan(pass, Err(anyhow::anyhow!("worker interrupted")))
+                .await;
+            assert!(failed.is_err());
+            assert_eq!(db.interrupted_scans().await?.len(), 1);
+        } else {
+            let search = catalog.prepare_scan_search(&mut pass).await?.unwrap();
+            fs::remove_file(&file)?;
+            let evidence = search.evaluate().await?;
+            let result = catalog
+                .finish_scan(pass, Ok(Some(evidence)))
+                .await?
+                .reconciled()
+                .await?;
+            assert!(!result.errors.is_empty());
+            assert!(db.interrupted_scans().await?.is_empty());
+        }
+    }
+    Ok(())
+}
+
 /// Saturate the blocking pool before the final pass. Publication must not
 /// clear persisted credit early, and stop must not queue behind piece reads.
 #[test]

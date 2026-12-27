@@ -27,6 +27,74 @@ async fn boot(db: &OwnDb) -> Result<btdefrag_web_types::ScanStatusSummary> {
     Ok(result)
 }
 
+/// A failed binding transaction has no refresh receipt. Keep its scan,
+/// but drain the other topic's committed receipt before surfacing the error.
+#[tokio::test]
+async fn failed_winner_replays_without_rehash_after_healthy_sibling_verifies() -> Result<()> {
+    use crate::db::own::TorrentState;
+    use crate::torrent::Metainfo;
+    use sha1::{Digest, Sha1};
+    let tmp = tempfile::tempdir()?;
+    let wal = tmp.path().join("catalog.db");
+    let root = tmp.path().join("library");
+    fs::create_dir(&root)?;
+    fs::write(root.join("truncated"), [7; 16384])?;
+    let db = OwnDb::connect(&wal).await?;
+    let roots = [root.display().to_string()];
+    db.discovery(&roots, false).await?;
+    let mut topics = Vec::new();
+    for name in [b'x', b'y'] {
+        let mut raw = b"d4:infod6:lengthi32768e4:name1:".to_vec();
+        raw.push(name);
+        raw.extend(b"12:piece lengthi16384e6:pieces40:");
+        raw.extend(Sha1::digest([7; 16384]).repeat(2));
+        raw.extend(b"ee");
+        let meta = Metainfo::parse(&raw)?;
+        db.register_manifest(&meta, &[1; 20], None, None).await?;
+        // Stopped topics are not restored by startup or eligible for early
+        // publication, but the full scan still verifies their local pieces.
+        db.update_torrent_state(&meta.info_hash, TorrentState::Stopped)
+            .await?;
+        topics.push(meta.info_hash);
+    }
+    db.execute_raw(&format!(
+        "CREATE TRIGGER deny_winner BEFORE INSERT ON scan_refreshes
+        WHEN NEW.info_hash=X'{}' BEGIN SELECT RAISE(ABORT,'receipt failure'); END",
+        hex::encode(topics[0])
+    ))
+    .await?;
+    let failed = boot(&db).await?;
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("receipt failure")),
+        "{failed:?}"
+    );
+    assert_eq!(db.count_have_pieces(&topics[0]).await?.0, 0);
+    assert_eq!(db.count_have_pieces(&topics[1]).await?.0, 1);
+    assert_eq!(db.interrupted_scans().await?.len(), 1);
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_refreshes")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(queued, 0);
+    db.execute_raw("DROP TRIGGER deny_winner").await?;
+    db.pool.close().await;
+    let db = OwnDb::connect(&wal).await?;
+    let done = boot(&db).await?;
+    assert_eq!(done.phase, "done", "{done:?}");
+    assert_eq!(done.rates.unwrap().bytes_hashed, 0);
+    for topic in topics {
+        assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0]);
+        assert_eq!(
+            db.get_torrent_info(&topic).await?.unwrap().state,
+            TorrentState::Stopped
+        );
+    }
+    assert!(db.interrupted_scans().await?.is_empty());
+    Ok(())
+}
+
 /// Replay with an empty discovery set: the winner is already bound, and
 /// neither a new hit nor automatic seed restoration can repair this stopped
 /// layout. Only the receipt from the binding transaction can finish it.
