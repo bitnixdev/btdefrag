@@ -1402,34 +1402,8 @@ pub(super) async fn scan_directory(
     let scan_path = dir_str.clone();
 
     tokio::spawn(async move {
-        const PROGRESS_EVENT_MIN_INTERVAL: std::time::Duration =
-            std::time::Duration::from_millis(500);
-
-        let (progress_tx, mut progress_rx) =
-            mpsc::channel::<crate::storage::scan::ScanProgress>(64);
-        let progress_tracker = tracker.clone();
-        let progress_events = events.clone();
-        let fwd = tokio::spawn(async move {
-            let mut last_phase: Option<u8> = None;
-            let mut last_emit: Option<tokio::time::Instant> = None;
-            while let Some(progress) = progress_rx.recv().await {
-                let phase_id = match &progress {
-                    crate::storage::scan::ScanProgress::Walking => 0,
-                    crate::storage::scan::ScanProgress::Registering { .. } => 1,
-                    crate::storage::scan::ScanProgress::Reconciling { .. } => 2,
-                };
-                progress_tracker.record_progress(progress);
-                let now = tokio::time::Instant::now();
-                let phase_changed = last_phase != Some(phase_id);
-                let interval_elapsed = last_emit
-                    .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_EVENT_MIN_INTERVAL);
-                if phase_changed || interval_elapsed {
-                    last_phase = Some(phase_id);
-                    last_emit = Some(now);
-                    let _ = progress_events.send(StateEvent::DataChanged);
-                }
-            }
-        });
+        let (progress_tx, progress_rx) = mpsc::channel(64);
+        let fwd = tokio::spawn(tracker.clone().follow(progress_rx, events.clone()));
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let result = match command_tx

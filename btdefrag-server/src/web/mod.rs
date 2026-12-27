@@ -18,7 +18,7 @@ use crate::swarm::pending_magnets::PendingMagnets;
 use crate::tracker::ExtraTrackers;
 
 use self::events::EventTx;
-use self::scan::ScanTracker;
+pub use self::scan::ScanTracker;
 
 const MAX_TORRENT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 
@@ -34,6 +34,10 @@ pub struct AppState {
 }
 
 pub fn routes(state: AppState) -> Router {
+    routes_with_scans(state, ScanTracker::new())
+}
+
+pub fn routes_with_scans(state: AppState, scans: ScanTracker) -> Router {
     Router::new()
         .route("/", get(assets::index))
         .route("/files", get(assets::index))
@@ -79,7 +83,7 @@ pub fn routes(state: AppState) -> Router {
             post(api::download_torrent_file),
         )
         .fallback(assets::asset)
-        .layer(Extension(ScanTracker::new()))
+        .layer(Extension(scans))
         .with_state(state)
 }
 

@@ -17,8 +17,10 @@ use crate::storage::file_store::metadata_mtime_ns;
 
 mod observation;
 mod ready;
+mod recovery;
 pub(crate) use observation::{Claim, Digest, Observation};
 pub(crate) use ready::Receipt;
+pub(crate) use recovery::PendingScan;
 
 #[cfg(test)]
 mod tests;
@@ -95,13 +97,34 @@ impl OwnDb {
         roots.sort();
         roots.dedup();
         let request = serde_json::to_string(&(&roots, include_dotfiles))?;
+        // Stat outside the writer. Unreadable roots still go through the walker
+        // for normal per-path error reporting, but cannot be resumed blindly.
+        let mut identities = Vec::with_capacity(roots.len());
+        for root in &roots {
+            let identity = match tokio::fs::metadata(root).await {
+                Ok(m) => Some((m.dev() as i64, m.ino() as i64)),
+                Err(err) => {
+                    log::debug!("cannot identify scan root: {err}");
+                    None
+                }
+            };
+            identities.push(identity);
+        }
         let mut tx = self.begin_scan_batch().await?;
         let id = sqlx::query_scalar(
             "INSERT INTO scan_runs(request) VALUES (?) ON CONFLICT(request) DO UPDATE SET request=excluded.request RETURNING id"
         ).bind(request).fetch_one(&mut *tx).await?;
-        for root in roots {
-            sqlx::query("INSERT INTO scan_frontier(run_id, path, is_root) VALUES (?, ?, 1) ON CONFLICT(run_id, path) DO NOTHING")
-                .bind(id).bind(root.to_str().context("non-UTF-8 scan root")?).execute(&mut *tx).await?;
+        for (root, identity) in roots.into_iter().zip(identities) {
+            sqlx::query(
+                "INSERT INTO scan_frontier(run_id, path, is_root, root_device, root_inode)
+                         VALUES (?, ?, 1, ?, ?) ON CONFLICT(run_id, path) DO NOTHING",
+            )
+            .bind(id)
+            .bind(root.to_str().context("non-UTF-8 scan root")?)
+            .bind(identity.map(|(device, _)| device))
+            .bind(identity.map(|(_, inode)| inode))
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(Discovery {

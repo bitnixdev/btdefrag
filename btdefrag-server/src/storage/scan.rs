@@ -15,7 +15,13 @@ use log::info;
 use tokio::sync::{mpsc, oneshot};
 use walkdir::WalkDir;
 
+use crate::db::own::discovery::{Discovery, PendingScan};
 use crate::storage::file_store::{FileStore, PreparedFile, RegisterResult, Registration};
+
+enum ScanInput<'a> {
+    Inline(&'a [String], bool),
+    Durable(Discovery),
+}
 
 /// Sample the wait independently of the operation's own progress notifications.
 /// Keep polling the same future: a slow operation is never cancelled or restarted.
@@ -119,6 +125,37 @@ impl DirectoryScan {
         batches: Option<mpsc::Sender<ScanBatch>>,
         include_paths: bool,
     ) -> Result<ScanResult> {
+        let input = if batches.is_some() {
+            ScanInput::Durable(self.file_store.discover(dirs, include_dotfiles).await?)
+        } else {
+            ScanInput::Inline(dirs, include_dotfiles)
+        };
+        self.process(input, progress_tx, batches, include_paths)
+            .await
+    }
+
+    pub(crate) async fn resume(
+        &self,
+        pending: PendingScan,
+        progress_tx: &mpsc::Sender<ScanProgress>,
+        batches: mpsc::Sender<ScanBatch>,
+    ) -> Result<ScanResult> {
+        self.process(
+            ScanInput::Durable(pending.reopen().await?),
+            progress_tx,
+            Some(batches),
+            false,
+        )
+        .await
+    }
+
+    async fn process(
+        &self,
+        input: ScanInput<'_>,
+        progress_tx: &mpsc::Sender<ScanProgress>,
+        batches: Option<mpsc::Sender<ScanBatch>>,
+        include_paths: bool,
+    ) -> Result<ScanResult> {
         let concurrency = self.workers.map(usize::from).unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map_or(4, usize::from)
@@ -129,54 +166,54 @@ impl DirectoryScan {
             "scan workers must be 1..=32"
         );
         let _ = progress_tx.send(ScanProgress::Walking).await;
-        let discovery = if batches.is_some() {
-            Some(self.file_store.discover(dirs, include_dotfiles).await?)
-        } else {
-            None
-        };
-        let (totals, paths, mut errors) = if let Some(run) = &discovery {
-            let (totals, paths) = run.start();
-            (totals, paths.boxed(), Vec::new())
-        } else {
-            // Inline attachment is a one-shot operation, not a resumable Scan.
-            let dirs_owned = dirs.to_vec();
-            let (paths, errors) = tokio::task::spawn_blocking(move || {
-                let mut paths = Vec::new();
-                let mut errors = Vec::new();
-                for dir in dirs_owned {
-                    for item in WalkDir::new(dir)
-                        .follow_links(false)
-                        .into_iter()
-                        .filter_entry(|e| {
-                            include_dotfiles
-                                || e.depth() == 0
-                                || !e.file_name().to_string_lossy().starts_with('.')
-                        })
-                    {
-                        match item {
-                            Ok(e) if e.file_type().is_file() => match e.metadata() {
-                                Ok(m) => paths.push((e.into_path(), m.len())),
+        let (discovery, totals, paths, mut errors) = match input {
+            ScanInput::Durable(run) => {
+                let (totals, paths) = run.start();
+                (Some(run), totals, paths.boxed(), Vec::new())
+            }
+            ScanInput::Inline(dirs, include_dotfiles) => {
+                let dirs_owned = dirs.to_vec();
+                let (paths, errors) = tokio::task::spawn_blocking(move || {
+                    let mut paths = Vec::new();
+                    let mut errors = Vec::new();
+                    for dir in dirs_owned {
+                        for item in WalkDir::new(dir)
+                            .follow_links(false)
+                            .into_iter()
+                            .filter_entry(|e| {
+                                include_dotfiles
+                                    || e.depth() == 0
+                                    || !e.file_name().to_string_lossy().starts_with('.')
+                            })
+                        {
+                            match item {
+                                Ok(e) if e.file_type().is_file() => match e.metadata() {
+                                    Ok(m) => paths.push((e.into_path(), m.len())),
+                                    Err(e) => errors.push(e.to_string()),
+                                },
+                                Ok(_) => {}
                                 Err(e) => errors.push(e.to_string()),
-                            },
-                            Ok(_) => {}
-                            Err(e) => errors.push(e.to_string()),
+                            }
                         }
                     }
-                }
-                (paths, errors)
-            })
-            .await
-            .context("directory walk task panicked")?;
-            let totals = crate::db::own::discovery::Totals {
-                files: paths.len() as u64,
-                bytes: paths.iter().map(|(_, len)| *len).sum(),
-            };
-            (
-                tokio::sync::watch::channel(totals).1,
-                futures::stream::iter(paths.into_iter().map(|(path, len)| Ok((path, len, None))))
+                    (paths, errors)
+                })
+                .await
+                .context("directory walk task panicked")?;
+                let totals = crate::db::own::discovery::Totals {
+                    files: paths.len() as u64,
+                    bytes: paths.iter().map(|(_, len)| *len).sum(),
+                };
+                (
+                    None,
+                    tokio::sync::watch::channel(totals).1,
+                    futures::stream::iter(
+                        paths.into_iter().map(|(path, len)| Ok((path, len, None))),
+                    )
                     .boxed(),
-                errors,
-            )
+                    errors,
+                )
+            }
         };
         let mut file_paths = Vec::new();
         let mut files_registered = 0;

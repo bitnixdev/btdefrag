@@ -481,6 +481,7 @@ async fn main() -> Result<()> {
             .with_extra_trackers(extra_trackers.clone()),
     );
 
+    let scans = web::ScanTracker::default();
     let command_tx = if let Some(ref db) = own_db {
         let coordinator = SeedCatalog::new(
             db.clone(),
@@ -497,7 +498,9 @@ async fn main() -> Result<()> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Command>(64);
 
         // Spawn the seeding loop actor — it resumes seeding on startup
-        let seeding = SeedingLoop::new(coordinator, rx, event_tx.clone());
+        let seeding = SeedingLoop::new(coordinator, rx, event_tx.clone())
+            .with_scan_recovery(db, scans.clone())
+            .await?;
         tokio::spawn(seeding.run());
 
         Some(tx)
@@ -611,7 +614,7 @@ async fn main() -> Result<()> {
                 extra_trackers: Some(extra_trackers.clone()),
                 ui_dir: args.ui_dir.clone(),
             };
-            let web_app = web::routes(web_state);
+            let web_app = web::routes_with_scans(web_state, scans);
             let web_addr: std::net::SocketAddr = args
                 .web_listen
                 .parse()
