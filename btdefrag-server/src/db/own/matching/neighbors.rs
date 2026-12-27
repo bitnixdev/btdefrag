@@ -276,10 +276,22 @@ impl Rechecked {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish(self, db: &OwnDb) -> Result<TorrentState> {
+        let refresh = crate::db::own::discovery::Refresh::inline(self.topic);
+        self.publish_for(db, &refresh).await
+    }
+
+    pub(crate) async fn publish_for(
+        self,
+        db: &OwnDb,
+        refresh: &crate::db::own::discovery::Refresh,
+    ) -> Result<TorrentState> {
+        ensure!(self.topic == refresh.topic, "wrong verification topic");
         self.evidence.check().await?;
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
+        refresh.check(&mut tx).await?;
         let topic = self.topic.as_slice();
         let count = 1 + (self.size - 1) / self.length;
         let current: bool = sqlx::query_scalar(

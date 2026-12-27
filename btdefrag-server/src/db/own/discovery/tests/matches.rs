@@ -4,6 +4,52 @@ use sha1::{Digest, Sha1};
 use std::path::Path;
 
 #[tokio::test]
+async fn refresh_pages_coalesce_and_never_skip_the_next_generation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = OwnDb::connect_in_memory().await?;
+    let run = db
+        .discovery(&[tmp.path().display().to_string()], false)
+        .await?;
+    let mut topics = Vec::new();
+    for n in 0..69u8 {
+        let mut raw = b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+        raw.extend(Sha1::digest([n; 16384]));
+        raw.extend(b"ee");
+        let meta = Metainfo::parse(&raw)?;
+        db.register_torrent(&meta, &[1; 20], None).await?;
+        topics.push(meta.info_hash);
+    }
+    let mut tx = db.pool.begin().await?;
+    for &topic in &topics {
+        run.queue_refresh(&mut tx, topic).await?;
+    }
+    tx.commit().await?;
+    let (cursor, page) = run.refresh_page(None).await?;
+    assert_eq!(page.len(), 32);
+    let mut tx = db.pool.begin().await?;
+    run.queue_refresh(&mut tx, topics[4]).await?;
+    run.queue_refresh(&mut tx, topics[45]).await?;
+    tx.commit().await?;
+    for refresh in page {
+        refresh.acknowledge().await?;
+    }
+    let (cursor, second) = run.refresh_page(cursor).await?;
+    assert_eq!(second.len(), 32);
+    let (_, last) = run.refresh_page(cursor).await?;
+    let mut expected = topics[32..].to_vec();
+    expected.retain(|&topic| topic != topics[45]);
+    expected.extend([topics[4], topics[45]]);
+    let mut seen = Vec::new();
+    for refresh in second.into_iter().chain(last) {
+        seen.push(refresh.topic);
+        refresh.acknowledge().await?;
+    }
+    assert_eq!(seen, expected);
+    run.finish().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn match_outbox_is_atomic_coalesced_and_fenced_on_restart() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let database = tmp.path().join("index.db");

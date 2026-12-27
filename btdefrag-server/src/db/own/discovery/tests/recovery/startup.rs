@@ -27,6 +27,111 @@ async fn boot(db: &OwnDb) -> Result<btdefrag_web_types::ScanStatusSummary> {
     Ok(result)
 }
 
+/// Replay with an empty discovery set: the winner is already bound, and
+/// neither a new hit nor automatic seed restoration can repair this stopped
+/// layout. Only the receipt from the binding transaction can finish it.
+#[tokio::test]
+async fn restart_retries_committed_binding_without_rediscovery() -> Result<()> {
+    use crate::db::own::{TorrentState, matching::Rechecked};
+    use crate::storage::file_store::RegisterResult;
+    use crate::torrent::Metainfo;
+    use sha1::{Digest, Sha1};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let wal = root.join("catalog.db");
+    let empty = root.join("empty");
+    fs::create_dir(&empty)?;
+    let roots = [empty.display().to_string()];
+    let db = OwnDb::connect(&wal).await?;
+    let run = db.discovery(&roots, false).await?;
+    let mut raw = b"d4:infod6:lengthi32768e4:name1:x12:piece lengthi16384e6:pieces40:".to_vec();
+    raw.extend(Sha1::digest([7; 16384]).repeat(2));
+    raw.extend(b"ee");
+    let meta = Metainfo::parse(&raw)?;
+    let topic = meta.info_hash;
+    db.register_manifest(&meta, &[1; 20], None, None).await?;
+    let mut files = Vec::new();
+    for n in 0..2 {
+        let path = root.join(format!("partial-{n}"));
+        let mut data = [0; 32768];
+        data[n * 16384..(n + 1) * 16384].fill(7);
+        fs::write(&path, data)?;
+        let RegisterResult::Registered(id) =
+            FileStore::new(db.clone()).register_file(&path).await?
+        else {
+            panic!()
+        };
+        files.push((id, path.display().to_string()));
+    }
+    db.replace_torrent_file_binding(&topic, 0, files[0].0, &files[0].1, &meta.name)
+        .await?;
+    db.mark_pieces_have(&topic, &[0]).await?;
+    db.update_torrent_state(&topic, TorrentState::Seeding)
+        .await?;
+    let candidate = db
+        .find_managed_files_for_scanned(&files[1..])
+        .await?
+        .pop()
+        .unwrap();
+    let slot = db.list_matchable_torrent_files().await?.remove(0);
+    db.execute_raw("CREATE TRIGGER reject_refresh BEFORE INSERT ON scan_refreshes BEGIN SELECT RAISE(ABORT,'refresh fault'); END").await?;
+    assert!(candidate.bind(&db, &slot, Some(&run)).await.is_err());
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0]);
+    assert_eq!(db.list_matchable_torrent_files().await?.remove(0), slot);
+    db.execute_raw("DROP TRIGGER reject_refresh").await?;
+    let (first, empty_seed) = candidate.bind(&db, &slot, Some(&run)).await?;
+    assert!(empty_seed);
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 0);
+    assert_eq!(
+        db.get_torrent_info(&topic).await?.unwrap().state,
+        TorrentState::Registered
+    );
+    let slot = db.list_matchable_torrent_files().await?.remove(0);
+    let checked = Rechecked::evaluate(db.clone(), topic).await?.unwrap();
+    let (second, _) = candidate.bind(&db, &slot, Some(&run)).await?;
+    assert!(checked.publish_for(&db, &first).await.is_err());
+    first.acknowledge().await?;
+    assert_eq!(run.refresh_page(None).await?.1.len(), 1);
+    let takeover = db.discovery(&roots, false).await?;
+    let checked = Rechecked::evaluate(db.clone(), topic).await?.unwrap();
+    assert!(checked.publish_for(&db, &second).await.is_err());
+    assert!(second.before_fallback().await.is_err());
+    assert!(second.acknowledge().await.is_err());
+    assert!(takeover.finish().await.is_err());
+    db.update_torrent_state(&topic, TorrentState::Stopped)
+        .await?;
+    db.execute_raw(
+        "CREATE TRIGGER reject_credit BEFORE UPDATE OF have ON torrent_pieces
+        WHEN NEW.have=1 BEGIN SELECT RAISE(ABORT,'credit fault'); END",
+    )
+    .await?;
+    db.pool.close().await;
+    let db = OwnDb::connect(&wal).await?;
+    let failure = boot(&db).await?;
+    assert!(
+        failure
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("verification pending for 1")),
+        "{failure:?}"
+    );
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 0);
+    assert_eq!(db.interrupted_scans().await?.len(), 1);
+    db.execute_raw("DROP TRIGGER reject_credit").await?;
+    db.pool.close().await;
+    let db = OwnDb::connect(&wal).await?;
+    let done = boot(&db).await?;
+    assert_eq!(done.phase, "done", "{done:?}");
+    assert_eq!(done.files_found, 0);
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![1]);
+    assert_eq!(
+        db.get_torrent_info(&topic).await?.unwrap().state,
+        TorrentState::Stopped
+    );
+    assert!(db.interrupted_scans().await?.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn crash_after_registration_keeps_reconciliation_pending_without_receipts() -> Result<()> {
     let tmp = tempfile::tempdir()?;

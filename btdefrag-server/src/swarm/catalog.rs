@@ -879,6 +879,11 @@ impl SeedCatalog {
                         .await?;
                 }
             } else {
+                if pieces_have > 0 && row.state == TorrentState::Registered {
+                    self.db
+                        .update_torrent_state(&info_hash, TorrentState::Seeding)
+                        .await?;
+                }
                 let indices = self.db.get_have_piece_indices(&info_hash).await?;
                 let available = Bitfield::from_indices(layout.total_pieces, &indices);
                 if let Ok(view) = SeedView::measured(layout, available)

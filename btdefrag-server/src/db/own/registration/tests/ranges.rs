@@ -27,6 +27,73 @@ fn torrent() -> Vec<u8> {
     raw
 }
 
+/// Even a higher-ranked replacement may verify a disjoint set of pieces.
+/// Both sides of a shared edge must lose the old claim, not their siblings.
+#[tokio::test]
+async fn replacement_withholds_exactly_the_previous_slot_extent() -> Result<()> {
+    use crate::db::own::TorrentState;
+    let raw = torrent();
+    let topic = Metainfo::parse(&raw)?.info_hash;
+    let data = stream();
+    for (i, expected) in [
+        (0, vec![1, 2, 3, 4]),
+        (1, vec![0, 2, 3, 4]),
+        (2, vec![0, 2, 3, 4]),
+        (3, vec![0, 1, 4]),
+        (4, vec![0, 1, 2, 3]),
+    ] {
+        let db = OwnDb::connect_in_memory().await?;
+        seed(&db, &raw).await?;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let store = FileStore::new(db.clone());
+        let slot = db.list_matchable_torrent_files().await?.remove(i);
+        let offset = slot.file_offset as usize;
+        let original = root.join("original");
+        std::fs::write(&original, &data[offset..offset + slot.size as usize])?;
+        let RegisterResult::Registered(id) = store.register_file(&original).await? else {
+            panic!()
+        };
+        db.replace_torrent_file_binding(
+            &topic,
+            slot.file_index,
+            id,
+            original.to_str().unwrap(),
+            &slot.path_in_torrent,
+        )
+        .await?;
+        db.mark_pieces_have(&topic, &[0, 1, 2, 3, 4]).await?;
+        db.update_torrent_state(&topic, TorrentState::Seeding)
+            .await?;
+        for same in [true, false] {
+            let path = root.join(if same { "alias" } else { "replacement" });
+            if same {
+                std::fs::hard_link(&original, &path)?;
+            } else {
+                std::fs::write(&path, vec![42; slot.size as usize])?;
+            }
+            let file = match store.register_file(&path).await? {
+                RegisterResult::Registered(id) | RegisterResult::AlreadyKnown(id) => id,
+            };
+            let candidate = db
+                .find_managed_files_for_scanned(&[(file, path.display().to_string())])
+                .await?
+                .pop()
+                .unwrap();
+            let before = db.list_matchable_torrent_files().await?.remove(i);
+            let (_, empty) = candidate.bind(&db, &before, None).await?;
+            assert!(!empty);
+            let actual = db.get_have_piece_indices(&topic).await?;
+            if same {
+                assert_eq!(actual, vec![0, 1, 2, 3, 4]);
+            } else {
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn final_verification_fences_shared_edges_and_replaces_credit_atomically() -> Result<()> {
     use crate::db::own::{TorrentState, matching::Rechecked};

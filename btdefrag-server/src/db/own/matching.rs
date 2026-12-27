@@ -192,14 +192,48 @@ impl ScanCandidate {
         db: &OwnDb,
         slot: &super::MatchableTorrentFile,
         run: Option<&super::discovery::Discovery>,
-    ) -> Result<()> {
+    ) -> Result<(super::discovery::Refresh, bool)> {
         let meta = tokio::fs::symlink_metadata(&self.disk_path).await?;
         self.check_metadata(&meta)?;
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
         self.bind_in(&mut tx, slot, run).await?;
+        // A stronger partial may cover different pieces than the old one.
+        // Never expose the previous bitmap against different bytes, even
+        // during a crash between binding and the full-layout recheck.
+        let topic: [u8; 20] = slot.info_hash.as_slice().try_into()?;
+        let mut downgraded = false;
+        if slot.bound_file_id != Some(self.file_id) && slot.current_disk_path.is_some() {
+            ensure!(
+                slot.piece_length > 0 && slot.size > 0 && slot.file_offset >= 0,
+                "invalid scan file range"
+            );
+            let first = slot.file_offset / slot.piece_length;
+            let last = slot
+                .file_offset
+                .checked_add(slot.size - 1)
+                .context("scan range overflow")?
+                / slot.piece_length;
+            sqlx::query("UPDATE torrent_pieces SET have=0 WHERE info_hash=? AND have=1 AND piece_index BETWEEN ? AND ?")
+                .bind(topic.as_slice()).bind(first).bind(last).execute(&mut *tx).await?;
+            if slot.torrent_state == super::TorrentState::Seeding {
+                downgraded = sqlx::query(
+                    "UPDATE torrents SET state='registered' WHERE info_hash=?1 AND state='seeding'
+                    AND NOT EXISTS(SELECT 1 FROM torrent_pieces WHERE info_hash=?1 AND have=1)",
+                )
+                .bind(topic.as_slice())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    == 1;
+            }
+        }
+        let refresh = match run {
+            Some(scan) => scan.queue_refresh(&mut tx, topic).await?,
+            None => super::discovery::Refresh::inline(topic),
+        };
         tx.commit().await?;
-        Ok(())
+        Ok((refresh, downgraded))
     }
 
     async fn bind_in(
@@ -217,7 +251,7 @@ impl ScanCandidate {
             SELECT 1 FROM torrent_files tf JOIN torrents t ON t.info_hash=tf.info_hash
             JOIN file_locations fl ON fl.id=?1 JOIN managed_files mf ON mf.id=fl.file_id
             WHERE tf.info_hash=?2 AND tf.file_index=?3 AND NULLIF(tf.disk_path,'') IS ?4
-            AND t.state=?5 AND tf.size=?6 AND tf.path=?7
+            AND t.state=?5 AND tf.size=?6 AND tf.path=?7 AND t.piece_length=?15 AND t.meta_version=?16
             AND fl.path=?8 AND fl.file_id=?9 AND fl.inode=?10 AND fl.device=?11 AND fl.mtime_ns=?12
             AND mf.paused=0 AND mf.size=?13
             AND NOT EXISTS(SELECT 1 FROM scan_withdrawals WHERE path=fl.path)
@@ -231,7 +265,7 @@ impl ScanCandidate {
         )
             .bind(self.location).bind(&slot.info_hash).bind(slot.file_index).bind(&slot.current_disk_path)
             .bind(slot.torrent_state.as_str()).bind(slot.size).bind(&slot.path_in_torrent).bind(&self.disk_path)
-            .bind(self.file_id).bind(self.inode).bind(self.device).bind(self.mtime_ns).bind(self.size).bind(slot.bound_file_id)
+            .bind(self.file_id).bind(self.inode).bind(self.device).bind(self.mtime_ns).bind(self.size).bind(slot.bound_file_id).bind(slot.piece_length).bind(slot.meta_version.to_db_int())
             .fetch_one(&mut *tx).await?;
         ensure!(current, "scan binding superseded");
         OwnDb::bind_file(

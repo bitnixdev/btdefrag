@@ -8,7 +8,10 @@
 use log::{info, warn};
 use tokio::sync::mpsc;
 
-use crate::db::own::{OwnDb, discovery::PendingScan};
+use crate::db::own::{
+    OwnDb,
+    discovery::{PendingScan, Refresh},
+};
 use crate::storage::scan::{ScanProgress, ScanResult, observe_ingest};
 use crate::swarm::catalog::{
     SeedCatalog,
@@ -282,9 +285,9 @@ impl SeedingLoop {
         }
         let evidence = self.match_scan(&mut pass).await;
         let mut pending = self.catalog.apply_scan(pass, evidence).await;
-        while let Some(topic) = pending.next() {
-            let outcome = self.refresh_scan_topic(topic).await;
-            pending.record(topic, outcome);
+        while let Some(refresh) = pending.next().await? {
+            let outcome = self.refresh_scan_topic(&refresh).await;
+            pending.record(refresh, outcome).await?;
             self.emit_event();
         }
         pending.finish().reconciled().await
@@ -332,11 +335,12 @@ impl SeedingLoop {
         }
     }
 
-    async fn refresh_scan_topic(&mut self, topic: [u8; 20]) -> anyhow::Result<()> {
+    async fn refresh_scan_topic(&mut self, refresh: &Refresh) -> anyhow::Result<()> {
+        let topic = refresh.topic;
         let (checked, overlap) = self
             .scan_work(self.catalog.final_check(topic), None)
             .await?;
-        match self.catalog.publish_check(topic, checked).await {
+        match self.catalog.publish_check(refresh, checked).await {
             Err(error) if overlap => {
                 // A control may have changed only part of this layout. Give
                 // surviving paths one fresh pass, never spin on a hot topic.
@@ -344,7 +348,7 @@ impl SeedingLoop {
                 let (fresh, _) = self
                     .scan_work(self.catalog.final_check(topic), None)
                     .await?;
-                self.catalog.publish_check(topic, fresh).await
+                self.catalog.publish_check(refresh, fresh).await
             }
             result => result,
         }

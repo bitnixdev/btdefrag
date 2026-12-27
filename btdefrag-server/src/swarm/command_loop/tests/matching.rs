@@ -48,7 +48,10 @@ fn final_verification_serves_controls_and_never_reopens_a_stopped_view() -> anyh
                 let _ = held.blocking_recv();
             });
             timeout(LIMIT, started).await??;
-            let task = tokio::spawn(async move { actor.refresh_scan_topic(topic).await });
+            let task =
+                tokio::spawn(
+                    async move { actor.refresh_scan_topic(&Refresh::inline(topic)).await },
+                );
             let (reply, removed) = oneshot::channel();
             tx.send(Command::UnregisterFile {
                 file: FileRef::Id(i64::MAX),

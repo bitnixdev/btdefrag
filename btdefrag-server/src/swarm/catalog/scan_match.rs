@@ -3,6 +3,7 @@
 use super::*;
 use crate::db::own::{
     MatchableTorrentFile,
+    discovery::Refresh,
     matching::{ChangeTime, Neighbors, Rechecked, ScanCandidate, WholeFile},
 };
 use std::collections::HashSet;
@@ -34,7 +35,7 @@ impl Excluded {
 pub(in crate::swarm) struct Reconciliation {
     result: ScanResult,
     early: bool,
-    changed: Vec<Topic>,
+    changed: Vec<Refresh>,
     detached: HashMap<Topic, Arc<Excluded>>,
 }
 
@@ -168,7 +169,7 @@ impl Evidence {
         }
         self.winners
             .retain(|&id, _| self.metas[id].info_hash != topic);
-        pass.changed.push(topic);
+        pass.changed.push(Refresh::inline(topic));
         pass.result.errors.append(&mut self.errors);
         Ok(true)
     }
@@ -246,7 +247,7 @@ impl SeedCatalog {
                                 .bind(&self.db, entry, pass.result.pending.as_ref())
                                 .await
                             {
-                                Ok(()) => {
+                                Ok((refresh, _)) => {
                                     if let Err(e) = self
                                         .db
                                         .delete_file_location_by_path(bound_id, cur_path)
@@ -264,8 +265,8 @@ impl SeedCatalog {
                                         hex::encode(hash_arr),
                                         entry.file_index
                                     );
-                                    if !changed_topics.contains(&hash_arr) {
-                                        changed_topics.push(hash_arr);
+                                    if pass.result.pending.is_none() {
+                                        changed_topics.push(refresh);
                                     }
                                 }
                                 Err(e) => {
@@ -523,24 +524,39 @@ impl SeedCatalog {
                 self.scan_miss_cache.insert(fid, *index_fingerprint);
             }
         }
+        let mut downgraded = HashSet::new();
         for (target_id, (cand_idx, outcome)) in
             winners.extract_if(|&id, _| topic.is_none_or(|hash| metas[id].info_hash == hash))
         {
             let meta = &metas[target_id];
             let cand = &candidates[cand_idx];
             let actual_id = cand.file_id;
-            if let Err(e) = cand
-                .bind(&self.db, &meta.slot, pass.result.pending.as_ref())
+            // Only a downgrade committed by this pass changes the state
+            // expected by subsequent winners of the same topic.
+            let mut slot = std::borrow::Cow::Borrowed(&meta.slot);
+            if downgraded.contains(&meta.info_hash) {
+                slot.to_mut().torrent_state = TorrentState::Registered;
+            }
+            let refresh = match cand
+                .bind(&self.db, &slot, pass.result.pending.as_ref())
                 .await
             {
-                errors.push(format!(
-                    "{}: binding failed for {}:{}: {e:#}",
-                    cand.disk_path,
-                    hex::encode(meta.info_hash),
-                    meta.slot.file_index
-                ));
-                continue;
-            }
+                Ok((refresh, empty)) => {
+                    if empty {
+                        downgraded.insert(meta.info_hash);
+                    }
+                    refresh
+                }
+                Err(e) => {
+                    errors.push(format!(
+                        "{}: binding failed for {}:{}: {e:#}",
+                        cand.disk_path,
+                        hex::encode(meta.info_hash),
+                        meta.slot.file_index
+                    ));
+                    continue;
+                }
+            };
             info!(
                 "hash-matched ({:?}) file_id={} ({}) → {}:{}",
                 outcome,
@@ -549,8 +565,13 @@ impl SeedCatalog {
                 hex::encode(meta.info_hash),
                 meta.slot.file_index
             );
-            if !changed_topics.contains(&meta.info_hash) {
-                changed_topics.push(meta.info_hash);
+            if pass.early {
+                // One early turn handles exactly one topic. Only its newest
+                // ticket may acknowledge the coalesced binding changes.
+                changed_topics.clear();
+                changed_topics.push(refresh);
+            } else if pass.result.pending.is_none() {
+                changed_topics.push(refresh);
             }
         }
     }
@@ -1017,14 +1038,17 @@ impl SeedCatalog {
             warn!("early scan match deferred to final reconciliation: {error}");
         }
         let started = std::time::Instant::now();
-        let Some(topic) = pass.changed.pop() else {
+        let Some(refresh) = pass.changed.pop() else {
             return Ok(false);
         };
         debug_assert!(pass.changed.is_empty());
+        let topic = refresh.topic;
         if credited {
             self.publish_credit(topic).await?;
         } else {
+            refresh.before_fallback().await?;
             self.refresh_verified_torrent(topic).await?;
+            refresh.acknowledge().await?;
         }
         log::debug!(
             "early topics=1 reused={credited} refresh_us={}",
@@ -1069,13 +1093,15 @@ impl SeedCatalog {
 
     pub(in crate::swarm) async fn publish_check(
         &mut self,
-        topic: Topic,
+        refresh: &Refresh,
         checked: Option<Rechecked>,
     ) -> Result<()> {
+        let topic = refresh.topic;
         let Some(verified) = checked else {
+            refresh.before_fallback().await?;
             return self.refresh_verified_torrent(topic).await;
         };
-        if verified.publish(&self.db).await? == TorrentState::Seeding {
+        if verified.publish_for(&self.db, refresh).await? == TorrentState::Seeding {
             self.publish_credit(topic).await?;
         } else if let Some(old) = self.active_swarms.remove(&topic) {
             self.routes.unregister(&old.cancel()).await;
@@ -1089,13 +1115,13 @@ impl SeedCatalog {
         search: Result<Option<Evidence>>,
     ) -> Result<ScanResult> {
         let mut pending = self.apply_scan(pass, search).await;
-        while let Some(topic) = pending.next() {
+        while let Some(refresh) = pending.next().await? {
             let outcome = async {
-                let checked = self.final_check(topic).await?;
-                self.publish_check(topic, checked).await
+                let checked = self.final_check(refresh.topic).await?;
+                self.publish_check(&refresh, checked).await
             }
             .await;
-            pending.record(topic, outcome);
+            pending.record(refresh, outcome).await?;
         }
         Ok(pending.finish())
     }
@@ -1130,34 +1156,53 @@ impl SeedCatalog {
         let mut seen = HashSet::new();
         let topics = affected_topics
             .into_iter()
-            .filter(|topic| seen.insert(*topic))
+            .filter(|refresh| seen.insert(refresh.topic))
             .collect::<Vec<_>>();
         FinalScan {
             result,
             topics: topics.into_iter(),
             started: std::time::Instant::now(),
-            count: seen.len(),
+            count: 0,
+            after: None,
         }
     }
 }
 
 pub(in crate::swarm) struct FinalScan {
     result: ScanResult,
-    topics: std::vec::IntoIter<Topic>,
+    topics: std::vec::IntoIter<Refresh>,
+    after: Option<i64>,
     started: std::time::Instant,
     count: usize,
 }
 
 impl FinalScan {
-    pub(in crate::swarm) fn next(&mut self) -> Option<Topic> {
-        self.topics.next()
+    pub(in crate::swarm) async fn next(&mut self) -> Result<Option<Refresh>> {
+        if self.topics.len() == 0
+            && let Some(run) = &self.result.pending
+        {
+            let (after, page) = run.refresh_page(self.after).await?;
+            self.after = after;
+            self.topics = page.into_iter();
+        }
+        Ok(self.topics.next())
     }
-    pub(in crate::swarm) fn record(&mut self, topic: Topic, outcome: Result<()>) {
+
+    pub(in crate::swarm) async fn record(
+        &mut self,
+        refresh: Refresh,
+        outcome: Result<()>,
+    ) -> Result<()> {
+        self.count += 1;
+        let topic = refresh.topic;
         if let Err(e) = outcome {
             let error = format!("refresh failed for {}: {e:#}", hex::encode(topic));
             warn!("post-scan {error}");
             self.result.errors.push(error);
+        } else {
+            refresh.acknowledge().await?;
         }
+        Ok(())
     }
     pub(in crate::swarm) fn finish(self) -> ScanResult {
         log::debug!(
