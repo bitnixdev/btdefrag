@@ -272,6 +272,12 @@ impl TorrentLayout {
         self.read_range_sync(range).map(Some)
     }
 
+    /// For callers already on a blocking thread, e.g. a budgeted
+    /// read-and-verify task. Same coverage and gap rules as read_piece.
+    pub(crate) fn read_piece_sync(&self, index: u32) -> Result<Vec<u8>> {
+        self.read_range_sync(self.piece_range(index)?)
+    }
+
     pub async fn read_piece(&self, piece_index: u32) -> Result<Vec<u8>> {
         self.read_range(self.piece_range(piece_index)?).await
     }

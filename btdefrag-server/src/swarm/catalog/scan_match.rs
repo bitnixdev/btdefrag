@@ -8,6 +8,7 @@ use crate::db::own::{
 };
 use std::collections::HashSet;
 
+mod boundary;
 mod ranking;
 mod snapshot;
 use snapshot::Snapshot;
@@ -521,6 +522,7 @@ impl Search {
         ) = self.rank().await?;
         let Self {
             dependencies,
+            capacity,
             db,
             candidates,
             metas,
@@ -599,18 +601,7 @@ impl Search {
                 let Some(cur_path) = meta.slot.current_disk_path.as_deref() else {
                     continue;
                 };
-                Some(
-                    Self::count_verified_pieces_for_candidate(
-                        layout,
-                        &meta.proof,
-                        meta.slot.file_index,
-                        meta.slot.file_offset,
-                        meta.slot.size,
-                        meta.slot.piece_length,
-                        cur_path,
-                    )
-                    .await,
-                )
+                Some(Self::score(&capacity, layout, meta, cur_path).await?)
             } else {
                 None
             };
@@ -618,16 +609,7 @@ impl Search {
             let mut best_tied: Option<(usize, MatchOutcome, u32)> = None;
             for (cand_idx, outcome) in tied_cands {
                 let cand = &candidates[cand_idx];
-                let score = Self::count_verified_pieces_for_candidate(
-                    layout,
-                    &meta.proof,
-                    meta.slot.file_index,
-                    meta.slot.file_offset,
-                    meta.slot.size,
-                    meta.slot.piece_length,
-                    &cand.disk_path,
-                )
-                .await;
+                let score = Self::score(&capacity, layout, meta, &cand.disk_path).await?;
                 if let Some(cur_score) = min_required
                     && score <= cur_score
                 {
@@ -693,37 +675,23 @@ impl Search {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn count_verified_pieces_for_candidate(
+    async fn score(
+        capacity: &IngestCapacity,
         layout: &TorrentLayout,
-        proof: &CandidateProof,
-        file_index: i32,
-        file_offset: i64,
-        file_size: i64,
-        piece_length: i64,
+        meta: &TargetMeta,
         disk_path: &str,
-    ) -> u32 {
-        if file_size <= 0 || piece_length <= 0 {
-            return 0;
+    ) -> Result<u32> {
+        let slot = &meta.slot;
+        if slot.size <= 0 || slot.piece_length <= 0 {
+            return Ok(0);
         }
-        let Ok(candidate_layout) = layout.with_disk_path(file_index, PathBuf::from(disk_path))
+        let Ok(candidate_layout) = layout.with_disk_path(slot.file_index, PathBuf::from(disk_path))
         else {
-            return 0;
+            return Ok(0);
         };
-        let first = (file_offset / piece_length) as u32;
-        let last = ((file_offset + file_size - 1) / piece_length) as u32;
-        let mut verified = 0u32;
-        for piece_idx in first..=last {
-            let Some(expected) = proof.v1_or_merkle_piece_hash(piece_idx) else {
-                continue;
-            };
-            if let Ok(data) = candidate_layout.read_piece(piece_idx).await
-                && PieceHash::from(expected).matches(&data)
-            {
-                verified += 1;
-            }
-        }
-        verified
+        let first = (slot.file_offset / slot.piece_length) as u32;
+        let last = ((slot.file_offset + slot.size - 1) / slot.piece_length) as u32;
+        boundary::verified(capacity, &candidate_layout, &meta.proof, first..=last).await
     }
 }
 
