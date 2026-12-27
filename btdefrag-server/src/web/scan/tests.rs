@@ -60,7 +60,7 @@ async fn new_input_does_not_hide_stalled_consumers() {
         (p.elapsed_ms, p.last_progress_ms_ago, p.registration_idle_ms),
         (10000, 1000, 1000)
     );
-    tracker.finish_err("interrupted".into());
+    tracker.interrupted(anyhow::anyhow!("interrupted"));
     let frozen = tracker.snapshot();
     tokio::time::advance(Duration::from_secs(60)).await;
     assert_eq!(tracker.snapshot(), frozen);
@@ -72,6 +72,19 @@ async fn new_input_does_not_hide_stalled_consumers() {
             ..Default::default()
         })
     );
+}
+
+#[test]
+fn paused_is_not_failure_or_success() {
+    let tracker = ScanTracker::new();
+    tracker.try_start("root".into()).unwrap();
+    tracker.record_progress(sample(12, 3, 1));
+    tracker.interrupted(crate::storage::scan::PausedScan.into());
+    let status = tracker.snapshot().unwrap();
+    assert!(!status.active && status.error.is_none());
+    assert_eq!(status.phase, "paused");
+    assert!(!status.pipeline.unwrap().reconciliation_complete);
+    tracker.try_start("other".into()).unwrap();
 }
 
 #[tokio::test(start_paused = true)]

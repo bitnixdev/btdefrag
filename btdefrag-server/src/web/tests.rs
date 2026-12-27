@@ -199,6 +199,98 @@ async fn unfinished_runs_page_independently_of_the_live_scan_and_survive_reopen(
 }
 
 #[tokio::test]
+async fn pause_scan_during_progress_backpressure_keeps_verified_sharing_live() -> anyhow::Result<()>
+{
+    use crate::swarm::{catalog::SeedCatalog, command_loop::SeedingLoop, inbound::SwarmRoutes};
+    use sha1::{Digest, Sha1};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    std::fs::write(root.join("existing"), [1; 16384])?;
+    let db = OwnDb::connect_in_memory().await?;
+    let routes = SwarmRoutes::default();
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        routes.clone(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    )
+    .http_seeding(true);
+    let mut raw = b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+    raw.extend(Sha1::digest([1; 16384]));
+    raw.extend(b"ee");
+    let meta = crate::torrent::Metainfo::parse(&raw)?;
+    let topic = meta.info_hash;
+    catalog.register_metainfo(meta, None, None, None).await?;
+    let paths = vec![root.display().to_string()];
+    catalog.attach_paths(&topic, &paths).await?;
+    assert!(routes.http_seed(&topic).await.is_some());
+    std::fs::write(root.join("new"), [3; 8192])?;
+    let mut state = base_state(db.clone(), None).await;
+    let (tx, rx) = CommandQueue::channel(8);
+    state.command_tx = Some(tx.clone());
+    let actor = SeedingLoop::new(catalog, rx, state.events.clone());
+    let task = tokio::spawn(actor.run());
+    let server = TestServer::start(state).await;
+    // Hold the registration-complete sample behind Walking + the initial tick.
+    let (progress_tx, progress) = mpsc::channel(2);
+    let (reply, done) = tokio::sync::oneshot::channel();
+    tx.send(Command::Scan {
+        paths,
+        include_dotfiles: false,
+        include_paths: false,
+        progress_tx,
+        reply,
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.count_managed_files().await.unwrap() != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let active = db.unfinished_scans(None, None).await?.runs.remove(0);
+    let endpoint = |lease| server.url(&format!("/api/scans/{}/pause?lease={lease}", active.id));
+    assert_eq!(
+        server
+            .client
+            .post(endpoint(active.lease + 1))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    server
+        .client
+        .post(endpoint(active.lease))
+        .send()
+        .await?
+        .error_for_status()?;
+    let err = tokio::time::timeout(Duration::from_secs(3), done)
+        .await??
+        .err()
+        .unwrap();
+    assert!(err.is::<crate::storage::scan::PausedScan>());
+    assert!(db.unfinished_scans(None, None).await?.runs[0].paused);
+    assert!(db.interrupted_scans().await?.is_empty());
+    assert!(routes.http_seed(&topic).await.is_some());
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 1);
+    assert_eq!(
+        server
+            .client
+            .post(endpoint(active.lease))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    drop((progress, server, tx));
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn resume_scan_validates_every_root_without_rewalking_or_recreating_a_run()
 -> anyhow::Result<()> {
     use crate::swarm::{catalog::SeedCatalog, command_loop::SeedingLoop, inbound::SwarmRoutes};

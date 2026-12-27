@@ -1443,13 +1443,36 @@ pub(super) async fn scan_directory(
 }
 
 #[derive(Deserialize)]
-pub(super) struct ResumeQuery {
+pub(super) struct ScanLease {
     lease: i64,
+}
+
+pub(super) async fn pause_scan(
+    Path(id): Path<i64>,
+    Query(query): Query<ScanLease>,
+    State(state): State<AppState>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let (reply, rx) = oneshot::channel();
+    require_command_tx(&state)?
+        .send(Command::PauseScan {
+            id,
+            lease: query.lease,
+            reply,
+        })
+        .await
+        .map_err(|_| ApiError::unavailable("seeding loop unavailable"))?;
+    rx.await
+        .map_err(|_| ApiError::unavailable("seeding loop dropped reply"))?
+        .map_err(catalog_api_error)?;
+    let _ = state.events.send(StateEvent::DataChanged);
+    Ok(ok_outcome(
+        "Scan paused. File sharing is unchanged.".to_owned(),
+    ))
 }
 
 pub(super) async fn resume_scan(
     Path(id): Path<i64>,
-    Query(query): Query<ResumeQuery>,
+    Query(query): Query<ScanLease>,
     State(state): State<AppState>,
     Extension(tracker): Extension<ScanTracker>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
@@ -1511,7 +1534,7 @@ fn launch_scan(
         let _ = fwd.await;
         match result {
             Ok(scan_result) => tracker.finish_ok(scan_result),
-            Err(err) => tracker.finish_err(format!("{err:#}")),
+            Err(err) => tracker.interrupted(err),
         }
         let _ = events.send(StateEvent::DataChanged);
     });

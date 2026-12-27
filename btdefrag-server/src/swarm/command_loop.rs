@@ -175,7 +175,7 @@ impl SeedingLoop {
                 } else {
                     match result {
                         Ok(scan) => tracker.finish_ok(scan),
-                        Err(err) => tracker.finish_err(format!("{err:#}")),
+                        Err(err) => tracker.interrupted(err),
                     }
                 }
                 self.emit_event();
@@ -277,6 +277,11 @@ impl SeedingLoop {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
+            if early.paused() {
+                // Dropping both JoinSets aborts registration and speculative
+                // matching. The new lease already fences any detached work.
+                return Err(crate::storage::scan::PausedScan.into());
+            }
             if !early.busy()
                 && let Some(done) = registration.take()
             {
@@ -358,6 +363,11 @@ impl SeedingLoop {
         early: &mut early::Early,
         detached: &mut Vec<([u8; 20], Vec<String>)>,
     ) {
+        if let Command::PauseScan { id, lease, reply } = other {
+            let result = early.pause(id, lease).await;
+            let _ = reply.send(result);
+            return;
+        }
         let stage = match &other {
             Command::AddTorrent { .. } => "catalog.scan_edits.blocked_by_add_torrent",
             Command::RegisterMetainfo { .. } => "catalog.scan_edits.blocked_by_registration",
@@ -716,6 +726,13 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
 
+            Command::PauseScan { reply, .. } => {
+                let _ = reply.send(Err(crate::swarm::catalog::CatalogError::conflict(
+                    "Scan is no longer registering files.",
+                )
+                .into()));
+                return ScanEffect::Unchanged;
+            }
             Command::Scan { reply, .. } | Command::ResumeScan { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("directory scan already running")));
                 return ScanEffect::Unchanged;

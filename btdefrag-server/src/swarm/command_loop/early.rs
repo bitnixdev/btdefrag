@@ -20,6 +20,8 @@ pub(super) struct Early {
     run: Option<Discovery>,
     work: JoinSet<Result<Completed>>,
     invalidated: bool,
+    deferred: bool,
+    paused: bool,
 }
 
 impl Early {
@@ -30,14 +32,31 @@ impl Early {
         !self.work.is_empty()
     }
     pub(super) fn ready(&self) -> bool {
-        self.run.is_some() && !self.busy()
+        !self.deferred && !self.paused && self.run.is_some() && !self.busy()
     }
     pub(super) fn invalidate(&mut self) {
         self.invalidated = true;
     }
     pub(super) fn defer(&mut self, error: anyhow::Error) {
         log::warn!("early matching deferred to final scan reconciliation: {error:#}");
-        self.run = None;
+        self.deferred = true;
+    }
+
+    pub(super) async fn pause(&mut self, id: i64, lease: i64) -> Result<()> {
+        if let Some(run) = &self.run
+            && run.pause(id, lease).await?
+        {
+            self.paused = true;
+            return Ok(());
+        }
+        Err(crate::swarm::catalog::CatalogError::conflict(
+            "Scan changed or lacks a recoverable root checkpoint.",
+        )
+        .into())
+    }
+
+    pub(super) fn paused(&self) -> bool {
+        self.paused
     }
 
     pub(super) fn schedule(&mut self, catalog: &SeedCatalog) {

@@ -192,6 +192,7 @@ impl ScanTracker {
             } => {
                 status.pipeline = Some(ScanPipeline {
                     run_id: a.run_id,
+                    lease: a.lease,
                     discovery_complete: a.discovery_complete,
                     preparation_complete: a.preparation_complete,
                     registration_complete: a.registration_complete,
@@ -290,15 +291,23 @@ impl ScanTracker {
         }
     }
 
-    pub(crate) fn finish_err(&self, message: String) {
+    pub(crate) fn interrupted(&self, error: anyhow::Error) {
+        if error.is::<crate::storage::scan::PausedScan>() {
+            self.finish_interrupted(None);
+        } else {
+            self.finish_interrupted(Some(format!("{error:#}")));
+        }
+    }
+
+    fn finish_interrupted(&self, message: Option<String>) {
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
         if let Some(tracked) = guard.as_mut() {
             tracked.status = tracked.snapshot();
             let status = &mut tracked.status;
             status.active = false;
-            status.phase = "error".to_owned();
+            status.phase = if message.is_none() { "paused" } else { "error" }.to_owned();
             status.current_path.clear();
-            status.error = Some(message);
+            status.error = message;
         }
     }
 }

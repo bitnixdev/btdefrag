@@ -2361,6 +2361,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
             .runs
             .push(btdefrag_web_types::ScanRun {
                 id: 31,
+                paused: false,
                 lease: 4,
                 first_root: "/offline/media".into(),
                 root_count: 2,
@@ -2373,6 +2374,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
         Arc::make_mut(&mut page).scan = Some(ScanStatusSummary {
             pipeline: Some(btdefrag_web_types::ScanPipeline {
                 run_id: Some(72),
+                lease: Some(13),
                 elapsed_ms: 7343000,
                 active_jobs: 12,
                 prepared: 10200,
@@ -2404,6 +2406,15 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
         }
         assert!(!tree.contains("ETA "));
         assert!(tree.contains("Resume scan"));
+        rt.click("pause-scan-72");
+        let _ = rt.frame(0.064);
+        assert!(matches!(
+            fake.history().last(),
+            Some(FakeRequest::Action {
+                action: ActionKind::PauseScan { id: 72, lease: 13 },
+                ..
+            })
+        ));
         assert!(!fake.history().iter().any(|entry| matches!(
             entry,
             FakeRequest::Action {
@@ -2430,6 +2441,7 @@ fn resume_checkpoint_sends_only_the_displayed_id_and_lease() {
         .runs
         .push(btdefrag_web_types::ScanRun {
             id: 19,
+            paused: true,
             lease: 7,
             first_root: "/offline".into(),
             root_count: 3,
@@ -2441,6 +2453,11 @@ fn resume_checkpoint_sends_only_the_displayed_id_and_lease() {
         });
     assert!(fake.reply_next_library(Ok(page)));
     let _ = rt.frame(0.048);
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("Scan 19 · Paused")
+    );
     rt.click("resume-scan-19");
     let _ = rt.frame(0.064);
     let action = ActionKind::ResumeScan { id: 19, lease: 7 };

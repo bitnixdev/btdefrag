@@ -161,8 +161,8 @@ impl OwnDb {
         let mut writer = self.scan_writer().await?;
         let mut tx = writer.begin().await?;
         let (id,lease) = sqlx::query_as::<_,(i64,i64)>(
-            "INSERT INTO scan_runs(request) VALUES (?) ON CONFLICT(request) DO UPDATE SET lease=lease+1,recovery_issue=NULL WHERE retired=0 RETURNING id,lease"
-        ).bind(request).fetch_one(&mut *tx).await?;
+            "INSERT INTO scan_runs(request) VALUES (?) ON CONFLICT(request) DO UPDATE SET lease=lease+1,recovery_issue=NULL WHERE retired=0 AND paused=0 RETURNING id,lease"
+        ).bind(request).fetch_optional(&mut *tx).await?.context("scan paused; resume the saved scan instead")?;
         for (root, identity) in roots.into_iter().zip(identities) {
             sqlx::query(
                 "INSERT INTO scan_frontier(run_id, path, is_root, root_device, root_inode)
@@ -229,6 +229,33 @@ impl Batch {
 }
 
 impl Discovery {
+    pub(crate) fn lease(&self) -> i64 {
+        self.lease
+    }
+
+    /// Commit the pause before cancelling producers. An already admitted
+    /// writer can finish first; every later old-lease write must fail.
+    pub(crate) async fn pause(&self, id: i64, lease: i64) -> Result<bool> {
+        if self.id != id || self.lease != lease {
+            return Ok(false);
+        }
+        let mut writer = self.db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE scan_runs SET paused=1,lease=lease+1
+            WHERE id=? AND lease=? AND retired=0 AND paused=0
+            AND EXISTS(SELECT 1 FROM scan_frontier WHERE run_id=scan_runs.id AND is_root=1)
+            AND NOT EXISTS(SELECT 1 FROM scan_frontier WHERE run_id=scan_runs.id AND is_root=1
+                AND (root_device IS NULL OR root_inode IS NULL))",
+        )
+        .bind(id)
+        .bind(lease)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
     pub(crate) fn progress(&self) -> (i64, u64) {
         (
             self.id,

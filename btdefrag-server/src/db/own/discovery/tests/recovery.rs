@@ -99,6 +99,65 @@ async fn interrupt(db: &OwnDb, root: &Path, hidden: bool) -> Result<PreparedFile
 }
 
 #[tokio::test]
+async fn paused_lease_fences_late_work_and_survives_reopen_until_explicit_resume() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("files");
+    fs::create_dir(&root)?;
+    fs::write(root.join("one"), [7; 16384])?;
+    let database = tmp.path().join("db");
+    let db = OwnDb::connect(&database).await?;
+    let roots = [root.display().to_string()];
+    let run = db.discovery(&roots, false).await?;
+    let store = FileStore::new(db.clone());
+    let (path, _, row) = run.start().1.try_collect::<Vec<_>>().await?.pop().unwrap();
+    let prepared = store.prepare_observed(&path, None, row).await?;
+    let range = store.stage(std::slice::from_ref(&prepared)).await?;
+    let old = db.interrupted_scans().await?.pop().unwrap();
+    assert!(!run.pause(run.id, run.lease + 1).await?);
+    assert!(run.pause(run.id, run.lease).await?);
+    assert!(!run.pause(run.id, run.lease).await?);
+    let receipts = run.receipts(range).await?;
+    assert_eq!(receipts.len(), 1);
+    let mut tx = db.begin_scan_batch().await?;
+    assert!(Receipt::take_additions(&mut tx, &receipts).await.is_err());
+    tx.rollback().await?;
+    assert!(store.stage(&[prepared]).await.is_err());
+    assert!(old.reopen().await.is_err());
+    assert!(run.finish().await.is_err());
+    db.pool.close().await;
+    let db = OwnDb::connect(&database).await?;
+    assert!(db.interrupted_scans().await?.is_empty());
+    assert!(db.discovery(&roots, false).await.is_err());
+    let paused = db.unfinished_scans(None, None).await?.runs.remove(0);
+    assert!(paused.paused && paused.registration_pending);
+    let pending = db.saved_scan(paused.id, paused.lease).await?.unwrap();
+    let hidden = tmp.path().join("offline");
+    fs::rename(&root, &hidden)?;
+    assert!(pending.reopen().await.is_err());
+    assert!(db.unfinished_scans(None, None).await?.runs[0].paused);
+    fs::rename(&hidden, &root)?;
+    let pending = db.saved_scan(paused.id, paused.lease).await?.unwrap();
+    let (tx, _edits) = mpsc::channel(1);
+    let (progress, mut rx) = mpsc::channel(16);
+    let result = DirectoryScan::new(FileStore::new(db.clone()))
+        .resume(pending, &progress, tx)
+        .await?;
+    drop(progress);
+    let mut hashed = None;
+    while let Some(event) = rx.recv().await {
+        if let crate::storage::scan::ScanProgress::Registering { rates, .. } = event {
+            hashed = Some(rates.hashed);
+        }
+    }
+    assert_eq!(hashed, Some(0));
+    assert!(!db.unfinished_scans(None, None).await?.runs[0].paused);
+    assert_eq!(db.interrupted_scans().await?.len(), 1);
+    result.reconciled().await?;
+    assert_eq!(db.count_managed_files().await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn digest_survives_reopen_and_is_shared_until_the_last_run_finishes() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let database = tmp.path().join("library.sqlite");

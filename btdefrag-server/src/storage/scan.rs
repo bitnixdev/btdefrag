@@ -70,6 +70,7 @@ pub enum ScanProgress {
 /// Sampled counters for this lease. No per-file status queries or path copies.
 #[derive(Default)]
 pub struct ScanActivity {
+    pub lease: Option<i64>,
     pub run_id: Option<i64>,
     pub discovery_complete: bool,
     pub preparation_complete: bool,
@@ -95,6 +96,15 @@ pub(crate) struct ScanBatch {
     pub(crate) files: Vec<PreparedFile>,
     pub(crate) reply: oneshot::Sender<Result<Vec<Result<Registration>>>>,
 }
+
+#[derive(Debug)]
+pub(crate) struct PausedScan;
+impl std::fmt::Display for PausedScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("scan paused; progress saved")
+    }
+}
+impl std::error::Error for PausedScan {}
 
 /// Result of a directory scan.
 #[derive(Default)]
@@ -359,6 +369,7 @@ impl DirectoryScan {
             let _ = progress_tx
                 .send(ScanProgress::Registering {
                     activity: ScanActivity {
+                        lease: discovery.as_ref().map(Discovery::lease),
                         run_id,
                         matched_pages: matched_pages.unwrap_or_default(),
                         discovery_complete: snapshot.complete,

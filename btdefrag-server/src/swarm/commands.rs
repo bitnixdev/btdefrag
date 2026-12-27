@@ -211,6 +211,11 @@ pub enum Command {
         file: FileRef,
         reply: oneshot::Sender<Result<(bool, String)>>,
     },
+    PauseScan {
+        id: i64,
+        lease: i64,
+        reply: oneshot::Sender<Result<()>>,
+    },
     ResumeScan {
         pending: PendingScan,
         progress_tx: mpsc::Sender<ScanProgress>,

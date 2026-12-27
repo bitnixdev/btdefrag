@@ -79,7 +79,7 @@ impl View for DashboardView {
                 .and_then(|p| p.scan.as_ref())
                 .filter(|s| s.active || s.error.is_some())
             {
-                page = page.child(scan_status_card(kit, &scan.clone().into()));
+                page = page.child(scan_status_card(kit, state, &scan.clone().into()));
             }
             if let Some(library) = state.library().ready()
                 && !library.unfinished_scans.runs.is_empty()
@@ -163,7 +163,7 @@ impl View for DashboardView {
                     .gap(28.0)
                     .child(stats_row(kit, data, narrow));
                 if let Some(ref scan) = data.scan {
-                    sections = sections.child(scan_status_card(kit, scan));
+                    sections = sections.child(scan_status_card(kit, state, scan));
                 }
 
                 if !data.unfinished_scans.runs.is_empty() {
@@ -667,6 +667,9 @@ fn unfinished_scans(
             format!("Pending: {}", stages.join(", "))
         };
         let mut label = format!("Scan {}", run.id);
+        if run.paused {
+            label.push_str(" · Paused");
+        }
         if run.root_count > 1 {
             label.push_str(&format!(" · {} roots", run.root_count));
         }
@@ -724,12 +727,12 @@ fn unfinished_scans(
     list
 }
 
-fn scan_status_card(kit: &Kit, scan: &ScanStatusItem) -> El {
+fn scan_status_card(kit: &Kit, state: &UiState, scan: &ScanStatusItem) -> El {
     let badge_variant = if scan.error.is_some() {
         BadgeVariant::Danger
     } else if scan.active {
         BadgeVariant::Accent
-    } else if !scan.errors.is_empty() {
+    } else if scan.phase == "paused" || !scan.errors.is_empty() {
         BadgeVariant::Warning
     } else {
         BadgeVariant::Success
@@ -793,6 +796,25 @@ fn scan_status_card(kit: &Kit, scan: &ScanStatusItem) -> El {
     }
     if let Some(line) = scan.activity_line() {
         card = card.child(text(line).font(kit.ty.text_small).color(TEXT_MUTED));
+    }
+    if scan.active
+        && scan.phase == "registering"
+        && let Some(p) = &scan.pipeline
+        && !p.registration_complete
+        && let (Some(id), Some(lease)) = (p.run_id, p.lease)
+    {
+        let action = ActionKind::PauseScan { id, lease };
+        let pending = state.is_action_pending(&action.key());
+        let pause = Button::new(if pending { "Pausing…" } else { "Pause scan" })
+            .control_size(ControlSize::Small)
+            .skin(ButtonSkin::for_variant(kit, ButtonVariant::Neutral))
+            .disabled(pending)
+            .on_press(move |s: &mut UiState| {
+                s.trigger_action(action.clone());
+            })
+            .build(kit)
+            .key(format!("pause-scan-{id}"));
+        card = card.child(row().child(pause));
     }
     if let Some(line) = scan.throughput() {
         card = card.child(text(line).font(kit.ty.text_small));

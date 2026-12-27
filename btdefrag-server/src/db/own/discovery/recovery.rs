@@ -24,8 +24,8 @@ impl OwnDb {
         active: Option<i64>,
     ) -> Result<ScanRunPage> {
         const PAGE: usize = 4;
-        let rows = sqlx::query_as::<_, (i64, i64, String, bool, bool, bool, Option<String>)>(
-            "SELECT r.id,r.lease,r.request,
+        let rows = sqlx::query_as::<_, (i64, i64, bool, String, bool, bool, bool, Option<String>)>(
+            "SELECT r.id,r.lease,r.paused,r.request,
             EXISTS(SELECT 1 FROM scan_frontier WHERE run_id=r.id AND complete=0),
             EXISTS(SELECT 1 FROM scan_ready WHERE run_id=r.id),
             EXISTS(SELECT 1 FROM scan_refreshes WHERE run_id=r.id),
@@ -42,6 +42,7 @@ impl OwnDb {
         for (
             id,
             lease,
+            paused,
             request,
             discovery_pending,
             registration_pending,
@@ -62,6 +63,7 @@ impl OwnDb {
             runs.push(ScanRun {
                 id,
                 lease,
+                paused,
                 first_root,
                 root_count,
                 include_dotfiles,
@@ -81,7 +83,7 @@ impl OwnDb {
 
     pub(crate) async fn interrupted_scans(&self) -> Result<Vec<PendingScan>> {
         let rows = sqlx::query_as::<_, (i64, i64, String)>(
-            "SELECT id, lease, request FROM scan_runs WHERE retired=0 ORDER BY id",
+            "SELECT id, lease, request FROM scan_runs WHERE retired=0 AND paused=0 ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -173,7 +175,7 @@ impl PendingScan {
             }
         }
         let lease = sqlx::query_scalar(
-            "UPDATE scan_runs SET lease=lease+1,recovery_issue=NULL WHERE id=? AND retired=0 AND lease=? RETURNING lease",
+            "UPDATE scan_runs SET lease=lease+1,recovery_issue=NULL,paused=0 WHERE id=? AND retired=0 AND lease=? RETURNING lease",
         )
         .bind(self.id).bind(self.lease)
         .fetch_optional(&self.db.pool)

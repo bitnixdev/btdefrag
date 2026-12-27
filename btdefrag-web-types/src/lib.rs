@@ -308,6 +308,8 @@ pub struct ScanRunPage {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanRun {
+    #[serde(default)]
+    pub paused: bool,
     pub id: i64,
     pub lease: i64,
     pub first_root: String,
@@ -331,6 +333,7 @@ pub enum ScanRootIssue {
 /// cached identities and terminal failures. Pending counts include in-flight work.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanPipeline {
+    pub lease: Option<i64>,
     pub run_id: Option<i64>,
     pub elapsed_ms: u64,
     pub last_progress_ms_ago: u64,
