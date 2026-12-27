@@ -43,6 +43,106 @@ async fn only_confirmed_absent_removals_keep_scan_evidence() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn topic_turns_service_controls_and_resume_only_unpublished_matches() -> anyhow::Result<()> {
+    use crate::swarm::commands::FileRef;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root)?;
+    let path = root.join("shared");
+    std::fs::write(&path, [7; 32768])?;
+    let path = path.canonicalize()?;
+    let roots = [root.display().to_string()];
+    let db = OwnDb::connect(&tmp.path().join("index.db")).await?;
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    for name in b'a'..=b'd' {
+        catalog
+            .register_metainfo(target(name, 7)?, None, None, None)
+            .await?;
+    }
+    let (progress, _) = mpsc::channel(1);
+    let (edits, _) = mpsc::channel(1);
+    let run = catalog
+        .directory_scan()
+        .run(&roots, false, &progress, Some(edits), false)
+        .await?
+        .pending
+        .unwrap();
+    let mut early = super::super::early::Early::default();
+    early.start(run.clone());
+    early.schedule(&catalog, &[]).await?;
+    let (tx, rx) = CommandQueue::channel(4);
+    let (events, mut updates) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let mut detached = Vec::new();
+    let orphan = db.upsert_managed_file(&[9; 32], 1).await?;
+    let (noop, mut absent) = oneshot::channel();
+    let (remove, mut removed) = oneshot::channel();
+    for (id, reply) in [(i64::MAX, noop), (orphan, remove)] {
+        tx.send(Command::UnregisterFile {
+            file: FileRef::Id(id),
+            reply,
+        })
+        .await
+        .unwrap();
+    }
+
+    // Exactly one queued control per turn, even if more controls are ready.
+    for n in 1..=2 {
+        let done = early.completed().await;
+        actor.publish_turn(&mut early, done, &mut detached).await;
+        assert_eq!(db.get_seeding_torrents().await?.len(), n);
+        assert_eq!(
+            db.find_torrents_by_disk_path(path.to_str().unwrap())
+                .await?
+                .len(),
+            n
+        );
+        assert!(early.busy());
+        assert!(run.match_page().await?.is_some());
+        if n == 1 {
+            assert!(!absent.try_recv()??.0);
+            assert!(matches!(
+                removed.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(updates.try_recv().is_ok());
+        }
+    }
+    assert!(removed.try_recv()??.0);
+    // A real mutation discards the rest of the evidence, not the receipt.
+    let done = early.completed().await;
+    actor.publish_turn(&mut early, done, &mut detached).await;
+    assert!(!early.busy());
+    assert_eq!(db.get_seeding_torrents().await?.len(), 2);
+    assert!(run.match_page().await?.is_some());
+
+    early.schedule(&actor.catalog, &[]).await?;
+    let done = early.completed().await;
+    actor.publish_turn(&mut early, done, &mut detached).await;
+    assert_eq!(db.get_seeding_torrents().await?.len(), 3);
+    // Losing the lease between turns must fence the last binding and ack.
+    let successor = db.discovery(&roots, false).await?;
+    let done = early.completed().await;
+    assert!(early.publish(&mut actor.catalog, done).await.is_err());
+    assert_eq!(db.get_seeding_torrents().await?.len(), 3);
+    assert!(successor.match_page().await?.is_some());
+    early.start(successor.clone());
+    early.schedule(&actor.catalog, &[]).await?;
+    let done = early.completed().await;
+    assert!(early.publish(&mut actor.catalog, done).await?);
+    assert!(!early.busy());
+    assert_eq!(db.get_seeding_torrents().await?.len(), 4);
+    assert!(successor.match_page().await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn complete_matches_seed_while_scan_delivery_is_blocked() -> anyhow::Result<()> {
     use std::time::Duration;
     use tokio::time::timeout;

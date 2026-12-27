@@ -244,11 +244,7 @@ impl SeedingLoop {
                     }
                 }
                 done=early.completed(),if early.busy()=>{
-                    match early.publish(&mut self.catalog,done).await{
-                        Ok(true)=>self.emit_event(),
-                        Ok(false)=>{},
-                        Err(e)=>early.defer(e),
-                    }
+                    self.publish_turn(&mut early,done,&mut detached).await;
                 }
                 Some(batch) = batches.recv() => {
                     early.invalidate();
@@ -259,22 +255,7 @@ impl SeedingLoop {
                     early.invalidate();
                     self.complete_manifest(result).await;
                 }
-                Some(other) = self.rx.recv() => {
-                    let stage = match &other {
-                        Command::AddTorrent { .. } => "catalog.scan_edits.blocked_by_add_torrent",
-                        Command::RegisterMetainfo { .. } => "catalog.scan_edits.blocked_by_registration",
-                        Command::AttachPaths { .. } => "catalog.scan_edits.blocked_by_attach",
-                        _ => "catalog.scan_edits.blocked_by_catalog_command",
-                    };
-                    match observe_ingest(stage,self.dispatch(other)).await{
-                        ScanEffect::Unchanged=>{},
-                        ScanEffect::Recheck=>early.invalidate(),
-                        ScanEffect::Detached(topic,paths)=>{
-                            early.invalidate();
-                            detached.push((topic,paths));
-                        }
-                    }
-                }
+                Some(other) = self.rx.recv() => self.scan_command(other,&mut early,&mut detached).await,
             }
         };
         let mut pass = self
@@ -290,6 +271,48 @@ impl SeedingLoop {
             .await?
             .reconciled()
             .await
+    }
+
+    async fn publish_turn(
+        &mut self,
+        early: &mut early::Early,
+        done: anyhow::Result<early::Completed>,
+        detached: &mut Vec<([u8; 20], Vec<String>)>,
+    ) {
+        match early.publish(&mut self.catalog, done).await {
+            Ok(true) => self.emit_event(),
+            Ok(false) => {}
+            Err(e) => early.defer(e),
+        }
+        // A pending topic is immediately ready. Don't leave a queued command
+        // competing with every topic in select!, or drain a hot queue forever.
+        if early.busy()
+            && let Ok(command) = self.rx.try_recv()
+        {
+            self.scan_command(command, early, detached).await;
+        }
+    }
+
+    async fn scan_command(
+        &mut self,
+        other: Command,
+        early: &mut early::Early,
+        detached: &mut Vec<([u8; 20], Vec<String>)>,
+    ) {
+        let stage = match &other {
+            Command::AddTorrent { .. } => "catalog.scan_edits.blocked_by_add_torrent",
+            Command::RegisterMetainfo { .. } => "catalog.scan_edits.blocked_by_registration",
+            Command::AttachPaths { .. } => "catalog.scan_edits.blocked_by_attach",
+            _ => "catalog.scan_edits.blocked_by_catalog_command",
+        };
+        match observe_ingest(stage, self.dispatch(other)).await {
+            ScanEffect::Unchanged => {}
+            ScanEffect::Recheck => early.invalidate(),
+            ScanEffect::Detached(topic, paths) => {
+                early.invalidate();
+                detached.push((topic, paths));
+            }
+        }
     }
 
     // All overlapping commands share one revalidation. Never abandon an

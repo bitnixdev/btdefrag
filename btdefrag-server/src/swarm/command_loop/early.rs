@@ -5,13 +5,14 @@ use crate::db::own::discovery::{Discovery, MatchPage};
 use anyhow::Result;
 use tokio::task::JoinSet;
 
-type Completed = (MatchPage, Reconciliation, Evidence);
+pub(super) type Completed = (MatchPage, Reconciliation, Evidence);
 
 #[derive(Default)]
 pub(super) struct Early {
     run: Option<Discovery>,
     work: JoinSet<Result<Completed>>,
     invalidated: bool,
+    pending: Option<Box<Completed>>,
 }
 
 impl Early {
@@ -19,7 +20,7 @@ impl Early {
         self.run = Some(run)
     }
     pub(super) fn busy(&self) -> bool {
-        !self.work.is_empty()
+        self.pending.is_some() || !self.work.is_empty()
     }
     pub(super) fn ready(&self) -> bool {
         self.run.is_some() && !self.busy()
@@ -66,6 +67,9 @@ impl Early {
     }
 
     pub(super) async fn completed(&mut self) -> Result<Completed> {
+        if let Some(next) = self.pending.take() {
+            return Ok(*next);
+        }
         self.work.join_next().await.expect("active scan match")?
     }
     pub(super) async fn publish(
@@ -73,13 +77,17 @@ impl Early {
         catalog: &mut SeedCatalog,
         done: Result<Completed>,
     ) -> Result<bool> {
-        let (page, pass, evidence) = done?;
+        let (page, mut pass, mut evidence) = done?;
         if self.invalidated {
             log::debug!("early invalidated");
             return Ok(false);
         }
-        let changed = catalog.publish_early(pass, evidence).await?;
-        page.acknowledge().await?;
+        let changed = catalog.publish_early(&mut pass, &mut evidence).await?;
+        if evidence.has_winners() {
+            self.pending = Some(Box::new((page, pass, evidence)));
+        } else {
+            page.acknowledge().await?;
+        }
         Ok(changed)
     }
 }

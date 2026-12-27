@@ -115,6 +115,12 @@ pub(in crate::swarm) struct Evidence {
     errors: Vec<String>,
 }
 
+impl Evidence {
+    pub(in crate::swarm) fn has_winners(&self) -> bool {
+        !self.winners.is_empty()
+    }
+}
+
 impl SeedCatalog {
     /// Match freshly-scanned `(file_id, canonical_path)` pairs against all unbound or
     /// currently-incomplete torrent files using `PieceIndex`.
@@ -444,7 +450,9 @@ impl SeedCatalog {
             .all(|m| slots.get(&(m.slot.info_hash.clone(), m.slot.file_index)) == Some(&m.slot)))
     }
 
-    async fn apply_search(&mut self, pass: &mut Reconciliation, evidence: Evidence) {
+    // Keep the bind and refresh of one topic in the same actor turn.
+    // Later topics remain entirely unbound if a command revokes the page.
+    async fn apply_search(&mut self, pass: &mut Reconciliation, evidence: &mut Evidence) {
         let Evidence {
             candidates,
             metas,
@@ -456,13 +464,19 @@ impl SeedCatalog {
         } = evidence;
         let changed_topics = &mut pass.changed;
         let errors = &mut pass.result.errors;
-        errors.extend(read_errors);
+        errors.append(read_errors);
         if !pass.early {
-            for fid in new_misses {
-                self.scan_miss_cache.insert(fid, index_fingerprint);
+            for fid in new_misses.drain(..) {
+                self.scan_miss_cache.insert(fid, *index_fingerprint);
             }
         }
-        for (target_id, (cand_idx, outcome)) in winners {
+        let topic = pass
+            .early
+            .then(|| winners.keys().min().map(|&id| metas[id].info_hash))
+            .flatten();
+        for (target_id, (cand_idx, outcome)) in
+            winners.extract_if(|&id, _| topic.is_none_or(|hash| metas[id].info_hash == hash))
+        {
             let meta = &metas[target_id];
             let cand = &candidates[cand_idx];
             let actual_id = cand.file_id;
@@ -893,25 +907,26 @@ impl SeedCatalog {
     }
     pub(in crate::swarm) async fn publish_early(
         &mut self,
-        mut pass: Reconciliation,
-        evidence: Evidence,
+        pass: &mut Reconciliation,
+        evidence: &mut Evidence,
     ) -> Result<bool> {
         let binding = std::time::Instant::now();
-        self.apply_search(&mut pass, evidence).await;
+        self.apply_search(pass, evidence).await;
         log::debug!("early binding_us={}", binding.elapsed().as_micros());
-        for error in pass.result.errors {
+        for error in pass.result.errors.drain(..) {
             warn!("early scan match deferred to final reconciliation: {error}");
         }
         let started = std::time::Instant::now();
-        for topic in &pass.changed {
-            self.refresh_verified_torrent(*topic).await?;
-        }
+        let Some(topic) = pass.changed.pop() else {
+            return Ok(false);
+        };
+        debug_assert!(pass.changed.is_empty());
+        self.refresh_verified_torrent(topic).await?;
         log::debug!(
-            "early topics={} refresh_us={}",
-            pass.changed.len(),
+            "early topics=1 refresh_us={}",
             started.elapsed().as_micros()
         );
-        Ok(!pass.changed.is_empty())
+        Ok(true)
     }
 
     pub(in crate::swarm) async fn finish_scan(
@@ -920,7 +935,7 @@ impl SeedCatalog {
         search: Result<Option<Evidence>>,
     ) -> Result<ScanResult> {
         match search {
-            Ok(Some(evidence)) => self.apply_search(&mut pass, evidence).await,
+            Ok(Some(mut evidence)) => self.apply_search(&mut pass, &mut evidence).await,
             Ok(None) => {}
             Err(e) => {
                 warn!("post-scan hash-indexed matching failed: {e}");
