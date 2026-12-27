@@ -539,6 +539,7 @@ fn dashboard_desktop_narrow_and_empty_states() {
     assert_eq!(
         fake.history(),
         vec![FakeRequest::Dashboard {
+            scan_after: None,
             epoch: 1,
             initial: true,
         }]
@@ -2538,6 +2539,102 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
                 ..
             }
         )));
+        clear_event_subscription();
+    }
+}
+
+#[test]
+fn checkpoint_pages_keep_library_search_and_reject_late_reads() {
+    use btdefrag_web_types::{ScanRun, ScanRunPage};
+    assert_eq!(
+        Route::scan_window("/api/library".into(), Some(14)),
+        "/api/library?scan_after=14"
+    );
+    assert_eq!(
+        Route::scan_window("/api/library?q=x&after=abc".into(), Some(14)),
+        "/api/library?q=x&after=abc&scan_after=14"
+    );
+    for route in [Route::parse("/files?q=albums"), Route::Dashboard] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, route.clone(), (390., 1400.), None);
+        let reply = |id: Option<i64>, next| {
+            let runs = id
+                .into_iter()
+                .map(|id| ScanRun {
+                    id,
+                    lease: 7,
+                    paused: true,
+                    exhausted_reads: false,
+                    first_root: format!("/root-{id}"),
+                    root_count: 1,
+                    include_dotfiles: false,
+                    discovery_pending: false,
+                    registration_pending: true,
+                    verification_pending: false,
+                    recovery_issue: None,
+                })
+                .collect();
+            let scans = ScanRunPage { runs, next };
+            if route == Route::Dashboard {
+                let mut page = empty_dashboard();
+                Arc::make_mut(&mut page).unfinished_scans = scans;
+                assert!(fake.reply_next_dashboard(Ok(page)));
+            } else {
+                let mut page = library_page("/linux.iso", sample_hash().into(), None);
+                Arc::make_mut(&mut page).unfinished_scans = scans;
+                assert!(fake.reply_next_library(Ok(page)));
+            }
+        };
+        reply(Some(14), Some(14));
+        let _ = rt.frame(0.032);
+        fake.emit_data_changed();
+        let _ = rt.frame(0.048);
+        rt.click("next-scans");
+        let _ = rt.frame(0.064);
+        match fake.history().last().unwrap() {
+            FakeRequest::Library {
+                query,
+                scan_after: Some(14),
+                ..
+            } => assert_eq!(query.q, "albums"),
+            FakeRequest::Dashboard {
+                scan_after: Some(14),
+                ..
+            } => assert_eq!(route, Route::Dashboard),
+            other => panic!("wrong page: {other:?}"),
+        }
+        reply(Some(13), Some(13));
+        let _ = rt.frame(0.08);
+        assert!(!rt.accessibility_json().to_string().contains("/root-13"));
+        reply(Some(20), None);
+        let _ = rt.frame(0.096);
+        assert!(rt.accessibility_json().to_string().contains("/root-20"));
+        fake.emit_data_changed();
+        let _ = rt.frame(0.112);
+        reply(None, None);
+        let _ = rt.frame(0.128);
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("No more unfinished scans")
+        );
+        rt.click("first-scans");
+        let _ = rt.frame(0.144);
+        assert!(matches!(
+            fake.history().last(),
+            Some(
+                FakeRequest::Library {
+                    scan_after: None,
+                    ..
+                } | FakeRequest::Dashboard {
+                    scan_after: None,
+                    ..
+                }
+            )
+        ));
+        reply(Some(14), None);
+        let _ = rt.frame(0.16);
+        assert!(rt.accessibility_json().to_string().contains("/root-14"));
         clear_event_subscription();
     }
 }

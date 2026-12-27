@@ -197,6 +197,26 @@ async fn unfinished_runs_page_independently_of_the_live_scan_and_survive_reopen(
                 .error_for_status()?,
         )
         .await;
+        let dashboard: DashboardSnapshot = read_json(
+            server
+                .client
+                .get(server.url(&format!("/api/dashboard?compact=true&scan_after={after}")))
+                .send()
+                .await?
+                .error_for_status()?,
+        )
+        .await;
+        let library: LibraryPage = read_json(
+            server
+                .client
+                .get(server.url(&format!("/api/library?q=music&scan_after={after}")))
+                .send()
+                .await?
+                .error_for_status()?,
+        )
+        .await;
+        assert_eq!(page, dashboard.unfinished_scans);
+        assert_eq!(page, library.unfinished_scans);
     }
     assert_eq!(seen, ids);
     Ok(())

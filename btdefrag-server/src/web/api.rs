@@ -262,8 +262,14 @@ fn active_id(status: &Option<btdefrag_web_types::ScanStatusSummary>) -> Option<i
         .run_id
 }
 
+#[derive(Deserialize)]
+pub(super) struct ScanWindow {
+    scan_after: Option<i64>,
+}
+
 pub(super) async fn library(
     Query(query): Query<btdefrag_web_types::LibraryQuery>,
+    Query(window): Query<ScanWindow>,
     State(state): State<AppState>,
     Extension(scan_tracker): Extension<ScanTracker>,
 ) -> Result<Json<btdefrag_web_types::LibraryPage>, ApiError> {
@@ -279,7 +285,7 @@ pub(super) async fn library(
     page.scan = scan_tracker.report(&state.db).await.map_err(ApiError::db)?;
     page.unfinished_scans = state
         .db
-        .unfinished_scans(None, active_id(&page.scan))
+        .unfinished_scans(window.scan_after, active_id(&page.scan))
         .await
         .map_err(ApiError::db)?;
     Ok(Json(page))
@@ -380,6 +386,7 @@ pub(super) async fn file_detail(
 
 #[derive(Deserialize, Default)]
 pub(super) struct DashboardQuery {
+    scan_after: Option<i64>,
     #[serde(default)]
     compact: bool,
 }
@@ -580,7 +587,7 @@ pub(super) async fn dashboard(
 
     let scan = scan_tracker.report(db).await.map_err(ApiError::db)?;
     let unfinished_scans = db
-        .unfinished_scans(None, active_id(&scan))
+        .unfinished_scans(query.scan_after, active_id(&scan))
         .await
         .map_err(ApiError::db)?;
     Ok(Json(DashboardSnapshot {

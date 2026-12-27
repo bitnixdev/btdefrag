@@ -204,12 +204,16 @@ impl Backend for HttpBackend {
     fn fetch_library(
         &self,
         query: btdefrag_web_types::LibraryQuery,
+        scan_after: Option<i64>,
         epoch: u64,
         initial: bool,
         reply: BackendSink,
     ) {
         spawn_local(async move {
-            let path = crate::domain::Route::library_path("/api/library", &query);
+            let path = crate::domain::Route::scan_window(
+                crate::domain::Route::library_path("/api/library", &query),
+                scan_after,
+            );
             let result = request_json::<btdefrag_web_types::LibraryPage>("GET", &path)
                 .await
                 .map(std::sync::Arc::new);
@@ -220,9 +224,17 @@ impl Backend for HttpBackend {
             });
         });
     }
-    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink) {
+    fn fetch_dashboard(
+        &self,
+        scan_after: Option<i64>,
+        epoch: u64,
+        initial: bool,
+        reply: BackendSink,
+    ) {
         spawn_local(async move {
-            let result = request_json::<DashboardSnapshot>("GET", "/api/dashboard?compact=true")
+            let path =
+                crate::domain::Route::scan_window("/api/dashboard?compact=true".into(), scan_after);
+            let result = request_json::<DashboardSnapshot>("GET", &path)
                 .await
                 .map(DashboardViewData::from_wire);
             reply(BackendReply::Dashboard {

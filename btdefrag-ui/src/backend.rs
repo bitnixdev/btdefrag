@@ -118,6 +118,7 @@ pub trait Backend: Send + Sync + 'static {
     fn fetch_library(
         &self,
         query: btdefrag_web_types::LibraryQuery,
+        scan_after: Option<i64>,
         epoch: u64,
         initial: bool,
         reply: BackendSink,
@@ -129,7 +130,13 @@ pub trait Backend: Send + Sync + 'static {
         initial: bool,
         reply: BackendSink,
     );
-    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink);
+    fn fetch_dashboard(
+        &self,
+        scan_after: Option<i64>,
+        epoch: u64,
+        initial: bool,
+        reply: BackendSink,
+    );
     fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink);
     fn fetch_tracker_settings(&self, epoch: u64, initial: bool, reply: BackendSink);
     fn execute_action(&self, action: ActionKind, action_id: u64, reply: BackendSink);
@@ -145,10 +152,18 @@ pub struct IdleBackend;
 
 impl Backend for IdleBackend {
     fn fetch_scan(&self, _epoch: u64, _reply: BackendSink) {}
-    fn fetch_dashboard(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
+    fn fetch_dashboard(
+        &self,
+        _scan_after: Option<i64>,
+        _epoch: u64,
+        _initial: bool,
+        _reply: BackendSink,
+    ) {
+    }
     fn fetch_library(
         &self,
         _query: btdefrag_web_types::LibraryQuery,
+        _scan_after: Option<i64>,
         _epoch: u64,
         _initial: bool,
         _reply: BackendSink,
@@ -174,10 +189,12 @@ pub enum FakeRequest {
         epoch: u64,
     },
     Dashboard {
+        scan_after: Option<i64>,
         epoch: u64,
         initial: bool,
     },
     Library {
+        scan_after: Option<i64>,
         query: btdefrag_web_types::LibraryQuery,
         epoch: u64,
         initial: bool,
@@ -559,8 +576,18 @@ impl Backend for FakeBackend {
         inner.history.push(request.clone());
         inner.pending.push(PendingRequest { request, reply });
     }
-    fn fetch_dashboard(&self, epoch: u64, initial: bool, reply: BackendSink) {
-        let req = FakeRequest::Dashboard { epoch, initial };
+    fn fetch_dashboard(
+        &self,
+        scan_after: Option<i64>,
+        epoch: u64,
+        initial: bool,
+        reply: BackendSink,
+    ) {
+        let req = FakeRequest::Dashboard {
+            scan_after,
+            epoch,
+            initial,
+        };
         let mut inner = self.inner.lock().unwrap();
         inner.history.push(req.clone());
         inner.pending.push(PendingRequest {
@@ -572,11 +599,13 @@ impl Backend for FakeBackend {
     fn fetch_library(
         &self,
         query: btdefrag_web_types::LibraryQuery,
+        scan_after: Option<i64>,
         epoch: u64,
         initial: bool,
         reply: BackendSink,
     ) {
         let req = FakeRequest::Library {
+            scan_after,
             query,
             epoch,
             initial,

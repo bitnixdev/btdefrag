@@ -82,7 +82,7 @@ impl View for DashboardView {
                 page = page.child(scan_status_card(kit, state, &scan.clone().into()));
             }
             if let Some(library) = state.library().ready()
-                && !library.unfinished_scans.runs.is_empty()
+                && (!library.unfinished_scans.runs.is_empty() || state.later_scans())
             {
                 page = page.child(unfinished_scans(
                     kit,
@@ -166,7 +166,7 @@ impl View for DashboardView {
                     sections = sections.child(scan_status_card(kit, state, scan));
                 }
 
-                if !data.unfinished_scans.runs.is_empty() {
+                if !data.unfinished_scans.runs.is_empty() || state.later_scans() {
                     sections = sections.child(unfinished_scans(
                         kit,
                         state,
@@ -740,12 +740,36 @@ fn unfinished_scans(
         }
         list = list.child(item);
     }
-    if page.next.is_some() {
+    if page.runs.is_empty() {
         list = list.child(
-            text("Showing the first four unfinished scans.")
+            text("No more unfinished scans.")
                 .font(kit.ty.text_small)
                 .color(TEXT_MUTED),
         );
+    }
+    if state.later_scans() || page.next.is_some() {
+        let mut controls = row().gap(8.).flex_wrap();
+        if state.later_scans() {
+            controls = controls.child(
+                Button::new("First scans")
+                    .control_size(ControlSize::Small)
+                    .skin(ButtonSkin::for_variant(kit, ButtonVariant::Neutral))
+                    .on_press(|s: &mut UiState| s.show_scans(None))
+                    .build(kit)
+                    .key("first-scans"),
+            );
+        }
+        if let Some(after) = page.next {
+            controls = controls.child(
+                Button::new("Next scans")
+                    .control_size(ControlSize::Small)
+                    .skin(ButtonSkin::for_variant(kit, ButtonVariant::Neutral))
+                    .on_press(move |s: &mut UiState| s.show_scans(Some(after)))
+                    .build(kit)
+                    .key("next-scans"),
+            );
+        }
+        list = list.child(controls);
     }
     list
 }

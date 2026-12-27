@@ -307,6 +307,8 @@ impl Default for ViewStore {
 /// Single-flight refresh coalescer (`1` in-flight + `1` pending bit) fenced by route epoch.
 #[derive(Default)]
 struct RefreshGate {
+    scan_after: Option<i64>,
+    shown_after: Option<i64>,
     epoch: u64,
     in_flight: bool,
     pending: bool,
@@ -315,6 +317,20 @@ struct RefreshGate {
 
 impl RefreshGate {
     fn reset_for_route(&mut self) {
+        self.scan_after = None;
+        self.shown_after = None;
+        self.supersede();
+    }
+
+    fn scan_response(&mut self, ok: bool) {
+        if ok {
+            self.shown_after = self.scan_after;
+        } else {
+            self.scan_after = self.shown_after;
+        }
+    }
+
+    fn supersede(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.in_flight = false;
         self.pending = false;
@@ -381,16 +397,21 @@ impl Transport {
         }
     }
 
-    fn dispatch_route(&self, route: &Route, epoch: u64, initial: bool) {
+    fn dispatch_route(&self, route: &Route, scan_after: Option<i64>, epoch: u64, initial: bool) {
         let Some(sink) = self.sink.clone() else {
             return;
         };
         match route {
-            Route::Dashboard => self.backend.fetch_dashboard(epoch, initial, sink),
-            Route::Files | Route::Browse(_) => {
-                self.backend
-                    .fetch_library(route.library_query().unwrap(), epoch, initial, sink)
-            }
+            Route::Dashboard => self
+                .backend
+                .fetch_dashboard(scan_after, epoch, initial, sink),
+            Route::Files | Route::Browse(_) => self.backend.fetch_library(
+                route.library_query().unwrap(),
+                scan_after,
+                epoch,
+                initial,
+                sink,
+            ),
             Route::FileDetail(hash) => self.backend.fetch_file(hash.clone(), epoch, initial, sink),
             Route::TorrentDetail(hash) => {
                 self.backend
@@ -919,6 +940,7 @@ impl UiState {
                 if !self.refresh.finish(epoch) || !matches!(self.route, Route::Dashboard) {
                     return false;
                 }
+                self.refresh.scan_response(result.is_ok());
                 self.apply_dashboard_result(result, initial, tx);
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
@@ -937,6 +959,7 @@ impl UiState {
                 if initial {
                     tx.instant();
                 }
+                self.refresh.scan_response(result.is_ok());
                 match result {
                     Ok(page) => self.view.library = LoadState::Ready(page),
                     Err(err) if !initial && self.view.library.ready().is_some() => {
@@ -1104,6 +1127,19 @@ impl UiState {
         }
     }
 
+    pub fn later_scans(&self) -> bool {
+        self.refresh.shown_after.is_some()
+    }
+
+    pub fn show_scans(&mut self, after: Option<i64>) {
+        // Fence a late page or timer without changing the library query.
+        if after != self.refresh.scan_after {
+            self.refresh.supersede();
+            self.refresh.scan_after = after;
+            self.request_refresh(false);
+        }
+    }
+
     fn scan_visible(&self) -> bool {
         match self.route {
             Route::Dashboard => self
@@ -1235,7 +1271,8 @@ impl UiState {
         let Some(epoch) = self.refresh.try_begin() else {
             return;
         };
-        self.transport.dispatch_route(&self.route, epoch, initial);
+        self.transport
+            .dispatch_route(&self.route, self.refresh.scan_after, epoch, initial);
     }
 
     fn mark_active_loading(&mut self) {

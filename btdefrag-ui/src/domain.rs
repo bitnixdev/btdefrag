@@ -625,6 +625,14 @@ impl Route {
             _ => None,
         }
     }
+    pub fn scan_window(mut path: String, after: Option<i64>) -> String {
+        if let Some(id) = after {
+            path.push(if path.contains('?') { '&' } else { '?' });
+            path.push_str(&format!("scan_after={id}"));
+        }
+        path
+    }
+
     pub fn library_path(base: &str, q: &btdefrag_web_types::LibraryQuery) -> String {
         let mut form = url::form_urlencoded::Serializer::new(String::new());
         for (key, value) in [
