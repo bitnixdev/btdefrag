@@ -4,6 +4,78 @@ use crate::storage::file_store::Stamp;
 use anyhow::{Context, Result, ensure};
 use sqlx::{SqliteConnection, types::Json};
 
+/// A scan proves one previously registered location. Unlike an explicit
+/// import, publishing a match must never recreate or reassign that path.
+#[derive(sqlx::FromRow, Debug, PartialEq, Eq)]
+pub struct ScanCandidate {
+    pub file_id: i64,
+    pub size: i64,
+    pub v2_pieces_root: Option<Vec<u8>>,
+    pub disk_path: String,
+    location: i64,
+    inode: i64,
+    device: i64,
+    mtime_ns: Option<i64>,
+}
+
+impl ScanCandidate {
+    pub(crate) fn check(&self) -> Result<()> {
+        let meta = std::fs::symlink_metadata(&self.disk_path)?;
+        self.check_metadata(&meta)
+    }
+    fn check_metadata(&self, meta: &std::fs::Metadata) -> Result<()> {
+        let stamp = Stamp::from(meta);
+        ensure!(
+            meta.is_file()
+                && stamp.inode == self.inode
+                && stamp.device == self.device
+                && stamp.size == self.size
+                && Some(stamp.mtime) == self.mtime_ns,
+            "scanned candidate changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn bind(&self, db: &OwnDb, slot: &super::MatchableTorrentFile) -> Result<()> {
+        let meta = tokio::fs::symlink_metadata(&self.disk_path).await?;
+        self.check_metadata(&meta)?;
+        let mut tx = db.begin_scan_batch().await?;
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+            SELECT 1 FROM torrent_files tf JOIN torrents t ON t.info_hash=tf.info_hash
+            JOIN file_locations fl ON fl.id=?1 JOIN managed_files mf ON mf.id=fl.file_id
+            WHERE tf.info_hash=?2 AND tf.file_index=?3 AND NULLIF(tf.disk_path,'') IS ?4
+            AND t.state=?5 AND tf.size=?6 AND tf.path=?7
+            AND fl.path=?8 AND fl.file_id=?9 AND fl.inode=?10 AND fl.device=?11 AND fl.mtime_ns=?12
+            AND mf.paused=0 AND mf.size=?13
+            AND NOT EXISTS(SELECT 1 FROM scan_withdrawals WHERE path=fl.path)
+            AND NOT EXISTS(SELECT 1 FROM scan_withdrawals WHERE device=fl.device AND inode=fl.inode)
+            AND (SELECT file_id FROM torrent_memberships WHERE info_hash=tf.info_hash AND file_index=tf.file_index LIMIT 1) IS ?14
+            AND NOT EXISTS(SELECT 1 FROM torrent_memberships WHERE info_hash=tf.info_hash AND file_index=tf.file_index AND file_id IS NOT ?14)
+            AND NOT EXISTS(SELECT 1 FROM torrent_memberships tm JOIN managed_files prior ON prior.id=tm.file_id
+                WHERE tm.info_hash=tf.info_hash AND tm.file_index=tf.file_index AND prior.paused=1)
+            AND NOT EXISTS(SELECT 1 FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
+                WHERE ds.info_hash=tf.info_hash AND d.state IN ('pending','downloading')))"
+        )
+            .bind(self.location).bind(&slot.info_hash).bind(slot.file_index).bind(&slot.current_disk_path)
+            .bind(slot.torrent_state.as_str()).bind(slot.size).bind(&slot.path_in_torrent).bind(&self.disk_path)
+            .bind(self.file_id).bind(self.inode).bind(self.device).bind(self.mtime_ns).bind(self.size).bind(slot.bound_file_id)
+            .fetch_one(&mut *tx).await?;
+        ensure!(current, "scan binding superseded");
+        OwnDb::bind_file(
+            &mut tx,
+            &slot.info_hash,
+            slot.file_index,
+            self.file_id,
+            &self.disk_path,
+            &slot.path_in_torrent,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
 pub(crate) struct Attempt {
     topic: [u8; 20],
     id: i64,

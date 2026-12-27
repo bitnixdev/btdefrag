@@ -618,6 +618,29 @@ impl OwnDb {
         path_in_torrent: &str,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        Self::bind_file(
+            &mut tx,
+            info_hash,
+            file_index,
+            file_id,
+            disk_path,
+            path_in_torrent,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .context("commit replace_torrent_file_binding")?;
+        Ok(())
+    }
+
+    async fn bind_file(
+        tx: &mut sqlx::SqliteConnection,
+        info_hash: &[u8],
+        file_index: i32,
+        file_id: i64,
+        disk_path: &str,
+        path_in_torrent: &str,
+    ) -> Result<()> {
         sqlx::query(
             "UPDATE torrent_files SET disk_path = ?3
              WHERE info_hash = ?1 AND file_index = ?2",
@@ -653,9 +676,6 @@ impl OwnDb {
         .await
         .context("replace_torrent_file_binding: insert membership failed")?;
 
-        tx.commit()
-            .await
-            .context("commit replace_torrent_file_binding")?;
         Ok(())
     }
 
@@ -1398,7 +1418,7 @@ impl OwnDb {
     pub async fn find_managed_files_for_scanned(
         &self,
         seen_files: &[(i64, String)],
-    ) -> Result<Vec<ScannedManagedFile>> {
+    ) -> Result<Vec<matching::ScanCandidate>> {
         if seen_files.is_empty() {
             return Ok(Vec::new());
         }
@@ -1406,8 +1426,8 @@ impl OwnDb {
         // reconciliation. Only return pairs still bound to that exact file.
         let mut result = Vec::with_capacity(seen_files.len());
         for batch in seen_files.chunks(4096) {
-            let rows = sqlx::query_as::<_, (i64, i64, Option<Vec<u8>>, String)>(
-                "SELECT mf.id, mf.size, mf.v2_pieces_root, fl.path
+            let rows = sqlx::query_as::<_,matching::ScanCandidate>(
+                "SELECT mf.id AS file_id, mf.size, mf.v2_pieces_root, fl.path AS disk_path,fl.id AS location,fl.inode,fl.device,fl.mtime_ns
                  FROM json_each(?1) seen
                  JOIN file_locations fl ON fl.path=json_extract(seen.value,'$[1]')
                  JOIN managed_files mf ON mf.id=fl.file_id
@@ -1417,17 +1437,7 @@ impl OwnDb {
             .fetch_all(&self.pool)
             .await
             .context("find_managed_files_for_scanned failed")?;
-            result.extend(
-                rows.into_iter()
-                    .map(
-                        |(file_id, size, v2_pieces_root, disk_path)| ScannedManagedFile {
-                            file_id,
-                            size,
-                            v2_pieces_root,
-                            disk_path,
-                        },
-                    ),
-            );
+            result.extend(rows);
         }
         Ok(result)
     }
@@ -2819,7 +2829,7 @@ pub struct ScannedManagedFile {
     pub disk_path: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchableTorrentFile {
     pub info_hash: Vec<u8>,
     pub file_index: i32,

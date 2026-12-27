@@ -2,6 +2,60 @@ use super::{Metainfo, OwnDb, Result, torrent};
 use crate::storage::file_store::{FileStore, RegisterResult};
 
 #[tokio::test]
+async fn scan_binding_rejects_stale_candidates_and_slots_without_importing() -> Result<()> {
+    for mutation in [
+        "UPDATE torrents SET state='stopped'",
+        "UPDATE torrent_files SET disk_path='other'",
+        "INSERT INTO torrent_memberships(file_id,info_hash,file_index,path_in_torrent) SELECT 1,info_hash,0,'asset' FROM torrents",
+        "UPDATE managed_files SET paused=1",
+        "UPDATE file_locations SET mtime_ns=mtime_ns+1",
+        "UPDATE file_locations SET id=id+1",
+        "DELETE FROM file_locations",
+        "CREATE TRIGGER deny_membership BEFORE INSERT ON torrent_memberships BEGIN SELECT RAISE(ABORT,'membership rejected'); END",
+        "overwrite",
+        "unchanged",
+    ] {
+        let db = OwnDb::connect_in_memory().await?;
+        let meta = Metainfo::parse(&torrent(0, false)?)?;
+        db.register_manifest(&meta, &[3; 20], None, None).await?;
+        let tmp = tempfile::NamedTempFile::new()?;
+        let path = tmp.path().canonicalize()?;
+        std::fs::write(&path, b"x")?;
+        let RegisterResult::Registered(id) =
+            FileStore::new(db.clone()).register_file(&path).await?
+        else {
+            panic!()
+        };
+        let candidate = db
+            .find_managed_files_for_scanned(&[(id, path.display().to_string())])
+            .await?
+            .pop()
+            .unwrap();
+        let slot = db.list_matchable_torrent_files().await?.remove(0);
+        match mutation {
+            "overwrite" => std::fs::write(&path, b"changed")?,
+            "unchanged" => {}
+            sql => {
+                sqlx::raw_sql(sql).execute(&db.pool).await?;
+            }
+        }
+        let state = || async {
+            sqlx::query_as::<_,(Option<String>,i64,i64)>("SELECT disk_path,(SELECT count(*) FROM torrent_memberships),(SELECT count(*) FROM file_locations) FROM torrent_files WHERE file_index=0").fetch_one(&db.pool).await
+        };
+        let before = state().await?;
+        let result = candidate.bind(&db, &slot).await;
+        if mutation == "unchanged" {
+            result?;
+            assert_eq!(state().await?, (Some(path.display().to_string()), 1, 1));
+        } else {
+            assert!(result.is_err(), "{mutation}");
+            assert_eq!(state().await?, before, "{mutation}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_manifest_results_cannot_publish_or_overwrite_current_state() -> Result<()> {
     for mutation in [
         "UPDATE torrents SET state='stopped'",

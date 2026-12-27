@@ -10,7 +10,10 @@ use tokio::sync::mpsc;
 
 use crate::db::own::{OwnDb, discovery::PendingScan};
 use crate::storage::scan::{ScanProgress, ScanResult, observe_ingest};
-use crate::swarm::catalog::SeedCatalog;
+use crate::swarm::catalog::{
+    SeedCatalog,
+    scan_match::{Evidence, Reconciliation},
+};
 use crate::swarm::commands::Command;
 use crate::web::ScanTracker;
 use crate::web::events::{EventTx, StateEvent};
@@ -183,6 +186,7 @@ impl SeedingLoop {
     ) -> anyhow::Result<ScanResult> {
         let scan = self.catalog.directory_scan();
         let (tx, mut batches) = mpsc::channel(1);
+        let mut detached = Vec::new();
         let progress = progress_tx.clone();
         let mut work = tokio::task::JoinSet::new();
         work.spawn(async move {
@@ -218,15 +222,52 @@ impl SeedingLoop {
                         Command::AttachPaths { .. } => "catalog.scan_edits.blocked_by_attach",
                         _ => "catalog.scan_edits.blocked_by_catalog_command",
                     };
-                    observe_ingest(stage, self.handle_command(other)).await;
+                    if let Some(scope)=observe_ingest(stage,self.dispatch(other)).await{
+                        detached.push(scope);
+                    }
                 }
             }
         };
+        let mut pass = self
+            .catalog
+            .begin_reconciliation(result, &progress_tx)
+            .await?;
+        for (topic, paths) in detached {
+            pass.detached(topic, paths);
+        }
+        let evidence = self.match_scan(&mut pass).await;
         self.catalog
-            .finish_scan(result, &progress_tx)
+            .finish_scan(pass, evidence)
             .await?
             .reconciled()
             .await
+    }
+
+    // All overlapping commands share one revalidation. Never abandon an
+    // in-flight blocking read and launch another copy on each mutation.
+    async fn match_scan(&mut self, pass: &mut Reconciliation) -> anyhow::Result<Option<Evidence>> {
+        while let Some(search) = self.catalog.prepare_scan_search(pass).await? {
+            let mut work = tokio::task::JoinSet::new();
+            work.spawn(search.evaluate());
+            let mut overlap = false;
+            let evidence = loop {
+                tokio::select! {
+                    Some(done)=work.join_next()=>break done??,
+                    result=self.manifests.completed(),if self.manifests.running()=>{
+                        self.complete_manifest(result).await;
+                        overlap=true;
+                    }
+                    Some(command)=self.rx.recv()=>{
+                        overlap|=!matches!(command,Command::Scan{..});
+                        if let Some((topic,paths))=self.dispatch(command).await{pass.detached(topic,paths);}
+                    }
+                }
+            };
+            if !overlap || self.catalog.search_current(pass, &evidence).await? {
+                return Ok(Some(evidence));
+            }
+        }
+        Ok(None)
     }
 
     fn emit_event(&self) {
@@ -234,6 +275,12 @@ impl SeedingLoop {
     }
 
     pub(super) async fn handle_command(&mut self, cmd: Command) {
+        let _ = self.dispatch(cmd).await;
+    }
+
+    /// Return successful topic-local withdrawals so an overlapping scan
+    /// cannot rediscover a path still registered for another torrent.
+    async fn dispatch(&mut self, cmd: Command) -> Option<([u8; 20], Vec<String>)> {
         match cmd {
             Command::AddTorrent {
                 torrent_path,
@@ -262,7 +309,7 @@ impl SeedingLoop {
                         "magnet cancelled",
                     )
                     .into()));
-                    return;
+                    return None;
                 }
                 // Magnets have no upload progress consumer. Drop the receiver
                 // before awaiting so a second progress send cannot block.
@@ -295,6 +342,8 @@ impl SeedingLoop {
                 if result.is_ok() {
                     self.manifests.revoke_imports();
                     self.emit_event();
+                    let _ = reply.send(result);
+                    return info_hash.map(|topic| (topic, paths));
                 }
                 let _ = reply.send(result);
             }
@@ -382,6 +431,7 @@ impl SeedingLoop {
                 self.emit_event();
             }
         }
+        None
     }
 }
 

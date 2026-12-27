@@ -5,6 +5,125 @@ use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+/// Freeze only the blocking pool after registration. A command can finish
+/// before the search returns, and a removed winner cannot be re-imported.
+#[test]
+fn scan_probe_services_removal_and_reselects_surviving_partial() -> anyhow::Result<()> {
+    use sha1::{Digest, Sha1};
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            for scoped in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let root = dir.path().canonicalize()?;
+                let complete = root.join("complete");
+                let short = root.join("partial");
+                std::fs::write(&complete, [7; 32768])?;
+                std::fs::write(&short, [7; 16384])?;
+                let mut raw =
+                    b"d4:infod6:lengthi32768e4:name1:x12:piece lengthi16384e6:pieces40:".to_vec();
+                raw.extend(Sha1::digest([7; 16384]).repeat(2));
+                raw.extend(b"ee");
+                let meta = crate::torrent::Metainfo::parse(&raw)?;
+                let db = OwnDb::connect_in_memory().await?;
+                db.register_manifest(&meta, &[1; 20], None, None).await?;
+                let mut catalog = SeedCatalog::new(
+                    db.clone(),
+                    SwarmRoutes::default(),
+                    [1; 20],
+                    None,
+                    Arc::new(TrackerClient::new()),
+                );
+                let (progress, _rx) = mpsc::channel(64);
+                let result = catalog
+                    .directory_scan()
+                    .scan_directories(&[root.display().to_string()], false, &progress)
+                    .await?;
+                assert_eq!(result.seen_files.len(), 2);
+                let mut retained = Vec::new();
+                if scoped {
+                    // The other topic keeps the exact location registered.
+                    // Only this scan's per-topic exclusion prevents rebinding it.
+                    let pos = raw.windows(7).position(|s| s == b"name1:x").unwrap();
+                    raw[pos + 6] = b'y';
+                    let other = crate::torrent::Metainfo::parse(&raw)?;
+                    db.register_manifest(&other, &[1; 20], None, None).await?;
+                    let (id, path) = db.find_managed_files_by_size(32768).await?.remove(0);
+                    for torrent in [&meta, &other] {
+                        db.replace_torrent_file_binding(
+                            &torrent.info_hash,
+                            0,
+                            id,
+                            &path,
+                            &torrent.name,
+                        )
+                        .await?;
+                    }
+                    db.mark_pieces_have(&other.info_hash, &[0, 1]).await?;
+                    retained.push(other.info_hash.to_vec());
+                }
+                let mut pass = catalog.begin_reconciliation(result, &progress).await?;
+                let (tx, rx) = CommandQueue::channel(2);
+                let (events, _) = tokio::sync::broadcast::channel(8);
+                let mut actor = SeedingLoop::new(catalog, rx, events);
+                let (release, held) = oneshot::channel::<()>();
+                let (ready, started) = oneshot::channel();
+                let block = tokio::task::spawn_blocking(move || {
+                    let _ = ready.send(());
+                    let _ = held.blocking_recv();
+                });
+                timeout(LIMIT, started).await??;
+                let task = tokio::spawn(async move {
+                    let evidence = actor.match_scan(&mut pass).await;
+                    actor.catalog.finish_scan(pass, evidence).await
+                });
+                if scoped {
+                    let (reply, detached) = oneshot::channel();
+                    tx.send(Command::DetachPaths {
+                        info_hash: Some(meta.info_hash),
+                        paths: vec![complete.display().to_string()],
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                    timeout(LIMIT, detached).await???;
+                } else {
+                    let (reply, removed) = oneshot::channel();
+                    tx.send(Command::UnregisterFile {
+                        file: FileRef::Path(complete.clone()),
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                    assert!(timeout(LIMIT, removed).await???.0);
+                }
+                assert!(!task.is_finished());
+                release.send(()).unwrap();
+                block.await?;
+                let result = timeout(LIMIT, task).await???;
+                assert!(result.errors.is_empty(), "{:?}", result.errors);
+                assert_eq!(db.count_have_pieces(&meta.info_hash).await?, (1, 2));
+                assert_eq!(
+                    db.find_torrents_by_disk_path(complete.to_str().unwrap())
+                        .await?,
+                    retained
+                );
+                assert_eq!(
+                    db.find_torrents_by_disk_path(short.to_str().unwrap())
+                        .await?,
+                    vec![meta.info_hash.to_vec()]
+                );
+                assert_eq!(
+                    db.find_managed_files_by_size(32768).await?.len(),
+                    usize::from(scoped)
+                );
+            }
+            Ok(())
+        })
+}
+
 /// Hold Tokio's sole blocking slot. A two-piece target with only one
 /// piece on disk requires the non-exact index even if the path disappears.
 /// No clock-based assumptions about the cost of hashing small fixtures.
