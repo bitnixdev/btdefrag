@@ -1436,6 +1436,7 @@ pub(super) async fn scan_directory(
             .send(Command::Scan {
                 paths: vec![scan_path],
                 include_dotfiles,
+                include_paths: false,
                 progress_tx,
                 reply: reply_tx,
             })

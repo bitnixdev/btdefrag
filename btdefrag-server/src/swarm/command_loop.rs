@@ -78,6 +78,7 @@ impl SeedingLoop {
             if let Command::Scan {
                 paths,
                 include_dotfiles,
+                include_paths,
                 progress_tx,
                 reply,
             } = cmd
@@ -85,7 +86,13 @@ impl SeedingLoop {
                 let scan = self.catalog.directory_scan();
                 let (tx, mut batches) = mpsc::channel(1);
                 let result = {
-                    let work = scan.run(&paths, include_dotfiles, &progress_tx, Some(tx));
+                    let work = scan.run(
+                        &paths,
+                        include_dotfiles,
+                        &progress_tx,
+                        Some(tx),
+                        include_paths,
+                    );
                     tokio::pin!(work);
                     loop {
                         tokio::select! {
@@ -325,6 +332,7 @@ mod tests {
         tx.send(Command::Scan {
             paths: vec![root.display().to_string()],
             include_dotfiles: false,
+            include_paths: false,
             progress_tx: progress_tx.clone(),
             reply,
         })
@@ -380,6 +388,7 @@ mod tests {
         tx.send(Command::Scan {
             paths: vec![dir.path().display().to_string()],
             include_dotfiles: false,
+            include_paths: true,
             progress_tx,
             reply,
         })
@@ -406,7 +415,12 @@ mod tests {
             Some(crate::storage::scan::ScanProgress::Walking)
         ));
         drop(progress);
-        assert_eq!(scan.await??.files_registered, 1);
+        let result = scan.await??;
+        assert_eq!(result.files_registered, 1);
+        assert_eq!(
+            result.file_paths,
+            vec![dir.path().join("unrelated").display().to_string()]
+        );
         drop(tx);
         actor.await?;
         Ok(())

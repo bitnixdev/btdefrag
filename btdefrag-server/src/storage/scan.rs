@@ -105,7 +105,8 @@ impl DirectoryScan {
         include_dotfiles: bool,
         progress_tx: &mpsc::Sender<ScanProgress>,
     ) -> Result<ScanResult> {
-        self.run(dirs, include_dotfiles, progress_tx, None).await
+        self.run(dirs, include_dotfiles, progress_tx, None, true)
+            .await
     }
 
     pub(crate) async fn run(
@@ -114,6 +115,7 @@ impl DirectoryScan {
         include_dotfiles: bool,
         progress_tx: &mpsc::Sender<ScanProgress>,
         batches: Option<mpsc::Sender<ScanBatch>>,
+        include_paths: bool,
     ) -> Result<ScanResult> {
         let concurrency = self.workers.map(usize::from).unwrap_or_else(|| {
             std::thread::available_parallelism()
@@ -125,56 +127,79 @@ impl DirectoryScan {
             "scan workers must be 1..=32"
         );
         let _ = progress_tx.send(ScanProgress::Walking).await;
-        let dirs_owned = dirs.to_vec();
-        let (paths, mut errors) = tokio::task::spawn_blocking(move || {
-            let mut paths = Vec::new();
-            let mut errors = Vec::new();
-            for dir in dirs_owned {
-                for item in WalkDir::new(dir)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_entry(|e| {
-                        include_dotfiles
-                            || e.depth() == 0
-                            || !e.file_name().to_string_lossy().starts_with('.')
-                    })
-                {
-                    match item {
-                        Ok(e) if e.file_type().is_file() => match e.metadata() {
-                            Ok(m) => paths.push((e.into_path(), m.len())),
+        let discovery = if batches.is_some() {
+            Some(self.file_store.discover(dirs, include_dotfiles).await?)
+        } else {
+            None
+        };
+        let (totals, paths, mut errors) = if let Some(run) = &discovery {
+            let (totals, paths) = run.start();
+            (totals, paths.boxed(), Vec::new())
+        } else {
+            // Inline attachment is a one-shot operation, not a resumable Scan.
+            let dirs_owned = dirs.to_vec();
+            let (paths, errors) = tokio::task::spawn_blocking(move || {
+                let mut paths = Vec::new();
+                let mut errors = Vec::new();
+                for dir in dirs_owned {
+                    for item in WalkDir::new(dir)
+                        .follow_links(false)
+                        .into_iter()
+                        .filter_entry(|e| {
+                            include_dotfiles
+                                || e.depth() == 0
+                                || !e.file_name().to_string_lossy().starts_with('.')
+                        })
+                    {
+                        match item {
+                            Ok(e) if e.file_type().is_file() => match e.metadata() {
+                                Ok(m) => paths.push((e.into_path(), m.len())),
+                                Err(e) => errors.push(e.to_string()),
+                            },
+                            Ok(_) => {}
                             Err(e) => errors.push(e.to_string()),
-                        },
-                        Ok(_) => {}
-                        Err(e) => errors.push(e.to_string()),
+                        }
                     }
                 }
-            }
-            (paths, errors)
-        })
-        .await
-        .context("directory walk task panicked")?;
-        let files_found = paths.len() as u64;
-        let total = paths.iter().map(|(_, len)| *len).sum::<u64>();
-        let file_paths = paths.iter().map(|(p, _)| p.display().to_string()).collect();
+                (paths, errors)
+            })
+            .await
+            .context("directory walk task panicked")?;
+            let totals = crate::db::own::discovery::Totals {
+                files: paths.len() as u64,
+                bytes: paths.iter().map(|(_, len)| *len).sum(),
+            };
+            (
+                tokio::sync::watch::channel(totals).1,
+                futures::stream::iter(paths.into_iter().map(Ok)).boxed(),
+                errors,
+            )
+        };
+        let mut file_paths = Vec::new();
         let mut files_registered = 0;
         let mut files_skipped = 0;
         let mut seen_files_map = std::collections::BTreeMap::new();
         let mut edited_paths = Vec::new();
-        let mut current = paths.first().map(|(p, _)| p.clone()).unwrap_or_default();
+        let mut current = PathBuf::new();
         let started = Instant::now();
         let bytes = Arc::new(AtomicU64::new(0));
         let mut accounted = 0u64;
         let mut hashed_done = 0u64;
-        let work = futures::stream::iter(paths)
-            .map(|(path, len)| {
+        let work = paths
+            .map(|entry| {
                 let bytes = bytes.clone();
                 let store = self.file_store.clone();
                 // A lookup must keep polling even while the catalog waits for a
                 // write connection. Never park a pooled connection in the stream.
-                tokio::spawn(async move {
-                    let result = store.prepare(&path, Some(bytes)).await;
-                    (path, len, result)
-                })
+                async move {
+                    let (path, len) = entry?;
+                    tokio::spawn(async move {
+                        let result = store.prepare(&path, Some(bytes)).await;
+                        (path, len, result)
+                    })
+                    .await
+                    .context("scan worker failed")
+                }
             })
             .buffer_unordered(concurrency);
         let chunks = tokio_stream::StreamExt::chunks_timeout(work, 32, Duration::from_millis(100));
@@ -190,7 +215,10 @@ impl DirectoryScan {
             if let Some(Some(chunk)) = chunk {
                 let mut files = Vec::with_capacity(chunk.len());
                 for item in chunk {
-                    let (path, len, result) = item.context("scan worker failed")?;
+                    let (path, len, result) = item?;
+                    if include_paths {
+                        file_paths.push(path.display().to_string());
+                    }
                     current = path;
                     accounted = accounted.saturating_add(len);
                     match result {
@@ -231,6 +259,9 @@ impl DirectoryScan {
                 }
                 continue;
             }
+            let snapshot = *totals.borrow();
+            let files_found = snapshot.files;
+            let total = snapshot.bytes;
             let hashed = bytes.load(Ordering::Relaxed);
             let processed = accounted
                 .saturating_add(hashed.saturating_sub(hashed_done))
@@ -254,6 +285,10 @@ impl DirectoryScan {
             }
         }
 
+        let files_found = totals.borrow().files;
+        if let Some(run) = discovery {
+            errors.extend(run.finish().await?);
+        }
         let ids: Vec<i64> = seen_files_map.keys().copied().collect();
         let seen_files: Vec<(i64, String)> = seen_files_map.into_iter().collect();
         match self.file_store.count_paused(&ids).await {

@@ -74,6 +74,14 @@ impl FileStore {
         Self { db }
     }
 
+    pub(super) async fn discover(
+        &self,
+        paths: &[String],
+        include_dotfiles: bool,
+    ) -> Result<crate::db::own::discovery::Discovery> {
+        self.db.discovery(paths, include_dotfiles).await
+    }
+
     /// Register a file: stat it, check if its inode+size+mtime is already known
     /// (skip hashing if so), otherwise compute SHA-256 and upsert managed_file + file_location.
     pub async fn register_file(&self, path: &Path) -> Result<RegisterResult> {

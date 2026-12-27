@@ -1,0 +1,188 @@
+use super::*;
+use crate::storage::{
+    file_store::FileStore,
+    scan::{DirectoryScan, ScanBatch},
+};
+use futures::TryStreamExt;
+use std::{collections::BTreeMap, fs, os::unix::fs::symlink, time::Duration};
+use tokio::time::timeout;
+
+#[tokio::test]
+async fn reopen_replays_only_unfinished_directories_and_deduplicates_pages() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let database = temp.path().join("index.db");
+    let root = temp.path().join("library");
+    let child = root.join("unfinished");
+    fs::create_dir_all(&child)?;
+    let roots = [root.display().to_string()];
+    let db = OwnDb::connect(&database).await?;
+    let run = db.discovery(&roots, false).await?;
+    let root_id = sqlx::query_scalar("SELECT id FROM scan_frontier")
+        .fetch_one(&db.pool)
+        .await?;
+    let mut expected = BTreeMap::new();
+    let mut first = Batch::default();
+    first.children.push(child.display().to_string());
+    for i in 0..(3 * PAGE + 7) {
+        let path = child.join(format!("episode-{i:04}"));
+        fs::write(&path, vec![13; i])?;
+        if i < PAGE {
+            first
+                .files
+                .push((path.display().to_string(), path.metadata()?));
+        }
+        expected.insert(path, i as u64);
+    }
+    // Parent committed, one child page durable, process interrupted mid-directory.
+    run.persist(
+        Batch {
+            children: std::mem::take(&mut first.children),
+            ..Default::default()
+        },
+        Some(root_id),
+    )
+    .await?;
+    run.persist(first, None).await?;
+    let id = run.id;
+    db.pool.close().await;
+    fs::write(root.join("not-in-original-walk"), b"new")?;
+
+    let db = OwnDb::connect(&database).await?;
+    let run = db.discovery(&roots, false).await?;
+    assert_eq!(run.id, id);
+    let (totals, input) = run.start();
+    let rows: Vec<_> = input.try_collect().await?;
+    assert_eq!(rows.len(), expected.len());
+    assert_eq!(totals.borrow().bytes, expected.values().sum::<u64>());
+    assert_eq!(rows.into_iter().collect::<BTreeMap<_, _>>(), expected);
+    db.pool.close().await;
+
+    // Completed traversal, no registration yet: don't require another walk.
+    fs::rename(&root, temp.path().join("offline"))?;
+    let db = OwnDb::connect(&database).await?;
+    let run = db.discovery(&roots, false).await?;
+    let rows: BTreeMap<_, _> = run.start().1.try_collect().await?;
+    assert_eq!(rows, expected);
+    assert!(run.finish().await?.is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scan_observations")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
+    assert_ne!(db.discovery(&roots, false).await?.id, id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_directory_checkpoint_keeps_committed_pages_available_for_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().display().to_string()];
+    let db = OwnDb::connect_in_memory().await?;
+    for i in 0..PAGE + 3 {
+        fs::write(dir.path().join(i.to_string()), i.to_le_bytes())?;
+    }
+    sqlx::query(
+        "CREATE TRIGGER interrupt_walk BEFORE UPDATE OF complete ON scan_frontier
+        BEGIN SELECT RAISE(ABORT, 'interrupted checkpoint'); END",
+    )
+    .execute(&db.pool)
+    .await?;
+    let run = db.discovery(&paths, false).await?;
+    let (_, stream) = run.start();
+    tokio::pin!(stream);
+    // The first page is consumable even though this directory never completes.
+    for _ in 0..PAGE {
+        assert!(stream.try_next().await?.is_some());
+    }
+    let error = stream.try_next().await.unwrap_err();
+    assert!(format!("{error:#}").contains("interrupted checkpoint"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scan_observations")
+            .fetch_one(&db.pool)
+            .await?,
+        PAGE as i64
+    );
+    sqlx::query("DROP TRIGGER interrupt_walk")
+        .execute(&db.pool)
+        .await?;
+    let resumed = db.discovery(&paths, false).await?;
+    let rows: BTreeMap<_, _> = resumed.start().1.try_collect().await?;
+    assert_eq!(rows.len(), PAGE + 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_roots_preserve_hidden_policy_links_and_walk_errors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let child = root.join("albums");
+    fs::create_dir(&child)?;
+    fs::create_dir(root.join(".cache"))?;
+    fs::write(root.join(".cache/cover"), b"cover")?;
+    fs::write(child.join(".hidden"), b"index")?;
+    fs::write(child.join("track"), b"track")?;
+    fs::hard_link(child.join("track"), root.join("alias"))?;
+    symlink(root, child.join("cycle"))?;
+    symlink(child.join("track"), root.join("link"))?;
+    let roots =
+        [root, child.as_path(), root, &root.join("absent")].map(|p| p.display().to_string());
+    let db = OwnDb::connect_in_memory().await?;
+    for (hidden, count) in [(false, 2), (true, 4)] {
+        let run = db.discovery(&roots, hidden).await?;
+        let paths: Vec<_> = run.start().1.try_collect().await?;
+        assert_eq!(paths.len(), count, "{paths:?}");
+        let errors = run.finish().await?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("absent"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_commits_while_catalog_holds_first_registration() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let count = PAGE * 3;
+    for i in 0..count {
+        fs::write(dir.path().join(i.to_string()), i.to_le_bytes())?;
+    }
+    let db = OwnDb::connect_in_memory().await?;
+    let store = FileStore::new(db.clone());
+    let scan = DirectoryScan::new(store.clone());
+    let paths = [dir.path().display().to_string()];
+    let (progress, _) = mpsc::channel(1);
+    let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
+    let catalog = async {
+        let batch = rx.recv().await.context("no registration batch")?;
+        loop {
+            let (found, pending): (i64,i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM scan_observations), (SELECT count(*) FROM scan_frontier WHERE complete=0)"
+            ).fetch_one(&db.pool).await?;
+            if pending == 0 {
+                assert_eq!(found, count as i64);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM managed_files")
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
+        let mut next = Some(batch);
+        while let Some(batch) = next {
+            let _ = batch.reply.send(store.commit_batch(batch.files).await);
+            next = rx.recv().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = timeout(Duration::from_secs(15), async {
+        tokio::try_join!(scan.run(&paths, false, &progress, Some(tx), false), catalog)
+    })
+    .await??;
+    assert_eq!(result.files_registered, count as u64, "{:?}", result.errors);
+    assert_eq!(result.files_found, count as u64);
+    assert!(result.file_paths.is_empty());
+    Ok(())
+}

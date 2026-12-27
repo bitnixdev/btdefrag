@@ -1,4 +1,5 @@
 mod detach;
+pub(crate) mod discovery;
 mod library;
 pub(crate) use detach::{ResumeTorrentUpdate, UnregisterTarget};
 pub(crate) mod hints;
