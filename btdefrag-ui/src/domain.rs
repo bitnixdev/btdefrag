@@ -1438,6 +1438,7 @@ impl From<ManagedFileSummary> for ManagedFileItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DashboardViewData {
+    pub unfinished_scans: btdefrag_web_types::ScanRunPage,
     pub stats: DashboardStatsData,
     pub torrents: Vec<TorrentSummaryItem>,
     pub files: Vec<ManagedFileItem>,
@@ -1465,6 +1466,7 @@ impl DashboardViewData {
             files: wire.files.into_iter().map(ManagedFileItem::from).collect(),
             downloads: wire.downloads.into_iter().map(DownloadItem::from).collect(),
             scan: wire.scan.map(ScanStatusItem::from),
+            unfinished_scans: wire.unfinished_scans,
         })
     }
 

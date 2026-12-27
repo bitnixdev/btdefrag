@@ -39,6 +39,7 @@ impl OwnDb {
             previous,
             next,
             scan: None,
+            unfinished_scans: Default::default(),
         })
     }
 }

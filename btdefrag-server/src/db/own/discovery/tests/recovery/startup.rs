@@ -473,6 +473,17 @@ async fn missing_or_replaced_mount_retains_work_until_original_returns() -> Resu
         assert!(status.error.unwrap().contains("retained"));
         assert_eq!(db.count_managed_files().await?, 0);
         assert_eq!(db.interrupted_scans().await?.len(), 1);
+        let run = db.unfinished_scans(None, None).await?.runs.remove(0);
+        use btdefrag_web_types::ScanRootIssue;
+        assert_eq!(
+            run.recovery_issue,
+            Some(if replaced {
+                ScanRootIssue::Changed
+            } else {
+                ScanRootIssue::Unavailable
+            })
+        );
+        assert!(!run.discovery_pending);
     }
     fs::rename(&root, tmp.path().join("replacement"))?;
     fs::rename(&offline, &root)?;

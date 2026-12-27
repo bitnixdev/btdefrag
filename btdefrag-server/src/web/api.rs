@@ -225,6 +225,32 @@ fn file_piece_bounds(
 
 // --- Read handlers ---
 
+#[derive(Deserialize)]
+pub(super) struct ScanQuery {
+    after: Option<i64>,
+}
+
+pub(super) async fn scans(
+    Query(query): Query<ScanQuery>,
+    State(state): State<AppState>,
+) -> Result<Json<btdefrag_web_types::ScanRunPage>, ApiError> {
+    state
+        .db
+        .unfinished_scans(query.after, None)
+        .await
+        .map(Json)
+        .map_err(ApiError::db)
+}
+
+fn active_id(status: &Option<btdefrag_web_types::ScanStatusSummary>) -> Option<i64> {
+    status
+        .as_ref()
+        .filter(|s| s.active)?
+        .pipeline
+        .as_ref()?
+        .run_id
+}
+
 pub(super) async fn library(
     Query(query): Query<btdefrag_web_types::LibraryQuery>,
     State(state): State<AppState>,
@@ -240,6 +266,11 @@ pub(super) async fn library(
     }
     let mut page = state.db.library_page(&query).await.map_err(ApiError::db)?;
     page.scan = scan_tracker.snapshot();
+    page.unfinished_scans = state
+        .db
+        .unfinished_scans(None, active_id(&page.scan))
+        .await
+        .map_err(ApiError::db)?;
     Ok(Json(page))
 }
 
@@ -536,7 +567,13 @@ pub(super) async fn dashboard(
             None => (Vec::new(), 0),
         };
 
+    let scan = scan_tracker.snapshot();
+    let unfinished_scans = db
+        .unfinished_scans(None, active_id(&scan))
+        .await
+        .map_err(ApiError::db)?;
     Ok(Json(DashboardSnapshot {
+        unfinished_scans,
         stats: DashboardStats {
             managed_files: managed_file_count,
             matched_files: matched_file_count,
@@ -549,7 +586,7 @@ pub(super) async fn dashboard(
         torrents,
         files,
         downloads,
-        scan: scan_tracker.snapshot(),
+        scan,
     }))
 }
 

@@ -20,6 +20,8 @@ impl LibraryQuery {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LibraryPage {
+    #[serde(default)]
+    pub unfinished_scans: ScanRunPage,
     pub entries: Vec<LibraryEntry>,
     pub previous: Option<String>,
     pub next: Option<String>,
@@ -44,6 +46,8 @@ pub enum LibraryEntry {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
+    #[serde(default)]
+    pub unfinished_scans: ScanRunPage,
     pub stats: DashboardStats,
     pub torrents: Vec<TorrentSummary>,
     pub files: Vec<ManagedFileSummary>,
@@ -293,6 +297,33 @@ pub struct ScanRates {
     pub bytes_remaining: u64,
     pub elapsed_ms: u64,
     pub bytes_processed: u64,
+}
+
+/// Unretired checkpoints, not a claim that a worker is currently running.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanRunPage {
+    pub runs: Vec<ScanRun>,
+    pub next: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanRun {
+    pub id: i64,
+    pub first_root: String,
+    pub root_count: u64,
+    pub include_dotfiles: bool,
+    pub discovery_pending: bool,
+    pub registration_pending: bool,
+    pub verification_pending: bool,
+    pub recovery_issue: Option<ScanRootIssue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanRootIssue {
+    Unavailable,
+    Changed,
+    Incomplete,
 }
 
 /// Current scan attempt, not cumulative across restarts. Preparation includes

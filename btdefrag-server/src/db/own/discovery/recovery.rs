@@ -1,6 +1,7 @@
 use std::os::unix::fs::MetadataExt;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail};
+use btdefrag_web_types::{ScanRootIssue, ScanRun, ScanRunPage};
 
 use super::{Discovery, OwnDb};
 
@@ -15,6 +16,61 @@ pub(crate) struct PendingScan {
 }
 
 impl OwnDb {
+    /// Bounded snapshot. Each flag is an indexed existence probe, never a
+    /// scan of the observations, filesystem or full registration backlog.
+    pub(crate) async fn unfinished_scans(
+        &self,
+        after: Option<i64>,
+        active: Option<i64>,
+    ) -> Result<ScanRunPage> {
+        const PAGE: usize = 4;
+        let rows = sqlx::query_as::<_, (i64, String, bool, bool, bool, Option<String>)>(
+            "SELECT r.id,r.request,
+            EXISTS(SELECT 1 FROM scan_frontier WHERE run_id=r.id AND complete=0),
+            EXISTS(SELECT 1 FROM scan_ready WHERE run_id=r.id),
+            EXISTS(SELECT 1 FROM scan_refreshes WHERE run_id=r.id),
+            r.recovery_issue FROM scan_runs r
+            WHERE retired=0 AND id>?1 AND id IS NOT ?2 ORDER BY id LIMIT ?3",
+        )
+        .bind(after.unwrap_or(i64::MIN))
+        .bind(active)
+        .bind((PAGE + 1) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let more = rows.len() > PAGE;
+        let mut runs = Vec::new();
+        for (id, request, discovery_pending, registration_pending, verification_pending, issue) in
+            rows.into_iter().take(PAGE)
+        {
+            let (paths, include_dotfiles): (Vec<String>, bool) = serde_json::from_str(&request)?;
+            let root_count = paths.len() as u64;
+            let first_root = paths.into_iter().next().context("missing scan root")?;
+            let recovery_issue = match issue.as_deref() {
+                None => None,
+                Some("unavailable") => Some(ScanRootIssue::Unavailable),
+                Some("changed") => Some(ScanRootIssue::Changed),
+                Some("incomplete") => Some(ScanRootIssue::Incomplete),
+                Some(_) => bail!("invalid scan recovery issue"),
+            };
+            runs.push(ScanRun {
+                id,
+                first_root,
+                root_count,
+                include_dotfiles,
+                discovery_pending,
+                registration_pending,
+                verification_pending,
+                recovery_issue,
+            });
+        }
+        let next = if more {
+            runs.last().map(|r| r.id)
+        } else {
+            None
+        };
+        Ok(ScanRunPage { runs, next })
+    }
+
     pub(crate) async fn interrupted_scans(&self) -> Result<Vec<PendingScan>> {
         let rows = sqlx::query_as::<_, (i64, i64, String)>(
             "SELECT id, lease, request FROM scan_runs WHERE retired=0 ORDER BY id",
@@ -42,6 +98,20 @@ impl PendingScan {
         self.paths.join(", ")
     }
 
+    async fn blocked(&self, issue: &str) -> Result<()> {
+        // A late failed stat cannot mark a replacement lease as blocked.
+        let mut writer = self.db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        sqlx::query("UPDATE scan_runs SET recovery_issue=? WHERE id=? AND lease=? AND retired=0")
+            .bind(issue)
+            .bind(self.id)
+            .bind(self.lease)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(crate) async fn reopen(self) -> Result<Discovery> {
         let roots = sqlx::query_as::<_, (String, Option<i64>, Option<i64>)>(
             "SELECT f.path,f.root_device,f.root_inode FROM scan_frontier f
@@ -51,22 +121,33 @@ impl PendingScan {
         .bind(self.id)
         .fetch_all(&self.db.pool)
         .await?;
-        ensure!(
-            roots.len() == self.paths.len() && !roots.is_empty(),
-            "incomplete scan root checkpoint"
-        );
+        if roots.is_empty() || roots.len() != self.paths.len() {
+            self.blocked("incomplete").await?;
+            bail!("incomplete scan root checkpoint");
+        }
         for (path, device, inode) in roots {
-            ensure!(self.paths.contains(&path), "scan root checkpoint mismatch");
-            let meta = tokio::fs::metadata(&path)
-                .await
-                .with_context(|| format!("scan root offline; pending work retained: {path}"))?;
-            ensure!(
-                device == Some(meta.dev() as i64) && inode == Some(meta.ino() as i64),
-                "cannot confirm original scan root; pending work retained, check mount before rescanning: {path}"
-            );
+            if !self.paths.contains(&path) || device.is_none() || inode.is_none() {
+                self.blocked("incomplete").await?;
+                bail!("cannot confirm original scan root; pending work retained: {path}");
+            }
+            let meta = match tokio::fs::metadata(&path).await {
+                Ok(meta) => meta,
+                Err(error) => {
+                    self.blocked("unavailable").await?;
+                    return Err(error).with_context(|| {
+                        format!("scan root offline; pending work retained: {path}")
+                    });
+                }
+            };
+            if device != Some(meta.dev() as i64) || inode != Some(meta.ino() as i64) {
+                self.blocked("changed").await?;
+                bail!(
+                    "cannot confirm original scan root; pending work retained, check mount before rescanning: {path}"
+                );
+            }
         }
         let lease = sqlx::query_scalar(
-            "UPDATE scan_runs SET lease=lease+1 WHERE id=? AND retired=0 AND lease=? RETURNING lease",
+            "UPDATE scan_runs SET lease=lease+1,recovery_issue=NULL WHERE id=? AND retired=0 AND lease=? RETURNING lease",
         )
         .bind(self.id).bind(self.lease)
         .fetch_optional(&self.db.pool)

@@ -81,6 +81,11 @@ impl View for DashboardView {
             {
                 page = page.child(scan_status_card(kit, &scan.clone().into()));
             }
+            if let Some(library) = state.library().ready()
+                && !library.unfinished_scans.runs.is_empty()
+            {
+                page = page.child(unfinished_scans(kit, &library.unfinished_scans));
+            }
             return page.child(super::files::library(kit, state, query, narrow));
         }
         let header = row()
@@ -156,6 +161,9 @@ impl View for DashboardView {
                     sections = sections.child(scan_status_card(kit, scan));
                 }
 
+                if !data.unfinished_scans.runs.is_empty() {
+                    sections = sections.child(unfinished_scans(kit, &data.unfinished_scans));
+                }
                 if !data.downloads.is_empty() || state.filter() == TransferFilter::Downloading {
                     sections = sections.child(downloads_section(kit, state, data, narrow));
                 }
@@ -606,6 +614,82 @@ fn composer_section(kit: &Kit, state: &UiState) -> Option<El> {
             )
         }
     }
+}
+
+fn unfinished_scans(kit: &Kit, page: &btdefrag_web_types::ScanRunPage) -> El {
+    use btdefrag_web_types::ScanRootIssue;
+    let mut list = card_box(14.).key("unfinished-scans").gap(10.).child(
+        text("Unfinished scans")
+            .font(SECTION_STYLE)
+            .color(TEXT_PRIMARY),
+    );
+    for run in &page.runs {
+        let issue = match run.recovery_issue {
+            Some(ScanRootIssue::Unavailable) => {
+                Some("Root unavailable at last restart. Check the mount.")
+            }
+            Some(ScanRootIssue::Changed) => {
+                Some("Root changed. Restore the original mount before retrying.")
+            }
+            Some(ScanRootIssue::Incomplete) => {
+                Some("Original root could not be verified. Check the path before rescanning.")
+            }
+            None => None,
+        };
+        let mut stages = Vec::new();
+        if run.discovery_pending {
+            stages.push("discovery");
+        }
+        if run.registration_pending {
+            stages.push("registration");
+        }
+        if run.verification_pending {
+            stages.push("verification");
+        }
+        let detail = if stages.is_empty() {
+            "Scan checkpoint saved".to_owned()
+        } else {
+            format!("Pending: {}", stages.join(", "))
+        };
+        let mut label = format!("Scan {}", run.id);
+        if run.root_count > 1 {
+            label.push_str(&format!(" · {} roots", run.root_count));
+        }
+        if run.include_dotfiles {
+            label.push_str(" · includes hidden files");
+        }
+        let mut item = col()
+            .gap(4.)
+            .w_full()
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(6.)
+                    .child(text(label).font(kit.ty.text_small).color(TEXT_BODY))
+                    .child(text(detail).font(kit.ty.text_small).color(TEXT_MUTED)),
+            )
+            .child(
+                text(run.first_root.clone())
+                    .font(kit.ty.text_small.mono())
+                    .color(TEXT_BODY)
+                    .w_full()
+                    .truncate(),
+            );
+        if let Some(message) = issue {
+            item = item.child(text(message).font(kit.ty.text_small).color(TEXT_WARN));
+        }
+        list = list.child(item);
+    }
+    if page.next.is_some() {
+        list = list.child(
+            text("Showing the first four unfinished scans.")
+                .font(kit.ty.text_small)
+                .color(TEXT_MUTED),
+        );
+    }
+    list
 }
 
 fn scan_status_card(kit: &Kit, scan: &ScanStatusItem) -> El {

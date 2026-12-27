@@ -106,6 +106,99 @@ async fn base_state(db: OwnDb, ui_dir: Option<std::path::PathBuf>) -> AppState {
 }
 
 #[tokio::test]
+async fn unfinished_runs_page_independently_of_the_live_scan_and_survive_reopen()
+-> anyhow::Result<()> {
+    use btdefrag_web_types::{LibraryPage, ScanRootIssue, ScanRunPage};
+    let dir = tempfile::tempdir()?;
+    let database = dir.path().join("own.db");
+    let db = OwnDb::connect(&database).await?;
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        let root = dir.path().join(format!("dir-{i}"));
+        std::fs::create_dir(&root)?;
+        let run = db
+            .discovery(&[root.display().to_string()], i % 2 == 0)
+            .await?;
+        ids.push(run.progress().0);
+    }
+    let mut pending = db.interrupted_scans().await?;
+    let stale = pending.remove(0);
+    let first = pending.remove(0);
+    std::fs::remove_dir(dir.path().join("dir-1"))?;
+    assert!(first.reopen().await.is_err());
+    let replacement = db
+        .discovery(&[dir.path().join("dir-0").display().to_string()], true)
+        .await?;
+    std::fs::remove_dir(dir.path().join("dir-0"))?;
+    assert!(stale.reopen().await.is_err());
+    assert_eq!(replacement.progress().0, ids[0]);
+    let filtered = db.unfinished_scans(None, Some(ids[1])).await?;
+    assert_eq!(filtered.runs[0].recovery_issue, None);
+    assert_eq!(filtered.runs[1].id, ids[2]);
+    drop((replacement, pending, db));
+    let db = OwnDb::connect(&database).await?;
+    let server = TestServer::start(base_state(db, None).await).await;
+    let dashboard: DashboardSnapshot = read_json(
+        server
+            .client
+            .get(server.url("/api/dashboard"))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    let library: LibraryPage = read_json(
+        server
+            .client
+            .get(server.url("/api/library"))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert!(dashboard.scan.is_none());
+    assert_eq!(dashboard.unfinished_scans, library.unfinished_scans);
+    let mut page: ScanRunPage = read_json(
+        server
+            .client
+            .get(server.url("/api/scans"))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert_eq!(page, dashboard.unfinished_scans);
+    assert_eq!(
+        page.runs[1].recovery_issue,
+        Some(ScanRootIssue::Unavailable)
+    );
+    let mut seen = Vec::new();
+    loop {
+        assert!(page.runs.len() <= 4);
+        for run in page.runs {
+            assert_eq!(run.include_dotfiles, seen.len() % 2 == 0);
+            assert!(
+                run.discovery_pending && !run.registration_pending && !run.verification_pending
+            );
+            seen.push(run.id);
+        }
+        let Some(after) = page.next else { break };
+        assert_eq!(seen.last(), Some(&after));
+        page = read_json(
+            server
+                .client
+                .get(server.url(&format!("/api/scans?after={after}")))
+                .send()
+                .await?
+                .error_for_status()?,
+        )
+        .await;
+    }
+    assert_eq!(seen, ids);
+    Ok(())
+}
+
+#[tokio::test]
 async fn dashboard_empty_and_populated() {
     let db = OwnDb::connect_in_memory().await.unwrap();
     let server = TestServer::start(base_state(db.clone(), None).await).await;

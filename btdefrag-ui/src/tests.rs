@@ -36,6 +36,7 @@ fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<Dashb
         .filter(|d| DownloadStatus::parse(&d.state).is_active())
         .count() as u64;
     DashboardViewData::from_wire(DashboardSnapshot {
+        unfinished_scans: Default::default(),
         stats: DashboardStats {
             managed_files: 2,
             matched_files: 1,
@@ -132,6 +133,7 @@ fn sample_download(id: i64, state: &str) -> DownloadSummary {
 
 fn empty_dashboard() -> Arc<DashboardViewData> {
     DashboardViewData::from_wire(DashboardSnapshot {
+        unfinished_scans: Default::default(),
         stats: DashboardStats {
             managed_files: 0,
             matched_files: 0,
@@ -354,6 +356,7 @@ fn library_page(
     next: Option<String>,
 ) -> Arc<btdefrag_web_types::LibraryPage> {
     Arc::new(btdefrag_web_types::LibraryPage {
+        unfinished_scans: Default::default(),
         entries: vec![btdefrag_web_types::LibraryEntry::File {
             path: path.to_owned(),
             sha256: hash,
@@ -374,6 +377,7 @@ fn folder_and_cursor_navigation_drop_stale_pages_and_roundtrip_literal_paths() {
     let mut rt = boot_runtime(&fake, Route::Files, (1100., 1200.), None);
     let folder = "/a+b/#1 & 50%/音/".to_string();
     let page = btdefrag_web_types::LibraryPage {
+        unfinished_scans: Default::default(),
         entries: vec![btdefrag_web_types::LibraryEntry::Folder {
             path: folder.clone(),
         }],
@@ -1467,6 +1471,7 @@ fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
         };
 
     DashboardViewData::from_wire(DashboardSnapshot {
+        unfinished_scans: Default::default(),
         stats: DashboardStats {
             managed_files: 6,
             matched_files: 6,
@@ -2188,6 +2193,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
     });
 
     let matched_dash = DashboardViewData::from_wire(DashboardSnapshot {
+        unfinished_scans: Default::default(),
         stats: DashboardStats {
             managed_files: 120,
             matched_files: 2,
@@ -2350,6 +2356,19 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
             Some("http://localhost:3000/"),
         );
         let mut page = library_page("/linux.iso", sample_hash().into(), None);
+        Arc::make_mut(&mut page)
+            .unfinished_scans
+            .runs
+            .push(btdefrag_web_types::ScanRun {
+                id: 31,
+                first_root: "/offline/media".into(),
+                root_count: 2,
+                include_dotfiles: true,
+                discovery_pending: true,
+                registration_pending: false,
+                verification_pending: true,
+                recovery_issue: Some(btdefrag_web_types::ScanRootIssue::Changed),
+            });
         Arc::make_mut(&mut page).scan = Some(ScanStatusSummary {
             pipeline: Some(btdefrag_web_types::ScanPipeline {
                 run_id: Some(72),
@@ -2370,6 +2389,10 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
         let _ = rt.frame(0.048);
         let tree = rt.accessibility_json().to_string();
         for output in [
+            "Scan 31 · 2 roots",
+            "/offline/media",
+            "Pending: discovery, verification",
+            "Restore the original mount",
             "Searching · 10500 found",
             "12 active · 300 unfinished",
             "no output for 79s",
@@ -2394,6 +2417,7 @@ fn pending_magnet_displays_fetching_state_polls_and_cancels() {
     );
     let magnet_hash = "0123456789abcdef0123456789abcdef01234567";
     let dash = DashboardViewData::from_wire(DashboardSnapshot {
+        unfinished_scans: Default::default(),
         stats: DashboardStats {
             managed_files: 0,
             matched_files: 0,
