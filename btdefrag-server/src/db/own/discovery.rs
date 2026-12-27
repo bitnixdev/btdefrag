@@ -125,7 +125,8 @@ impl OwnDb {
             };
             identities.push(identity);
         }
-        let mut tx = self.begin_scan_batch().await?;
+        let mut writer = self.scan_writer().await?;
+        let mut tx = writer.begin().await?;
         let (id,lease) = sqlx::query_as::<_,(i64,i64)>(
             "INSERT INTO scan_runs(request) VALUES (?) ON CONFLICT(request) DO UPDATE SET lease=lease+1 WHERE retired=0 RETURNING id,lease"
         ).bind(request).fetch_one(&mut *tx).await?;
@@ -195,7 +196,8 @@ impl Batch {
 
 impl Discovery {
     async fn persist(&self, batch: Batch, finished: Option<i64>) -> Result<Totals> {
-        let mut tx = self.db.begin_scan_batch().await?;
+        let mut writer = self.db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
         ensure_lease(&mut tx, self.id, self.lease).await?;
         let mut added = Totals::default();
         if !batch.files.is_empty() {

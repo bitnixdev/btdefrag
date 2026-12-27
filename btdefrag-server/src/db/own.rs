@@ -30,6 +30,23 @@ mod web_seeds;
 pub struct OwnDb {
     pool: SqlitePool,
     publications: updates::PublicationLocks,
+    scan_writes: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Hold the FIFO turn through COMMIT. Field order returns the connection
+/// before the next writer is admitted, including on cancellation.
+pub(crate) struct ScanWriter<'a> {
+    conn: sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+    pub admission: std::time::Duration,
+    pub pool: std::time::Duration,
+}
+
+impl ScanWriter<'_> {
+    pub(crate) async fn begin(&mut self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
+        use sqlx::Connection;
+        Ok(self.conn.begin_with("BEGIN IMMEDIATE").await?)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -140,18 +157,14 @@ impl OwnDb {
             .await
             .context("failed to run database migrations")?;
 
-        Ok(Self {
-            pool,
-            publications: Default::default(),
-        })
+        Ok(Self::new(pool))
     }
 
-    /// Create an OwnDb from an existing pool (for testing).
-    #[cfg(test)]
-    pub fn new(pool: SqlitePool) -> Self {
+    pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             pool,
             publications: Default::default(),
+            scan_writes: Default::default(),
         }
     }
 
@@ -179,10 +192,7 @@ impl OwnDb {
             .await
             .context("failed to run database migrations")?;
 
-        Ok(Self {
-            pool,
-            publications: Default::default(),
-        })
+        Ok(Self::new(pool))
     }
 
     /// Check database connectivity.
@@ -211,10 +221,19 @@ impl OwnDb {
         Self::store_digest(&mut conn, sha256, size, v2_pieces_root).await
     }
 
-    /// Acquire separately so registration distinguishes pool contention
-    /// from SQLite waiting for a conflicting writer at BEGIN IMMEDIATE.
-    pub(crate) async fn scan_connection(&self) -> Result<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
-        Ok(self.pool.acquire().await?)
+    /// SQLite busy timeouts do not order competing writers. Queue only
+    /// scan work here; reads and other database clients remain independent.
+    pub(crate) async fn scan_writer(&self) -> Result<ScanWriter<'_>> {
+        let waiting = std::time::Instant::now();
+        let turn = self.scan_writes.lock().await;
+        let admitted = std::time::Instant::now();
+        let conn = self.pool.acquire().await?;
+        Ok(ScanWriter {
+            conn,
+            _turn: turn,
+            admission: admitted - waiting,
+            pool: admitted.elapsed(),
+        })
     }
 
     pub(crate) async fn begin_scan_batch(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {

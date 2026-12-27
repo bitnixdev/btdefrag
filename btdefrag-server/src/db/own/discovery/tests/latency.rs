@@ -34,13 +34,20 @@ impl Sweep {
         for phase in ["staging", "registration", "edits"] {
             let pages: Vec<_> = self.pages.iter().filter(|s| s.stage == phase).collect();
             eprintln!(
-                "{phase} pages={} p50/p95/max_us oldest={} pool={} begin={} writer={} commit={}",
+                "{phase} pages={} p50/p95/max_us oldest={} pool={} begin={} writer={} commit={} admission={} total_wait={}",
                 pages.len(),
                 distribution(pages.iter().filter_map(|s| s.oldest).collect()),
                 distribution(pages.iter().map(|s| s.pool).collect()),
                 distribution(pages.iter().map(|s| s.begin).collect()),
                 distribution(pages.iter().map(|s| s.writer).collect()),
-                distribution(pages.iter().map(|s| s.commit).collect())
+                distribution(pages.iter().map(|s| s.commit).collect()),
+                distribution(pages.iter().map(|s| s.admission).collect()),
+                distribution(
+                    pages
+                        .iter()
+                        .map(|s| s.admission + s.pool + s.begin)
+                        .collect()
+                )
             );
         }
     }
@@ -105,7 +112,8 @@ async fn sweep(count: usize, hold: Option<Duration>, contend: bool) -> Result<Sw
     let mut holds = 0;
     let contender = async {
         while contend {
-            let writer = db.begin_scan_batch().await?;
+            // Independent SQLite client: must not join the scan FIFO.
+            let writer = db.pool.begin_with("BEGIN IMMEDIATE").await?;
             tokio::time::sleep(Duration::from_millis(3)).await;
             writer.commit().await?;
             holds += 1;
@@ -169,6 +177,49 @@ async fn sweep(count: usize, hold: Option<Duration>, contend: bool) -> Result<Sw
         additions,
         holds,
     })
+}
+
+#[tokio::test]
+async fn queued_writers_yield_to_readers_and_survive_cancellation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = OwnDb::connect(&dir.path().join("writer.db")).await?;
+    let clone = db.clone();
+    let mut active = db.scan_writer().await?;
+    let mut tx = active.begin().await?;
+    sqlx::query("INSERT INTO scan_runs(request) VALUES ('uncommitted')")
+        .execute(&mut *tx)
+        .await?;
+
+    let mut first = Box::pin(clone.scan_writer());
+    let mut cancelled = Box::pin(db.scan_writer());
+    let mut last = Box::pin(db.scan_writer());
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    assert!(futures::poll!(&mut last).is_pending());
+    drop(cancelled);
+
+    // Readers still see the prior WAL snapshot. Dropping the active
+    // transaction must roll it back without leaking the turn.
+    let visible: i64 = timeout(
+        Duration::from_secs(2),
+        sqlx::query_scalar("SELECT count(*) FROM scan_runs").fetch_one(&db.pool),
+    )
+    .await??;
+    assert_eq!(visible, 0);
+    drop(tx);
+    drop(active);
+    assert!(futures::poll!(&mut last).is_pending());
+    let mut next = timeout(Duration::from_secs(2), first).await??;
+    let mut tx = next.begin().await?;
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM scan_runs")
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(visible, 0);
+    tx.commit().await?;
+    drop(next);
+    let mut final_writer = timeout(Duration::from_secs(2), last).await??;
+    final_writer.begin().await?.commit().await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -46,6 +46,13 @@ impl Observation {
         canonical: &str,
     ) -> Result<(Claim, Option<Digest>)> {
         let mut claim = self.claim;
+        // Only an actual replacement writes. Never wait for a turn with
+        // a pooled reader checked out.
+        let _turn = if self.stamp != *stamp {
+            Some(db.scan_writes.lock().await)
+        } else {
+            None
+        };
         let mut conn = db.pool.acquire().await?;
         ensure!(
             claim.current(&mut conn, canonical).await?,

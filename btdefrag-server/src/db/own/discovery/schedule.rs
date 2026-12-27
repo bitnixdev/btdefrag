@@ -73,7 +73,8 @@ impl Jobs {
 
 impl Discovery {
     async fn expedite(&self, after: i64, latest: i64) -> Result<Vec<Observation>> {
-        let mut tx = self.db.begin_scan_batch().await?;
+        let mut writer = self.db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
         ensure_lease(&mut tx, self.id, self.lease).await?;
         let ids: Vec<i64> = sqlx::query_scalar(
             "UPDATE scan_observations SET priority_lease=? WHERE id IN
@@ -88,6 +89,7 @@ impl Discovery {
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
+        drop(writer);
         let first = *ids.iter().min().context("missing fresh observations")?;
         let mut rows = self
             .rows(first - 1, latest, ids.len() as u64, false)

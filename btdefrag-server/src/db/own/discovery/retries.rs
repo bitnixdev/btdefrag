@@ -86,12 +86,14 @@ impl RetryQueue {
         let terminal = next
             .is_none()
             .then(|| format!("{error:#} (retry limit reached)"));
+        let turn = self.run.db.scan_writes.lock().await;
         let changed = sqlx::query(
             "UPDATE scan_observations SET failures=failures+1, retry_at_ms=?, terminal_error=?
              WHERE run_id=? AND id=? AND failures=? AND retry_at_ms IS NULL AND terminal_error IS NULL
              AND EXISTS (SELECT 1 FROM scan_runs WHERE id=scan_observations.run_id AND lease=? AND retired=0)"
         ).bind(next).bind(terminal).bind(self.run.id).bind(attempt.id).bind(attempt.failures).bind(self.run.lease)
             .execute(&self.run.db.pool).await?;
+        drop(turn);
         ensure!(
             changed.rows_affected() == 1,
             "scan attempt is no longer current"
@@ -109,7 +111,8 @@ impl RetryQueue {
             self.deadline().is_some_and(|at| at <= Instant::now()),
             "scan retry not due"
         );
-        let mut tx = self.run.db.begin_scan_batch().await?;
+        let mut writer = self.run.db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
         super::ensure_lease(&mut tx, self.run.id, self.run.lease).await?;
         let dates = sqlx::query_as::<_, (i64, i64)>(
             "SELECT id,retry_at_ms FROM scan_observations
@@ -128,6 +131,7 @@ impl RetryQueue {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        drop(writer);
         self.next = dates.get(1).map(|(_, deadline)| *deadline);
         // Reload generation and staged evidence instead of keeping a file or
         // a stale snapshot alive across the backoff.

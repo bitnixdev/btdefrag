@@ -236,9 +236,8 @@ impl FileStore {
             ));
         }
         let timing_page = timing::Page::new("staging", files.len(), None);
-        let acquiring = std::time::Instant::now();
-        let mut conn = self.db.scan_connection().await?;
-        let (mut tx, write) = timing_page.begin(&mut conn, acquiring).await?;
+        let mut conn = self.db.scan_writer().await?;
+        let (mut tx, write) = timing_page.begin(&mut conn).await?;
         Claim::stage(&mut tx, &digests).await?;
         let range = Receipt::publish(&mut tx, &receipts).await?;
         let paths = Receipt::withdrawals(&mut tx, &range).await?;
@@ -267,9 +266,8 @@ impl FileStore {
             page.len(),
             page.iter().filter_map(|r| r.claim.staged_at_us).min(),
         );
-        let acquiring = std::time::Instant::now();
-        let mut conn = self.db.scan_connection().await?;
-        let (mut tx, write) = timing_page.begin(&mut conn, acquiring).await?;
+        let mut conn = self.db.scan_writer().await?;
+        let (mut tx, write) = timing_page.begin(&mut conn).await?;
         let taken = Receipt::take_additions(&mut tx, &page).await?;
         let mut deferred = None;
         let mut rows = Vec::new();
@@ -330,9 +328,8 @@ impl FileStore {
         );
         let paths = guarded.iter().cloned().collect::<Vec<_>>();
         let proofs = self.db.verify_alternates(&paths).await?;
-        let acquiring = std::time::Instant::now();
-        let mut conn = self.db.scan_connection().await?;
-        let (mut tx, write) = timing_page.begin(&mut conn, acquiring).await?;
+        let mut conn = self.db.scan_writer().await?;
+        let (mut tx, write) = timing_page.begin(&mut conn).await?;
         for file in &files {
             file.claim
                 .as_ref()
