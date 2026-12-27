@@ -353,6 +353,12 @@ pub struct ScanPipeline {
     pub pending_retries: u64,
     pub retries: u64,
     pub pending_registration: u64,
+    /// Sum of discovery sizes, including entire in-flight files, not estimated I/O.
+    #[serde(default)]
+    pub preparation_bytes: u64,
+    #[serde(default)]
+    pub registration_bytes: u64,
+    pub oldest_receipt_ms: Option<u64>,
     pub pending_edits: bool,
     pub early_pages: u64,
     pub errors: u64,

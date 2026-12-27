@@ -80,6 +80,8 @@ pub struct ScanActivity {
     pub waiting: u64,
     pub retries: u64,
     pub pending_registration: u64,
+    pub preparation_bytes: u64,
+    pub registration_bytes: u64,
     pub pending_edits: bool,
     pub matched_pages: u64,
     pub errors: u64,
@@ -275,6 +277,7 @@ impl DirectoryScan {
         let activity = Arc::new(work::Activity::default());
         let mut prepared = 0u64;
         let mut pending_registration = 0u64;
+        let mut registration_bytes = 0u64;
         let work = work::scheduled(
             paths,
             self.file_store.clone(),
@@ -307,6 +310,7 @@ impl DirectoryScan {
                             continue;
                         };
                         let mut files = Vec::with_capacity(chunk.len());
+                        let mut staged_bytes=0u64;
                         for item in chunk {
                             let (path, len, result) = item?;
                             if include_paths {
@@ -317,6 +321,7 @@ impl DirectoryScan {
                             accounted = accounted.saturating_add(len);
                             match result {
                                 Ok(file) => {
+                                    staged_bytes+=len;
                                     hashed_done += file.hashed_bytes();
                                     files.push(file);
                                 }
@@ -326,16 +331,22 @@ impl DirectoryScan {
 
                         if files.is_empty() { continue; }
                         pending_registration+=files.len() as u64;
+                        registration_bytes+=staged_bytes;
                         if batches.is_some() {
                             registration.extend(self.file_store.stage(&files).await?);
                             continue;
                         }
-                        Some(self.file_store.commit_batch(files).await?)
+                        Some((self.file_store.commit_batch(files).await?,staged_bytes))
                     }
                 }
             };
-            if let Some(rows) = rows {
-                pending_registration = pending_registration.saturating_sub(rows.len() as u64);
+            if let Some((rows, settled_bytes)) = rows {
+                pending_registration = pending_registration
+                    .checked_sub(rows.len() as u64)
+                    .context("more registration outcomes than staged files")?;
+                registration_bytes = registration_bytes
+                    .checked_sub(settled_bytes)
+                    .context("more registration bytes than staged")?;
                 for row in rows {
                     match row {
                         Ok(row) => {
@@ -380,6 +391,8 @@ impl DirectoryScan {
                         retries,
                         prepared,
                         pending_registration,
+                        preparation_bytes: total.saturating_sub(accounted),
+                        registration_bytes,
                         pending_edits: registration.has_edits(),
                         errors: errors.len() as u64,
                     },

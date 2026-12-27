@@ -265,7 +265,7 @@ pub(super) async fn library(
         ));
     }
     let mut page = state.db.library_page(&query).await.map_err(ApiError::db)?;
-    page.scan = scan_tracker.snapshot();
+    page.scan = scan_tracker.report(&state.db).await.map_err(ApiError::db)?;
     page.unfinished_scans = state
         .db
         .unfinished_scans(None, active_id(&page.scan))
@@ -567,7 +567,7 @@ pub(super) async fn dashboard(
             None => (Vec::new(), 0),
         };
 
-    let scan = scan_tracker.snapshot();
+    let scan = scan_tracker.report(db).await.map_err(ApiError::db)?;
     let unfinished_scans = db
         .unfinished_scans(None, active_id(&scan))
         .await

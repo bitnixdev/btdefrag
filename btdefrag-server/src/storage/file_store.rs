@@ -291,6 +291,7 @@ impl FileStore {
     ) -> Result<(
         Vec<Result<Registration>>,
         Option<std::ops::RangeInclusive<i64>>,
+        u64,
     )> {
         let timing_page = timing::Page::new(
             "registration",
@@ -303,12 +304,14 @@ impl FileStore {
         let mut deferred = None;
         let mut rows = Vec::new();
         let mut files = Vec::with_capacity(taken.len());
+        let mut bytes = 0u64;
         for receipt in page {
             if !taken.contains(&receipt.id) {
                 let range = deferred.get_or_insert(receipt.id..=receipt.id);
                 *range = *range.start()..=receipt.id;
                 continue;
             }
+            bytes += u64::try_from(receipt.observed_size)?;
             match PreparedFile::from_receipt(receipt) {
                 Ok(file) => files.push(file),
                 Err(error) => rows.push(Err(error)),
@@ -322,7 +325,7 @@ impl FileStore {
         let sample = write.commit(tx).await?;
         drop(conn);
         (self.report)(sample);
-        Ok((rows, deferred))
+        Ok((rows, deferred, bytes))
     }
 
     /// Avoid withdrawing unchanged active paths or treating them as

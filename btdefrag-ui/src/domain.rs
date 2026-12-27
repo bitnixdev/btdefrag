@@ -992,14 +992,17 @@ impl ScanStatusItem {
             "Searching"
         };
         let pending = self.files_found.saturating_sub(p.prepared);
-        let preparation = if p.preparation_complete {
+        let mut preparation = if p.preparation_complete {
             "Complete".to_owned()
         } else if pending == 0 && !p.discovery_complete {
             "Waiting for files".to_owned()
         } else {
             format!("{} active · {pending} unfinished", p.active_jobs)
         };
-        let registration = if p.registration_complete {
+        if p.preparation_bytes > 0 {
+            preparation.push_str(&format!(" · {}", ByteSize::new(p.preparation_bytes as i64)));
+        }
+        let mut registration = if p.registration_complete {
             "Complete".to_owned()
         } else if p.pending_edits {
             format!("{} pending · edits queued", p.pending_registration)
@@ -1010,6 +1013,17 @@ impl ScanStatusItem {
         } else {
             "Waiting for hashes".to_owned()
         };
+        if p.registration_bytes > 0 {
+            registration.push_str(&format!(
+                " · {}",
+                ByteSize::new(p.registration_bytes as i64)
+            ));
+        }
+        if let Some(age) = p.oldest_receipt_ms
+            && age >= 1000
+        {
+            registration.push_str(&format!(" · oldest {}s", age / 1000));
+        }
         let matching = if self.phase == "reconciling" {
             format!("Checking torrent matches · {}s", p.reconciliation_ms / 1000)
         } else if p.early_pages > 0 {

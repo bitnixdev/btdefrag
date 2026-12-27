@@ -229,7 +229,7 @@ async fn additions_keep_registering_while_catalog_holds_first_edit() -> Result<(
     }
     let scan = DirectoryScan::new(store.clone());
     let paths = [dir.path().display().to_string()];
-    let (progress, _) = mpsc::channel(1);
+    let (progress, mut events) = mpsc::channel(16);
     let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
     let catalog = async {
         let batch = rx.recv().await.context("no registration batch")?;
@@ -253,9 +253,37 @@ async fn additions_keep_registering_while_catalog_holds_first_edit() -> Result<(
                 .await?,
             count as i64
         );
+        // Additions settled out of order. Only the held edit lane counts
+        // toward registration, and no in-flight file remains in preparation.
+        loop {
+            let event = events
+                .recv()
+                .await
+                .context("no blocked registration sample")?;
+            if let crate::storage::scan::ScanProgress::Registering { activity, .. } = event
+                && activity.preparation_complete
+                && activity.pending_registration == count as u64 / 2
+            {
+                assert_eq!(activity.preparation_bytes, 0);
+                assert_eq!(
+                    activity.registration_bytes,
+                    (count / 2 * size_of::<usize>()) as u64
+                );
+                let id = activity.run_id.unwrap();
+                let lease = activity.lease.unwrap();
+                assert!(db.oldest_receipt_ms(id, lease).await?.is_some());
+                assert_eq!(db.oldest_receipt_ms(id, lease + 1).await?, None);
+                break;
+            }
+        }
         let mut next = Some(batch);
         while let Some(batch) = next {
-            let _ = batch.reply.send(store.commit_batch(batch.files).await);
+            let paths = store.edit_paths(&batch.files).await?;
+            let result = store
+                .commit_edits(batch.files, &paths)
+                .await
+                .map(|(rows, _)| rows);
+            let _ = batch.reply.send(result);
             next = rx.recv().await;
         }
         Ok::<_, anyhow::Error>(())
@@ -267,5 +295,28 @@ async fn additions_keep_registering_while_catalog_holds_first_edit() -> Result<(
     assert_eq!(result.files_registered, count as u64, "{:?}", result.errors);
     assert_eq!(result.files_found, count as u64);
     assert!(result.file_paths.is_empty());
+    drop(progress);
+    let mut drained = false;
+    while let Some(sample) = events.recv().await {
+        if let crate::storage::scan::ScanProgress::Registering { activity, .. } = sample
+            && activity.registration_complete
+        {
+            assert_eq!(
+                (
+                    activity.registration_bytes,
+                    activity.preparation_bytes,
+                    activity.pending_registration
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(
+                db.oldest_receipt_ms(activity.run_id.unwrap(), activity.lease.unwrap())
+                    .await?,
+                None
+            );
+            drained = true;
+        }
+    }
+    assert!(drained);
     Ok(())
 }

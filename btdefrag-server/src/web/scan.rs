@@ -74,6 +74,24 @@ impl ScanTracker {
             .map(Tracked::snapshot)
     }
 
+    pub(super) async fn report(
+        &self,
+        db: &crate::db::own::OwnDb,
+    ) -> anyhow::Result<Option<ScanStatusSummary>> {
+        // The independent clock remains available even during a writer wait.
+        // Read only on demand; never hold the tracker mutex across SQL.
+        let mut status = self.snapshot();
+        if let Some(scan) = &mut status
+            && scan.active
+            && let Some(p) = &mut scan.pipeline
+            && p.pending_registration > 0
+            && let (Some(id), Some(lease)) = (p.run_id, p.lease)
+        {
+            p.oldest_receipt_ms = db.oldest_receipt_ms(id, lease).await?;
+        }
+        Ok(status)
+    }
+
     /// Begin a new directory scan. Returns `Err(active_path)` if a scan is already running.
     #[cfg(test)]
     pub(crate) fn try_start(&self, path: String) -> Result<(), String> {
@@ -201,6 +219,8 @@ impl ScanTracker {
                     pending_retries: a.waiting,
                     retries: a.retries,
                     pending_registration: a.pending_registration,
+                    preparation_bytes: a.preparation_bytes,
+                    registration_bytes: a.registration_bytes,
                     pending_edits: a.pending_edits,
                     early_pages: a.matched_pages,
                     errors: a.errors,

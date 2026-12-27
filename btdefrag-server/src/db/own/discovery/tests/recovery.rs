@@ -113,9 +113,21 @@ async fn paused_lease_fences_late_work_and_survives_reopen_until_explicit_resume
     let prepared = store.prepare_observed(&path, None, row).await?;
     let range = store.stage(std::slice::from_ref(&prepared)).await?;
     let old = db.interrupted_scans().await?.pop().unwrap();
+    assert!(db.oldest_receipt_ms(run.id, run.lease).await?.is_some());
+    sqlx::query("UPDATE scan_ready SET staged_at_us=?")
+        .bind(i64::MAX)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(db.oldest_receipt_ms(run.id, run.lease).await?, None);
+    sqlx::query("UPDATE scan_ready SET staged_at_us=?")
+        .bind(chrono::Utc::now().timestamp_micros() - 6_000_000)
+        .execute(&db.pool)
+        .await?;
+    assert!(db.oldest_receipt_ms(run.id, run.lease).await?.unwrap() >= 6000);
     assert!(!run.pause(run.id, run.lease + 1).await?);
     assert!(run.pause(run.id, run.lease).await?);
     assert!(!run.pause(run.id, run.lease).await?);
+    assert_eq!(db.oldest_receipt_ms(run.id, run.lease).await?, None);
     let receipts = run.receipts(range).await?;
     assert_eq!(receipts.len(), 1);
     let mut tx = db.begin_scan_batch().await?;

@@ -11,6 +11,8 @@ use crate::db::own::discovery::Discovery;
 
 type Range = RangeInclusive<i64>;
 type Rows = Vec<Result<Registration>>;
+// Include every consumed outcome, even an invalidated or rejected path.
+type Settled = (Rows, u64);
 
 /// One page in flight per lane. Only receipt IDs accumulate while either
 /// consumer is blocked; the next page always comes from SQLite.
@@ -18,8 +20,8 @@ type Rows = Vec<Result<Registration>>;
 pub(super) struct RegistrationQueue {
     ready: Option<Range>,
     edits: Option<Range>,
-    additions: JoinSet<Result<(i64, Rows, Option<Range>)>>,
-    withdrawals: JoinSet<Result<(i64, Rows)>>,
+    additions: JoinSet<Result<(i64, Settled, Option<Range>)>>,
+    withdrawals: JoinSet<Result<(i64, Settled)>>,
 }
 
 fn extend(pending: &mut Option<Range>, batch: Range) {
@@ -62,10 +64,10 @@ impl RegistrationQueue {
             self.additions.spawn(async move {
                 let receipts = run.receipts(range).await?;
                 let last = receipts.last().context("missing registration receipts")?.id;
-                let (rows, edits) =
+                let (rows, edits, bytes) =
                     observe_ingest("registration.additions", store.commit_additions(receipts))
                         .await?;
-                Ok((last, rows, edits))
+                Ok((last, (rows, bytes), edits))
             });
         }
         if !self.withdrawals.is_empty() {
@@ -81,7 +83,9 @@ impl RegistrationQueue {
             let last = receipts.last().context("missing edit receipts")?.id;
             let mut files = Vec::with_capacity(receipts.len());
             let mut rows = Vec::new();
+            let mut bytes = 0u64;
             for receipt in receipts {
+                bytes += u64::try_from(receipt.observed_size)?;
                 match PreparedFile::from_receipt(receipt) {
                     Ok(file) => files.push(file),
                     Err(err) => rows.push(Err(err)),
@@ -95,11 +99,11 @@ impl RegistrationQueue {
                     .map_err(|_| anyhow::anyhow!("scan catalog stopped"))?;
                 rows.extend(rx.await??);
             }
-            Ok((last, rows))
+            Ok((last, (rows, bytes)))
         });
     }
 
-    pub(super) async fn receive(&mut self) -> Result<Rows> {
+    pub(super) async fn receive(&mut self) -> Result<Settled> {
         tokio::select! {
             Some(done)=self.additions.join_next(),if !self.additions.is_empty()=>{
                 let (last,rows,edits)=done??;

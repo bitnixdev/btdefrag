@@ -3,7 +3,7 @@ use std::ops::RangeInclusive;
 use anyhow::{Context, Result};
 use sqlx::{QueryBuilder, SqliteConnection};
 
-use super::{Claim, Digest, Discovery};
+use super::{Claim, Digest, Discovery, OwnDb};
 use crate::storage::file_store::Stamp;
 
 /// A receipt records which generation was prepared, not a second copy of
@@ -15,6 +15,7 @@ pub(crate) struct Receipt {
     pub claim: Claim,
     #[sqlx(flatten)]
     pub stamp: Stamp,
+    pub observed_size: i64,
     pub canonical: String,
     pub known_id: Option<i64>,
     pub hashed: bool,
@@ -124,13 +125,37 @@ impl Receipt {
     }
 }
 
+impl OwnDb {
+    /// Age of the oldest unconsumed receipt in this attempt. Old leases can
+    /// still have receipts protecting live views; never count those as new work.
+    pub(crate) async fn oldest_receipt_ms(&self, id: i64, lease: i64) -> Result<Option<u64>> {
+        let staged = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT r.staged_at_us FROM scan_ready r
+             WHERE r.run_id=?1 AND r.lease=?2 AND EXISTS(
+               SELECT 1 FROM scan_runs WHERE id=?1 AND lease=?2 AND retired=0)
+             ORDER BY r.id LIMIT 1",
+        )
+        .bind(id)
+        .bind(lease)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        let now = chrono::Utc::now().timestamp_micros();
+        Ok(staged
+            .and_then(|us| now.checked_sub(us))
+            .and_then(|d| u64::try_from(d).ok())
+            .map(|us| us / 1000))
+    }
+}
+
 impl Discovery {
     pub(crate) async fn receipts(&self, range: RangeInclusive<i64>) -> Result<Vec<Receipt>> {
         Ok(sqlx::query_as(
             "SELECT r.id,r.run_id,r.lease,r.path,r.generation,r.canonical,r.known_id,r.hashed,r.staged_at_us,
                     i.generation AS current_generation,i.device,i.inode,i.size,i.mtime_ns AS mtime,
-                    i.sha256,i.pieces_root
+                    i.sha256,i.pieces_root,o.size AS observed_size
              FROM scan_ready r JOIN scan_inputs i USING(path)
+             JOIN scan_observations o ON o.run_id=r.run_id AND o.path=r.path
              WHERE r.lease=? AND r.run_id=? AND r.id BETWEEN ? AND ? ORDER BY r.id LIMIT 32",
         )
         .bind(self.lease)
