@@ -64,6 +64,7 @@ pub(in crate::swarm) struct EarlyInput {
 }
 
 pub(in crate::swarm) struct Reconciliation {
+    pub(in crate::swarm) activity: crate::storage::scan::MatchActivity,
     seen: Arc<Vec<(i64, String)>>,
     interrupted: Interruption,
     result: ScanResult,
@@ -82,11 +83,16 @@ impl Reconciliation {
             pending: Some(run),
             ..Default::default()
         };
-        Self::load(result, true).await
+        Self::load(result, true, Default::default()).await
     }
 
-    async fn load(mut result: ScanResult, early: bool) -> Result<Self> {
+    async fn load(
+        mut result: ScanResult,
+        early: bool,
+        activity: crate::storage::scan::MatchActivity,
+    ) -> Result<Self> {
         let mut pass = Self {
+            activity,
             seen: Arc::new(std::mem::take(&mut result.seen_files)),
             result,
             early,
@@ -667,8 +673,10 @@ impl SeedCatalog {
     ) -> Result<Reconciliation> {
         self.invalidate_scan_edits(&result.edited_paths).await?;
 
+        let activity = crate::storage::scan::MatchActivity::default();
         let _ = progress_tx
             .send(ScanProgress::Reconciling {
+                matching: activity.clone(),
                 matched_pages: result.pending.as_ref().map_or(0, |run| run.progress().1),
                 found: result.files_found,
                 registered: result.files_registered,
@@ -676,7 +684,7 @@ impl SeedCatalog {
             })
             .await;
 
-        Reconciliation::load(result, false).await
+        Reconciliation::load(result, false, activity).await
     }
     pub(in crate::swarm) async fn publish_early(
         &mut self,
@@ -910,6 +918,9 @@ impl From<Refresh> for Check {
     }
 }
 impl Check {
+    pub(in crate::swarm) fn is_retry(&self) -> bool {
+        self.deadline.is_some()
+    }
     // Delay inside the worker, before any checkout or blocking read.
     pub(in crate::swarm) fn evaluate(
         &self,

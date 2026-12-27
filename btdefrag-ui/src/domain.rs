@@ -1053,7 +1053,43 @@ impl ScanStatusItem {
             });
         }
         let matching = if self.phase == "reconciling" {
-            format!("Checking torrent matches · {}s", p.reconciliation_ms / 1000)
+            use btdefrag_web_types::MatchStep;
+            let mut detail = "Checking torrent matches".to_owned();
+            if let Some(m) = p.matching {
+                detail = match m.step {
+                    MatchStep::Preparing => "Preparing file matches".into(),
+                    MatchStep::Snapshot => "Loading candidates".into(),
+                    MatchStep::Relocating => "Checking moved files".into(),
+                    MatchStep::Comparing => "Comparing candidates".into(),
+                    MatchStep::Revalidating => "Rechecking changed candidates".into(),
+                    MatchStep::Publishing => "Saving match results".into(),
+                    MatchStep::Memberships => format!(
+                        "Reconciling file links · {} batches checked",
+                        m.membership_pages
+                    ),
+                    MatchStep::VerificationQueue => "Loading verification queue".into(),
+                    MatchStep::Verifying => "Verifying pieces".into(),
+                    MatchStep::Retrying => "Retrying verification".into(),
+                    MatchStep::Finishing => "Finishing scan".into(),
+                    MatchStep::Unknown => detail,
+                };
+                if m.attempt > 1 {
+                    detail.push_str(&format!(" · match attempt {}", m.attempt));
+                }
+                if m.checks > 0 {
+                    detail.push_str(&format!(" · {} checks finished", m.checks));
+                }
+                if m.retries > 0 {
+                    detail.push_str(&format!(" · {} verification retries", m.retries));
+                }
+                if p.last_progress_ms_ago >= 5000 {
+                    detail.push_str(&format!(
+                        " · last update {}s ago",
+                        p.last_progress_ms_ago / 1000
+                    ));
+                }
+            }
+            format!("{detail} · {}s total", p.reconciliation_ms / 1000)
         } else if p.early_pages > 0 {
             format!("{} early batches checked", p.early_pages)
         } else {

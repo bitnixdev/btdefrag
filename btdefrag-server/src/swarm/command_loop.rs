@@ -5,6 +5,7 @@
 // OwnDb, FileStore, TrackerClient, SwarmRoutes).
 // Only reachable via the command channel.
 
+use btdefrag_web_types::MatchStep;
 use log::{info, warn};
 use tokio::sync::mpsc;
 
@@ -328,14 +329,30 @@ impl SeedingLoop {
             pass.detached(topic, paths);
         }
         let matched = self.match_scan(&mut pass).await;
-        let repairs = self.repair_memberships().await;
+        let activity = pass.activity.clone();
+        let repairs = self.repair_memberships(&activity).await;
+        activity.step(MatchStep::VerificationQueue);
         let mut pending = self.catalog.apply_scan(pass, matched, repairs);
         while let Some(refresh) = pending.next().await? {
+            activity.update(|p| {
+                p.step = if refresh.is_retry() {
+                    p.retries += 1;
+                    MatchStep::Retrying
+                } else {
+                    MatchStep::Verifying
+                }
+            });
             let outcome = self.refresh_scan_topic(&refresh).await;
             pending.record(refresh, outcome).await?;
+            activity.update(|p| {
+                p.checks += 1;
+                p.step = MatchStep::VerificationQueue;
+            });
             self.emit_event();
         }
-        pending.finish()?.reconciled().await
+        let result = pending.finish()?;
+        activity.step(MatchStep::Finishing);
+        result.reconciled().await
     }
 
     async fn publish_turn(
@@ -476,7 +493,11 @@ impl SeedingLoop {
     // Finish each worker before retrying. Persistent churn must not spin
     // forever or retire a run with incomplete matching.
     async fn match_scan(&mut self, pass: &mut Reconciliation) -> anyhow::Result<()> {
-        for _ in 0..4 {
+        for attempt in 1..=4 {
+            pass.activity.update(|p| {
+                p.step = MatchStep::Snapshot;
+                p.attempt = attempt;
+            });
             let (mut snapshot, changed) = self
                 .scan_work(self.catalog.scan_snapshot(pass), Some(pass))
                 .await?;
@@ -489,11 +510,13 @@ impl SeedingLoop {
             let Some(search) = self.catalog.prepare_snapshot(pass, snapshot)? else {
                 return Ok(());
             };
+            pass.activity.step(MatchStep::Comparing);
             let (evidence, overlap) = self.scan_work(search.evaluate(), Some(pass)).await?;
             if evidence.affected(&overlap.topics) {
                 continue;
             }
             let current = if overlap.library {
+                pass.activity.step(MatchStep::Revalidating);
                 self.revalidate_scan(pass, evidence).await?
             } else {
                 Some(evidence)
@@ -512,6 +535,7 @@ impl SeedingLoop {
         pass: &mut Reconciliation,
         mut evidence: Evidence,
     ) -> anyhow::Result<bool> {
+        pass.activity.step(MatchStep::Publishing);
         if let Some(update) = self.catalog.update_misses(&mut evidence) {
             let (cache, overlap) = self.scan_work(update, Some(pass)).await?;
             if overlap.library || evidence.affected(&overlap.topics) {
@@ -521,6 +545,7 @@ impl SeedingLoop {
         }
         let mut downgraded = std::collections::HashSet::new();
         for winner in evidence.bindings(pass) {
+            pass.activity.step(MatchStep::Publishing);
             let (checked, overlap) = self.scan_work(winner.check(), Some(pass)).await?;
             // Previous commits remain durable; never publish the current
             // winner or the remaining suffix after a relevant mutation.
@@ -534,7 +559,11 @@ impl SeedingLoop {
         Ok(true)
     }
 
-    async fn repair_memberships(&mut self) -> anyhow::Result<u64> {
+    async fn repair_memberships(
+        &mut self,
+        activity: &crate::storage::scan::MatchActivity,
+    ) -> anyhow::Result<u64> {
+        activity.step(MatchStep::Memberships);
         let mut next = Some(self.catalog.membership_repairs());
         let mut total = 0;
         while let Some(read) = next {
@@ -546,6 +575,7 @@ impl SeedingLoop {
             };
             let (created, more) = batch.commit().await?;
             total += created;
+            activity.update(|p| p.membership_pages += 1);
             next = more;
         }
         Ok(total)
@@ -557,6 +587,7 @@ impl SeedingLoop {
         snapshot: &mut Snapshot,
     ) -> anyhow::Result<bool> {
         while let Some(check) = snapshot.next_relocation(pass) {
+            pass.activity.step(MatchStep::Relocating);
             let (checked, overlap) = self.scan_work(check, Some(pass)).await?;
             if overlap.library || snapshot.affected(&overlap.topics) {
                 return Ok(false);

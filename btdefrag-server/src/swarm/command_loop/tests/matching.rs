@@ -369,6 +369,7 @@ async fn continuous_target_changes_defer_matching_without_losing_the_scan() -> a
                 panic!("accepted a constantly changing target")
             };
             assert!(error.to_string().contains("kept changing"), "{error:#}");
+            assert_eq!(pass.activity.sample().1.attempt, 4);
             assert!(actor.catalog.finish_scan(pass, Err(error)).await.is_err());
             assert_eq!(db.interrupted_scans().await?.len(), 1);
             assert_eq!(db.count_have_pieces(&topic).await?, (1, 2));
@@ -525,7 +526,7 @@ async fn repair_lookup_yields_the_command_inbox_with_the_only_reader_held() -> a
     let (events, _) = tokio::sync::broadcast::channel(8);
     let mut actor = SeedingLoop::new(catalog, rx, events);
     let held = pool.acquire().await?;
-    let task = tokio::spawn(async move { actor.repair_memberships().await });
+    let task = tokio::spawn(async move { actor.repair_memberships(&Default::default()).await });
     let (reply, busy) = oneshot::channel();
     let (progress_tx, _) = mpsc::channel(1);
     tx.send(Command::Scan {

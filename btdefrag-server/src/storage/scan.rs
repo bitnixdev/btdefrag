@@ -48,7 +48,38 @@ pub(crate) async fn observe_ingest<T>(stage: &'static str, work: impl Future<Out
     }
 }
 
-/// Progress while a directory scan is walking or registering files.
+/// One latest sample for the whole final pass. Polling never queues a
+/// command; reporting another turn never waits for a progress receiver.
+#[derive(Clone)]
+pub struct MatchActivity(
+    Arc<std::sync::Mutex<(tokio::time::Instant, btdefrag_web_types::ScanMatching)>>,
+);
+
+impl Default for MatchActivity {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::Mutex::new((
+            tokio::time::Instant::now(),
+            Default::default(),
+        ))))
+    }
+}
+impl MatchActivity {
+    pub(crate) fn sample(&self) -> (tokio::time::Instant, btdefrag_web_types::ScanMatching) {
+        *self.0.lock().expect("match activity poisoned")
+    }
+
+    pub(crate) fn update(&self, change: impl FnOnce(&mut btdefrag_web_types::ScanMatching)) {
+        let mut sample = self.0.lock().expect("match activity poisoned");
+        change(&mut sample.1);
+        sample.0 = tokio::time::Instant::now();
+    }
+
+    pub(crate) fn step(&self, step: btdefrag_web_types::MatchStep) {
+        self.update(|p| p.step = step);
+    }
+}
+
+/// Progress while a directory scan is walking, registering or reconciling files.
 pub enum ScanProgress {
     Walking,
     Registering {
@@ -60,6 +91,7 @@ pub enum ScanProgress {
         activity: ScanActivity,
     },
     Reconciling {
+        matching: MatchActivity,
         matched_pages: u64,
         found: u64,
         registered: u64,

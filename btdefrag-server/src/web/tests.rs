@@ -2703,6 +2703,9 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
     let scan_state = dash.scan.as_ref().unwrap();
     let pipeline = scan_state.pipeline.as_ref().unwrap();
     assert!(pipeline.run_id.is_some());
+    let matching = pipeline.matching.unwrap();
+    assert_eq!(matching.step, btdefrag_web_types::MatchStep::Finishing);
+    assert!(matching.attempt >= 1);
     assert!(
         pipeline.discovery_complete
             && pipeline.preparation_complete

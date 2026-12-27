@@ -349,6 +349,35 @@ pub enum EditStep {
     Applying,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchStep {
+    #[default]
+    Preparing,
+    Snapshot,
+    Relocating,
+    Comparing,
+    Revalidating,
+    Publishing,
+    Memberships,
+    VerificationQueue,
+    Verifying,
+    Retrying,
+    Finishing,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanMatching {
+    pub step: MatchStep,
+    pub attempt: u8,
+    pub membership_pages: u64,
+    /// Completed verification turns, not successful torrents or pieces.
+    pub checks: u64,
+    pub retries: u64,
+}
+
 /// Current scan attempt, not cumulative across restarts. Preparation includes
 /// cached identities and terminal failures. Pending counts include in-flight work.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +391,7 @@ pub struct ScanPipeline {
     pub preparation_idle_ms: u64,
     pub registration_idle_ms: u64,
     pub reconciliation_ms: u64,
+    pub matching: Option<ScanMatching>,
     pub discovery_complete: bool,
     pub preparation_complete: bool,
     pub registration_complete: bool,

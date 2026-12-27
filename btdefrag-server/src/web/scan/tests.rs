@@ -136,7 +136,9 @@ async fn idle_progress_channel_invalidates_without_faking_work() {
         assert_eq!(p.last_progress_ms_ago, p.elapsed_ms);
         assert_eq!(status.rates.unwrap().elapsed_ms, 3000 + p.elapsed_ms);
     }
+    let matching = crate::storage::scan::MatchActivity::default();
     tx.send(ScanProgress::Reconciling {
+        matching: matching.clone(),
         found: 8,
         registered: 8,
         skipped: 0,
@@ -149,6 +151,14 @@ async fn idle_progress_channel_invalidates_without_faking_work() {
     changed.recv().await.unwrap();
     let p = tracker.snapshot().unwrap().pipeline.unwrap();
     assert_eq!((p.early_pages, p.reconciliation_ms), (3, 2000));
+    matching.update(|p| {
+        p.step = btdefrag_web_types::MatchStep::Verifying;
+        p.checks = 17;
+    });
+    tokio::time::advance(Duration::from_millis(300)).await;
+    let p = tracker.snapshot().unwrap().pipeline.unwrap();
+    assert_eq!((p.reconciliation_ms, p.last_progress_ms_ago), (2300, 300));
+    assert_eq!(p.matching.unwrap().checks, 17);
     drop(tx);
     task.await.unwrap();
     tracker.finish_ok(ScanResult {

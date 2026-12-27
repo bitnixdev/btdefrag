@@ -28,6 +28,7 @@ struct Tracked {
     oldest_job: Option<Instant>,
     registered: Instant,
     reconciling: Option<Instant>,
+    matching: Option<crate::storage::scan::MatchActivity>,
 }
 
 impl Tracked {
@@ -51,7 +52,12 @@ impl Tracked {
                 if let Some(start) = self.reconciling {
                     p.reconciliation_ms = age(start);
                 }
-                p.last_progress_ms_ago = (now - self.changed).as_millis() as u64;
+                p.last_progress_ms_ago = age(self.changed);
+                if let Some(matching) = &self.matching {
+                    let (changed, sample) = matching.sample();
+                    p.matching = Some(sample);
+                    p.last_progress_ms_ago = p.last_progress_ms_ago.min(age(changed));
+                }
             }
             if status.phase == "registering"
                 && let Some(rates) = &mut status.rates
@@ -128,6 +134,7 @@ impl ScanTracker {
             oldest_job: None,
             registered: now,
             reconciling: None,
+            matching: None,
             status: ScanStatusSummary {
                 pipeline: Some(ScanPipeline {
                     run_id,
@@ -246,6 +253,7 @@ impl ScanTracker {
                 status.current_path = current.display().to_string();
             }
             ScanProgress::Reconciling {
+                matching,
                 matched_pages,
                 found,
                 registered,
@@ -254,6 +262,7 @@ impl ScanTracker {
                 if let Some(p) = &mut status.pipeline {
                     p.early_pages = matched_pages;
                 }
+                tracked.matching = Some(matching);
                 tracked.reconciling.get_or_insert(tracked.sampled);
                 status.phase = "reconciling".to_owned();
                 status.files_found = found;

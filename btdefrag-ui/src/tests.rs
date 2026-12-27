@@ -2340,6 +2340,41 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
 }
 
 #[test]
+fn verification_progress_distinguishes_attempts_from_completed_checks() {
+    use btdefrag_web_types::{MatchStep, ScanMatching, ScanPipeline};
+    let status: ScanStatusSummary = serde_json::from_value(serde_json::json!({
+        "active":true,"phase":"reconciling","path":"/srv","files_found":10,
+        "files_registered":9,"files_skipped":1,"current_path":"","errors":[],"error":null
+    }))
+    .unwrap();
+    let mut item = crate::domain::ScanStatusItem::from(status);
+    item.pipeline = Some(ScanPipeline {
+        matching: Some(ScanMatching {
+            step: MatchStep::Retrying,
+            attempt: 2,
+            checks: 17,
+            retries: 3,
+            ..Default::default()
+        }),
+        last_progress_ms_ago: 7000,
+        reconciliation_ms: 92000,
+        ..Default::default()
+    });
+    let stages = item.stages();
+    let text = &stages.last().unwrap().1;
+    for expected in [
+        "Retrying verification",
+        "match attempt 2",
+        "17 checks finished",
+        "3 verification retries",
+        "last update 7s ago",
+        "92s total",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
 fn file_library_shows_stalled_registration_while_discovery_advances() {
     let legacy: ScanStatusSummary = serde_json::from_value(serde_json::json!({
         "active":true,"phase":"registering","path":"/srv/incoming","files_found":10500,
