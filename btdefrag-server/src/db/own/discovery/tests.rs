@@ -1,3 +1,4 @@
+mod latency;
 mod recovery;
 mod retries;
 mod scheduling;

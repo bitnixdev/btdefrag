@@ -211,6 +211,12 @@ impl OwnDb {
         Self::store_digest(&mut conn, sha256, size, v2_pieces_root).await
     }
 
+    /// Acquire separately so registration distinguishes pool contention
+    /// from SQLite waiting for a conflicting writer at BEGIN IMMEDIATE.
+    pub(crate) async fn scan_connection(&self) -> Result<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
+        Ok(self.pool.acquire().await?)
+    }
+
     pub(crate) async fn begin_scan_batch(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }

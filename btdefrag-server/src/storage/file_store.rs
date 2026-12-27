@@ -4,8 +4,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 mod hashing;
+mod timing;
 pub(crate) use hashing::ScanHashes;
 use sha2::{Digest, Sha256};
+pub(crate) use timing::RegistrationSample;
 
 use crate::bep::bep_0052::merkle::StreamingMerkleRoot;
 use crate::db::own::{
@@ -95,6 +97,7 @@ pub(crate) trait ScanWithdrawals: Send + Sync {
 pub struct FileStore {
     db: OwnDb,
     withdrawals: Option<std::sync::Arc<dyn ScanWithdrawals>>,
+    report: std::sync::Arc<dyn Fn(RegistrationSample) + Send + Sync>,
 }
 
 impl FileStore {
@@ -102,6 +105,18 @@ impl FileStore {
         Self {
             db,
             withdrawals: None,
+            report: std::sync::Arc::new(RegistrationSample::log),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_report(
+        self,
+        report: impl Fn(RegistrationSample) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            report: std::sync::Arc::new(report),
+            ..self
         }
     }
 
@@ -220,16 +235,21 @@ impl FileStore {
                 matches!(file.identity, Identity::Hashed(_)),
             ));
         }
-        let mut tx = self.db.begin_scan_batch().await?;
+        let timing_page = timing::Page::new("staging", files.len(), None);
+        let acquiring = std::time::Instant::now();
+        let mut conn = self.db.scan_connection().await?;
+        let (mut tx, write) = timing_page.begin(&mut conn, acquiring).await?;
         Claim::stage(&mut tx, &digests).await?;
         let range = Receipt::publish(&mut tx, &receipts).await?;
         let paths = Receipt::withdrawals(&mut tx, &range).await?;
-        tx.commit().await?;
+        let sample = write.commit(tx).await?;
+        drop(conn);
         if !paths.is_empty()
             && let Some(live) = &self.withdrawals
         {
             live.withdraw(&paths);
         }
+        (self.report)(sample);
         Ok(range)
     }
 
@@ -242,7 +262,14 @@ impl FileStore {
         Vec<Result<Registration>>,
         Option<std::ops::RangeInclusive<i64>>,
     )> {
-        let mut tx = self.db.begin_scan_batch().await?;
+        let timing_page = timing::Page::new(
+            "registration",
+            page.len(),
+            page.iter().filter_map(|r| r.claim.staged_at_us).min(),
+        );
+        let acquiring = std::time::Instant::now();
+        let mut conn = self.db.scan_connection().await?;
+        let (mut tx, write) = timing_page.begin(&mut conn, acquiring).await?;
         let taken = Receipt::take_additions(&mut tx, &page).await?;
         let mut deferred = None;
         let mut rows = Vec::new();
@@ -263,7 +290,9 @@ impl FileStore {
             rows.iter().flatten().all(|row| row.edited.is_empty()),
             "registration requires catalog withdrawal"
         );
-        tx.commit().await?;
+        let sample = write.commit(tx).await?;
+        drop(conn);
+        (self.report)(sample);
         Ok((rows, deferred))
     }
 
@@ -291,9 +320,19 @@ impl FileStore {
         files: Vec<PreparedFile>,
         guarded: &std::collections::HashSet<String>,
     ) -> Result<(Vec<Result<Registration>>, Vec<[u8; 20]>)> {
+        let timing_page = timing::Page::new(
+            "edits",
+            files.len(),
+            files
+                .iter()
+                .filter_map(|file| file.claim.as_ref()?.staged_at_us)
+                .min(),
+        );
         let paths = guarded.iter().cloned().collect::<Vec<_>>();
         let proofs = self.db.verify_alternates(&paths).await?;
-        let mut tx = self.db.begin_scan_batch().await?;
+        let acquiring = std::time::Instant::now();
+        let mut conn = self.db.scan_connection().await?;
+        let (mut tx, write) = timing_page.begin(&mut conn, acquiring).await?;
         for file in &files {
             file.claim
                 .as_ref()
@@ -324,7 +363,9 @@ impl FileStore {
         if !revalidated.is_empty() {
             topics.extend(OwnDb::revalidated_topics(&mut tx, &revalidated).await?);
         }
-        tx.commit().await?;
+        let sample = write.commit(tx).await?;
+        drop(conn);
+        (self.report)(sample);
         Ok((rows.into_iter().map(Ok).collect(), topics))
     }
 

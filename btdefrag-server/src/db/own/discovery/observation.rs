@@ -28,6 +28,8 @@ pub(crate) struct Claim {
     pub(super) lease: i64,
     pub(super) path: String,
     pub(super) generation: i64,
+    #[sqlx(default)]
+    pub(crate) staged_at_us: Option<i64>,
 }
 
 #[derive(Clone, Copy)]

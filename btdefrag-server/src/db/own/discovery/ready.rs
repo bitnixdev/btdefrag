@@ -94,8 +94,9 @@ impl Receipt {
             "mixed scan leases"
         );
         super::ensure_lease(tx, first.run_id, first.lease).await?;
+        let staged = chrono::Utc::now().timestamp_micros();
         let mut query = QueryBuilder::new(
-            "INSERT INTO scan_ready(run_id,lease,path,generation,canonical,known_id,hashed) ",
+            "INSERT INTO scan_ready(run_id,lease,path,generation,canonical,known_id,hashed,staged_at_us) ",
         );
         query.push_values(rows, |mut row, (claim, path, known, hashed)| {
             row.push_bind(claim.run_id)
@@ -104,7 +105,8 @@ impl Receipt {
                 .push_bind(claim.generation)
                 .push_bind(*path)
                 .push_bind(*known)
-                .push_bind(*hashed);
+                .push_bind(*hashed)
+                .push_bind(staged);
         });
         // An interrupted request may have receipts from before the restart.
         // Move validated ones to fresh ids; never drain an old receipt blindly.
@@ -112,7 +114,7 @@ impl Receipt {
             .push(
                 " ON CONFLICT(run_id,path) DO UPDATE SET id=excluded.id,
              lease=excluded.lease, generation=excluded.generation, canonical=excluded.canonical,
-             known_id=excluded.known_id, hashed=excluded.hashed RETURNING id",
+             known_id=excluded.known_id, hashed=excluded.hashed, staged_at_us=excluded.staged_at_us RETURNING id",
             )
             .build_query_scalar()
             .fetch_all(tx)
@@ -125,7 +127,7 @@ impl Receipt {
 impl Discovery {
     pub(crate) async fn receipts(&self, range: RangeInclusive<i64>) -> Result<Vec<Receipt>> {
         Ok(sqlx::query_as(
-            "SELECT r.id,r.run_id,r.lease,r.path,r.generation,r.canonical,r.known_id,r.hashed,
+            "SELECT r.id,r.run_id,r.lease,r.path,r.generation,r.canonical,r.known_id,r.hashed,r.staged_at_us,
                     i.generation AS current_generation,i.device,i.inode,i.size,i.mtime_ns AS mtime,
                     i.sha256,i.pieces_root
              FROM scan_ready r JOIN scan_inputs i USING(path)
