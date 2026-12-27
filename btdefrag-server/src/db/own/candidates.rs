@@ -17,6 +17,7 @@ pub(crate) struct Candidate {
 pub(crate) enum Scope {
     Current,
     Admitted(Option<i64>, i64),
+    Attachment(Option<i64>),
 }
 
 impl Scope {
@@ -26,7 +27,7 @@ impl Scope {
     pub(super) fn ceiling(self) -> Option<i64> {
         match self {
             Self::Current => None,
-            Self::Admitted(last, _) => last,
+            Self::Admitted(last, _) | Self::Attachment(last) => last,
         }
     }
 }
@@ -53,7 +54,7 @@ impl OwnDb {
                     .fetch_one(&self.pool)
                     .await?
             }
-            Scope::Admitted(last, _) => last,
+            Scope::Admitted(last, _) | Scope::Attachment(last) => last,
         };
         Ok(last.map(|last_location| Range {
             after: (min_size, i64::MIN, i64::MIN),

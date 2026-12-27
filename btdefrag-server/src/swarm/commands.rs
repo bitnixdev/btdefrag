@@ -96,6 +96,7 @@ impl RegistrationGate {
 pub struct CommandQueue {
     tx: mpsc::Sender<Command>,
     slots: Arc<tokio::sync::Semaphore>,
+    attachments: Arc<tokio::sync::Semaphore>,
 }
 
 impl CommandQueue {
@@ -105,6 +106,7 @@ impl CommandQueue {
             Self {
                 tx,
                 slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
+                attachments: Arc::new(tokio::sync::Semaphore::new(1)),
             },
             rx,
         )
@@ -112,6 +114,21 @@ impl CommandQueue {
 
     pub async fn send(&self, command: Command) -> Result<(), mpsc::error::SendError<Command>> {
         self.tx.send(command).await
+    }
+
+    // Serialize explicit imports at the producer. A second caller cannot
+    // occupy the shared queue while its predecessor is checking candidates.
+    pub async fn attachment_reply(
+        &self,
+    ) -> (AttachmentReply, oneshot::Receiver<Result<AttachResult>>) {
+        let slot = self
+            .attachments
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("attachment semaphore is never closed");
+        let (tx, rx) = oneshot::channel();
+        (WorkReply { tx, _slot: slot }, rx)
     }
 
     pub async fn manifest_reply(
@@ -124,19 +141,21 @@ impl CommandQueue {
             .await
             .expect("manifest semaphore is never closed");
         let (tx, rx) = oneshot::channel();
-        (ManifestReply { tx, _slot: slot }, rx)
+        (WorkReply { tx, _slot: slot }, rx)
     }
 }
 
 /// Capacity follows the work, not the caller. A disconnected client must
 /// not free a slot while its admitted search is still running.
-pub struct ManifestReply {
-    tx: oneshot::Sender<Result<AddTorrentResult>>,
+pub struct WorkReply<T> {
+    tx: oneshot::Sender<Result<T>>,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
-impl ManifestReply {
-    pub fn send(self, result: Result<AddTorrentResult>) -> Result<(), Result<AddTorrentResult>> {
+pub type ManifestReply = WorkReply<AddTorrentResult>;
+pub type AttachmentReply = WorkReply<AttachResult>;
+impl<T> WorkReply<T> {
+    pub fn send(self, result: Result<T>) -> Result<(), Result<T>> {
         self.tx.send(result)
     }
 }
@@ -160,7 +179,7 @@ pub enum Command {
     AttachPaths {
         info_hash: [u8; 20],
         paths: Vec<String>,
-        reply: oneshot::Sender<Result<AttachResult>>,
+        reply: AttachmentReply,
     },
     DetachPaths {
         info_hash: Option<[u8; 20]>,

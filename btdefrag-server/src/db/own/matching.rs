@@ -349,6 +349,39 @@ impl OwnDb {
         )))
     }
 
+    // Attach is live user intent, not a recoverable metadata admission.
+    // Share the revocation triggers, but never consume a manifest receipt.
+    pub(crate) async fn begin_attachment(
+        &self,
+        topic: [u8; 20],
+        state: super::TorrentState,
+    ) -> Result<Attempt> {
+        let mut writer = self.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        let (id,last_location)=sqlx::query_as(
+            "INSERT OR IGNORE INTO manifest_matches(info_hash,last_location,recoverable)
+             SELECT info_hash,(SELECT max(id) FROM file_locations),0 FROM torrents t
+             WHERE t.info_hash=? AND t.state=? AND t.state<>'verifying'
+             AND NOT EXISTS(SELECT 1 FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
+                 WHERE ds.info_hash=t.info_hash AND d.state IN ('pending','downloading'))
+             RETURNING id,last_location"
+        ).bind(topic.as_slice()).bind(state.as_str()).fetch_optional(&mut *tx).await?
+        .context("torrent busy or changed during attach; retry")?;
+        tx.commit().await?;
+        Ok(Attempt {
+            topic,
+            id,
+            last_location,
+        })
+    }
+
+    pub(crate) async fn discard_interrupted_attachments(&self) -> Result<()> {
+        sqlx::query("DELETE FROM manifest_matches WHERE recoverable=0")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn begin_matching(&self, topic: [u8; 20]) -> Result<Attempt> {
         let mut tx = self.begin_scan_batch().await?;
         let (id, last_location) = sqlx::query_as(
@@ -408,6 +441,22 @@ impl Binding {
 }
 
 impl Attempt {
+    pub(crate) fn attachment_scope(&self) -> super::candidates::Scope {
+        super::candidates::Scope::Attachment(self.last_location)
+    }
+
+    pub(crate) async fn cancel_attachment(&self, db: &OwnDb) -> Result<()> {
+        let mut writer = db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        sqlx::query("DELETE FROM manifest_matches WHERE id=? AND info_hash=? AND recoverable=0")
+            .bind(self.id)
+            .bind(self.topic.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(crate) fn candidates(&self) -> super::candidates::Scope {
         super::candidates::Scope::Admitted(self.last_location, self.id)
     }
@@ -457,6 +506,14 @@ impl Attempt {
     }
 
     pub(crate) async fn publish(self, db: &OwnDb, bindings: &[Binding]) -> Result<()> {
+        self.publish_bindings(db, bindings, false).await
+    }
+
+    pub(crate) async fn attach(&self, db: &OwnDb, bindings: &[Binding]) -> Result<()> {
+        self.publish_bindings(db, bindings, true).await
+    }
+
+    async fn publish_bindings(&self, db: &OwnDb, bindings: &[Binding], attach: bool) -> Result<()> {
         // Recheck after progress backpressure. Never hold the writer across
         // filesystem I/O. Piece verification still authenticates the layout.
         for b in bindings {
@@ -467,16 +524,39 @@ impl Attempt {
             );
         }
         let topic = self.topic.as_slice();
-        let mut tx = db.begin_scan_batch().await?;
-        let claimed = sqlx::query("DELETE FROM manifest_matches WHERE id=? AND info_hash=?")
-            .bind(self.id)
-            .bind(topic)
-            .execute(&mut *tx)
-            .await?;
+        let mut writer = db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        let claimed = sqlx::query(
+            "DELETE FROM manifest_matches WHERE id=? AND info_hash=? AND recoverable=?",
+        )
+        .bind(self.id)
+        .bind(topic)
+        .bind(!attach)
+        .execute(&mut *tx)
+        .await?;
         ensure!(claimed.rows_affected() == 1, "manifest match superseded");
+        if attach {
+            let downloading: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM download_sources ds
+                 JOIN downloads d ON d.id=ds.download_id
+                 WHERE ds.info_hash=? AND d.state IN ('pending','downloading'))",
+            )
+            .bind(topic)
+            .fetch_one(&mut *tx)
+            .await?;
+            ensure!(!downloading, "torrent downloading during attach");
+        }
         // Validate and apply together. A missing join or competing membership
         // rejects the entire layout, including changes from earlier chunks.
         for batch in bindings.chunks(128) {
+            if attach {
+                // Only explicit attach may replace incumbents. Preserve any
+                // paused membership so the guarded update below rejects it.
+                sqlx::query("DELETE FROM torrent_memberships
+                  WHERE info_hash=?2 AND file_index IN (SELECT json_extract(value,'$.slot') FROM json_each(?1))
+                  AND EXISTS(SELECT 1 FROM managed_files mf WHERE mf.id=torrent_memberships.file_id AND mf.paused=0)")
+                  .bind(Json(batch)).bind(topic).execute(&mut *tx).await?;
+            }
             let changed = sqlx::query(
                 "UPDATE torrent_files AS tf
                 SET disk_path=CASE WHEN mf.paused THEN '' ELSE fl.path END
@@ -484,7 +564,8 @@ impl Attempt {
                 JOIN file_locations fl ON fl.id=json_extract(b.value,'$.location')
                 JOIN managed_files mf ON mf.id=fl.file_id
                 WHERE tf.info_hash=?2 AND tf.file_index=json_extract(b.value,'$.slot')
-                  AND (COALESCE(tf.disk_path,'')='' OR tf.disk_path=fl.path)
+                  AND (?3 OR COALESCE(tf.disk_path,'')='' OR tf.disk_path=fl.path)
+                  AND (NOT ?3 OR (mf.paused=0 AND fl.id<=?4))
                   AND fl.path=json_extract(b.value,'$.path')
                   AND mf.id=json_extract(b.value,'$.file')
                   AND mf.paused=json_extract(b.value,'$.paused')
@@ -497,7 +578,7 @@ impl Attempt {
                   AND NOT EXISTS(SELECT 1 FROM torrent_memberships tm WHERE tm.info_hash=tf.info_hash
                       AND tm.file_index=tf.file_index AND tm.file_id<>mf.id)",
             )
-                .bind(Json(batch)).bind(topic).execute(&mut *tx).await?;
+                .bind(Json(batch)).bind(topic).bind(attach).bind(self.last_location).execute(&mut *tx).await?;
             ensure!(
                 changed.rows_affected() == batch.len() as u64,
                 "manifest candidate no longer current"
@@ -508,7 +589,13 @@ impl Attempt {
                 WHERE tf.info_hash=?2 ON CONFLICT(file_id,info_hash,file_index) DO NOTHING")
                 .bind(Json(batch)).bind(topic).execute(&mut *tx).await?;
         }
-        sqlx::query("UPDATE torrents SET state='verifying' WHERE info_hash=?")
+        if attach {
+            sqlx::query("UPDATE torrent_pieces SET have=0 WHERE info_hash=?")
+                .bind(topic)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("UPDATE torrents SET state='verifying' WHERE info_hash=? AND state<>'stopped'")
             .bind(topic)
             .execute(&mut *tx)
             .await?;

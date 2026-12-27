@@ -2,6 +2,70 @@ use super::{Metainfo, OwnDb, Result, torrent};
 use crate::storage::file_store::{FileStore, RegisterResult};
 
 #[tokio::test]
+async fn attachment_replacement_rolls_back_and_never_consumes_recovery() -> Result<()> {
+    use crate::db::own::TorrentState;
+    let db = OwnDb::connect_in_memory().await?;
+    let store = FileStore::new(db.clone());
+    let meta = Metainfo::parse(&torrent(0, false)?)?;
+    let topic = meta.info_hash;
+    db.register_manifest(&meta, &[3; 20], None, None).await?;
+    let tmp = tempfile::tempdir()?;
+    let mut files = vec![];
+    for name in ["x", "y"] {
+        let path = tmp.path().canonicalize()?.join(name);
+        std::fs::write(&path, name)?;
+        let RegisterResult::Registered(id) = store.register_file(&path).await? else {
+            panic!()
+        };
+        files.push((id, path.display().to_string()));
+    }
+    db.replace_torrent_file_binding(&topic, 0, files[0].0, &files[0].1, "asset")
+        .await?;
+    db.mark_pieces_have(&topic, &[0]).await?;
+    db.update_torrent_state(&topic, TorrentState::Seeding)
+        .await?;
+    let attempt = db.begin_attachment(topic, TorrentState::Seeding).await?;
+    let (binding, _) = store
+        .refresh_match(&attempt, 0, &files[1].1, Some(files[1].0))
+        .await?;
+    sqlx::query("CREATE TRIGGER reject_attach BEFORE INSERT ON torrent_memberships BEGIN SELECT RAISE(ABORT,'rollback'); END").execute(&db.pool).await?;
+    assert!(
+        attempt
+            .attach(&db, std::slice::from_ref(&binding))
+            .await
+            .is_err()
+    );
+    let current = || {
+        sqlx::query_as::<_,(i64,String)>("SELECT tm.file_id,tf.disk_path FROM torrent_memberships tm JOIN torrent_files tf USING(info_hash,file_index)").fetch_one(&db.pool)
+    };
+    assert_eq!(current().await?, files[0]);
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 1);
+    sqlx::query("DROP TRIGGER reject_attach")
+        .execute(&db.pool)
+        .await?;
+    attempt.attach(&db, &[binding]).await?;
+    assert_eq!(current().await?, files[1]);
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 0);
+    db.update_torrent_state(&topic, TorrentState::Registered)
+        .await?;
+    let interrupted = db.begin_attachment(topic, TorrentState::Registered).await?;
+    assert!(db.interrupted_matches().await?.is_none());
+    db.discard_interrupted_attachments().await?;
+    assert!(interrupted.attach(&db, &[]).await.is_err());
+    let stale = db.begin_attachment(topic, TorrentState::Registered).await?;
+    db.register_manifest(&meta, &[3; 20], None, None).await?;
+    stale.cancel_attachment(&db).await?;
+    assert!(
+        db.begin_attachment(topic, TorrentState::Registered)
+            .await
+            .is_err()
+    );
+    db.discard_interrupted_attachments().await?;
+    assert!(db.interrupted_matches().await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn scan_binding_rejects_stale_candidates_and_slots_without_importing() -> Result<()> {
     for mutation in [
         "UPDATE torrents SET state='stopped'",

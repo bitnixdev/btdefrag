@@ -1113,7 +1113,7 @@ impl BtDefrag for BtDefragRpc {
             .try_into()
             .map_err(|_| Status::invalid_argument("info_hash must be 20 bytes"))?;
 
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = command_tx.attachment_reply().await;
         command_tx
             .send(Command::AttachPaths {
                 info_hash,

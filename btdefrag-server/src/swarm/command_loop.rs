@@ -18,6 +18,7 @@ use crate::swarm::commands::Command;
 use crate::web::ScanTracker;
 use crate::web::events::{EventTx, StateEvent};
 
+mod attachments;
 mod early;
 mod manifests;
 
@@ -42,6 +43,7 @@ pub struct SeedingLoop {
     #[cfg(test)]
     final_only: bool,
     manifests: manifests::Manifests,
+    attachments: attachments::Attachments,
     recovery: Option<(ScanTracker, Vec<PendingScan>)>,
     catalog: SeedCatalog,
     rx: mpsc::Receiver<Command>,
@@ -54,6 +56,7 @@ impl SeedingLoop {
             #[cfg(test)]
             final_only: false,
             manifests: Default::default(),
+            attachments: Default::default(),
             recovery: None,
             catalog,
             rx,
@@ -157,8 +160,16 @@ impl SeedingLoop {
         } else {
             self.resume_seeding().await;
         }
+        self.serve_commands().await;
+    }
+
+    async fn serve_commands(mut self) {
         loop {
             let cmd = tokio::select! {
+                result = self.attachments.completed(), if self.attachments.running()=>{
+                    self.complete_attach(result).await;
+                    continue;
+                }
                 result = self.manifests.completed(), if self.manifests.running() => {
                     self.complete_manifest(result).await;
                     continue;
@@ -251,6 +262,10 @@ impl SeedingLoop {
                     let result = observe_ingest("catalog.scan_edits", self.catalog.commit_scan_batch(batch.files)).await;
                     let _ = batch.reply.send(result);
                 }
+                result=self.attachments.completed(),if self.attachments.running()=>{
+                    early.invalidate();
+                    self.complete_attach(result).await;
+                }
                 result = self.manifests.completed(), if self.manifests.running() => {
                     early.invalidate();
                     self.complete_manifest(result).await;
@@ -325,6 +340,10 @@ impl SeedingLoop {
             let evidence = loop {
                 tokio::select! {
                     Some(done)=work.join_next()=>break done??,
+                    result=self.attachments.completed(),if self.attachments.running()=>{
+                        self.complete_attach(result).await;
+                        overlap=true;
+                    }
                     result=self.manifests.completed(),if self.manifests.running()=>{
                         self.complete_manifest(result).await;
                         overlap=true;
@@ -401,11 +420,7 @@ impl SeedingLoop {
                 paths,
                 reply,
             } => {
-                let result = self.catalog.attach_paths(&info_hash, &paths).await;
-                if result.is_ok() {
-                    self.emit_event();
-                }
-                let _ = reply.send(result);
+                self.schedule_attach(info_hash, paths, reply).await;
             }
 
             Command::DetachPaths {
@@ -419,6 +434,7 @@ impl SeedingLoop {
                 };
                 if result.is_ok() {
                     self.manifests.revoke_imports();
+                    self.attachments.revoke();
                     self.emit_event();
                     let _ = reply.send(result);
                     return info_hash.map_or(ScanEffect::Recheck, |topic| {
@@ -472,6 +488,7 @@ impl SeedingLoop {
                 let result = self.catalog.remove_file(&disk_path).await;
                 if result.is_ok() {
                     self.manifests.revoke_imports();
+                    self.attachments.revoke();
                     self.emit_event();
                 }
                 let _ = reply.send(result);
@@ -485,6 +502,7 @@ impl SeedingLoop {
                 }
                 if matches!(&result, Ok((true, _))) {
                     self.manifests.revoke_imports();
+                    self.attachments.revoke();
                     self.emit_event();
                 }
                 let _ = reply.send(result);
@@ -522,6 +540,7 @@ impl SeedingLoop {
 
 #[cfg(test)]
 mod tests {
+    mod attachment;
     mod early;
     mod matching;
     mod sharing;

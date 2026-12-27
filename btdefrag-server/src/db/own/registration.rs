@@ -99,6 +99,11 @@ impl OwnDb {
         .bind(preferred_topic.as_ref().map(|h| h.as_slice()))
         .execute(&mut *tx)
         .await?;
+        // Durable admission takes precedence over an explicit attach search.
+        sqlx::query("DELETE FROM manifest_matches WHERE info_hash=? AND recoverable=0")
+            .bind(meta.info_hash.as_slice())
+            .execute(&mut *tx)
+            .await?;
         // Admission may outlive the command channel. A repeated announcement
         // must not invalidate another worker's live publication token.
         sqlx::query(

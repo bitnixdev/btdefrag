@@ -63,6 +63,7 @@ impl InterruptedManifest {
 
 impl SeedCatalog {
     pub(in crate::swarm) async fn interrupted_matches(&self) -> Result<Option<i64>> {
+        self.db.discard_interrupted_attachments().await?;
         self.db.interrupted_matches().await
     }
 
@@ -205,6 +206,22 @@ impl ManifestSearch {
 }
 
 impl ManagedCandidates {
+    pub(super) fn ensure_readable(&self) -> Result<()> {
+        if self.failures.needs_retry() {
+            bail!("attachment candidate temporarily unavailable; retry attach");
+        }
+        anyhow::ensure!(
+            !self.failures.incomplete(),
+            "attachment candidate unreadable"
+        );
+        Ok(())
+    }
+
+    pub(super) fn for_attachment(mut self, attempt: &Attempt) -> Self {
+        self.scope = attempt.attachment_scope();
+        self
+    }
+
     pub(super) fn excluding(mut self, paths: Option<Arc<scan_match::Excluded>>) -> Self {
         self.excluded = paths;
         self
