@@ -54,7 +54,7 @@ async fn control(tx: &CommandQueue) -> Result<Duration> {
     Ok(start.elapsed())
 }
 
-async fn trial(root: &Path, early: bool, controls: bool, multi: bool) -> Result<()> {
+async fn trial(root: &Path, early: bool, controls: bool, multi: bool, active: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let db = OwnDb::connect(&tmp.path().join("index.db")).await?;
     let routes = SwarmRoutes::default();
@@ -73,12 +73,30 @@ async fn trial(root: &Path, early: bool, controls: bool, multi: bool) -> Result<
         targets.push(meta.info_hash);
         catalog.register_metainfo(meta, None, None, None).await?;
     }
+    if active {
+        // Let startup resolve the second half outside the measured scan.
+        let store = FileStore::new(db.clone());
+        for n in 0..TOPICS {
+            let path = tmp.path().join(format!("existing-{n}"));
+            std::fs::write(&path, vec![b'a' + n as u8 + 16; SIZE / 2])?;
+            store.register_file(&path).await?;
+        }
+    }
     let (tx, rx) = CommandQueue::channel(64);
     let (events, _) = tokio::sync::broadcast::channel(8);
     let mut actor = SeedingLoop::new(catalog, rx, events);
     actor.final_only = !early;
     let task = tokio::spawn(actor.run());
     control(&tx).await?; // startup and initial automatic lookup are over
+    if active {
+        for hash in &targets {
+            assert!(routes.http_seed(hash).await.is_some());
+            assert_eq!(
+                db.count_have_pieces(hash).await?.0,
+                (SIZE / 2 / PIECE) as u32
+            );
+        }
+    }
     let (progress_tx, _) = mpsc::channel(1);
     let (reply, done) = oneshot::channel();
     let start = Instant::now();
@@ -100,7 +118,7 @@ async fn trial(root: &Path, early: bool, controls: bool, multi: bool) -> Result<
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(
             result.files_registered,
-            (BACKLOG + TOPICS * if multi { 2 } else { 1 }) as u64
+            (BACKLOG + TOPICS * if multi && !active { 2 } else { 1 }) as u64
         );
         Ok::<_, anyhow::Error>(elapsed)
     };
@@ -125,13 +143,22 @@ async fn trial(root: &Path, early: bool, controls: bool, multi: bool) -> Result<
                 if registered[n].is_none()
                     && store.is_registered(&root.join(n.to_string())).await?
                     && (!multi
+                        || active
                         || store
                             .is_registered(&root.join(format!("other-{n}")))
                             .await?)
                 {
                     registered[n] = Some(start.elapsed());
                 }
-                if shared[n].is_none() && routes.http_seed(hash).await.is_some() {
+                // Active routes already exist. Measure persisted completion
+                // rather than reporting the old route as the new offer.
+                if shared[n].is_none()
+                    && if active {
+                        db.count_have_pieces(hash).await?.0 == (SIZE / PIECE) as u32
+                    } else {
+                        routes.http_seed(hash).await.is_some()
+                    }
+                {
                     shared[n] = Some(start.elapsed());
                 }
             }
@@ -150,7 +177,7 @@ async fn trial(root: &Path, early: bool, controls: bool, multi: bool) -> Result<
         );
     }
     let ms = |t: Duration| t.as_secs_f64() * 1000.;
-    let mib = (TOPICS * SIZE + BACKLOG * SMALL) as f64 / 1048576.;
+    let mib = (TOPICS * (if active { SIZE / 2 } else { SIZE }) + BACKLOG * SMALL) as f64 / 1048576.;
     let first = shared.iter().min().unwrap();
     let last = shared.iter().max().unwrap();
     let mut lag: Vec<_> = shared
@@ -161,7 +188,7 @@ async fn trial(root: &Path, early: bool, controls: bool, multi: bool) -> Result<
     lag.sort_unstable();
     samples.sort_unstable();
     eprintln!(
-        "sharing early={early} controls={controls} multi={multi} total_ms={:.2} mib_s={:.2} first_ms={:.2} last_ms={:.2} lag_max_ms={:.2} n={} control_p95_ms={} control_max_ms={}",
+        "sharing early={early} controls={controls} multi={multi} active={active} total_ms={:.2} mib_s={:.2} first_ms={:.2} last_ms={:.2} lag_max_ms={:.2} n={} control_p95_ms={} control_max_ms={}",
         ms(elapsed),
         mib / elapsed.as_secs_f64(),
         ms(*first),
@@ -183,16 +210,22 @@ async fn trial(root: &Path, early: bool, controls: bool, multi: bool) -> Result<
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual release experiment: 160 MiB of warm files, fresh SQLite WAL per trial"]
 async fn sharing_latency() -> Result<()> {
-    sweep(false).await
+    sweep(false, false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual release experiment: four two-file v1 topics, 160 MiB warm"]
 async fn multi_file_sharing_latency() -> Result<()> {
-    sweep(true).await
+    sweep(true, false).await
 }
 
-async fn sweep(multi: bool) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual release experiment: four active partial seeds, 144 MiB warm ingest"]
+async fn active_sharing_latency() -> Result<()> {
+    sweep(true, true).await
+}
+
+async fn sweep(multi: bool, active: bool) -> Result<()> {
     let _ = env_logger::try_init();
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -202,7 +235,7 @@ async fn sweep(multi: bool) -> Result<()> {
     for n in 0..TOPICS {
         let size = if multi { SIZE / 2 } else { SIZE };
         std::fs::write(root.join(n.to_string()), vec![b'a' + n as u8; size])?;
-        if multi {
+        if multi && !active {
             std::fs::write(
                 root.join(format!("other-{n}")),
                 vec![b'a' + n as u8 + 16; size],
@@ -217,7 +250,11 @@ async fn sweep(multi: bool) -> Result<()> {
     for reverse in [false, true] {
         for controls in [reverse, !reverse] {
             for early in [reverse, !reverse] {
-                timeout(Duration::from_secs(45), trial(root, early, controls, multi)).await??;
+                timeout(
+                    Duration::from_secs(45),
+                    trial(root, early, controls, multi, active),
+                )
+                .await??;
             }
         }
     }

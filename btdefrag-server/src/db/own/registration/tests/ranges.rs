@@ -28,6 +28,148 @@ fn torrent() -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn active_ranges_recheck_shared_edges_and_fence_late_changes() -> Result<()> {
+    use crate::db::own::{TorrentState, matching::Neighbors};
+    let raw = torrent();
+    let topic = Metainfo::parse(&raw)?.info_hash;
+    let data = stream();
+    let proof = Arc::new(CandidateProof::v1(
+        P as i64,
+        data.len() as i64,
+        data.chunks(P).map(|p| Sha1::digest(p).into()).collect(),
+    ));
+    for change in [
+        "intact",
+        "edge mismatch",
+        "short",
+        "late edit",
+        "moved edge",
+        "changed hash",
+        "changed membership",
+        "paused",
+        "stopped",
+        "late rollback",
+        "missing",
+        "availability",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let wal = dir.path().join("index.db");
+        let db = OwnDb::connect(&wal).await?;
+        seed(&db, &raw).await?;
+        let store = FileStore::new(db.clone());
+        let path = |i: i32| dir.path().canonicalize().unwrap().join(format!("part-{i}"));
+        let mut fresh = None;
+        for slot in db.list_matchable_torrent_files().await? {
+            let i = slot.file_index;
+            let start = slot.file_offset as usize;
+            let file = path(i);
+            std::fs::write(&file, &data[start..start + slot.size as usize])?;
+            let RegisterResult::Registered(id) = store.register_file(&file).await? else {
+                panic!()
+            };
+            if i == 4 {
+                fresh = db
+                    .find_managed_files_for_scanned(&[(id, file.display().to_string())])
+                    .await?
+                    .pop();
+            } else {
+                db.replace_torrent_file_binding(
+                    &topic,
+                    i,
+                    id,
+                    file.to_str().unwrap(),
+                    &slot.path_in_torrent,
+                )
+                .await?;
+            }
+        }
+        db.mark_pieces_have(&topic, &[0, 1, 2, 3]).await?;
+        db.update_torrent_state(&topic, TorrentState::Seeding)
+            .await?;
+        let slot = db.matchable_files(Some(&[291])).await?.remove(0);
+        let cand = fresh.unwrap();
+        let before = cand.check()?;
+        let result = proof.try_verify_path_sync(4, slot.file_offset, 291, &path(4))?;
+        let file = WholeFile {
+            candidate: &cand,
+            slot: &slot,
+            before,
+            pieces: proof.whole_v1(slot.file_offset, 291, result).unwrap(),
+        };
+        match change {
+            "edge mismatch" => std::fs::write(path(2), [7])?,
+            "late rollback" => std::fs::write(path(2), [9])?,
+            "short" => std::fs::write(path(3), &data[2 * P..3 * P])?,
+            "missing" => std::fs::remove_file(path(2))?,
+            _ => {}
+        }
+        let checked = Neighbors::verify(&db, topic, P as i64, proof.clone()).await;
+        if change == "missing" {
+            assert!(checked.is_err());
+            assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 1, 2, 3]);
+            continue;
+        }
+        let prior = checked?.unwrap();
+        let mutation = match change {
+            "late edit" => {
+                std::fs::write(path(2), [8])?;
+                None
+            }
+            "moved edge" => Some(SHIFT_EDGE),
+            "changed hash" => {
+                Some("UPDATE torrent_pieces SET sha1_hash=zeroblob(20) WHERE piece_index=1")
+            }
+            "changed membership" => Some("DELETE FROM torrent_memberships WHERE file_index=2"),
+            "paused" => Some(
+                "UPDATE managed_files SET paused=1 WHERE id IN (SELECT file_id FROM torrent_memberships WHERE file_index=1)",
+            ),
+            "stopped" => Some("UPDATE torrents SET state='stopped'"),
+            "availability" => Some("UPDATE torrent_pieces SET have=0 WHERE piece_index=1"),
+            "late rollback" => Some(
+                "CREATE TRIGGER deny_tail BEFORE INSERT ON torrent_memberships BEGIN SELECT RAISE(ABORT,'reject'); END",
+            ),
+            _ => None,
+        };
+        if let Some(sql) = mutation {
+            sqlx::raw_sql(sql).execute(&db.pool).await?;
+        }
+        let old = db.get_have_piece_indices(&topic).await?;
+        let published = WholeFile::publish(&db, None, &[file], Some(&prior)).await;
+        let expected = match change {
+            "intact" => vec![0, 1, 2, 3, 4],
+            "edge mismatch" => vec![0, 2, 3, 4],
+            "short" => vec![0, 1, 2, 4],
+            _ => {
+                assert!(published.is_err(), "{change}");
+                assert_eq!(db.get_have_piece_indices(&topic).await?, old, "{change}");
+                assert!(
+                    db.find_torrents_by_disk_path(path(4).to_str().unwrap())
+                        .await?
+                        .is_empty()
+                );
+                continue;
+            }
+        };
+        assert!(published?);
+        db.pool.close().await;
+        let reopened = OwnDb::connect(&wal).await?;
+        assert_eq!(
+            reopened.get_have_piece_indices(&topic).await?,
+            expected,
+            "{change}"
+        );
+        assert_eq!(
+            reopened
+                .find_torrents_by_disk_path(path(4).to_str().unwrap())
+                .await?
+                .len(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn independent_ranges_commit_together_or_leave_no_offers() -> Result<()> {
     let raw = torrent();
     let topic = Metainfo::parse(&raw)?.info_hash;
@@ -107,7 +249,7 @@ async fn independent_ranges_commit_together_or_leave_no_offers() -> Result<()> {
                 sqlx::raw_sql(sql).execute(&db.pool).await?;
             }
         }
-        let result = WholeFile::publish(&db, None, &files).await;
+        let result = WholeFile::publish(&db, None, &files, None).await;
         let have = db.get_have_piece_indices(&topic).await?;
         let memberships: i64 = sqlx::query_scalar("SELECT count(*) FROM torrent_memberships")
             .fetch_one(&db.pool)

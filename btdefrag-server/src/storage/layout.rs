@@ -252,6 +252,26 @@ impl TorrentLayout {
         Ok(piece.start + i64::from(offset)..piece.start + end)
     }
 
+    /// Skip known holes and truncations; an I/O failure inside a recorded
+    /// extent must not masquerade as a missing piece.
+    pub(crate) fn read_available_piece(
+        &self,
+        index: u32,
+        extent: impl Fn(i32) -> Option<i64>,
+    ) -> Result<Option<Vec<u8>>> {
+        let range = self.piece_range(index)?;
+        for file in self.covering(&range) {
+            let end = range.end.min(file.offset_in_torrent + file.size) - file.offset_in_torrent;
+            if !file.is_padding
+                && file.size > 0
+                && extent(file.file_index).is_none_or(|bytes| bytes < end)
+            {
+                return Ok(None);
+            }
+        }
+        self.read_range_sync(range).map(Some)
+    }
+
     pub async fn read_piece(&self, piece_index: u32) -> Result<Vec<u8>> {
         self.read_range(self.piece_range(piece_index)?).await
     }

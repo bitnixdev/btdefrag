@@ -3,7 +3,7 @@
 use super::*;
 use crate::db::own::{
     MatchableTorrentFile,
-    matching::{ChangeTime, ScanCandidate, WholeFile},
+    matching::{ChangeTime, Neighbors, ScanCandidate, WholeFile},
 };
 use std::collections::HashSet;
 
@@ -112,6 +112,7 @@ pub(in crate::swarm) struct Evidence {
     metas: Arc<Vec<TargetMeta>>,
     winners: HashMap<usize, (usize, MatchOutcome)>,
     changes: HashMap<usize, ChangeTime>,
+    neighbors: HashMap<Topic, Neighbors>,
     // Includes neighboring slots skipped by the index as already complete.
     boundaries: Vec<(usize, TorrentLayout)>,
     new_misses: Vec<i64>,
@@ -131,14 +132,15 @@ impl Evidence {
         let Some(topic) = self.next_topic() else {
             return Ok(false);
         };
+        let prior = self.neighbors.remove(&topic);
         let mut files = Vec::new();
         for (&id, &(index, outcome)) in &self.winners {
             let meta = &self.metas[id];
             if meta.info_hash != topic {
                 continue;
             }
-            if meta.is_active_swarm
-                || meta.slot.torrent_state != TorrentState::Registered
+            if (prior.is_none()
+                && (meta.is_active_swarm || meta.slot.torrent_state != TorrentState::Registered))
                 || meta.slot.meta_version != TorrentVersion::V1Only
                 || files.len() == 32
             {
@@ -161,7 +163,7 @@ impl Evidence {
                 pieces,
             });
         }
-        if !WholeFile::publish(db, pass.result.pending.as_ref(), &files).await? {
+        if !WholeFile::publish(db, pass.result.pending.as_ref(), &files, prior.as_ref()).await? {
             return Ok(false);
         }
         self.winners
@@ -898,7 +900,45 @@ impl Search {
                 winners.insert(target_id, (cand_idx, outcome));
             }
         }
+        // Check all previously bound files once per winning v1 topic. No
+        // writer or actor borrow spans the read, including shared edges.
+        let mut neighbors = HashMap::new();
+        if early {
+            let mut seen = HashSet::new();
+            let mut incomplete = HashSet::new();
+            for &id in winners.keys() {
+                let meta = &metas[id];
+                if meta.slot.meta_version != TorrentVersion::V1Only || !seen.insert(meta.info_hash)
+                {
+                    continue;
+                }
+                match Neighbors::verify(
+                    &db,
+                    meta.info_hash,
+                    meta.slot.piece_length,
+                    meta.proof.clone(),
+                )
+                .await
+                {
+                    Ok(Some(prior)) => {
+                        neighbors.insert(meta.info_hash, prior);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        errors.push(format!(
+                            "{}: neighbor verification failed: {error:#}",
+                            hex::encode(meta.info_hash)
+                        ));
+                        incomplete.insert(meta.info_hash);
+                    }
+                }
+            }
+            // A failed read isn't a negative proof. Leave this topic to the
+            // final pass without delaying healthy topics on the same page.
+            winners.retain(|&id, _| !incomplete.contains(&metas[id].info_hash));
+        }
         Ok(Evidence {
+            neighbors,
             changes,
             boundaries,
             candidates,
@@ -991,7 +1031,19 @@ impl SeedCatalog {
                 row.state == TorrentState::Seeding,
                 "credited torrent stopped"
             );
-            self.restore_swarm(row).await?;
+            if let Some(swarm) = self.active_swarms.get(&topic) {
+                let layout = self
+                    .db
+                    .get_torrent_layout(&topic, row.meta_version, row.piece_length)
+                    .await?;
+                let indices = self.db.get_have_piece_indices(&topic).await?;
+                let available = Bitfield::from_indices(layout.total_pieces, &indices);
+                swarm
+                    .publish(Arc::new(SeedView::measured(layout, available)?))
+                    .await;
+            } else {
+                self.restore_swarm(row).await?;
+            }
         } else {
             self.refresh_verified_torrent(topic).await?;
         }

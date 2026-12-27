@@ -145,6 +145,7 @@ async fn complete_scan_credit_is_atomic_and_requires_every_original_piece() -> R
                 before,
                 pieces: hashes,
             }],
+            None,
         )
         .await;
         if mutation == "intact" {

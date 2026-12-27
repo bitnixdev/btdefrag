@@ -4,6 +4,8 @@ use crate::storage::file_store::Stamp;
 use anyhow::{Context, Result, ensure};
 use sqlx::{SqliteConnection, types::Json};
 use std::os::unix::fs::MetadataExt;
+mod neighbors;
+pub(crate) use neighbors::Neighbors;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChangeTime(i64, i64);
@@ -23,18 +25,29 @@ pub(crate) struct WholeFile<'a> {
 }
 
 impl WholeFile<'_> {
-    // A new topic has no previous offers to reauthenticate. For existing
-    // layouts let the regular refresh check neighbors and withdrawals.
+    // Only replace existing offers with a freshly checked neighbor snapshot.
     pub(crate) async fn publish(
         db: &OwnDb,
         run: Option<&super::discovery::Discovery>,
         files: &[Self],
+        neighbors: Option<&Neighbors>,
     ) -> Result<bool> {
         let Some(first) = files.first() else {
             return Ok(false);
         };
         if files.len() > 32 {
             return Ok(false);
+        }
+        let state = first.slot.torrent_state;
+        if !matches!(
+            state,
+            super::TorrentState::Registered | super::TorrentState::Seeding
+        ) || (state == super::TorrentState::Seeding && neighbors.is_none())
+        {
+            return Ok(false);
+        }
+        if let Some(prior) = neighbors {
+            prior.check().await?;
         }
         let topic = &first.slot.info_hash;
         let length = first.slot.piece_length;
@@ -49,13 +62,14 @@ impl WholeFile<'_> {
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
         let size: Option<i64> = sqlx::query_scalar(
-            "SELECT total_size FROM torrents WHERE info_hash=?1 AND state='registered'
+            "SELECT total_size FROM torrents WHERE info_hash=?1 AND state=?4
               AND meta_version=?2 AND piece_length=?3 AND total_size>0
               AND NOT EXISTS(SELECT 1 FROM manifest_matches WHERE info_hash=?1)",
         )
         .bind(topic)
         .bind(super::TorrentVersion::V1Only.to_db_int())
         .bind(length)
+        .bind(state.as_str())
         .fetch_optional(&mut *tx)
         .await?;
         let size = size.context("verified layout superseded")?;
@@ -71,7 +85,7 @@ impl WholeFile<'_> {
         .bind(topic)
         .fetch_all(&mut *tx)
         .await?;
-        if rows.len() > 256 || rows.iter().any(|r| r.2) {
+        if rows.len() > 256 || (neighbors.is_none() && rows.iter().any(|r| r.2)) {
             return Ok(false);
         }
         let mut offsets = Vec::with_capacity(rows.len());
@@ -94,7 +108,9 @@ impl WholeFile<'_> {
         .fetch_one(&mut *tx)
         .await?;
         ensure!(stored == count, "verified piece count changed");
-        if occupied {
+        if let Some(prior) = neighbors {
+            prior.replace(&mut tx, topic, count).await?;
+        } else if occupied {
             return Ok(false);
         }
         for file in files {
