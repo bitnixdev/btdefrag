@@ -1,11 +1,12 @@
-//! Non-exact candidate evaluation. No catalog, swarm or write access is
-//! needed while reading pieces. Only the best evidence per target survives.
+//! Non-exact evaluation. Only the best evidence per target survives.
+mod checkpoint;
 use super::{
     Arc, CandidateProof, HashMap, IndexedTarget, MatchOutcome, OwnDb, PieceIndex, Result,
     max_partial_candidate_size,
 };
 use crate::db::own::candidates::Candidate;
 use crate::storage::resolve::ReadFailures;
+use checkpoint::Prefix;
 use futures::{StreamExt, stream};
 use std::cmp::Reverse;
 use std::path::Path;
@@ -51,7 +52,7 @@ impl Search {
 
     fn check(
         &self,
-        candidate: Candidate,
+        candidate: Arc<Candidate>,
         failures: &ReadFailures,
     ) -> (Arc<Candidate>, Vec<(i32, MatchOutcome)>) {
         let path = Path::new(&candidate.path);
@@ -62,7 +63,7 @@ impl Search {
             candidate.v2_pieces_root.as_deref(),
         );
         let Some(hits) = failures.checked(path, hits) else {
-            return (Arc::new(candidate), matches);
+            return (candidate, matches);
         };
         for id in hits {
             let t = &self.targets[id];
@@ -80,7 +81,7 @@ impl Search {
                 matches.push((t.file_index, outcome));
             }
         }
-        (Arc::new(candidate), matches)
+        (candidate, matches)
     }
 }
 
@@ -120,18 +121,47 @@ pub(super) async fn resolve(
     let Some(mut range) = db.candidate_range(min, max, scope).await? else {
         return Ok(HashMap::new());
     };
+    let start = range;
+    let mut prefix = if matches!(scope, crate::db::own::candidates::Scope::Admitted(..))
+        && search.targets[0].proof.fixed_coverage()
+        && !failures.incomplete()
+    {
+        Some(Prefix::new(&search, scope.checkpoint(db).await?))
+    } else {
+        None
+    };
     let search = Arc::new(search);
     let mut winners = HashMap::<i32, Winner>::new();
     let mut checked = 0usize;
     loop {
         let page = range.page(db).await?;
-        let Some(last) = page.last() else { break };
+        let replay = prefix.as_ref().is_some_and(Prefix::replaying);
+        let Some(last) = page.last() else {
+            if replay {
+                prefix = Some(Prefix::new(&search, None));
+                winners.clear();
+                range = start;
+                continue;
+            }
+            break;
+        };
+        let cursor = checkpoint::key(last);
         range = range.after(last);
         // Exact sizes were already checked. A size exact for one target
         // might still be a truncated copy of another.
+        let page: Vec<_> = page.into_iter().map(Arc::new).collect();
+        let before = if prefix.is_some() {
+            checkpoint::stamp(&page).await?
+        } else {
+            None
+        };
         let candidates = page
-            .into_iter()
-            .filter(|c| Some(c.size) != search.common_size);
+            .iter()
+            .filter(|c| {
+                Some(c.size) != search.common_size && prefix.as_ref().is_none_or(|p| p.probe(c))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         let mut work = stream::iter(candidates)
             .map(|candidate| {
                 let search = search.clone();
@@ -153,6 +183,31 @@ pub(super) async fn resolve(
                 {
                     winners.insert(index, next);
                 }
+            }
+        }
+        drop(work);
+        if let Some(progress) = &mut prefix {
+            let valid = if let Some(stamp) = before
+                && !failures.incomplete()
+                && checkpoint::stamp(&page).await? == Some(stamp)
+            {
+                progress.accept(cursor, stamp, &winners)
+            } else {
+                false
+            };
+            if !valid {
+                // Keep the previous durable prefix. Never checkpoint across
+                // an unreadable page, even if a later page has healthy hits.
+                prefix = None;
+                if replay {
+                    if !failures.incomplete() {
+                        prefix = Some(Prefix::new(&search, None));
+                    }
+                    winners.clear();
+                    range = start;
+                }
+            } else if !replay {
+                scope.save(db, progress.saved(cursor, &winners)?).await?;
             }
         }
     }

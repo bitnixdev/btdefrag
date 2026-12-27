@@ -79,8 +79,8 @@ impl OwnDb {
         // Drive the ordered receipt index. A state-first join sorts the entire
         // registered catalog for every single claim under SQLite's writer lock.
         let row = sqlx::query_as::<_, (Vec<u8>, i64, Option<i64>)>(
-            "INSERT OR REPLACE INTO manifest_matches(info_hash,last_location,recoverable,read_retries)
-             SELECT m.info_hash,m.last_location,1,m.read_retries FROM manifest_matches m
+            "INSERT OR REPLACE INTO manifest_matches(info_hash,last_location,recoverable,read_retries,candidate_checkpoint)
+             SELECT m.info_hash,m.last_location,1,m.read_retries,m.candidate_checkpoint FROM manifest_matches m
              CROSS JOIN torrents t ON t.info_hash=m.info_hash
              WHERE m.recoverable=1 AND m.id<=? AND t.state='registered'
                AND NOT EXISTS(SELECT 1 FROM download_sources ds CROSS JOIN downloads d ON d.id=ds.download_id
@@ -167,7 +167,7 @@ impl Binding {
 
 impl Attempt {
     pub(crate) fn candidates(&self) -> super::candidates::Scope {
-        super::candidates::Scope::Admitted(self.last_location)
+        super::candidates::Scope::Admitted(self.last_location, self.id)
     }
 
     pub(crate) async fn check(

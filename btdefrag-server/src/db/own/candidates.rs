@@ -1,7 +1,7 @@
 use super::OwnDb;
 use anyhow::Result;
 
-#[derive(sqlx::FromRow, Debug)]
+#[derive(sqlx::FromRow, Debug, serde::Serialize)]
 pub(crate) struct Candidate {
     pub size: i64,
     pub file_id: i64,
@@ -16,7 +16,7 @@ pub(crate) struct Candidate {
 #[derive(Clone, Copy)]
 pub(crate) enum Scope {
     Current,
-    Admitted(Option<i64>),
+    Admitted(Option<i64>, i64),
 }
 
 impl Scope {
@@ -26,11 +26,12 @@ impl Scope {
     pub(super) fn ceiling(self) -> Option<i64> {
         match self {
             Self::Current => None,
-            Self::Admitted(last) => last,
+            Self::Admitted(last, _) => last,
         }
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Range {
     after: (i64, i64, i64),
     max_size: i64,
@@ -51,13 +52,42 @@ impl OwnDb {
                     .fetch_one(&self.pool)
                     .await?
             }
-            Scope::Admitted(last) => last,
+            Scope::Admitted(last, _) => last,
         };
         Ok(last.map(|last_location| Range {
             after: (min_size, i64::MIN, i64::MIN),
             max_size,
             last_location,
         }))
+    }
+}
+
+impl Scope {
+    pub(crate) async fn checkpoint(self, db: &OwnDb) -> Result<Option<String>> {
+        let Self::Admitted(_, id) = self else {
+            return Ok(None);
+        };
+        Ok(
+            sqlx::query_scalar("SELECT candidate_checkpoint FROM manifest_matches WHERE id=?")
+                .bind(id)
+                .fetch_one(&db.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn save(self, db: &OwnDb, data: String) -> Result<()> {
+        let Self::Admitted(_, id) = self else {
+            anyhow::bail!("no manifest attempt")
+        };
+        let mut tx = db.begin_scan_batch().await?;
+        let changed = sqlx::query("UPDATE manifest_matches SET candidate_checkpoint=? WHERE id=?")
+            .bind(data)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        anyhow::ensure!(changed.rows_affected() == 1, "manifest match superseded");
+        tx.commit().await?;
+        Ok(())
     }
 }
 

@@ -125,6 +125,10 @@ impl ReadFailures {
         }
     }
 
+    pub(crate) fn incomplete(&self) -> bool {
+        self.needs_retry() || self.permanent.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
     pub(crate) fn needs_retry(&self) -> bool {
         self.retryable.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
@@ -218,6 +222,11 @@ impl CandidateProof {
 
     pub(crate) fn is_synthetic(&self, file_index: i32) -> bool {
         self.synthetic_files.contains(&file_index)
+    }
+
+    // BEP 30 can learn more authenticated leaves during the search.
+    pub(crate) fn fixed_coverage(&self) -> bool {
+        self.merkle_tree.is_none()
     }
 
     pub(crate) fn piece_length(&self) -> i64 {

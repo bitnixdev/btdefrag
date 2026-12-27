@@ -200,6 +200,110 @@ async fn candidate_read_retries_are_bounded_and_decoys_finish_immediately() -> R
 }
 
 #[tokio::test]
+async fn checkpoint_replays_alias_prefix_after_wal_reopen() -> Result<()> {
+    for change in ["none", "winner", "loser", "missing", "tie"] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("library.sqlite");
+        let db = OwnDb::connect(&path).await?;
+        let meta = partial(change)?;
+        let file = |i| dir.path().join(format!("file-{i}"));
+        let store = FileStore::new(db.clone());
+        // First page ends inside a group of aliases. Equal timestamps force
+        // ties to be settled by location id, independent of worker order.
+        for i in 0..66 {
+            std::fs::write(file(i), [if change == "loser" { 8 } else { 7 }; 16384])?;
+            store.register_file(&file(i)).await?;
+        }
+        sqlx::query("UPDATE file_locations SET verified_at='2026-01-01'")
+            .execute(&db.pool)
+            .await?;
+        db.register_manifest(&meta, &[3; 20], None, None).await?;
+        sqlx::query(
+            "CREATE TRIGGER interrupt BEFORE UPDATE OF candidate_checkpoint ON manifest_matches
+            WHEN OLD.candidate_checkpoint IS NOT NULL BEGIN SELECT RAISE(ABORT,'page two'); END",
+        )
+        .execute(&db.pool)
+        .await?;
+        boot(&db).await?;
+        let saved: String = sqlx::query_scalar("SELECT candidate_checkpoint FROM manifest_matches")
+            .fetch_one(&db.pool)
+            .await?;
+        let json: serde_json::Value = serde_json::from_str(&saved)?;
+        assert_eq!(json["cursor"][2], 64);
+        assert_eq!(
+            json["winners"].as_object().unwrap().len(),
+            usize::from(change != "loser")
+        );
+        sqlx::query("DROP TRIGGER interrupt")
+            .execute(&db.pool)
+            .await?;
+        db.pool.close().await;
+        let db = OwnDb::connect(&path).await?;
+        let expected = match change {
+            "winner" => {
+                std::fs::write(file(0), [8; 16384])?;
+                1
+            }
+            "loser" => {
+                std::fs::write(file(5), [7; 16384])?;
+                5
+            }
+            "missing" => {
+                std::fs::remove_file(file(0))?;
+                1
+            }
+            "tie" => {
+                sqlx::query("UPDATE file_locations SET verified_at='2026-01-02' WHERE id=4")
+                    .execute(&db.pool)
+                    .await?;
+                3
+            }
+            _ => {
+                sqlx::query("CREATE TRIGGER no_repeat BEFORE UPDATE OF candidate_checkpoint ON manifest_matches
+                    WHEN json_extract(NEW.candidate_checkpoint,'$.cursor[2]')<=64
+                    BEGIN SELECT RAISE(ABORT,'repeated completed page'); END").execute(&db.pool).await?;
+                0
+            }
+        };
+        boot(&db).await?;
+        let bound: Option<String> = sqlx::query_scalar("SELECT disk_path FROM torrent_files")
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(
+            bound.as_deref(),
+            file(expected).canonicalize()?.to_str(),
+            "{change}"
+        );
+        assert_eq!(db.count_have_pieces(&meta.info_hash).await?, (1, 2));
+        assert!(db.interrupted_matches().await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_rejects_superseded_writes_and_incomplete_pages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("missing");
+    let db = OwnDb::connect_in_memory().await?;
+    std::fs::write(&path, [7; 16384])?;
+    FileStore::new(db.clone()).register_file(&path).await?;
+    let meta = partial("unavailable")?;
+    db.register_manifest(&meta, &[3; 20], None, None).await?;
+    let stale = db.begin_matching(meta.info_hash).await?.candidates();
+    let current = db.begin_matching(meta.info_hash).await?.candidates();
+    assert!(stale.save(&db, "stale".into()).await.is_err());
+    assert!(current.checkpoint(&db).await?.is_none());
+    std::fs::remove_file(path)?;
+    boot(&db).await?;
+    let checkpoint: Option<String> =
+        sqlx::query_scalar("SELECT candidate_checkpoint FROM manifest_matches")
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(checkpoint.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_matches_are_atomic_and_skip_active_downloads() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let meta = Metainfo::parse(&torrent(0, false)?)?;
