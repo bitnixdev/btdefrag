@@ -46,6 +46,128 @@ async fn seed(catalog: &mut SeedCatalog, path: &Path, data: &[u8]) -> Result<[u8
 }
 
 #[tokio::test]
+async fn staging_masks_all_edit_pages_before_catalog_poll_and_through_restart() -> Result<()> {
+    use tokio::time::{Duration, timeout};
+    let dir = TempDir::new()?;
+    let database = dir.path().join("catalog.db");
+    let open = |db| {
+        SeedCatalog::new(
+            db,
+            SwarmRoutes::default(),
+            [5; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        )
+    };
+    let mut catalog = open(OwnDb::connect(&database).await?);
+    let original = dir.path().join("original");
+    let hash = seed(&mut catalog, &original, b"original content").await?;
+    let edits = dir.path().join("edits");
+    fs::create_dir(&edits)?;
+    let alias = edits.join("alias");
+    fs::hard_link(&original, &alias)?;
+    catalog.register_file(&alias).await?;
+    let live = catalog.active_swarms[&hash].subscribe();
+    let stale = live.borrow().clone();
+    assert!(stale.serves(0));
+    fs::write(&alias, b"edited hardlink bytes")?;
+    for i in 0..70 {
+        let file = edits.join(i.to_string());
+        fs::write(&file, b"previous")?;
+        catalog.register_file(&file).await?;
+        fs::write(file, b"changed")?;
+    }
+    let scan = catalog.directory_scan();
+    let (progress, mut events) = mpsc::channel(16);
+    let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
+    let work = tokio::spawn(async move {
+        scan.run(
+            &[edits.display().to_string()],
+            false,
+            &progress,
+            Some(tx),
+            false,
+        )
+        .await
+    });
+    // Do not poll the edit channel at all until every page is durably staged.
+    timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            if let ScanProgress::Registering {
+                found: 71, rates, ..
+            } = event
+                && rates.remaining == 0
+                && !live.borrow().serves(0)
+            {
+                return;
+            }
+        }
+        panic!("scan ended before the blocked edit was fenced");
+    })
+    .await?;
+    assert_eq!(catalog.db.count_have_pieces(&hash).await?.0, 1);
+    // Even publication of a pre-scan snapshot cannot reopen this path.
+    catalog.active_swarms[&hash].publish(stale).await;
+    assert!(!live.borrow().serves(0));
+    let first = rx.recv().await.unwrap();
+    drop(first.reply);
+    assert!(work.await?.is_err());
+    catalog.stop_torrent(&hash).await?;
+    drop(catalog);
+
+    let mut resumed = open(OwnDb::connect(&database).await?);
+    resumed.start_torrent(&hash).await?;
+    assert!(!resumed.active_swarms[&hash].current_view().serves(0));
+    let result = register_edit(&mut resumed, &dir.path().join("edits")).await?;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(resumed.db.count_have_pieces(&hash).await?.0, 0);
+    assert!(!resumed.active_swarms.contains_key(&hash));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_remains_fenced_until_original_bytes_are_reverified() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut catalog = test_catalog().await;
+    let original = dir.path().join("original");
+    let data = b"original bytes";
+    let hash = seed(&mut catalog, &original, data).await?;
+    let live = catalog.active_swarms[&hash].subscribe();
+    let old = live.borrow().clone();
+    fs::write(&original, b"changed, untrusted bytes")?;
+    catalog
+        .db
+        .execute_raw(
+            "CREATE TRIGGER deny_edit BEFORE UPDATE OF have ON torrent_pieces
+        WHEN NEW.have=0 BEGIN SELECT RAISE(ABORT,'invalidation fault'); END",
+        )
+        .await?;
+    assert!(register_edit(&mut catalog, &original).await.is_err());
+    catalog.db.execute_raw("DROP TRIGGER deny_edit").await?;
+    catalog.active_swarms[&hash].publish(old).await;
+    assert!(!live.borrow().serves(0));
+    let pending = catalog
+        .db
+        .discovery(&[original.display().to_string()], false)
+        .await?;
+    assert!(
+        pending.finish().await.is_err(),
+        "released an unresolved guard"
+    );
+    fs::write(&original, data)?;
+    let result = register_edit(&mut catalog, &original).await?;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(
+        catalog.active_swarms[&hash]
+            .current_view()
+            .reads(0, data)
+            .await
+    );
+    result.reconciled().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_withdrawal_keeps_old_database_atomic_but_closes_the_live_alias() -> Result<()> {
     let dir = TempDir::new()?;
     let mut catalog = test_catalog().await;

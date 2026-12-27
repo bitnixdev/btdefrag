@@ -3,6 +3,8 @@
 // One SeedingSwarm per actively-seeded torrent. Manages peer connections,
 // tracker announces, and choking decisions.
 
+mod gates;
+pub(super) use gates::LiveSeeds;
 mod source;
 pub(super) use source::{ActiveSwarm, SeedSource, Serving};
 

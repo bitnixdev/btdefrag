@@ -316,13 +316,19 @@ impl Discovery {
             .fetch_all(&self.db.pool)
             .await?;
         sqlx::query_scalar::<_, i64>(
-            "UPDATE scan_runs SET retired=1 WHERE id=? AND lease=? AND retired=0 RETURNING id",
+            // A missing path on replay must not retire the only durable read
+            // guard for a still-bound file. Explicit detach removes the binding.
+            "UPDATE scan_runs SET retired=1 WHERE id=? AND lease=? AND retired=0
+             AND NOT EXISTS (
+               SELECT 1 FROM scan_ready r JOIN scan_guard_paths g ON g.receipt=r.id
+               JOIN torrent_files tf ON tf.disk_path=g.path WHERE r.run_id=scan_runs.id
+             ) RETURNING id",
         )
         .bind(self.id)
         .bind(self.lease)
         .fetch_optional(&self.db.pool)
         .await?
-        .context("scan lease superseded")?;
+        .context("scan lease superseded or pending edits still guard bound paths")?;
         self.db.reclaim_scan(self.id).await?;
         Ok(errors)
     }

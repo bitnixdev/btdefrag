@@ -14,7 +14,7 @@ use crate::bep::{
     bep_0052::{layers::PieceLayers, layout::VerificationPlan, metainfo::TorrentVersion},
 };
 use crate::db::own::{OwnDb, TorrentState};
-use crate::storage::file_store::{FileStore, RegisterResult};
+use crate::storage::file_store::{FileStore, RegisterResult, ScanWithdrawals};
 use crate::storage::layout::{TorrentFile, TorrentLayout};
 use crate::storage::resolve::{
     CandidateProof, IndexedTarget, MatchOutcome, PieceIndex, max_partial_candidate_size,
@@ -22,7 +22,7 @@ use crate::storage::resolve::{
 use crate::storage::scan::{DirectoryScan, ScanProgress, ScanResult};
 use crate::swarm::commands::FileRef;
 use crate::swarm::inbound::SwarmRoutes;
-use crate::swarm::seeding::{ActiveSwarm, SeedSource, SeedView, Serving};
+use crate::swarm::seeding::{ActiveSwarm, LiveSeeds, SeedSource, SeedView, Serving};
 use crate::torrent::{Metainfo, Verification};
 use crate::tracker::TrackerClient;
 
@@ -128,6 +128,7 @@ pub struct SeedCatalog {
     peer_id: [u8; 20],
     listen_port: Option<std::num::NonZeroU16>,
     active_swarms: HashMap<[u8; 20], ActiveSwarm>,
+    live: Arc<LiveSeeds>,
     /// Content-addressed `file_id` -> `PieceIndex` target-set fingerprint that
     /// deterministically produced zero hits, avoiding repeated disk hashing on
     /// unchanged rescans.
@@ -143,8 +144,10 @@ impl SeedCatalog {
         listen_port: Option<std::num::NonZeroU16>,
         tracker_client: Arc<TrackerClient>,
     ) -> Self {
-        let file_store = FileStore::new(db.clone());
+        let live = Arc::new(LiveSeeds::new(db.clone()));
+        let file_store = FileStore::new(db.clone()).with_withdrawals(live.clone());
         Self {
+            live,
             db,
             file_store,
             tracker_client,
@@ -227,7 +230,7 @@ impl SeedCatalog {
         let mut closed = Vec::new();
         for (hash, (view, result)) in changes.torrents {
             if let Some(swarm) = self.active_swarms.get(&hash) {
-                swarm.publish(view);
+                swarm.publish(view).await;
             }
             if result.pieces_have == 0
                 && let Some(swarm) = self.active_swarms.remove(&hash)
@@ -250,9 +253,7 @@ impl SeedCatalog {
         files: Vec<crate::storage::file_store::PreparedFile>,
     ) -> Result<Vec<Result<crate::storage::file_store::Registration>>> {
         let guarded = self.file_store.edit_paths(&files).await?;
-        for swarm in self.active_swarms.values() {
-            swarm.withdraw_paths(&guarded)?;
-        }
+        self.live.withdraw(&guarded);
         // On failure keep the gate closed. The old paths no longer prove
         // anything about the bytes on disk, even when the transaction rolls back.
         let (rows, topics) = self.file_store.commit_edits(files, &guarded).await?;
@@ -595,7 +596,7 @@ impl SeedCatalog {
             if let Ok(view) = SeedView::measured(layout, available)
                 && let Some(swarm) = self.active_swarms.get(&topic)
             {
-                swarm.publish(Arc::new(view));
+                swarm.publish(Arc::new(view)).await;
             }
             if pieces_have == 0
                 && let Some(swarm) = self.active_swarms.remove(&topic)
@@ -686,7 +687,7 @@ impl SeedCatalog {
             {
                 let available = Bitfield::from_indices(layout.total_pieces, &indices);
                 if let Ok(view) = SeedView::measured(layout, available) {
-                    swarm.publish(Arc::new(view));
+                    swarm.publish(Arc::new(view)).await;
                 }
             }
         } else {
@@ -1600,7 +1601,7 @@ impl SeedCatalog {
                 if let Ok(view) = SeedView::measured(layout, available)
                     && let Some(swarm) = self.active_swarms.get(&info_hash)
                 {
-                    swarm.publish(Arc::new(view));
+                    swarm.publish(Arc::new(view)).await;
                 }
                 if pieces_have == 0
                     && let Some(old) = self.active_swarms.remove(&info_hash)
@@ -2442,7 +2443,7 @@ impl SeedCatalog {
         let mut closed = Vec::new();
         for (hash, (view, result)) in changes.torrents {
             if let Some(swarm) = self.active_swarms.get(&hash) {
-                swarm.publish(view);
+                swarm.publish(view).await;
             }
             if result.pieces_have == 0
                 && let Some(swarm) = self.active_swarms.remove(&hash)
@@ -3095,6 +3096,7 @@ impl SeedCatalog {
                 self.peer_id,
                 self.listen_port,
                 Serving::requested(self.super_seed, self.http_seed),
+                self.live.clone(),
             )
             .await;
         self.active_swarms.insert(topic, active);
@@ -3135,6 +3137,7 @@ impl SeedCatalog {
                 self.peer_id,
                 self.listen_port,
                 Serving::requested(self.super_seed, self.http_seed),
+                self.live.clone(),
             )
             .await;
         self.active_swarms.insert(topic, active);
@@ -3178,7 +3181,7 @@ impl SeedCatalog {
         let mut stopped = Vec::new();
         for (hash, (view, pieces_have)) in changes.torrents {
             if let Some(swarm) = self.active_swarms.get(&hash) {
-                swarm.publish(view);
+                swarm.publish(view).await;
             }
             if pieces_have == 0
                 && let Some(swarm) = self.active_swarms.remove(&hash)
@@ -3561,7 +3564,7 @@ impl SeedCatalog {
             };
             if pieces_have == 0 {
                 if let Some(swarm) = self.active_swarms.remove(&topic) {
-                    swarm.publish(view);
+                    swarm.publish(view).await;
                     closed.push(swarm.cancel());
                 }
             } else {
@@ -3589,7 +3592,7 @@ impl SeedCatalog {
                         continue;
                     }
                 } else {
-                    swarm.publish(view);
+                    swarm.publish(view).await;
                 }
             } else {
                 let seeding_row = crate::db::own::TorrentRow {
@@ -3644,7 +3647,7 @@ impl SeedCatalog {
         let mut stopped = Vec::new();
         for (hash, (view, pieces_have)) in changes.torrents {
             if let Some(swarm) = self.active_swarms.get(&hash) {
-                swarm.publish(view);
+                swarm.publish(view).await;
             }
             if pieces_have == 0
                 && let Some(swarm) = self.active_swarms.remove(&hash)

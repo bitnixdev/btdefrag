@@ -142,9 +142,12 @@ impl VerifiedSeed<'_> {
         peer_id: [u8; 20],
         listen_port: Option<std::num::NonZeroU16>,
         serving: Serving,
+        live: Arc<LiveSeeds>,
     ) -> (Topic, ActiveSwarm) {
         let topic = self.view.layout.info_hash;
-        let distribution = serving.distribution(&self.view);
+        let (active, incoming_rx) = ActiveSwarm::open(self.view, live).await;
+        let initial = active.contents.borrow().clone();
+        let distribution = serving.distribution(&initial);
         let trackers = TrackerSession::new(
             client,
             self.announces,
@@ -152,14 +155,13 @@ impl VerifiedSeed<'_> {
             topic,
             peer_id,
             listen_port,
-            self.view.left,
+            initial.left,
         );
         let rendezvous = crate::swarm::rendezvous::Rendezvous::new(
             peer_id,
             &self.network,
             trackers.observations(),
         );
-        let (active, incoming_rx) = ActiveSwarm::open(self.view);
         let http = if matches!(serving, Serving::Http) {
             Publication::for_swarm(
                 &self.network,
@@ -205,17 +207,22 @@ impl VerifiedSeed<'_> {
 /// Ownership of the live view and inbound route stays with the coordinator.
 /// Cancellation hands back the exact route to unregister, even for hybrids.
 pub(in crate::swarm) struct ActiveSwarm {
-    contents: watch::Sender<Arc<SeedView>>,
+    contents: Arc<watch::Sender<Arc<SeedView>>>,
+    live: Arc<LiveSeeds>,
     cancel: CancellationToken,
     incoming_tx: mpsc::Sender<IncomingPeer>,
 }
 
 impl ActiveSwarm {
-    fn open(view: SeedView) -> (Self, mpsc::Receiver<IncomingPeer>) {
+    async fn open(view: SeedView, live: Arc<LiveSeeds>) -> (Self, mpsc::Receiver<IncomingPeer>) {
         let (incoming_tx, rx) = mpsc::channel(64);
+        let view = Arc::new(view);
+        let contents = Arc::new(watch::Sender::new(view.clone()));
+        live.publish(&contents, view).await;
         (
             Self {
-                contents: watch::Sender::new(Arc::new(view)),
+                contents,
+                live,
                 cancel: CancellationToken::new(),
                 incoming_tx,
             },
@@ -223,26 +230,12 @@ impl ActiveSwarm {
         )
     }
 
-    /// Close the read gate before waiting on replacement verification or SQLite.
-    pub(in crate::swarm) fn withdraw_paths(
-        &self,
-        paths: &std::collections::HashSet<String>,
-    ) -> Result<()> {
-        let current = self.contents.borrow().clone();
-        if let Some(available) = current.layout.without_paths(paths, &current.available) {
-            self.publish(Arc::new(SeedView::measured(
-                (*current.layout).clone(),
-                available,
-            )?));
-        }
-        Ok(())
-    }
-
-    pub(in crate::swarm) fn publish(&self, view: Arc<SeedView>) {
-        self.contents.send_replace(view);
+    pub(in crate::swarm) async fn publish(&self, view: Arc<SeedView>) {
+        self.live.publish(&self.contents, view).await;
     }
 
     pub(in crate::swarm) fn cancel(self) -> mpsc::Sender<IncomingPeer> {
+        self.live.forget(&self.contents);
         self.cancel.cancel();
         self.incoming_tx
     }

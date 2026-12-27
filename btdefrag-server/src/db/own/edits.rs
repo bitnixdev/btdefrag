@@ -112,6 +112,36 @@ impl VerifiedAlternates {
 }
 
 impl OwnDb {
+    /// A newly opened or refreshed seed can race the catalog's edit queue.
+    /// Only materialize pending paths that occur in this specific layout.
+    pub(crate) async fn pending_withdrawals(
+        &self,
+        layout: &super::TorrentLayout,
+    ) -> Result<std::collections::HashSet<String>> {
+        let any: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scan_withdrawals)")
+            .fetch_one(&self.pool)
+            .await?;
+        if !any {
+            return Ok(Default::default());
+        }
+        let paths = layout
+            .files
+            .iter()
+            .filter_map(|f| f.disk_path.to_str())
+            .collect::<Vec<_>>();
+        Ok(sqlx::query_scalar(
+            "SELECT value FROM json_each(?1) AS paths
+             WHERE EXISTS (SELECT 1 FROM scan_withdrawals w WHERE w.path=paths.value)
+                OR EXISTS (SELECT 1 FROM file_locations fl JOIN scan_withdrawals w
+                    ON w.device=fl.device AND w.inode=fl.inode WHERE fl.path=paths.value)",
+        )
+        .bind(sqlx::types::Json(paths))
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect())
+    }
+
     /// Include siblings only for an in-place overwrite, not a path replacement.
     pub(crate) async fn edit_aliases(
         &self,
@@ -161,6 +191,23 @@ impl OwnDb {
         let topics = Self::invalidate_edits_in(&mut tx, edited_paths, &proofs).await?;
         tx.commit().await?;
         Ok(topics)
+    }
+
+    /// A replay can verify the original content again. Such receipts must
+    /// refresh their live views even though no location changed identity.
+    pub(crate) async fn revalidated_topics(
+        tx: &mut SqliteConnection,
+        paths: &[String],
+    ) -> Result<Vec<[u8; 20]>> {
+        affected(tx, paths)
+            .await?
+            .into_iter()
+            .map(|(hash, _)| {
+                hash.as_slice()
+                    .try_into()
+                    .context("invalid revalidated torrent identity")
+            })
+            .collect()
     }
 
     pub(crate) async fn invalidate_edits_in(

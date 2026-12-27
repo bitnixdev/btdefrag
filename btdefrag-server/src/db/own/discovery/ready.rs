@@ -37,13 +37,9 @@ impl Receipt {
         Ok(sqlx::query_scalar(
             "DELETE FROM scan_ready AS r
              WHERE r.run_id=? AND r.lease=? AND r.id BETWEEN ? AND ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM file_locations fl JOIN managed_files mf ON mf.id=fl.file_id
-                 WHERE fl.path=r.canonical AND CASE WHEN r.known_id IS NOT NULL
-                   THEN fl.file_id<>r.known_id
-                   ELSE mf.content_sha256 IS NOT (SELECT sha256 FROM scan_inputs WHERE path=r.path)
-                 END
-               ) RETURNING id",
+               AND NOT EXISTS (SELECT 1 FROM scan_withdrawals WHERE receipt=r.id)
+               AND NOT EXISTS (SELECT 1 FROM scan_replacements WHERE receipt=r.id)
+             RETURNING id",
         )
         .bind(first.claim.run_id)
         .bind(first.claim.lease)
@@ -51,6 +47,27 @@ impl Receipt {
         .bind(last.id)
         .fetch_all(tx)
         .await?)
+    }
+
+    pub(crate) async fn withdrawals(
+        tx: &mut SqliteConnection,
+        range: &RangeInclusive<i64>,
+    ) -> Result<std::collections::HashSet<String>> {
+        let changed=sqlx::query("INSERT INTO scan_withdrawals SELECT * FROM scan_replacements WHERE receipt BETWEEN ? AND ?
+            ON CONFLICT(receipt) DO UPDATE SET path=excluded.path,device=excluded.device,inode=excluded.inode")
+            .bind(*range.start()).bind(*range.end()).execute(&mut *tx).await?;
+        if changed.rows_affected() == 0 {
+            return Ok(Default::default());
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT path FROM scan_guard_paths WHERE receipt BETWEEN ? AND ?",
+        )
+        .bind(*range.start())
+        .bind(*range.end())
+        .fetch_all(tx)
+        .await?
+        .into_iter()
+        .collect())
     }
 
     pub(crate) fn digest(&mut self) -> Result<Digest> {

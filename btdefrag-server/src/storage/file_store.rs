@@ -84,15 +84,32 @@ pub(crate) struct Registration {
     pub(crate) edited: Vec<String>,
 }
 
+/// The staging task can only revoke offers. It never owns swarm lifetimes
+/// or publishes new availability.
+pub(crate) trait ScanWithdrawals: Send + Sync {
+    fn withdraw(&self, paths: &std::collections::HashSet<String>);
+}
+
 /// Content-addressed file store backed by the own database.
 #[derive(Clone)]
 pub struct FileStore {
     db: OwnDb,
+    withdrawals: Option<std::sync::Arc<dyn ScanWithdrawals>>,
 }
 
 impl FileStore {
     pub fn new(db: OwnDb) -> Self {
-        Self { db }
+        Self {
+            db,
+            withdrawals: None,
+        }
+    }
+
+    pub(crate) fn with_withdrawals(self, withdrawals: std::sync::Arc<dyn ScanWithdrawals>) -> Self {
+        Self {
+            withdrawals: Some(withdrawals),
+            ..self
+        }
     }
 
     pub(super) async fn discover(
@@ -206,7 +223,13 @@ impl FileStore {
         let mut tx = self.db.begin_scan_batch().await?;
         Claim::stage(&mut tx, &digests).await?;
         let range = Receipt::publish(&mut tx, &receipts).await?;
+        let paths = Receipt::withdrawals(&mut tx, &range).await?;
         tx.commit().await?;
+        if !paths.is_empty()
+            && let Some(live) = &self.withdrawals
+        {
+            live.withdraw(&paths);
+        }
         Ok(range)
     }
 
@@ -292,7 +315,15 @@ impl FileStore {
             edited.iter().all(|path| guarded.contains(path)),
             "hardlink set changed during scan edit"
         );
-        let topics = OwnDb::invalidate_edits_in(&mut tx, &edited, &proofs).await?;
+        let mut topics = OwnDb::invalidate_edits_in(&mut tx, &edited, &proofs).await?;
+        let changed = edited.iter().collect::<std::collections::HashSet<_>>();
+        let revalidated = paths
+            .into_iter()
+            .filter(|p| !changed.contains(p))
+            .collect::<Vec<_>>();
+        if !revalidated.is_empty() {
+            topics.extend(OwnDb::revalidated_topics(&mut tx, &revalidated).await?);
+        }
         tx.commit().await?;
         Ok((rows.into_iter().map(Ok).collect(), topics))
     }
