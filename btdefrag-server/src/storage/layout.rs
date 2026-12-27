@@ -101,6 +101,36 @@ impl TorrentLayout {
         Ok(layout)
     }
 
+    /// Mask every piece touching a changed path, including both shared edges.
+    pub(crate) fn without_paths(
+        &self,
+        paths: &std::collections::HashSet<String>,
+        available: &Bitfield,
+    ) -> Option<Bitfield> {
+        let mut changed = None;
+        for file in self.files.iter() {
+            if file.is_padding
+                || file.size == 0
+                || !file
+                    .disk_path
+                    .to_str()
+                    .is_some_and(|path| paths.contains(path))
+            {
+                continue;
+            }
+            let first = file.offset_in_torrent / self.piece_length;
+            let last = (file.offset_in_torrent + file.size - 1) / self.piece_length;
+            for piece in first..=last {
+                if available.contains(piece as u32) {
+                    changed
+                        .get_or_insert_with(|| available.clone())
+                        .clear(piece as u32);
+                }
+            }
+        }
+        changed
+    }
+
     /// Tracker announces count the same bytes a peer can request. Each v2 file
     /// can have a short final piece, including files in the middle of a torrent.
     pub fn bytes_left(&self, have: &Bitfield) -> Result<u64> {
@@ -323,6 +353,20 @@ mod tests {
                         .enumerate()
                         .flat_map(|(i, size)| std::iter::repeat_n(i, size))
                         .collect::<Vec<_>>();
+                    let have = Bitfield::from_indices(
+                        layout.total_pieces,
+                        &(0..layout.total_pieces as i32).collect::<Vec<_>>(),
+                    );
+                    let changed = std::collections::HashSet::from(["1".to_owned()]);
+                    let have = layout.without_paths(&changed, &have).unwrap();
+                    assert!(layout.without_paths(&changed, &have).is_none());
+                    for (piece, bytes) in owners.chunks(4).enumerate() {
+                        assert_eq!(
+                            have.contains(piece as u32),
+                            !bytes.contains(&1),
+                            "{sizes:?}"
+                        );
+                    }
                     let shared = owners
                         .chunks(4)
                         .enumerate()

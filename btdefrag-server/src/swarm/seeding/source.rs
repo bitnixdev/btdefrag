@@ -223,6 +223,21 @@ impl ActiveSwarm {
         )
     }
 
+    /// Close the read gate before waiting on replacement verification or SQLite.
+    pub(in crate::swarm) fn withdraw_paths(
+        &self,
+        paths: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let current = self.contents.borrow().clone();
+        if let Some(available) = current.layout.without_paths(paths, &current.available) {
+            self.publish(Arc::new(SeedView::measured(
+                (*current.layout).clone(),
+                available,
+            )?));
+        }
+        Ok(())
+    }
+
     pub(in crate::swarm) fn publish(&self, view: Arc<SeedView>) {
         self.contents.send_replace(view);
     }

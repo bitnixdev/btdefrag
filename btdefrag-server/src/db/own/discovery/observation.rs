@@ -96,6 +96,20 @@ impl Claim {
                         AND e.subtree=1 AND (e.path IN (w.path,w.canonical)
                           OR instr(w.path,e.path||'/')=1 OR instr(w.canonical,e.path||'/')=1))";
 
+    pub(crate) async fn consume_edit(&self, tx: &mut SqliteConnection) -> Result<()> {
+        let result = sqlx::query(
+            "DELETE FROM scan_ready WHERE run_id=? AND lease=? AND path=? AND generation=?",
+        )
+        .bind(self.run_id)
+        .bind(self.lease)
+        .bind(&self.path)
+        .bind(self.generation)
+        .execute(tx)
+        .await?;
+        ensure!(result.rows_affected() == 1, "missing edit receipt");
+        Ok(())
+    }
+
     pub(crate) async fn current(
         &self,
         conn: &mut SqliteConnection,

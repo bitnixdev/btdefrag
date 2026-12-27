@@ -244,6 +244,59 @@ impl FileStore {
         Ok((rows, deferred))
     }
 
+    pub(crate) async fn edit_paths(
+        &self,
+        files: &[PreparedFile],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut paths = std::collections::HashSet::new();
+        for file in files {
+            paths.insert(file.path.clone());
+            paths.extend(
+                self.db
+                    .edit_aliases(&file.path, file.stamp.inode, file.stamp.device)
+                    .await?,
+            );
+        }
+        Ok(paths)
+    }
+
+    /// One durable boundary for receipt consumption, identity changes, binding
+    /// repair, and piece withdrawal. Never commit a newly discovered alias
+    /// that was not covered by the live read gate.
+    pub(crate) async fn commit_edits(
+        &self,
+        files: Vec<PreparedFile>,
+        guarded: &std::collections::HashSet<String>,
+    ) -> Result<(Vec<Result<Registration>>, Vec<[u8; 20]>)> {
+        let paths = guarded.iter().cloned().collect::<Vec<_>>();
+        let proofs = self.db.verify_alternates(&paths).await?;
+        let mut tx = self.db.begin_scan_batch().await?;
+        for file in &files {
+            file.claim
+                .as_ref()
+                .context("missing scan edit claim")?
+                .consume_edit(&mut tx)
+                .await?;
+        }
+        // A rejected edit must not consume its receipt or leave old piece
+        // credit behind an apparently successful registration.
+        let mut rows = Self::register(&mut tx, files)
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let edited = rows
+            .iter_mut()
+            .flat_map(|row| std::mem::take(&mut row.edited))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            edited.iter().all(|path| guarded.contains(path)),
+            "hardlink set changed during scan edit"
+        );
+        let topics = OwnDb::invalidate_edits_in(&mut tx, &edited, &proofs).await?;
+        tx.commit().await?;
+        Ok((rows.into_iter().map(Ok).collect(), topics))
+    }
+
     pub(crate) async fn commit_batch(
         &self,
         files: Vec<PreparedFile>,

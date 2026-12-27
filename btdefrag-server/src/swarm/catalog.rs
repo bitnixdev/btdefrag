@@ -249,13 +249,14 @@ impl SeedCatalog {
         &mut self,
         files: Vec<crate::storage::file_store::PreparedFile>,
     ) -> Result<Vec<Result<crate::storage::file_store::Registration>>> {
-        let mut rows = self.file_store.commit_batch(files).await?;
-        let edited = rows
-            .iter_mut()
-            .flatten()
-            .flat_map(|row| std::mem::take(&mut row.edited))
-            .collect::<Vec<_>>();
-        self.invalidate_scan_edits(&edited).await?;
+        let guarded = self.file_store.edit_paths(&files).await?;
+        for swarm in self.active_swarms.values() {
+            swarm.withdraw_paths(&guarded)?;
+        }
+        // On failure keep the gate closed. The old paths no longer prove
+        // anything about the bytes on disk, even when the transaction rolls back.
+        let (rows, topics) = self.file_store.commit_edits(files, &guarded).await?;
+        self.sync_invalidated_swarms(&topics).await;
         Ok(rows)
     }
 
@@ -3943,6 +3944,7 @@ fn write_piece_to_file(
 #[cfg(test)]
 mod tests {
     mod boundary;
+    mod edits;
     mod upload;
     use super::*;
     use sha1::{Digest, Sha1};
