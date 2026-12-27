@@ -337,7 +337,7 @@ impl DirectoryScan {
             discovery.clone(),
             activity.clone(),
         );
-        let chunks = tokio_stream::StreamExt::chunks_timeout(work, 32, Duration::from_millis(100));
+        let chunks = preparation_batches(work);
         tokio::pin!(chunks);
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -520,6 +520,25 @@ impl DirectoryScan {
     }
 }
 
+// A small arrival can finish while the other slots are still reading large
+// files. Limit its first staging wait without fragmenting every bulk page.
+fn preparation_batches<S: futures::Stream>(work: S) -> impl futures::Stream<Item = Vec<S::Item>> {
+    async_stream::stream! {
+        // The first batch can be a short tail at EOF. Fuse across both
+        // adapters so the dispatcher is never polled again after termination.
+        let work=work.fuse();
+        tokio::pin!(work);
+        let first=tokio_stream::StreamExt::chunks_timeout(work.as_mut(),32,Duration::from_millis(8));
+        tokio::pin!(first);
+        if let Some(batch)=first.next().await{
+            yield batch;
+            let bulk=tokio_stream::StreamExt::chunks_timeout(work,32,Duration::from_millis(100));
+            tokio::pin!(bulk);
+            while let Some(batch)=bulk.next().await{yield batch;}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,6 +554,34 @@ mod tests {
         }
         tx.send(42).unwrap();
         assert_eq!(task.await.unwrap().unwrap(), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_first_partial_batch_flushes_early() {
+        let (tx, rx) = mpsc::channel(64);
+        let pages = preparation_batches(tokio_stream::wrappers::ReceiverStream::new(rx));
+        tokio::pin!(pages);
+        for (n, delay) in [(0, 8), (1, 100)] {
+            tx.send(n).await.unwrap();
+            assert!(futures::poll!(pages.next()).is_pending());
+            tokio::time::advance(Duration::from_millis(delay - 1)).await;
+            assert!(futures::poll!(pages.next()).is_pending());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(
+                futures::poll!(pages.next()),
+                std::task::Poll::Ready(Some(vec![n]))
+            );
+        }
+        for n in 2..35 {
+            tx.send(n).await.unwrap();
+        }
+        assert_eq!(
+            futures::poll!(pages.next()),
+            std::task::Poll::Ready(Some((2..34).collect()))
+        );
+        drop(tx);
+        assert_eq!(pages.next().await, Some(vec![34]));
+        assert!(pages.next().await.is_none());
     }
 
     #[tokio::test]
