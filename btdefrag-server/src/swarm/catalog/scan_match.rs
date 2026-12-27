@@ -8,6 +8,9 @@ use crate::db::own::{
 };
 use std::collections::HashSet;
 
+mod snapshot;
+use snapshot::Snapshot;
+
 type Topic = [u8; 20];
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -47,6 +50,7 @@ impl Interruption {
 }
 
 pub(in crate::swarm) struct Reconciliation {
+    seen: Arc<Vec<(i64, String)>>,
     interrupted: Interruption,
     result: ScanResult,
     early: bool,
@@ -67,8 +71,9 @@ impl Reconciliation {
         Self::load(result, true).await
     }
 
-    async fn load(result: ScanResult, early: bool) -> Result<Self> {
+    async fn load(mut result: ScanResult, early: bool) -> Result<Self> {
         let mut pass = Self {
+            seen: Arc::new(std::mem::take(&mut result.seen_files)),
             result,
             early,
             interrupted: Default::default(),
@@ -120,7 +125,7 @@ pub(in crate::swarm) struct Search {
     metas: Arc<Vec<TargetMeta>>,
     indexed: Vec<IndexedTarget>,
     early: bool,
-    cached_misses: HashSet<i64>,
+    cached_misses: Arc<HashMap<i64, u64>>,
     index_fingerprint: u64,
 }
 
@@ -209,212 +214,116 @@ impl SeedCatalog {
         &self,
         pass: &mut Reconciliation,
     ) -> Result<Option<Search>> {
-        let seen_files = &pass.result.seen_files;
-        if seen_files.is_empty() {
-            return Ok(None);
-        }
-        let candidates = self.db.find_managed_files_for_scanned(seen_files).await?;
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-        let sizes = pass
-            .early
-            .then(|| candidates.iter().map(|c| c.size).collect::<Vec<_>>());
-        let matchable = self.db.matchable_files(sizes.as_deref()).await?;
-        if matchable.is_empty() {
-            return Ok(None);
-        }
+        let snapshot = self.scan_snapshot(pass).await?;
+        self.prepare_snapshot(pass, snapshot).await
+    }
 
-        let scanned_by_id: HashMap<i64, &ScanCandidate> =
-            candidates.iter().map(|c| (c.file_id, c)).collect();
+    pub(in crate::swarm) fn scan_snapshot(
+        &self,
+        pass: &Reconciliation,
+    ) -> impl Future<Output = Result<Snapshot>> + Send + 'static + use<> {
+        let db = self.db.clone();
+        let seen = Arc::clone(&pass.seen);
+        let early = pass.early;
+        async move { Snapshot::load(&db, &seen, early).await }
+    }
 
+    pub(in crate::swarm) async fn prepare_snapshot(
+        &self,
+        pass: &mut Reconciliation,
+        snapshot: Snapshot,
+    ) -> Result<Option<Search>> {
+        let Snapshot {
+            candidates,
+            relocations,
+            targets,
+            index_fingerprint,
+            interrupted,
+            errors: mut read_errors,
+        } = snapshot;
+        if let Some(error) = interrupted.0 {
+            pass.interrupted.0.get_or_insert(error);
+        }
         let changed_topics = &mut pass.changed;
         let errors = &mut pass.result.errors;
-        let mut proofs: HashMap<[u8; 20], Option<Arc<CandidateProof>>> = HashMap::new();
+        errors.append(&mut read_errors);
 
-        for entry in &matchable {
-            if entry.bound_paused || entry.size <= 0 {
-                continue;
-            }
-            let Ok(hash_arr): Result<[u8; 20], _> = entry.info_hash.as_slice().try_into() else {
-                continue;
-            };
-            let db_complete = entry.current_disk_path.is_some()
-                && entry.bound_file_id.is_some()
-                && entry.bound_file_size == Some(entry.size)
-                && entry.total_pieces > 0
-                && entry.have_pieces >= entry.total_pieces;
-            if db_complete {
-                // Fast check: if the bound file_id was freshly scanned at a new path and
-                // the previously bound location is confirmed absent on disk, rebind it
-                // and remove the vanished location so Matched Files shows only live paths.
-                if let (Some(bound_id), Some(cur_path)) =
-                    (entry.bound_file_id, entry.current_disk_path.as_deref())
-                    && let Some(candidate) = scanned_by_id.get(&bound_id)
-                    && cur_path != candidate.disk_path
-                    && !pass
-                        .detached
-                        .get(&hash_arr)
-                        .is_some_and(|paths| paths.contains(&candidate.disk_path))
-                {
-                    let new_path = &candidate.disk_path;
-                    match tokio::fs::try_exists(cur_path).await {
-                        Ok(false) => {
-                            match candidate
-                                .bind(&self.db, entry, pass.result.pending.as_ref())
-                                .await
-                            {
-                                Ok((refresh, _)) => {
-                                    if let Err(e) = self
-                                        .db
-                                        .delete_file_location_by_path(bound_id, cur_path)
-                                        .await
-                                    {
-                                        errors.push(format!(
-                                            "{cur_path}: failed to prune vanished location: {e:#}"
-                                        ));
-                                    }
-                                    info!(
-                                        "rebound relocated complete file_id={} ({} → {}) for {}:{}",
-                                        bound_id,
-                                        cur_path,
-                                        new_path,
-                                        hex::encode(hash_arr),
-                                        entry.file_index
-                                    );
-                                    if pass.result.pending.is_none() {
-                                        changed_topics.push(refresh);
-                                    }
-                                }
-                                Err(e) => {
+        for (hash_arr, entry, index) in &relocations {
+            let hash_arr = *hash_arr;
+            let candidate = &candidates[*index];
+            // Fast check: if the bound file_id was freshly scanned at a new path and
+            // the previously bound location is confirmed absent on disk, rebind it
+            // and remove the vanished location so Matched Files shows only live paths.
+            if let (Some(bound_id), Some(cur_path)) =
+                (entry.bound_file_id, entry.current_disk_path.as_deref())
+                && !pass
+                    .detached
+                    .get(&hash_arr)
+                    .is_some_and(|paths| paths.contains(&candidate.disk_path))
+            {
+                let new_path = &candidate.disk_path;
+                match tokio::fs::try_exists(cur_path).await {
+                    Ok(false) => {
+                        match candidate
+                            .bind(&self.db, entry, pass.result.pending.as_ref())
+                            .await
+                        {
+                            Ok((refresh, _)) => {
+                                if let Err(e) = self
+                                    .db
+                                    .delete_file_location_by_path(bound_id, cur_path)
+                                    .await
+                                {
                                     errors.push(format!(
-                                        "{}: relocate binding failed for {}:{}: {e:#}",
-                                        new_path,
-                                        hex::encode(hash_arr),
-                                        entry.file_index
+                                        "{cur_path}: failed to prune vanished location: {e:#}"
                                     ));
-                                    pass.interrupted.infrastructure(e);
+                                }
+                                info!(
+                                    "rebound relocated complete file_id={} ({} → {}) for {}:{}",
+                                    bound_id,
+                                    cur_path,
+                                    new_path,
+                                    hex::encode(hash_arr),
+                                    entry.file_index
+                                );
+                                if pass.result.pending.is_none() {
+                                    changed_topics.push(refresh);
                                 }
                             }
-                        }
-                        Ok(true) => {}
-                        Err(e) => {
-                            errors.push(format!(
-                                "{cur_path}: failed to verify relocated source path: {e}"
-                            ));
+                            Err(e) => {
+                                errors.push(format!(
+                                    "{}: relocate binding failed for {}:{}: {e:#}",
+                                    new_path,
+                                    hex::encode(hash_arr),
+                                    entry.file_index
+                                ));
+                                pass.interrupted.infrastructure(e);
+                            }
                         }
                     }
-                }
-                continue;
-            }
-            if proofs.contains_key(&hash_arr) {
-                continue;
-            }
-            let total_size = match self.db.get_torrent_file_sizes(&hash_arr).await {
-                Ok(rows) => rows.iter().map(|(_, s)| *s).sum(),
-                Err(err) => {
-                    errors.push(format!(
-                        "torrent {}: failed to load file sizes: {err:#}",
-                        hex::encode(hash_arr)
-                    ));
-                    pass.interrupted.infrastructure(err);
-                    proofs.insert(hash_arr, None);
-                    continue;
-                }
-            };
-            let row = match self.db.get_torrent_info(&hash_arr).await {
-                Ok(Some(row)) => row,
-                Ok(None) => {
-                    proofs.insert(hash_arr, None);
-                    continue;
-                }
-                Err(err) => {
-                    errors.push(format!(
-                        "torrent {}: failed to load metadata: {err:#}",
-                        hex::encode(hash_arr)
-                    ));
-                    pass.interrupted.infrastructure(err);
-                    proofs.insert(hash_arr, None);
-                    continue;
-                }
-            };
-            if entry.meta_version == TorrentVersion::Hybrid
-                && let Err(err) = self
-                    .validate_restored_hybrid(
-                        hash_arr,
-                        row.info_dict.as_deref(),
-                        row.info_hash_v2.as_deref(),
-                        row.piece_length,
-                    )
-                    .await
-            {
-                errors.push(format!(
-                    "torrent {}: hybrid identity validation failed: {err:#}",
-                    hex::encode(hash_arr)
-                ));
-                pass.interrupted.infrastructure(err);
-                proofs.insert(hash_arr, None);
-                continue;
-            }
-            match self
-                .candidate_proof_for_stored(
-                    &hash_arr,
-                    entry.meta_version,
-                    entry.piece_length,
-                    total_size,
-                    row.info_dict.as_deref(),
-                )
-                .await
-            {
-                Ok(proof) => {
-                    proofs.insert(hash_arr, Some(proof));
-                }
-                Err(err) => {
-                    errors.push(format!(
-                        "torrent {}: failed to build verification proof: {err:#}",
-                        hex::encode(hash_arr)
-                    ));
-                    pass.interrupted.infrastructure(err);
-                    proofs.insert(hash_arr, None);
+                    Ok(true) => {}
+                    Err(e) => {
+                        errors.push(format!(
+                            "{cur_path}: failed to verify relocated source path: {e}"
+                        ));
+                    }
                 }
             }
         }
 
-        let mut metas = Vec::new();
-        let mut indexed = Vec::new();
-
-        for entry in matchable {
-            if entry.bound_paused || entry.size <= 0 {
-                continue;
-            }
-            let db_complete = entry.current_disk_path.is_some()
-                && entry.bound_file_id.is_some()
-                && entry.bound_file_size == Some(entry.size)
-                && entry.total_pieces > 0
-                && entry.have_pieces >= entry.total_pieces;
-            if db_complete {
-                continue;
-            }
-            let Ok(hash_arr): Result<[u8; 20], _> = entry.info_hash.as_slice().try_into() else {
-                continue;
-            };
-            let Some(Some(proof)) = proofs.get(&hash_arr) else {
-                continue;
-            };
-            if proof.is_synthetic(entry.file_index)
-                || (pass.early
-                    && proof.has_shared_boundary(entry.file_index, entry.file_offset, entry.size))
-            {
-                continue;
-            }
-
+        let mut metas = Vec::with_capacity(targets.len());
+        let mut indexed = Vec::with_capacity(targets.len());
+        for target in targets {
+            let entry = target.slot;
+            let hash_arr = target.info_hash;
+            let proof = target.proof;
             let target_id = metas.len();
             indexed.push(IndexedTarget {
                 target_id,
                 file_index: entry.file_index,
                 file_offset: entry.file_offset,
                 file_size: entry.size,
-                proof: Arc::clone(proof),
+                proof: Arc::clone(&proof),
             });
             metas.push(TargetMeta {
                 info_hash: hash_arr,
@@ -426,7 +335,7 @@ impl SeedCatalog {
                 ),
                 slot: entry,
                 excluded: pass.detached.get(&hash_arr).cloned(),
-                proof: Arc::clone(proof),
+                proof,
             });
         }
 
@@ -434,35 +343,9 @@ impl SeedCatalog {
             return Ok(None);
         }
 
-        // Deterministic fingerprint of the active target set and authenticated proof
-        // coverage (excluding `have_pieces` so unrelated piece credit changes do not
-        // thrash cached misses, while newly learned BEP 30 proofs do invalidate them).
-        let index_fingerprint = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            for m in &metas {
-                m.info_hash.hash(&mut hasher);
-                m.slot.file_index.hash(&mut hasher);
-                m.slot.size.hash(&mut hasher);
-                m.slot.piece_length.hash(&mut hasher);
-                (m.slot.meta_version as u8).hash(&mut hasher);
-                m.proof
-                    .authenticated_coverage_fingerprint(
-                        m.slot.file_index,
-                        m.slot.file_offset,
-                        m.slot.size,
-                    )
-                    .hash(&mut hasher);
-            }
-            hasher.finish()
-        };
-        let cached_misses = candidates
-            .iter()
-            .filter_map(|c| {
-                (self.scan_miss_cache.get(&c.file_id) == Some(&index_fingerprint))
-                    .then_some(c.file_id)
-            })
-            .collect();
+        // The worker already visits each candidate. Share the immutable
+        // cache instead of building a second full-library set on the actor.
+        let cached_misses = Arc::clone(&self.scan_miss_cache);
 
         Ok(Some(Search {
             db: self.db.clone(),
@@ -486,12 +369,7 @@ impl SeedCatalog {
         }) {
             return Ok(false);
         }
-        if self
-            .db
-            .find_managed_files_for_scanned(&pass.result.seen_files)
-            .await?
-            != *evidence.candidates
-        {
+        if self.db.find_managed_files_for_scanned(&pass.seen).await? != *evidence.candidates {
             return Ok(false);
         }
         for (index, before) in &evidence.boundaries {
@@ -544,10 +422,9 @@ impl SeedCatalog {
         let changed_topics = &mut pass.changed;
         let errors = &mut pass.result.errors;
         errors.append(read_errors);
-        if !pass.early {
-            for fid in new_misses.drain(..) {
-                self.scan_miss_cache.insert(fid, *index_fingerprint);
-            }
+        if !pass.early && !new_misses.is_empty() {
+            Arc::make_mut(&mut self.scan_miss_cache)
+                .extend(new_misses.drain(..).map(|fid| (fid, *index_fingerprint)));
         }
         let mut downgraded = HashSet::new();
         for (target_id, (cand_idx, outcome)) in
@@ -636,7 +513,7 @@ impl Search {
             let mut io_errors: Vec<String> = Vec::new();
 
             for (cand_idx, cand) in cand_list.iter().enumerate() {
-                if cached_misses.contains(&cand.file_id) {
+                if cached_misses.get(&cand.file_id) == Some(&index_fingerprint) {
                     continue;
                 }
                 match cand.check() {
@@ -1172,11 +1049,13 @@ impl SeedCatalog {
             }
         }
         let Reconciliation {
+            seen,
             mut result,
             changed: affected_topics,
             mut interrupted,
             ..
         } = pass;
+        result.seen_files = Arc::unwrap_or_clone(seen);
         if let Err(e) = self.db.reconcile_memberships_by_disk_path().await {
             warn!("post-scan disk-path membership reconciliation failed: {e}");
             result

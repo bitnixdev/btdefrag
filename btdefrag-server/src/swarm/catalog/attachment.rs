@@ -144,13 +144,14 @@ impl SeedCatalog {
         // Validate stored hybrid identity and layout BEFORE stopping the active swarm,
         // resetting credit, or modifying any file bindings.
         let validated_hybrid = if torrent_info.meta_version == TorrentVersion::Hybrid {
-            self.validate_restored_hybrid(
-                *info_hash,
-                torrent_info.info_dict.as_deref(),
-                torrent_info.info_hash_v2.as_deref(),
-                torrent_info.piece_length,
-            )
-            .await?
+            self.stored()
+                .validate_restored_hybrid(
+                    *info_hash,
+                    torrent_info.info_dict.as_deref(),
+                    torrent_info.info_hash_v2.as_deref(),
+                    torrent_info.piece_length,
+                )
+                .await?
         } else {
             None
         };
@@ -172,6 +173,7 @@ impl SeedCatalog {
             .await?;
         let total_size: i64 = db_file_layout.files.iter().map(|f| f.size).sum();
         let proof = self
+            .stored()
             .candidate_proof_for_stored(
                 info_hash,
                 torrent_info.meta_version,

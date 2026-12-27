@@ -5,6 +5,119 @@ use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+/// A miss belongs to one target fingerprint, not to the file forever.
+#[tokio::test]
+async fn new_target_reconsiders_a_cached_miss() -> anyhow::Result<()> {
+    use sha1::{Digest, Sha1};
+    let db = OwnDb::connect_in_memory().await?;
+    let catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("same-input");
+    std::fs::write(&path, [8; 16384])?;
+    let (progress, _) = mpsc::channel(1);
+    let roots = [path.display().to_string()];
+    let (tx, rx) = CommandQueue::channel(1);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    for byte in [7, 8] {
+        let mut raw = b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+        raw.extend(Sha1::digest([byte; 16384]));
+        raw.extend(b"ee");
+        let meta = crate::torrent::Metainfo::parse(&raw)?;
+        db.register_manifest(&meta, &[1; 20], None, None).await?;
+        let result = actor
+            .catalog
+            .directory_scan()
+            .scan_directories(&roots, false, &progress)
+            .await?;
+        let mut pass = actor
+            .catalog
+            .begin_reconciliation(result, &progress)
+            .await?;
+        let evidence = actor.match_scan(&mut pass).await;
+        let done = actor.catalog.finish_scan(pass, evidence).await?;
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(
+            db.count_have_pieces(&meta.info_hash).await?.0,
+            u32::from(byte == 8)
+        );
+    }
+    drop(tx);
+    Ok(())
+}
+
+/// Hold the only SQLite connection after registration. An unrelated scan
+/// admission must still receive its busy reply before even the first lookup
+/// can finish. The path list must survive the worker round-trip intact.
+#[tokio::test]
+async fn waiting_for_scan_inputs_does_not_block_the_command_inbox() -> anyhow::Result<()> {
+    use sha1::{Digest, Sha1};
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    let db = OwnDb::new(pool.clone());
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    std::fs::write(root.join("renamed"), [7; 16384])?;
+    let mut raw = b"d4:infod6:lengthi32768e4:name1:x12:piece lengthi16384e6:pieces40:".to_vec();
+    raw.extend(Sha1::digest([7; 16384]).repeat(2));
+    raw.extend(b"ee");
+    let meta = crate::torrent::Metainfo::parse(&raw)?;
+    db.register_manifest(&meta, &[1; 20], None, None).await?;
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let (progress, _) = mpsc::channel(1);
+    let roots = vec![root.display().to_string()];
+    let scan = catalog
+        .directory_scan()
+        .scan_directories(&roots, false, &progress)
+        .await?;
+    let seen = scan.seen_files.clone();
+    let mut pass = catalog.begin_reconciliation(scan, &progress).await?;
+    let (tx, rx) = CommandQueue::channel(2);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let held = pool.acquire().await?;
+    let task = tokio::spawn(async move {
+        let evidence = actor.match_scan(&mut pass).await;
+        actor.catalog.finish_scan(pass, evidence).await
+    });
+    let (reply, busy) = oneshot::channel();
+    tx.send(Command::Scan {
+        paths: roots,
+        include_dotfiles: false,
+        include_paths: false,
+        progress_tx: progress,
+        reply,
+    })
+    .await
+    .unwrap();
+    let Err(error) = timeout(LIMIT, busy).await?? else {
+        panic!("concurrent scan admitted")
+    };
+    assert!(error.to_string().contains("already running"));
+    assert!(!task.is_finished());
+    drop(held);
+    let result = timeout(LIMIT, task).await???;
+    assert_eq!(result.seen_files, seen);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(db.get_have_piece_indices(&meta.info_hash).await?, vec![0]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn interrupted_search_retains_run_but_a_disappeared_candidate_does_not() -> anyhow::Result<()>
 {

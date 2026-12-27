@@ -391,7 +391,18 @@ impl SeedingLoop {
     // All overlapping commands share one revalidation. Never abandon an
     // in-flight blocking read and launch another copy on each mutation.
     async fn match_scan(&mut self, pass: &mut Reconciliation) -> anyhow::Result<Option<Evidence>> {
-        while let Some(search) = self.catalog.prepare_scan_search(pass).await? {
+        loop {
+            // A query page can span a removal, pause or manifest completion.
+            // Never act on the old slots, even if that snapshot was empty.
+            let (snapshot, changed) = self
+                .scan_work(self.catalog.scan_snapshot(pass), Some(pass))
+                .await?;
+            if changed {
+                continue;
+            }
+            let Some(search) = self.catalog.prepare_snapshot(pass, snapshot).await? else {
+                break;
+            };
             let (evidence, overlap) = self.scan_work(search.evaluate(), Some(pass)).await?;
             if !overlap || self.catalog.search_current(pass, &evidence).await? {
                 return Ok(Some(evidence));
