@@ -8,6 +8,7 @@ use crate::db::own::{
 };
 use std::collections::HashSet;
 
+mod ranking;
 mod snapshot;
 use snapshot::Snapshot;
 
@@ -126,6 +127,7 @@ enum TargetSelection {
 }
 
 pub(in crate::swarm) struct Search {
+    capacity: IngestCapacity,
     dependencies: HashSet<Topic>,
     db: OwnDb,
     candidates: Arc<Vec<ScanCandidate>>,
@@ -357,6 +359,7 @@ impl SeedCatalog {
         let cached_misses = Arc::clone(&self.scan_miss_cache);
 
         Ok(Some(Search {
+            capacity: self.capacity.clone(),
             dependencies,
             db: self.db.clone(),
             candidates: Arc::new(candidates),
@@ -507,238 +510,24 @@ impl SeedCatalog {
 
 impl Search {
     pub(in crate::swarm) async fn evaluate(self) -> Result<Evidence> {
+        let (
+            search,
+            ranking::Report {
+                selections,
+                new_misses,
+                io_errors: mut errors,
+                changes,
+            },
+        ) = self.rank().await?;
         let Self {
             dependencies,
             db,
             candidates,
             metas,
-            indexed,
             early,
-            cached_misses,
             index_fingerprint,
-        } = self;
-        let verify_specs = metas.clone();
-        let cand_list = candidates.clone();
-        let (selections, new_misses, io_errors, changes): (
-            Vec<(usize, TargetSelection)>,
-            Vec<i64>,
-            Vec<String>,
-            HashMap<usize, ChangeTime>,
-        ) = tokio::task::spawn_blocking(move || {
-            let mut changes = HashMap::new();
-            let index = PieceIndex::build(&indexed);
-            if index.is_empty() {
-                return (Vec::new(), Vec::new(), Vec::new(), changes);
-            }
-            let mut current_ranks = HashMap::new();
-            let mut best_by_target: HashMap<usize, ((u8, u32), Vec<(usize, MatchOutcome)>)> =
-                HashMap::new();
-            let mut tied_with_current: HashMap<usize, Vec<(usize, MatchOutcome)>> = HashMap::new();
-            let mut refresh_same_path: HashMap<usize, (usize, MatchOutcome)> = HashMap::new();
-            let mut new_misses: Vec<i64> = Vec::new();
-            let mut io_errors: Vec<String> = Vec::new();
-
-            for (cand_idx, cand) in cand_list.iter().enumerate() {
-                if cached_misses.get(&cand.file_id) == Some(&index_fingerprint) {
-                    continue;
-                }
-                match cand.check() {
-                    Ok(before) => {
-                        if early {
-                            changes.insert(cand_idx, before);
-                        }
-                    }
-                    Err(e) => {
-                        io_errors.push(format!(
-                            "{}: candidate verification failed: {e}",
-                            cand.disk_path
-                        ));
-                        continue;
-                    }
-                }
-                let path = PathBuf::from(&cand.disk_path);
-                let hits = match index.try_match_candidate_sync(
-                    &path,
-                    cand.size,
-                    cand.v2_pieces_root.as_deref(),
-                ) {
-                    Ok(hits) => hits,
-                    Err(e) => {
-                        io_errors.push(format!("{}: piece-index read failed: {e}", cand.disk_path));
-                        continue;
-                    }
-                };
-                if hits.is_empty() {
-                    match cand.check() {
-                        Ok(_) => new_misses.push(cand.file_id),
-                        Err(e) => io_errors.push(format!(
-                            "{}: candidate changed during probe: {e}",
-                            cand.disk_path
-                        )),
-                    }
-                    continue;
-                }
-                for target_id in hits {
-                    let spec = &verify_specs[target_id];
-                    if early && spec.slot.size != cand.size {
-                        continue;
-                    }
-                    if spec
-                        .excluded
-                        .as_ref()
-                        .is_some_and(|paths| paths.contains(&cand.disk_path))
-                    {
-                        continue;
-                    }
-                    let outcome = match spec.proof.try_verify_path_sync(
-                        spec.slot.file_index,
-                        spec.slot.file_offset,
-                        spec.slot.size,
-                        &path,
-                    ) {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
-                            io_errors.push(format!(
-                                "{}: candidate verification failed: {error}",
-                                cand.disk_path
-                            ));
-                            continue;
-                        }
-                    };
-                    // A later page may contain a stronger partial or the
-                    // neighboring bytes that decide a shared boundary.
-                    if early && !outcome.is_complete() {
-                        continue;
-                    }
-                    let Some(rank) = outcome.rank() else {
-                        continue;
-                    };
-                    // A missing binding can be relocated. Any other failed
-                    // read leaves its rank unknown, not worse than a partial.
-                    let Ok(current_rank) = *current_ranks.entry(target_id).or_insert_with(|| {
-                        let Some(path) = spec.slot.current_disk_path.as_deref() else {
-                            return Ok(None);
-                        };
-                        match spec.proof.try_verify_path_sync(
-                            spec.slot.file_index,
-                            spec.slot.file_offset,
-                            spec.slot.size,
-                            std::path::Path::new(path),
-                        ) {
-                            Ok(outcome) => Ok(outcome.rank()),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                            Err(e) => {
-                                io_errors.push(format!(
-                                    "{path}: bound candidate verification failed: {e}"
-                                ));
-                                Err(())
-                            }
-                        }
-                    }) else {
-                        continue;
-                    };
-
-                    if let Some(cur) = current_rank {
-                        if rank < cur {
-                            continue;
-                        }
-                        if rank == cur {
-                            if spec.slot.current_disk_path.as_deref()
-                                == Some(cand.disk_path.as_str())
-                            {
-                                // Same bound path became valid/repaired on disk while DB
-                                // piece state or non-Stopped swarm state is stale.
-                                if spec.slot.bound_file_id != Some(cand.file_id)
-                                    || outcome.verified_pieces() > spec.slot.have_pieces
-                                    || (!spec.is_active_swarm
-                                        && spec.slot.torrent_state != TorrentState::Stopped)
-                                {
-                                    refresh_same_path
-                                        .entry(target_id)
-                                        .or_insert((cand_idx, outcome));
-                                }
-                            } else if spec.has_shared_boundary
-                                && matches!(
-                                    outcome,
-                                    MatchOutcome::InteriorVerified { .. }
-                                        | MatchOutcome::Partial { .. }
-                                )
-                                && spec.slot.total_pieces > 0
-                                && spec.slot.have_pieces < spec.slot.total_pieces
-                            {
-                                tied_with_current
-                                    .entry(target_id)
-                                    .or_default()
-                                    .push((cand_idx, outcome));
-                            }
-                            continue;
-                        }
-                    }
-
-                    match best_by_target.entry(target_id) {
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert((rank, vec![(cand_idx, outcome)]));
-                        }
-                        std::collections::hash_map::Entry::Occupied(mut e) => {
-                            let (prev_rank, list) = e.get_mut();
-                            if rank > *prev_rank {
-                                *prev_rank = rank;
-                                *list = vec![(cand_idx, outcome)];
-                            } else if rank == *prev_rank
-                                && spec.has_shared_boundary
-                                && matches!(
-                                    outcome,
-                                    MatchOutcome::InteriorVerified { .. }
-                                        | MatchOutcome::Partial { .. }
-                                )
-                            {
-                                // Retain ALL equal-best boundary-bearing candidates so
-                                // shared boundary pieces are scored before choosing one.
-                                list.push((cand_idx, outcome));
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut out: Vec<(usize, TargetSelection)> = Vec::new();
-            let mut seen_targets = std::collections::HashSet::new();
-
-            for (target_id, (_rank, cands)) in best_by_target {
-                seen_targets.insert(target_id);
-                if cands.len() == 1 {
-                    let (cand_idx, outcome) = cands[0];
-                    out.push((target_id, TargetSelection::Direct { cand_idx, outcome }));
-                } else {
-                    out.push((
-                        target_id,
-                        TargetSelection::BoundaryTie {
-                            compare_against_current: false,
-                            candidates: cands,
-                        },
-                    ));
-                }
-            }
-            for (target_id, cands) in tied_with_current {
-                if seen_targets.insert(target_id) {
-                    out.push((
-                        target_id,
-                        TargetSelection::BoundaryTie {
-                            compare_against_current: true,
-                            candidates: cands,
-                        },
-                    ));
-                }
-            }
-            for (target_id, (cand_idx, outcome)) in refresh_same_path {
-                if seen_targets.insert(target_id) {
-                    out.push((target_id, TargetSelection::Direct { cand_idx, outcome }));
-                }
-            }
-            (out, new_misses, io_errors, changes)
-        })
-        .await?;
-        let mut errors = io_errors;
+            ..
+        } = search;
         let mut interrupted = Interruption::default();
         let mut winners: HashMap<usize, (usize, MatchOutcome)> = HashMap::new();
         let mut boundary_ties: Vec<(usize, bool, Vec<(usize, MatchOutcome)>)> = Vec::new();

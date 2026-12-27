@@ -1,4 +1,4 @@
-//! One FIFO for bulk digests and non-exact candidate probes per catalog.
+//! One FIFO for bulk digests and candidate probes per catalog.
 //! Do not reserve idle cores for matching, or let slow probes take the
 //! last hashing slot. With one configured hasher, probes progress separately.
 use anyhow::{Result, ensure};

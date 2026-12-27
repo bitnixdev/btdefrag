@@ -5590,6 +5590,11 @@ mod tests {
 
             let scan_dir = tmp.path().join(format!("scan_{case_idx}"));
             std::fs::create_dir_all(&scan_dir)?;
+            // More equal-interior hits than a scan ranking turn can hold.
+            // Keep the single correct boundary even when another turn is all decoys.
+            for i in 0..66 {
+                std::fs::write(scan_dir.join(format!("middle-{i}")), &f0_bad_alt)?;
+            }
             std::fs::write(scan_dir.join(corrupt_name), &f0_bad_alt)?;
             std::fs::write(scan_dir.join(good_name), &f0_good)?;
 
