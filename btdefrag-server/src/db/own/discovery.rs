@@ -45,6 +45,7 @@ pub(crate) struct Discovery {
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Totals {
+    pub walk_errors: u64,
     pub files: u64,
     pub bytes: u64,
     pub(crate) latest: Option<i64>,
@@ -344,11 +345,13 @@ impl Discovery {
                 .await?;
         }
         for message in batch.errors {
-            sqlx::query("INSERT INTO scan_walk_errors VALUES (?,?) ON CONFLICT DO NOTHING")
-                .bind(self.id)
-                .bind(message)
-                .execute(&mut *tx)
-                .await?;
+            added.walk_errors +=
+                sqlx::query("INSERT INTO scan_walk_errors VALUES (?,?) ON CONFLICT DO NOTHING")
+                    .bind(self.id)
+                    .bind(message)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
         }
         if let Some(dir) = finished {
             sqlx::query("UPDATE scan_frontier SET complete=1 WHERE run_id=? AND id=?")
@@ -364,13 +367,16 @@ impl Discovery {
     async fn walk(&self, tx: &watch::Sender<Totals>) -> Result<()> {
         // No jobs are visible until the initial totals are published.
         self.prepare_retries().await?;
-        let (files, bytes, latest): (i64, i64, Option<i64>) = sqlx::query_as(
-            "SELECT count(*), coalesce(sum(size),0), max(id) FROM scan_observations WHERE run_id=?",
+        let (files, bytes, latest, walk_errors): (i64, i64, Option<i64>, i64) = sqlx::query_as(
+            "SELECT count(*), coalesce(sum(size),0), max(id),
+             (SELECT count(*) FROM scan_walk_errors WHERE run_id=?1)
+             FROM scan_observations WHERE run_id=?1",
         )
         .bind(self.id)
         .fetch_one(&self.db.pool)
         .await?;
         let mut totals = Totals {
+            walk_errors: walk_errors as u64,
             latest,
             complete: false,
             files: files as u64,
@@ -386,6 +392,7 @@ impl Discovery {
             while let Some((batch,last)) = batches.recv().await {
                 let added = self.persist(batch, last.then_some(dir)).await?;
                 totals.latest = totals.latest.max(added.latest);
+                totals.walk_errors+=added.walk_errors;
                 totals.files += added.files;
                 totals.bytes += added.bytes;
                 tx.send_replace(totals);

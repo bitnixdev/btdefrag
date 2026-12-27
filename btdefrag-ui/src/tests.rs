@@ -2415,6 +2415,13 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
                 active_jobs: 12,
                 capacity_waiters: 3,
                 oldest_job_ms: Some(15999),
+                failures: Some(btdefrag_web_types::ScanFailures {
+                    discovery: 1,
+                    exhausted_reads: 2,
+                    registration: 3,
+                    ..Default::default()
+                }),
+                errors: 6,
                 prepared: 10200,
                 pending_registration: 1000,
                 registration_bytes: 64 * 1024 * 1024,
@@ -2445,6 +2452,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
             "additions waiting for database writer",
             "edits waiting for catalog",
             "3 waiting for hash capacity · oldest job 15s",
+            "Failed · discovery: 1 · read retry limit: 2 · registration: 3",
             "no output for 79s",
             "29 early batches checked",
             "2:02:23 elapsed",

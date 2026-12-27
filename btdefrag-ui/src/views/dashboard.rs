@@ -851,6 +851,15 @@ fn scan_status_card(kit: &Kit, state: &UiState, scan: &ScanStatusItem) -> El {
                 .w_full(),
         );
     }
+    if let Some(line) = scan.failure_line() {
+        card = card.child(
+            text(line)
+                .font(kit.ty.text_small)
+                .color(TEXT_WARN)
+                .wrap()
+                .w_full(),
+        );
+    }
     if !scan.errors.is_empty() {
         card = card.child(
             col()

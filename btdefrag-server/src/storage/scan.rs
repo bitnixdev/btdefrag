@@ -120,7 +120,8 @@ pub struct ScanActivity {
     pub additions: Option<btdefrag_web_types::AdditionStep>,
     pub edits: Option<btdefrag_web_types::EditStep>,
     pub matched_pages: u64,
-    pub errors: u64,
+    pub failures: btdefrag_web_types::ScanFailures,
+    pub examples: Vec<String>,
 }
 
 pub struct ScanRates {
@@ -308,6 +309,10 @@ impl DirectoryScan {
                 )
             }
         };
+        let mut failures = btdefrag_web_types::ScanFailures {
+            discovery: errors.len() as u64,
+            ..Default::default()
+        };
         let mut file_paths = Vec::new();
         let mut files_registered = 0;
         let mut files_skipped = 0;
@@ -369,7 +374,10 @@ impl DirectoryScan {
                                     hashed_done += file.hashed_bytes();
                                     files.push(file);
                                 }
-                                Err(e) => errors.push(format!("{}: {e:#}", current.display())),
+                                Err(e) => {
+                                    if e.is::<work::Exhausted>(){failures.exhausted_reads+=1;}else{failures.preparation+=1;}
+                                    errors.push(format!("{}: {e:#}", current.display()));
+                                }
                             }
                         }
 
@@ -407,12 +415,18 @@ impl DirectoryScan {
                             edited_paths.extend(row.edited);
                             seen_files_map.insert(id, row.path);
                         }
-                        Err(e) => errors.push(format!("{e:#}")),
+                        Err(e) => {
+                            failures.registration += 1;
+                            errors.push(format!("{e:#}"));
+                        }
                     }
                 }
                 continue;
             }
             let snapshot = *totals.borrow();
+            if discovery.is_some() {
+                failures.discovery = snapshot.walk_errors;
+            }
             let files_found = snapshot.files;
             let total = snapshot.bytes;
             let hashed = hashes.counted_bytes();
@@ -442,7 +456,8 @@ impl DirectoryScan {
                         pending_edits: registration.has_edits(),
                         additions: registration.addition_step(),
                         edits: registration.edit_step(),
-                        errors: errors.len() as u64,
+                        failures,
+                        examples: errors.iter().take(5).cloned().collect(),
                     },
                     found: files_found,
                     registered: files_registered,

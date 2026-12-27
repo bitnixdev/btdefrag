@@ -1112,6 +1112,23 @@ impl ScanStatusItem {
         ]
     }
 
+    pub fn failure_line(&self) -> Option<String> {
+        let f = self.pipeline.as_ref()?.failures?;
+        let reasons = [
+            (f.discovery, "discovery"),
+            (f.exhausted_reads, "read retry limit"),
+            (f.preparation, "other preparation"),
+            (f.registration, "registration"),
+            (f.reconciliation, "reconciliation"),
+        ];
+        let counts = reasons
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, label)| format!("{label}: {n}"))
+            .collect::<Vec<_>>();
+        (!counts.is_empty()).then(|| format!("Failed · {}", counts.join(" · ")))
+    }
+
     pub fn activity_line(&self) -> Option<String> {
         let p = self.pipeline.as_ref()?;
         let seconds = p.elapsed_ms / 1000;

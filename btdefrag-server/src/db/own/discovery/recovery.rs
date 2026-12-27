@@ -17,6 +17,12 @@ pub struct PendingScan {
 }
 
 impl OwnDb {
+    pub(crate) async fn walk_error_example(&self, id: i64, lease: i64) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT message FROM scan_walk_errors WHERE run_id=?1 AND EXISTS(
+            SELECT 1 FROM scan_runs WHERE id=?1 AND lease=?2 AND retired=0) ORDER BY message LIMIT 1")
+            .bind(id).bind(lease).fetch_optional(&self.pool).await?)
+    }
+
     /// Bounded snapshot. Each flag is an indexed existence probe, never a
     /// scan of the observations, filesystem or full registration backlog.
     pub(crate) async fn unfinished_scans(

@@ -126,6 +126,8 @@ async fn missing_first_path_releases_only_slot_and_returns_with_new_bytes() -> R
         (1, 0, 2, 0)
     );
     assert!(sample.registration_complete);
+    assert_eq!(sample.failures.total(), 0);
+    assert!(sample.examples.is_empty());
     assert_eq!(result.files_found, 2);
     let mut actual: Vec<Vec<u8>> = sqlx::query_scalar("SELECT content_sha256 FROM managed_files")
         .fetch_all(&db.pool)
@@ -138,6 +140,63 @@ async fn missing_first_path_releases_only_slot_and_returns_with_new_bytes() -> R
             .context("missing replacement")?;
         actual.remove(pos);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_separates_exhausted_reads_from_walk_errors_before_retirement() -> Result<()> {
+    use crate::storage::scan::ScanProgress;
+    let dir = tempfile::tempdir()?;
+    for i in 0..8 {
+        fs::write(dir.path().join(i.to_string()), b"file")?;
+    }
+    let roots = [
+        dir.path().display().to_string(),
+        dir.path().join("absent").display().to_string(),
+    ];
+    let db = OwnDb::connect_in_memory().await?;
+    let run = db.discovery(&roots, false).await?;
+    let (totals, paths) = run.start();
+    assert_eq!(paths.try_collect::<Vec<_>>().await?.len(), 8);
+    assert_eq!(totals.borrow().walk_errors, 1);
+    // A persisted message is diagnostic text, not a machine-readable tag.
+    sqlx::query("UPDATE scan_observations SET failures=4,terminal_error='unavailable'")
+        .execute(&db.pool)
+        .await?;
+    let (tx, _rx) = mpsc::channel(1);
+    let (progress, mut events) = mpsc::channel(16);
+    let result = DirectoryScan::new(FileStore::new(db.clone()))
+        .run(&roots, false, &progress, Some(tx), false)
+        .await?;
+    drop(progress);
+    let mut drained = false;
+    while let Some(event) = events.recv().await {
+        if let ScanProgress::Registering { activity: a, .. } = event
+            && a.registration_complete
+        {
+            assert_eq!(
+                (
+                    a.failures.discovery,
+                    a.failures.exhausted_reads,
+                    a.failures.total()
+                ),
+                (1, 8, 9)
+            );
+            assert_eq!((a.retries, a.waiting), (0, 0));
+            assert_eq!(a.examples.len(), 5);
+            assert!(a.examples.iter().all(|e| e.contains("unavailable")));
+            assert!(
+                db.walk_error_example(a.run_id.unwrap(), a.lease.unwrap())
+                    .await?
+                    .unwrap()
+                    .contains("absent")
+            );
+            assert_eq!(db.walk_error_example(run.id, run.lease).await?, None);
+            drained = true;
+        }
+    }
+    assert!(drained);
+    assert_eq!(result.reconciled().await?.errors.len(), 9);
     Ok(())
 }
 

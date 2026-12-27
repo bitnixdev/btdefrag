@@ -11,6 +11,16 @@ use crate::storage::file_store::{FileStore, PreparedFile, ScanHashes};
 type Input = Result<(PathBuf, u64, Option<Observation>)>;
 type Completed = (PathBuf, u64, Result<PreparedFile>);
 
+/// Preserve the original text across replay without parsing it to recover
+/// the failure class.
+#[derive(Debug)]
+pub(super) struct Exhausted(String);
+impl std::fmt::Display for Exhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 fn transient(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
@@ -84,7 +94,7 @@ async fn run(
                 if let (Some(queue),Some(attempt),Err(error))=(&mut retries,attempt,&item.2)
                     && transient(error) {
                     if queue.failed(attempt,error).await? {activity.waiting.fetch_add(1,Relaxed);continue;}
-                    item.2=Err(anyhow::anyhow!("{error:#} (retry limit reached)"));
+                    item.2=Err(anyhow::Error::msg(Exhausted(format!("{error:#} (retry limit reached)"))));
                 }
                 if tx.send(item).await.is_err() {break;}
                 continue;
@@ -113,7 +123,7 @@ async fn run(
                 }
                 Retry::Exhausted(message) => {
                     if tx
-                        .send((path, len, Err(anyhow::Error::msg(message))))
+                        .send((path, len, Err(anyhow::Error::msg(Exhausted(message)))))
                         .await
                         .is_err()
                     {

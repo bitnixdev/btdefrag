@@ -92,10 +92,17 @@ impl ScanTracker {
         if let Some(scan) = &mut status
             && scan.active
             && let Some(p) = &mut scan.pipeline
-            && p.pending_registration > 0
             && let (Some(id), Some(lease)) = (p.run_id, p.lease)
         {
-            p.oldest_receipt_ms = db.oldest_receipt_ms(id, lease).await?;
+            if p.pending_registration > 0 {
+                p.oldest_receipt_ms = db.oldest_receipt_ms(id, lease).await?;
+            }
+            if p.failures.is_some_and(|f| f.discovery > 0)
+                && let Some(message) = db.walk_error_example(id, lease).await?
+            {
+                scan.errors.insert(0, message);
+                scan.errors.truncate(5);
+            }
         }
         Ok(status)
     }
@@ -259,6 +266,7 @@ impl ScanTracker {
                 activity: a,
             } => {
                 tracked.oldest_job = a.oldest_job;
+                status.errors = a.examples;
                 status.pipeline = Some(ScanPipeline {
                     run_id: a.run_id,
                     lease: a.lease,
@@ -277,7 +285,8 @@ impl ScanTracker {
                     additions: a.additions,
                     edits: a.edits,
                     early_pages: a.matched_pages,
-                    errors: a.errors,
+                    errors: a.failures.total(),
+                    failures: Some(a.failures),
                     ..Default::default()
                 });
                 status.rates = Some(btdefrag_web_types::ScanRates {
@@ -346,6 +355,9 @@ impl ScanTracker {
             let status = &mut tracked.status;
             if let Some(p) = &mut status.pipeline {
                 p.errors = result.errors.len() as u64;
+                if let Some(f) = &mut p.failures {
+                    f.reconciliation = p.errors.saturating_sub(f.total());
+                }
                 p.reconciliation_complete = true;
                 p.discovery_complete = true;
                 p.registration_complete = true;

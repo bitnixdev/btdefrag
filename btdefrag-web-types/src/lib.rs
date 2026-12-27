@@ -378,6 +378,26 @@ pub struct ScanMatching {
     pub retries: u64,
 }
 
+/// Terminal outcomes for this scan, never pending retry attempts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanFailures {
+    pub discovery: u64,
+    pub exhausted_reads: u64,
+    pub preparation: u64,
+    pub registration: u64,
+    pub reconciliation: u64,
+}
+
+impl ScanFailures {
+    pub fn total(self) -> u64 {
+        self.discovery
+            + self.exhausted_reads
+            + self.preparation
+            + self.registration
+            + self.reconciliation
+    }
+}
+
 /// Current scan attempt, not cumulative across restarts. Preparation includes
 /// cached identities and terminal failures. Pending counts include in-flight work.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +435,7 @@ pub struct ScanPipeline {
     pub additions: Option<AdditionStep>,
     pub edits: Option<EditStep>,
     pub early_pages: u64,
+    pub failures: Option<ScanFailures>,
     pub errors: u64,
 }
 

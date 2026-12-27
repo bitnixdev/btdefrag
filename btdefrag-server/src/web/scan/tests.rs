@@ -167,5 +167,7 @@ async fn idle_progress_channel_invalidates_without_faking_work() {
     });
     let status = tracker.snapshot().unwrap();
     assert_eq!(status.errors.len(), MAX_REPORTED_ERRORS);
-    assert_eq!(status.pipeline.unwrap().errors, 37);
+    let pipeline = status.pipeline.unwrap();
+    assert_eq!(pipeline.errors, 37);
+    assert_eq!(pipeline.failures.unwrap().reconciliation, 37);
 }
