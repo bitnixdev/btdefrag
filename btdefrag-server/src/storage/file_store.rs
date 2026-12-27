@@ -174,7 +174,7 @@ impl FileStore {
         let stamp = file.stamp;
         let mut tx = self.db.begin_scan_batch().await?;
         attempt.check(&mut tx, path, expected).await?;
-        let mut rows = Self::register(&mut tx, vec![file]).await?;
+        let (mut rows, _) = Self::register(&mut tx, vec![file]).await?;
         let row = rows.pop().context("missing candidate registration")??;
         let id = match row.result {
             RegisterResult::Registered(id) | RegisterResult::AlreadyKnown(id) => id,
@@ -293,6 +293,7 @@ impl FileStore {
         Vec<Result<Registration>>,
         Option<std::ops::RangeInclusive<i64>>,
         u64,
+        bool,
     )> {
         let timing_page = timing::Page::new(
             "registration",
@@ -322,7 +323,8 @@ impl FileStore {
                 Err(error) => rows.push(Err(error)),
             }
         }
-        rows.extend(Self::register(&mut tx, files).await?);
+        let (added, queued) = Self::register(&mut tx, files).await?;
+        rows.extend(added);
         anyhow::ensure!(
             rows.iter().flatten().all(|row| row.edited.is_empty()),
             "registration requires catalog withdrawal"
@@ -330,7 +332,7 @@ impl FileStore {
         let sample = write.commit(tx).await?;
         drop(conn);
         (self.report)(sample);
-        Ok((rows, deferred, bytes))
+        Ok((rows, deferred, bytes, queued))
     }
 
     /// Avoid withdrawing unchanged active paths or treating them as
@@ -437,7 +439,8 @@ impl FileStore {
         // credit behind an apparently successful registration.
         let mut rows = Vec::with_capacity(files.len());
         let mut edited = Vec::new();
-        for result in Self::register(&mut tx, files).await? {
+        let (registered, _) = Self::register(&mut tx, files).await?;
+        for result in registered {
             match result {
                 Ok(mut row) => {
                     edited.append(&mut row.edited);
@@ -480,7 +483,7 @@ impl FileStore {
         // Hashes can wait behind another catalog command. Never publish stale evidence.
         use crate::storage::scan::observe_ingest;
         let mut tx = observe_ingest("registration.begin", self.db.begin_scan_batch()).await?;
-        let rows = Self::register(&mut tx, files).await?;
+        let (rows, _) = Self::register(&mut tx, files).await?;
         observe_ingest("registration.commit", tx.commit()).await?;
         Ok(rows)
     }
@@ -488,7 +491,7 @@ impl FileStore {
     async fn register(
         tx: &mut sqlx::SqliteConnection,
         files: Vec<PreparedFile>,
-    ) -> Result<Vec<Result<Registration>>> {
+    ) -> Result<(Vec<Result<Registration>>, bool)> {
         let mut rows = Vec::with_capacity(files.len());
         let mut matching = Vec::new();
         let started = std::time::Instant::now();
@@ -560,13 +563,13 @@ impl FileStore {
                 edited,
             }));
         }
-        Claim::enqueue_matches(tx, &matching).await?;
+        let queued = Claim::enqueue_matches(tx, &matching).await?;
         log::debug!(
             "ingest registration rows={} transaction_us={}",
             rows.len(),
             started.elapsed().as_micros()
         );
-        Ok(rows)
+        Ok((rows, queued))
     }
 
     /// Count how many of the given managed file IDs are paused from sharing.
@@ -818,7 +821,8 @@ mod tests {
             AdditionStep::WaitingForWriter
         );
         drop(writer);
-        let (mut rows, edits, bytes) = commit.await?;
+        let (mut rows, edits, bytes, queued) = commit.await?;
+        assert!(!queued);
         rows.remove(0)?;
         assert!(edits.is_none() && bytes == 0);
         assert_eq!(*observed.borrow(), AdditionStep::Registering);

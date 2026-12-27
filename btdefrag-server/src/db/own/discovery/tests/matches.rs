@@ -66,7 +66,8 @@ async fn match_outbox_is_atomic_coalesced_and_fenced_on_restart() -> Result<()> 
     raw.extend(b"ee");
     db.register_manifest(&Metainfo::parse(&raw)?, &[1; 20], None, None)
         .await?;
-    let scan = DirectoryScan::new(FileStore::new(db.clone()));
+    let (leases, mut runs) = mpsc::channel(1);
+    let scan = DirectoryScan::new(FileStore::new(db.clone())).with_matching(leases);
     let (progress, _) = mpsc::channel(1);
     let (tx, _) = mpsc::channel(1);
     sqlx::query("CREATE TRIGGER interrupt_queue BEFORE INSERT ON scan_matches BEGIN SELECT RAISE(ABORT,'match enqueue rejected'); END").execute(&db.pool).await?;
@@ -77,6 +78,8 @@ async fn match_outbox_is_atomic_coalesced_and_fenced_on_restart() -> Result<()> 
         format!("{error:#}").contains("match enqueue rejected"),
         "{error:#}"
     );
+    let failed = runs.try_recv()?;
+    assert!(futures::poll!(Box::pin(failed.first_match())).is_pending());
     assert_eq!(db.count_managed_files().await?, 0);
     sqlx::query("DROP TRIGGER interrupt_queue")
         .execute(&db.pool)
@@ -85,6 +88,9 @@ async fn match_outbox_is_atomic_coalesced_and_fenced_on_restart() -> Result<()> 
     let result = scan.run(&roots, false, &progress, Some(tx), false).await?;
     assert_eq!(result.seen_files.len(), 71);
     let run = result.pending.unwrap();
+    assert!(futures::poll!(Box::pin(run.first_match())).is_ready());
+    assert!(futures::poll!(Box::pin(run.first_match())).is_pending());
+    assert!(futures::poll!(Box::pin(failed.first_match())).is_pending());
     let first = run.match_page().await?.unwrap();
     assert_eq!(first.files.len(), 32);
     // A same-path refresh racing the reader gets a higher id and must

@@ -76,11 +76,14 @@ impl RegistrationQueue {
             self.additions.spawn(async move {
                 let receipts = run.receipts(range).await?;
                 let last = receipts.last().context("missing registration receipts")?.id;
-                let (rows, edits, bytes) = observe_ingest(
+                let (rows, edits, bytes, queued) = observe_ingest(
                     "registration.additions",
                     store.commit_additions(receipts, &step),
                 )
                 .await?;
+                if queued {
+                    run.additions_queued();
+                }
                 Ok((last, (rows, bytes), edits))
             });
         }

@@ -275,6 +275,7 @@ impl SeedingLoop {
             self.resume_seeding().await;
         }
         let mut registration = None;
+        let mut first_match = true;
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
@@ -295,10 +296,18 @@ impl SeedingLoop {
                     if self.final_only {continue;}
                     early.start(run);
                 }
+                // A timer can probe an empty outbox just before the first
+                // addition commits. Advance only that first useful turn.
+                _=early.first_match(),if first_match && early.ready() && registration.is_none()=>{
+                    first_match=false;
+                    tick.reset();
+                    early.schedule(&self.catalog);
+                }
                 _=tick.tick(),if early.ready() && registration.is_none()=>{
                     early.schedule(&self.catalog);
                 }
                 done=early.completed(),if early.busy()=>{
+                    if matches!(done,Ok(early::Completed::Prepared(_))){first_match=false;}
                     self.publish_turn(&mut early,done,&mut detached).await;
                 }
                 Some(batch) = batches.recv() => {

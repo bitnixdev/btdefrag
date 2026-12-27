@@ -44,6 +44,7 @@ pub(crate) struct Discovery {
     // Independent from the work watch: observing a writer wait should not
     // wake the job scheduler or publish an uncommitted page.
     walk_step: std::sync::Arc<std::sync::Mutex<DiscoveryStep>>,
+    first_match: std::sync::Arc<tokio::sync::Notify>,
     matched_pages: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -186,6 +187,7 @@ impl OwnDb {
             db: self.clone(),
             id,
             lease,
+            first_match: Default::default(),
             matched_pages: Default::default(),
             walk_step: std::sync::Mutex::new(DiscoveryStep::Restoring).into(),
             include_dotfiles,

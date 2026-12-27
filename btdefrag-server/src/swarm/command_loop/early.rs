@@ -34,6 +34,14 @@ impl Early {
     pub(super) fn ready(&self) -> bool {
         !self.deferred && !self.paused && self.run.is_some() && !self.busy()
     }
+    pub(super) fn first_match(&self) -> impl Future<Output = ()> + use<> {
+        let run = self.run.clone();
+        async move {
+            if let Some(run) = run {
+                run.first_match().await;
+            }
+        }
+    }
     pub(super) fn invalidate(&mut self) {
         self.invalidated = true;
     }

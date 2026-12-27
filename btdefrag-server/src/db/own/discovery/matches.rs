@@ -12,9 +12,9 @@ impl Claim {
     pub(crate) async fn enqueue_matches(
         tx: &mut SqliteConnection,
         files: &[(Self, String, i64, i64)],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if files.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut q =
             QueryBuilder::new("WITH batch(run_id,path,generation,canonical,file_id,size) AS (");
@@ -26,7 +26,7 @@ impl Claim {
                 .push_bind(id)
                 .push_bind(size);
         });
-        q.push(
+        let queued=q.push(
             ") INSERT OR REPLACE INTO scan_matches(run_id,path,generation,canonical,file_id,size)
             SELECT run_id,path,generation,canonical,file_id,size FROM batch b
             WHERE b.size BETWEEN 1 AND ",
@@ -39,7 +39,7 @@ impl Claim {
         .build()
         .execute(tx)
         .await?;
-        Ok(())
+        Ok(queued.rows_affected() > 0)
     }
 }
 
@@ -50,6 +50,14 @@ pub(crate) struct MatchPage {
 }
 
 impl Discovery {
+    // A coalesced hint for this lease only. The outbox remains authoritative.
+    pub(crate) fn additions_queued(&self) {
+        self.first_match.notify_one();
+    }
+    pub(crate) async fn first_match(&self) {
+        self.first_match.notified().await;
+    }
+
     pub(crate) async fn match_page(&self) -> Result<Option<MatchPage>> {
         let rows = sqlx::query_as::<_, (i64,i64,String,i64,bool)>(
             "SELECT q.id,q.file_id,q.canonical,q.size,

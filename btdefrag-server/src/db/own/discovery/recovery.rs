@@ -203,6 +203,7 @@ impl PendingScan {
         .await?
         .context("scan retired during recovery")?;
         Ok(Discovery {
+            first_match: Default::default(),
             matched_pages: Default::default(),
             walk_step: std::sync::Mutex::new(super::DiscoveryStep::Restoring).into(),
             lease,
