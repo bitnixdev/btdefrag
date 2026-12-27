@@ -171,7 +171,8 @@ impl DirectoryScan {
             };
             (
                 tokio::sync::watch::channel(totals).1,
-                futures::stream::iter(paths.into_iter().map(Ok)).boxed(),
+                futures::stream::iter(paths.into_iter().map(|(path, len)| Ok((path, len, None))))
+                    .boxed(),
                 errors,
             )
         };
@@ -192,9 +193,11 @@ impl DirectoryScan {
                 // A lookup must keep polling even while the catalog waits for a
                 // write connection. Never park a pooled connection in the stream.
                 async move {
-                    let (path, len) = entry?;
+                    let (path, len, observation) = entry?;
                     tokio::spawn(async move {
-                        let result = store.prepare(&path, Some(bytes)).await;
+                        let result = store
+                            .prepare_observed(&path, Some(bytes), observation)
+                            .await;
                         (path, len, result)
                     })
                     .await
@@ -230,6 +233,7 @@ impl DirectoryScan {
                     }
                 }
                 let rows = if let Some(tx) = &batches {
+                    self.file_store.stage(&files).await?;
                     let (reply, rx) = oneshot::channel();
                     tx.send(ScanBatch { files, reply })
                         .await

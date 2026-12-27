@@ -266,6 +266,17 @@ impl OwnDb {
             "detach requires a nonempty path"
         );
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if scope.is_none() {
+            // Also fence pending paths not yet registered or even enumerated.
+            sqlx::query(
+                "INSERT INTO scan_exclusions(run_id,path,subtree)
+                    SELECT r.id, p.value, 1 FROM scan_runs r CROSS JOIN json_each(?) p
+                    WHERE r.retired=0 ON CONFLICT DO NOTHING",
+            )
+            .bind(Json(paths))
+            .execute(&mut *tx)
+            .await?;
+        }
         let matching = sqlx::query_as::<_, (i64, String)>(
             "SELECT fl.file_id,fl.path FROM file_locations fl WHERE EXISTS (
                   SELECT 1 FROM json_each(?1) p

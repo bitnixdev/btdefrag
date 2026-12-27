@@ -7,7 +7,10 @@ use log::debug;
 use sha2::{Digest, Sha256};
 
 use crate::bep::bep_0052::merkle::StreamingMerkleRoot;
-use crate::db::own::{DedupGroup, OwnDb};
+use crate::db::own::{
+    DedupGroup, OwnDb,
+    discovery::{Claim, Digest as ScanDigest, Observation},
+};
 
 /// Result of registering a single file.
 pub enum RegisterResult {
@@ -17,12 +20,12 @@ pub enum RegisterResult {
     AlreadyKnown(i64),
 }
 
-#[derive(PartialEq, Eq)]
-struct Stamp {
-    size: i64,
-    inode: i64,
-    device: i64,
-    mtime: i64,
+#[derive(PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct Stamp {
+    pub(crate) size: i64,
+    pub(crate) inode: i64,
+    pub(crate) device: i64,
+    pub(crate) mtime: i64,
 }
 
 impl From<&std::fs::Metadata> for Stamp {
@@ -38,13 +41,15 @@ impl From<&std::fs::Metadata> for Stamp {
 
 enum Identity {
     Known(i64),
-    Hashed([u8; 32], Option<[u8; 32]>),
+    Hashed(ScanDigest),
+    Restored(ScanDigest),
 }
 
 pub(crate) struct PreparedFile {
     pub(crate) path: String,
     stamp: Stamp,
     identity: Identity,
+    claim: Option<Claim>,
 }
 
 impl PreparedFile {
@@ -106,6 +111,21 @@ impl FileStore {
         path: &Path,
         bytes: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<PreparedFile> {
+        self.prepare_observed(path, bytes, None).await
+    }
+
+    pub(super) async fn prepare_observed(
+        &self,
+        path: &Path,
+        bytes: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        observation: Option<Observation>,
+    ) -> Result<PreparedFile> {
+        if observation.is_some() {
+            anyhow::ensure!(
+                tokio::fs::symlink_metadata(path).await?.is_file(),
+                "scan path is no longer a regular file"
+            );
+        }
         let canonical = tokio::fs::canonicalize(path)
             .await
             .with_context(|| format!("canonicalize failed: {}", path.display()))?;
@@ -113,12 +133,21 @@ impl FileStore {
         let meta = tokio::fs::metadata(&canonical).await?;
         anyhow::ensure!(meta.is_file(), "not a regular file: {path}");
         let stamp = Stamp::from(&meta);
+        let (claim, restored) = match observation {
+            Some(observed) => {
+                let (claim, digest) = observed.validate(&self.db, &stamp, &path).await?;
+                (Some(claim), digest)
+            }
+            None => (None, None),
+        };
         let identity = if let Some(id) = self
             .db
             .find_verified_location_by_inode(stamp.inode, stamp.device, stamp.size, stamp.mtime)
             .await?
         {
             Identity::Known(id)
+        } else if let Some(digest) = restored {
+            Identity::Restored(digest)
         } else {
             let (sha, root, size, inode, device, mtime) = tokio::task::spawn_blocking(move || {
                 FileDigest::new(&canonical).hash_counted(bytes.as_deref())
@@ -136,13 +165,35 @@ impl FileStore {
                 "file changed before hashing: {path}"
             );
             debug!("SHA-256 {} -> {}", path, hex::encode(sha));
-            Identity::Hashed(sha, root)
+            Identity::Hashed(ScanDigest { sha, root })
         };
         Ok(PreparedFile {
             path,
             stamp,
             identity,
+            claim,
         })
+    }
+
+    /// Publish completed digests before waiting for the catalog. Cached identities
+    /// already have durable evidence in file_locations and need no write.
+    pub(super) async fn stage(&self, files: &[PreparedFile]) -> Result<()> {
+        let pending: Vec<_> = files
+            .iter()
+            .filter_map(|file| match (&file.claim, &file.identity) {
+                (Some(claim), Identity::Hashed(digest)) => Some((claim, &file.path, digest)),
+                _ => None,
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.db.begin_scan_batch().await?;
+        for (claim, path, digest) in pending {
+            claim.stage(&mut tx, path, digest).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn commit_batch(
@@ -162,7 +213,16 @@ impl FileStore {
                 path,
                 stamp,
                 identity,
+                claim,
             } = file;
+            if let Some(claim) = claim
+                && !claim.current(&mut tx, &path).await?
+            {
+                rows.push(Err(anyhow::anyhow!(
+                    "scan observation superseded or detached: {path}"
+                )));
+                continue;
+            }
             match tokio::fs::symlink_metadata(&path).await {
                 Ok(m) if m.is_file() && Stamp::from(&m) == stamp => {}
                 Ok(_) => {
@@ -197,7 +257,8 @@ impl FileStore {
                     }
                     (id, RegisterResult::AlreadyKnown(id))
                 }
-                Identity::Hashed(sha, root) => {
+                Identity::Hashed(ScanDigest { sha, root })
+                | Identity::Restored(ScanDigest { sha, root }) => {
                     let id = OwnDb::store_digest(
                         &mut tx,
                         &sha,

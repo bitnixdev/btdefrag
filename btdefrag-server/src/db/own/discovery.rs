@@ -15,6 +15,9 @@ use walkdir::WalkDir;
 use super::OwnDb;
 use crate::storage::file_store::metadata_mtime_ns;
 
+mod observation;
+pub(crate) use observation::{Claim, Digest, Observation};
+
 #[cfg(test)]
 mod tests;
 
@@ -41,12 +44,48 @@ struct Batch {
 }
 
 impl OwnDb {
+    /// A single cascading delete at library scale holds the SQLite writer for
+    /// seconds. Release the writer after each page, even on crash recovery.
+    async fn reclaim_scan(&self, id: i64) -> Result<()> {
+        for table in [
+            "scan_observations",
+            "scan_frontier",
+            "scan_exclusions",
+            "scan_walk_errors",
+        ] {
+            let sql = format!(
+                "DELETE FROM {table} WHERE rowid IN
+                    (SELECT rowid FROM {table} WHERE run_id=? LIMIT 1024)"
+            );
+            while sqlx::query(&sql)
+                .bind(id)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                == 1024
+            {
+                tokio::task::yield_now().await;
+            }
+        }
+        sqlx::query("DELETE FROM scan_runs WHERE id=? AND retired=1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Only the catalog's single active Scan may resume a matching request.
     pub(crate) async fn discovery(
         &self,
         paths: &[String],
         include_dotfiles: bool,
     ) -> Result<Discovery> {
+        for id in sqlx::query_scalar("SELECT id FROM scan_runs WHERE retired=1")
+            .fetch_all(&self.pool)
+            .await?
+        {
+            self.reclaim_scan(id).await?;
+        }
         let mut roots: Vec<_> = paths
             .iter()
             .map(std::path::absolute)
@@ -197,16 +236,26 @@ impl Discovery {
         Ok(())
     }
 
-    async fn page(&self, cursor: i64, remaining: u64) -> Result<Vec<(i64, String, i64)>> {
-        Ok(sqlx::query_as("SELECT id,path,size FROM scan_observations WHERE run_id=? AND id>? ORDER BY id LIMIT ?")
-            .bind(self.id).bind(cursor).bind(remaining.min(PAGE as u64) as i64).fetch_all(&self.db.pool).await?)
+    async fn page(&self, cursor: i64, remaining: u64) -> Result<Vec<Observation>> {
+        Ok(sqlx::query_as(
+            "SELECT o.id AS cursor, o.run_id, o.path, o.size AS observed_size,
+                    i.generation, i.device, i.inode, i.size, i.mtime_ns AS mtime,
+                    i.sha256, i.pieces_root
+             FROM scan_observations o JOIN scan_inputs i USING(path)
+             WHERE o.run_id=? AND o.id>? ORDER BY o.id LIMIT ?",
+        )
+        .bind(self.id)
+        .bind(cursor)
+        .bind(remaining.min(PAGE as u64) as i64)
+        .fetch_all(&self.db.pool)
+        .await?)
     }
 
     pub(crate) fn start(
         &self,
     ) -> (
         watch::Receiver<Totals>,
-        impl Stream<Item = Result<(PathBuf, u64)>> + Send + 'static,
+        impl Stream<Item = Result<(PathBuf, u64, Option<Observation>)>> + Send + 'static,
     ) {
         let (tx, mut rx) = watch::channel(Totals::default());
         let producer = self.clone();
@@ -234,10 +283,10 @@ impl Discovery {
                     db.page(cursor, available - consumed).await
                 }).await??;
                 if rows.is_empty() { Err(anyhow::anyhow!("missing scan observations"))?; }
-                for (id, path, size) in rows {
-                    cursor = id;
+                for row in rows {
+                    cursor = row.cursor;
                     consumed += 1;
-                    yield (PathBuf::from(path), size as u64);
+                    yield (PathBuf::from(&row.claim.path), row.observed_size as u64, Some(row));
                 }
             }
             task.await??;
@@ -250,10 +299,11 @@ impl Discovery {
             .bind(self.id)
             .fetch_all(&self.db.pool)
             .await?;
-        sqlx::query("DELETE FROM scan_runs WHERE id=?")
+        sqlx::query("UPDATE scan_runs SET retired=1 WHERE id=?")
             .bind(self.id)
             .execute(&self.db.pool)
             .await?;
+        self.db.reclaim_scan(self.id).await?;
         Ok(errors)
     }
 }

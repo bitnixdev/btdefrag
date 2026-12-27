@@ -1,3 +1,5 @@
+mod recovery;
+
 use super::*;
 use crate::storage::{
     file_store::FileStore,
@@ -51,7 +53,7 @@ async fn reopen_replays_only_unfinished_directories_and_deduplicates_pages() -> 
     let run = db.discovery(&roots, false).await?;
     assert_eq!(run.id, id);
     let (totals, input) = run.start();
-    let rows: Vec<_> = input.try_collect().await?;
+    let rows: Vec<_> = input.map_ok(|(p, n, _)| (p, n)).try_collect().await?;
     assert_eq!(rows.len(), expected.len());
     assert_eq!(totals.borrow().bytes, expected.values().sum::<u64>());
     assert_eq!(rows.into_iter().collect::<BTreeMap<_, _>>(), expected);
@@ -61,7 +63,12 @@ async fn reopen_replays_only_unfinished_directories_and_deduplicates_pages() -> 
     fs::rename(&root, temp.path().join("offline"))?;
     let db = OwnDb::connect(&database).await?;
     let run = db.discovery(&roots, false).await?;
-    let rows: BTreeMap<_, _> = run.start().1.try_collect().await?;
+    let rows: BTreeMap<_, _> = run
+        .start()
+        .1
+        .map_ok(|(p, n, _)| (p, n))
+        .try_collect()
+        .await?;
     assert_eq!(rows, expected);
     assert!(run.finish().await?.is_empty());
     assert_eq!(
@@ -95,7 +102,11 @@ async fn failed_directory_checkpoint_keeps_committed_pages_available_for_retry()
     for _ in 0..PAGE {
         assert!(stream.try_next().await?.is_some());
     }
-    let error = stream.try_next().await.unwrap_err();
+    let error = stream
+        .try_next()
+        .await
+        .err()
+        .context("expected failed checkpoint")?;
     assert!(format!("{error:#}").contains("interrupted checkpoint"));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scan_observations")
@@ -107,7 +118,12 @@ async fn failed_directory_checkpoint_keeps_committed_pages_available_for_retry()
         .execute(&db.pool)
         .await?;
     let resumed = db.discovery(&paths, false).await?;
-    let rows: BTreeMap<_, _> = resumed.start().1.try_collect().await?;
+    let rows: BTreeMap<_, _> = resumed
+        .start()
+        .1
+        .map_ok(|(p, n, _)| (p, n))
+        .try_collect()
+        .await?;
     assert_eq!(rows.len(), PAGE + 3);
     Ok(())
 }
@@ -130,7 +146,12 @@ async fn overlapping_roots_preserve_hidden_policy_links_and_walk_errors() -> Res
     let db = OwnDb::connect_in_memory().await?;
     for (hidden, count) in [(false, 2), (true, 4)] {
         let run = db.discovery(&roots, hidden).await?;
-        let paths: Vec<_> = run.start().1.try_collect().await?;
+        let paths: Vec<_> = run
+            .start()
+            .1
+            .map_ok(|(path, _, _)| path)
+            .try_collect()
+            .await?;
         assert_eq!(paths.len(), count, "{paths:?}");
         let errors = run.finish().await?;
         assert_eq!(errors.len(), 1, "{errors:?}");
