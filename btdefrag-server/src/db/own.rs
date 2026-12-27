@@ -682,22 +682,58 @@ impl OwnDb {
     /// List all non-padding torrent file entries eligible for initial matching or
     /// partial-match upgrade across torrents not actively downloading.
     pub async fn list_matchable_torrent_files(&self) -> Result<Vec<MatchableTorrentFile>> {
-        let torrents = sqlx::query_as::<_, (Vec<u8>, i64, i32, TorrentState)>(
-            "SELECT t.info_hash, t.piece_length, t.meta_version, t.state
+        self.matchable_files(None).await
+    }
+
+    /// Early work is restricted to open slots of sizes registered on this
+    /// page. Keep the full layout for offsets, not a truncated file list.
+    pub(crate) async fn matchable_files(
+        &self,
+        early: Option<&[i64]>,
+    ) -> Result<Vec<MatchableTorrentFile>> {
+        let (condition, limit) = if early.is_some() {
+            (
+                "t.info_hash IN (SELECT info_hash FROM torrent_files
+              WHERE size IN (SELECT value FROM json_each(?1))
+                AND is_padding=0 AND COALESCE(disk_path,'')='')
+             AND t.state IN ('registered','seeding') AND t.total_size BETWEEN 1 AND ?2
+             AND NOT EXISTS(SELECT 1 FROM manifest_matches m WHERE m.info_hash=t.info_hash)
+             AND",
+                "LIMIT 8",
+            )
+        } else {
+            ("", "")
+        };
+        let sql = format!(
+            "SELECT t.info_hash, t.piece_length, t.meta_version, t.state,t.total_size
              FROM torrents t
-             WHERE t.info_hash NOT IN (
+             WHERE {condition} t.info_hash NOT IN (
                  SELECT ds.info_hash FROM download_sources ds
                  JOIN downloads d ON d.id = ds.download_id
                  WHERE d.state IN ('pending', 'downloading')
              )
-             ORDER BY t.added_at DESC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("list_matchable_torrent_files: query torrents failed")?;
+             ORDER BY t.added_at DESC {limit}"
+        );
+        let mut query = sqlx::query_as::<_, (Vec<u8>, i64, i32, TorrentState, i64)>(&sql);
+        if let Some(sizes) = early {
+            query = query
+                .bind(sqlx::types::Json(sizes))
+                .bind(discovery::EARLY_BYTES);
+        }
+        let torrents = query
+            .fetch_all(&self.pool)
+            .await
+            .context("list_matchable_torrent_files: query torrents failed")?;
 
         let mut results = Vec::new();
-        for (info_hash, piece_length, meta_version_int, torrent_state) in torrents {
+        let mut budget = discovery::EARLY_BYTES;
+        for (info_hash, piece_length, meta_version_int, torrent_state, total_size) in torrents {
+            if early.is_some() {
+                if total_size > budget {
+                    continue;
+                }
+                budget -= total_size;
+            }
             let meta_version = TorrentVersion::from_db_int(meta_version_int);
             let alignment = meta_version.implicit_alignment(piece_length);
             let files = sqlx::query_as::<
@@ -759,6 +795,13 @@ impl OwnDb {
                     continue;
                 }
                 let current_disk_path = disk_path.filter(|p| !p.is_empty());
+                if let Some(sizes) = early
+                    && (current_disk_path.is_some()
+                        || bound_file_id.is_some()
+                        || !sizes.contains(&size))
+                {
+                    continue;
+                }
                 let (have_pieces, total_pieces) = if current_disk_path.is_some()
                     && bound_file_id.is_some()
                     && size > 0

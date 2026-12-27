@@ -75,6 +75,7 @@ pub(crate) struct ScanBatch {
 }
 
 /// Result of a directory scan.
+#[derive(Default)]
 pub struct ScanResult {
     pub files_found: u64,
     pub files_registered: u64,
@@ -100,6 +101,7 @@ impl ScanResult {
 
 /// A directory scan that walks paths and registers files via FileStore.
 pub struct DirectoryScan {
+    matching: Option<mpsc::Sender<Discovery>>,
     file_store: FileStore,
     workers: Option<u8>,
 }
@@ -108,7 +110,15 @@ impl DirectoryScan {
     pub fn new(file_store: FileStore) -> Self {
         Self {
             file_store,
+            matching: None,
             workers: None,
+        }
+    }
+
+    pub(crate) fn with_matching(self, matching: mpsc::Sender<Discovery>) -> Self {
+        Self {
+            matching: Some(matching),
+            ..self
         }
     }
 
@@ -180,6 +190,11 @@ impl DirectoryScan {
         let _ = progress_tx.send(ScanProgress::Walking).await;
         let (discovery, totals, paths, mut errors) = match input {
             ScanInput::Durable(run) => {
+                // Only the lease travels here; registrations and pending
+                // work survive a closed receiver or an interrupted process.
+                if let Some(matching) = &self.matching {
+                    let _ = matching.try_send(run.clone());
+                }
                 let (totals, paths) = run.start();
                 (Some(run), totals, paths.boxed(), Vec::new())
             }

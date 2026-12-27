@@ -30,11 +30,38 @@ impl Excluded {
 
 pub(in crate::swarm) struct Reconciliation {
     result: ScanResult,
+    early: bool,
     changed: Vec<Topic>,
     detached: HashMap<Topic, Arc<Excluded>>,
 }
 
 impl Reconciliation {
+    pub(in crate::swarm) async fn early(
+        run: crate::db::own::discovery::Discovery,
+        files: Vec<(i64, String)>,
+    ) -> Result<Self> {
+        let result = ScanResult {
+            seen_files: files,
+            pending: Some(run),
+            ..Default::default()
+        };
+        Self::load(result, true).await
+    }
+
+    async fn load(result: ScanResult, early: bool) -> Result<Self> {
+        let mut pass = Self {
+            result,
+            early,
+            changed: Vec::new(),
+            detached: HashMap::new(),
+        };
+        if let Some(run) = &pass.result.pending {
+            for (topic, path) in run.detached_paths().await? {
+                pass.detached(topic, [path]);
+            }
+        }
+        Ok(pass)
+    }
     // A topic-scoped detach can leave the same path in the shared library.
     // Exclude only that path/subtree for that topic, not its other candidates.
     pub(in crate::swarm) fn detached(
@@ -72,6 +99,7 @@ pub(in crate::swarm) struct Search {
     candidates: Arc<Vec<ScanCandidate>>,
     metas: Arc<Vec<TargetMeta>>,
     indexed: Vec<IndexedTarget>,
+    early: bool,
     cached_misses: HashSet<i64>,
     index_fingerprint: u64,
 }
@@ -108,7 +136,10 @@ impl SeedCatalog {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let matchable = self.db.list_matchable_torrent_files().await?;
+        let sizes = pass
+            .early
+            .then(|| candidates.iter().map(|c| c.size).collect::<Vec<_>>());
+        let matchable = self.db.matchable_files(sizes.as_deref()).await?;
         if matchable.is_empty() {
             return Ok(None);
         }
@@ -293,7 +324,10 @@ impl SeedCatalog {
             let Some(Some(proof)) = proofs.get(&hash_arr) else {
                 continue;
             };
-            if proof.is_synthetic(entry.file_index) {
+            if proof.is_synthetic(entry.file_index)
+                || (pass.early
+                    && proof.has_shared_boundary(entry.file_index, entry.file_offset, entry.size))
+            {
                 continue;
             }
 
@@ -345,16 +379,19 @@ impl SeedCatalog {
             }
             hasher.finish()
         };
-        let cached_misses: std::collections::HashSet<i64> = self
-            .scan_miss_cache
+        let cached_misses = candidates
             .iter()
-            .filter_map(|(&fid, &fp)| (fp == index_fingerprint).then_some(fid))
+            .filter_map(|c| {
+                (self.scan_miss_cache.get(&c.file_id) == Some(&index_fingerprint))
+                    .then_some(c.file_id)
+            })
             .collect();
 
         Ok(Some(Search {
             db: self.db.clone(),
             candidates: Arc::new(candidates),
             metas: Arc::new(metas),
+            early: pass.early,
             indexed,
             cached_misses,
             index_fingerprint,
@@ -420,8 +457,10 @@ impl SeedCatalog {
         let changed_topics = &mut pass.changed;
         let errors = &mut pass.result.errors;
         errors.extend(read_errors);
-        for fid in new_misses {
-            self.scan_miss_cache.insert(fid, index_fingerprint);
+        if !pass.early {
+            for fid in new_misses {
+                self.scan_miss_cache.insert(fid, index_fingerprint);
+            }
         }
         for (target_id, (cand_idx, outcome)) in winners {
             let meta = &metas[target_id];
@@ -461,6 +500,7 @@ impl Search {
             candidates,
             metas,
             indexed,
+            early,
             cached_misses,
             index_fingerprint,
         } = self;
@@ -518,6 +558,9 @@ impl Search {
                 }
                 for target_id in hits {
                     let spec = &verify_specs[target_id];
+                    if early && spec.slot.size != cand.size {
+                        continue;
+                    }
                     if spec
                         .excluded
                         .as_ref()
@@ -540,6 +583,11 @@ impl Search {
                             continue;
                         }
                     };
+                    // A later page may contain a stronger partial or the
+                    // neighboring bytes that decide a shared boundary.
+                    if early && !outcome.is_complete() {
+                        continue;
+                    }
                     let Some(rank) = outcome.rank() else {
                         continue;
                     };
@@ -841,18 +889,23 @@ impl SeedCatalog {
             })
             .await;
 
-        let mut pass = Reconciliation {
-            result,
-            changed: Vec::new(),
-            detached: HashMap::new(),
-        };
-        if let Some(run) = &pass.result.pending {
-            for (topic, path) in run.detached_paths().await? {
-                pass.detached(topic, [path]);
-            }
-        }
-        Ok(pass)
+        Reconciliation::load(result, false).await
     }
+    pub(in crate::swarm) async fn publish_early(
+        &mut self,
+        mut pass: Reconciliation,
+        evidence: Evidence,
+    ) -> Result<bool> {
+        self.apply_search(&mut pass, evidence).await;
+        for error in pass.result.errors {
+            warn!("early scan match deferred to final reconciliation: {error}");
+        }
+        for topic in &pass.changed {
+            self.refresh_verified_torrent(*topic).await?;
+        }
+        Ok(!pass.changed.is_empty())
+    }
+
     pub(in crate::swarm) async fn finish_scan(
         &mut self,
         mut pass: Reconciliation,

@@ -18,6 +18,7 @@ use crate::swarm::commands::Command;
 use crate::web::ScanTracker;
 use crate::web::events::{EventTx, StateEvent};
 
+mod early;
 mod manifests;
 
 enum ScanRequest {
@@ -184,7 +185,9 @@ impl SeedingLoop {
         progress_tx: mpsc::Sender<ScanProgress>,
         startup: bool,
     ) -> anyhow::Result<ScanResult> {
-        let scan = self.catalog.directory_scan();
+        let (notify, mut lease) = mpsc::channel(1);
+        let scan = self.catalog.directory_scan().with_matching(notify);
+        let mut early = early::Early::default();
         let (tx, mut batches) = mpsc::channel(1);
         let mut detached = Vec::new();
         let progress = progress_tx.clone();
@@ -207,15 +210,41 @@ impl SeedingLoop {
         if startup {
             self.resume_seeding().await;
         }
+        let mut registration = None;
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
+            if !early.busy()
+                && let Some(done) = registration.take()
+            {
+                break done;
+            }
             tokio::select! {
-                Some(result) = work.join_next() => break result??,
+                Some(result) = work.join_next() => registration=Some(result??),
+                Some(run)=lease.recv()=>early.start(run),
+                _=tick.tick(),if early.ready() && registration.is_none()=>{
+                    if let Err(e)=early.schedule(&self.catalog,&detached).await{
+                        early.defer(e);
+                    }
+                }
+                done=early.completed(),if early.busy()=>{
+                    match early.publish(&mut self.catalog,done).await{
+                        Ok(true)=>self.emit_event(),
+                        Ok(false)=>{},
+                        Err(e)=>early.defer(e),
+                    }
+                }
                 Some(batch) = batches.recv() => {
+                    early.invalidate();
                     let result = observe_ingest("catalog.scan_edits", self.catalog.commit_scan_batch(batch.files)).await;
                     let _ = batch.reply.send(result);
                 }
-                result = self.manifests.completed(), if self.manifests.running() => self.complete_manifest(result).await,
+                result = self.manifests.completed(), if self.manifests.running() => {
+                    early.invalidate();
+                    self.complete_manifest(result).await;
+                }
                 Some(other) = self.rx.recv() => {
+                    if !matches!(other,Command::Scan{..}){early.invalidate();}
                     let stage = match &other {
                         Command::AddTorrent { .. } => "catalog.scan_edits.blocked_by_add_torrent",
                         Command::RegisterMetainfo { .. } => "catalog.scan_edits.blocked_by_registration",
@@ -437,6 +466,7 @@ impl SeedingLoop {
 
 #[cfg(test)]
 mod tests {
+    mod early;
     mod matching;
     use super::*;
     use crate::swarm::commands::CommandQueue;

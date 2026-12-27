@@ -15,6 +15,8 @@ use walkdir::WalkDir;
 use super::OwnDb;
 use crate::storage::file_store::metadata_mtime_ns;
 
+mod matches;
+pub(crate) use matches::{EARLY_BYTES, MatchPage};
 mod observation;
 mod ready;
 mod retries;

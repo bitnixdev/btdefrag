@@ -411,6 +411,7 @@ impl FileStore {
         files: Vec<PreparedFile>,
     ) -> Result<Vec<Result<Registration>>> {
         let mut rows = Vec::with_capacity(files.len());
+        let mut matching = Vec::new();
         let started = std::time::Instant::now();
         for file in files {
             let PreparedFile {
@@ -419,7 +420,7 @@ impl FileStore {
                 identity,
                 claim,
             } = file;
-            if let Some(claim) = claim
+            if let Some(claim) = &claim
                 && !claim.current(tx, &path).await?
             {
                 rows.push(Err(anyhow::anyhow!(
@@ -471,12 +472,16 @@ impl FileStore {
             let edited =
                 OwnDb::store_location(tx, id, &path, stamp.inode, stamp.device, Some(stamp.mtime))
                     .await?;
+            if let Some(claim) = claim {
+                matching.push((claim, path.clone(), id, stamp.size));
+            }
             rows.push(Ok(Registration {
                 path,
                 result,
                 edited,
             }));
         }
+        Claim::enqueue_matches(tx, &matching).await?;
         log::debug!(
             "ingest registration rows={} transaction_us={}",
             rows.len(),
