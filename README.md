@@ -19,7 +19,9 @@ cargo build --workspace --locked --release
 ./target/release/btdefrag-server
 ```
 
-Directory scans hash up to four files concurrently by default (limited by available CPU parallelism). Use `--scan-workers N` or `BTDEFRAG_SCAN_WORKERS=N` (1–32) on the server to tune concurrency. Start low on spinning disks; more concurrent reads can increase seeking. The dashboard reports average hashing throughput, file rate, logical bytes remaining and estimated hashing time, excluding the initial walk and final torrent matching. Unchanged files count toward progress without counting as bytes hashed.
+Directory scans start hashing as paths are discovered. The server defaults to one concurrent hash per available CPU (up to 32; four if CPU availability is unknown). Use `--scan-workers N` or `BTDEFRAG_SCAN_WORKERS=N` (1–32) to override it. Start low on spinning disks; concurrent reads can increase seeking. Each active hash of a file at least 8 MiB uses a reader thread and two 256 KiB buffers.
+
+Interrupted scans resume at startup when the original roots are available. The dashboard reports average hashing throughput, file rate, logical bytes remaining and estimated hashing time. Remaining bytes can grow during discovery. Unchanged files and hardlinks that reuse a digest advance logical progress without counting the same bytes again.
 
 State lives in SQLite under the platform data directory (`btdefrag/btdefrag.db`; override with `--db` / `BTDEFRAG_DB`). Set `BITMAGNET_DB` to a PostgreSQL connection string for Bitmagnet search and alternative lookup.
 

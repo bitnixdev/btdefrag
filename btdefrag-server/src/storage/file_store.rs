@@ -3,7 +3,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use log::debug;
+mod hashing;
+pub(crate) use hashing::ScanHashes;
 use sha2::{Digest, Sha256};
 
 use crate::bep::bep_0052::merkle::StreamingMerkleRoot;
@@ -20,7 +21,7 @@ pub enum RegisterResult {
     AlreadyKnown(i64),
 }
 
-#[derive(PartialEq, Eq, sqlx::FromRow)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct Stamp {
     pub(crate) size: i64,
     pub(crate) inode: i64,
@@ -42,6 +43,7 @@ impl From<&std::fs::Metadata> for Stamp {
 enum Identity {
     Known(i64),
     Hashed(ScanDigest),
+    Shared(ScanDigest),
     Restored(ScanDigest),
 }
 
@@ -123,15 +125,15 @@ impl FileStore {
     pub(crate) async fn prepare(
         &self,
         path: &Path,
-        bytes: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        scan: Option<std::sync::Arc<ScanHashes>>,
     ) -> Result<PreparedFile> {
-        self.prepare_observed(path, bytes, None).await
+        self.prepare_observed(path, scan, None).await
     }
 
     pub(super) async fn prepare_observed(
         &self,
         path: &Path,
-        bytes: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        scan: Option<std::sync::Arc<ScanHashes>>,
         observation: Option<Observation>,
     ) -> Result<PreparedFile> {
         if observation.is_some() {
@@ -163,23 +165,7 @@ impl FileStore {
         } else if let Some(digest) = restored {
             Identity::Restored(digest)
         } else {
-            let (sha, root, size, inode, device, mtime) = tokio::task::spawn_blocking(move || {
-                FileDigest::new(&canonical).hash_counted(bytes.as_deref())
-            })
-            .await
-            .context("hash worker failed")??;
-            anyhow::ensure!(
-                stamp
-                    == Stamp {
-                        size,
-                        inode,
-                        device,
-                        mtime
-                    },
-                "file changed before hashing: {path}"
-            );
-            debug!("SHA-256 {} -> {}", path, hex::encode(sha));
-            Identity::Hashed(ScanDigest { sha, root })
+            Identity::hash(canonical, stamp, &meta, scan).await?
         };
         Ok(PreparedFile {
             path,
@@ -195,7 +181,7 @@ impl FileStore {
         &self,
         files: &[PreparedFile],
     ) -> Result<std::ops::RangeInclusive<i64>> {
-        let mut tx = self.db.begin_scan_batch().await?;
+        let mut digests = Vec::with_capacity(files.len());
         let mut receipts = Vec::with_capacity(files.len());
         for file in files {
             let claim = file
@@ -203,8 +189,8 @@ impl FileStore {
                 .as_ref()
                 .context("scan file without observation")?;
             let known = match &file.identity {
-                Identity::Hashed(digest) => {
-                    claim.stage(&mut tx, &file.path, digest).await?;
+                Identity::Hashed(digest) | Identity::Shared(digest) => {
+                    digests.push((claim, file.path.as_str(), digest));
                     None
                 }
                 Identity::Restored(_) => None,
@@ -217,6 +203,8 @@ impl FileStore {
                 matches!(file.identity, Identity::Hashed(_)),
             ));
         }
+        let mut tx = self.db.begin_scan_batch().await?;
+        Claim::stage(&mut tx, &digests).await?;
         let range = Receipt::publish(&mut tx, &receipts).await?;
         tx.commit().await?;
         Ok(range)
@@ -284,6 +272,7 @@ impl FileStore {
                     (id, RegisterResult::AlreadyKnown(id))
                 }
                 Identity::Hashed(ScanDigest { sha, root })
+                | Identity::Shared(ScanDigest { sha, root })
                 | Identity::Restored(ScanDigest { sha, root }) => {
                     let id = OwnDb::store_digest(
                         &mut tx,
@@ -404,7 +393,7 @@ impl FileDigest<'_> {
         self.hash_counted(None)
     }
 
-    pub(super) fn hash_counted(
+    pub(crate) fn hash_counted(
         &self,
         bytes: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<([u8; 32], Option<[u8; 32]>, i64, i64, i64, i64)> {

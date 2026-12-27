@@ -25,6 +25,7 @@ pub(crate) struct Claim {
     pub(super) generation: i64,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Digest {
     pub sha: [u8; 32],
     pub root: Option<[u8; 32]>,
@@ -78,44 +79,64 @@ impl Digest {
 }
 
 impl Claim {
+    // Use identical exclusion rules for lookup, staging, and publication.
+    // w is a bound work item; i is the current scan_inputs row.
+    const ACTIVE: &'static str = "
+        i.path = w.path AND i.generation = w.generation
+        AND EXISTS (SELECT 1 FROM scan_observations o JOIN scan_runs r ON r.id=o.run_id
+                    WHERE o.run_id=w.run_id AND o.path=w.path AND r.retired=0)
+        AND NOT EXISTS (SELECT 1 FROM scan_exclusions e WHERE e.run_id=w.run_id
+                        AND e.subtree=0 AND e.path IN (w.path,w.canonical))
+        AND NOT EXISTS (SELECT 1 FROM scan_exclusions e WHERE e.run_id=w.run_id
+                        AND e.subtree=1 AND (e.path IN (w.path,w.canonical)
+                          OR instr(w.path,e.path||'/')=1 OR instr(w.canonical,e.path||'/')=1))";
+
     pub(crate) async fn current(
         &self,
         conn: &mut SqliteConnection,
         canonical: &str,
     ) -> Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM scan_observations o JOIN scan_inputs i USING(path)
-                JOIN scan_runs r ON r.id=o.run_id
-                WHERE o.run_id=?1 AND o.path=?2 AND i.generation=?3 AND r.retired=0
-                  AND NOT EXISTS (SELECT 1 FROM scan_exclusions
-                                  WHERE run_id=?1 AND subtree=0 AND path IN (?2,?4))
-                  AND NOT EXISTS (SELECT 1 FROM scan_exclusions
-                                  WHERE run_id=?1 AND subtree=1 AND
-                                  (path IN (?2,?4) OR instr(?2,path||'/')=1 OR instr(?4,path||'/')=1))
-            )"
-        ).bind(self.run_id).bind(&self.path).bind(self.generation).bind(canonical).fetch_one(conn).await?)
+        static CURRENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "WITH w(run_id,path,generation,canonical) AS (VALUES (?,?,?,?))
+             SELECT EXISTS (SELECT 1 FROM w CROSS JOIN scan_inputs i WHERE {})",
+                Claim::ACTIVE
+            )
+        });
+        Ok(sqlx::query_scalar(&CURRENT)
+            .bind(self.run_id)
+            .bind(&self.path)
+            .bind(self.generation)
+            .bind(canonical)
+            .fetch_one(conn)
+            .await?)
     }
 
     pub(crate) async fn stage(
-        &self,
         tx: &mut SqliteConnection,
-        canonical: &str,
-        digest: &Digest,
+        digests: &[(&Self, &str, &Digest)],
     ) -> Result<()> {
-        // A revoked result is rejected per file by commit_batch, not a reason
-        // to roll back the rest of this batch.
-        if self.current(tx, canonical).await? {
-            sqlx::query(
-                "UPDATE scan_inputs SET sha256=?, pieces_root=? WHERE path=? AND generation=?",
-            )
-            .bind(digest.sha.as_slice())
-            .bind(digest.root.as_ref().map(|r| r.as_slice()))
-            .bind(&self.path)
-            .bind(self.generation)
+        if digests.is_empty() {
+            return Ok(());
+        }
+        // One writer round trip per batch. The catalog will reject revoked
+        // receipts individually, so a stale claim cannot roll back its peers.
+        let mut query =
+            sqlx::QueryBuilder::new("WITH w(run_id,path,generation,canonical,sha,root) AS (");
+        query.push_values(digests, |mut row, (claim, canonical, digest)| {
+            row.push_bind(claim.run_id)
+                .push_bind(&claim.path)
+                .push_bind(claim.generation)
+                .push_bind(*canonical)
+                .push_bind(digest.sha.as_slice())
+                .push_bind(digest.root.as_ref().map(|r| r.as_slice()));
+        });
+        query
+            .push(") UPDATE scan_inputs AS i SET sha256=w.sha, pieces_root=w.root FROM w WHERE ")
+            .push(Self::ACTIVE)
+            .build()
             .execute(tx)
             .await?;
-        }
         Ok(())
     }
 }

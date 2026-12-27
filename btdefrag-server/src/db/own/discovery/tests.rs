@@ -160,6 +160,55 @@ async fn overlapping_roots_preserve_hidden_policy_links_and_walk_errors() -> Res
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardlinks_share_hash_work_but_every_location_is_verified() -> Result<()> {
+    use crate::storage::scan::ScanProgress;
+    let dir = tempfile::tempdir()?;
+    let original = dir.path().join("original");
+    let data = vec![0xb7; 512 * 1024 + 13];
+    fs::write(&original, &data)?;
+    // A byte-identical, separate inode still needs its own proof.
+    fs::write(dir.path().join("copy"), &data)?;
+    for i in 0..(PAGE + 7) {
+        fs::hard_link(&original, dir.path().join(format!("alias-{i}")))?;
+    }
+    for workers in [1, 4, 24] {
+        let db = OwnDb::connect_in_memory().await?;
+        let store = FileStore::new(db.clone());
+        let scan = DirectoryScan::new(store.clone()).with_workers(Some(workers));
+        let paths = [dir.path().display().to_string()];
+        let (progress, mut events) = mpsc::channel(64);
+        let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
+        let catalog = async {
+            while let Some(batch) = rx.recv().await {
+                let _ = batch.reply.send(store.commit_batch(batch.files).await);
+            }
+        };
+        let (result, ()) =
+            tokio::join!(scan.run(&paths, false, &progress, Some(tx), false), catalog);
+        let result = result?;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.files_registered + result.files_skipped,
+            (PAGE + 9) as u64
+        );
+        let mut last = None;
+        while let Ok(event) = events.try_recv() {
+            if let ScanProgress::Registering { rates, .. } = event {
+                last = Some(rates);
+            }
+        }
+        let rates = last.context("missing hash totals")?;
+        assert_eq!(rates.hashed, 2 * data.len() as u64, "{workers} workers");
+        assert_eq!(rates.remaining, 0);
+        assert_eq!(rates.processed, (PAGE + 9) as u64 * data.len() as u64);
+        let files = db.list_managed_files().await?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].1.len(), PAGE + 9);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn discovery_and_hashing_commit_while_catalog_holds_first_registration() -> Result<()> {
     let dir = tempfile::tempdir()?;

@@ -51,7 +51,7 @@ struct Args {
     #[arg(long, env = "BTDEFRAG_DB")]
     db: Option<PathBuf>,
 
-    /// Concurrent scan hashes (1-32; defaults to available CPUs, capped at 4)
+    /// Concurrent scan hashes (1-32; defaults to available CPUs, capped at 32)
     #[arg(long, env="BTDEFRAG_SCAN_WORKERS",value_parser=clap::value_parser!(u8).range(1..=32))]
     scan_workers: Option<u8>,
 

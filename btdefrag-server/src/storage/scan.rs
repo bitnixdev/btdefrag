@@ -1,11 +1,9 @@
 mod queue;
+mod work;
 
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,7 +14,9 @@ use tokio::sync::{mpsc, oneshot};
 use walkdir::WalkDir;
 
 use crate::db::own::discovery::{Discovery, PendingScan};
-use crate::storage::file_store::{FileStore, PreparedFile, RegisterResult, Registration};
+use crate::storage::file_store::{
+    FileStore, PreparedFile, RegisterResult, Registration, ScanHashes,
+};
 
 enum ScanInput<'a> {
     Inline(&'a [String], bool),
@@ -159,7 +159,7 @@ impl DirectoryScan {
         let concurrency = self.workers.map(usize::from).unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map_or(4, usize::from)
-                .min(4)
+                .min(32)
         });
         anyhow::ensure!(
             (1..=32).contains(&concurrency),
@@ -222,28 +222,10 @@ impl DirectoryScan {
         let mut edited_paths = Vec::new();
         let mut current = PathBuf::new();
         let started = Instant::now();
-        let bytes = Arc::new(AtomicU64::new(0));
+        let hashes = Arc::new(ScanHashes::default());
         let mut accounted = 0u64;
         let mut hashed_done = 0u64;
-        let work = paths
-            .map(|entry| {
-                let bytes = bytes.clone();
-                let store = self.file_store.clone();
-                // A lookup must keep polling even while the catalog waits for a
-                // write connection. Never park a pooled connection in the stream.
-                async move {
-                    let (path, len, observation) = entry?;
-                    tokio::spawn(async move {
-                        let result = store
-                            .prepare_observed(&path, Some(bytes), observation)
-                            .await;
-                        (path, len, result)
-                    })
-                    .await
-                    .context("scan worker failed")
-                }
-            })
-            .buffer_unordered(concurrency);
+        let work = work::scheduled(paths, self.file_store.clone(), hashes.clone(), concurrency);
         let chunks = tokio_stream::StreamExt::chunks_timeout(work, 32, Duration::from_millis(100));
         tokio::pin!(chunks);
         let mut timer = tokio::time::interval(Duration::from_secs(1));
@@ -318,7 +300,7 @@ impl DirectoryScan {
             let snapshot = *totals.borrow();
             let files_found = snapshot.files;
             let total = snapshot.bytes;
-            let hashed = bytes.load(Ordering::Relaxed);
+            let hashed = hashes.counted_bytes();
             let processed = accounted
                 .saturating_add(hashed.saturating_sub(hashed_done))
                 .min(total);
@@ -395,78 +377,6 @@ mod tests {
         }
         tx.send(42).unwrap();
         assert_eq!(task.await.unwrap().unwrap(), 42);
-    }
-
-    /// Compare the same warm files with and without discovery and SQLite registration.
-    /// Run with --release --ignored --nocapture; use a fresh WAL database per scan.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "manual ingest baseline; writes up to 384 MiB to a temporary directory"]
-    async fn scan_throughput() -> Result<()> {
-        use crate::storage::file_store::FileDigest;
-        use rand::{RngCore, SeedableRng};
-
-        for (workload, count, sizes) in [
-            ("small", 2048, &[4096, 16384, 65536][..]),
-            ("large", 48, &[8 << 20][..]),
-            (
-                "mixed",
-                288,
-                &[1024, 16384, 65536, 1 << 20, 8 << 20, 4096, 8192, 32768][..],
-            ),
-        ] {
-            let dir = tempfile::tempdir()?;
-            let root = dir.path().join("input");
-            std::fs::create_dir(&root)?;
-            let mut rng = rand::rngs::StdRng::seed_from_u64(0x51ca);
-            let mut paths = Vec::new();
-            let mut total = 0u64;
-            for i in 0..count {
-                let mut data = vec![0; sizes[i % sizes.len()]];
-                rng.fill_bytes(&mut data);
-                let path = root.join(i.to_string());
-                std::fs::write(&path, &data)?;
-                paths.push(path);
-                total += data.len() as u64;
-            }
-
-            for n in [4, 8, 12, 16, 24] {
-                let bytes = Arc::new(AtomicU64::new(0));
-                let start = Instant::now();
-                let mut hashes = futures::stream::iter(paths.iter().cloned())
-                    .map(|path| {
-                        let bytes = bytes.clone();
-                        tokio::task::spawn_blocking(move || {
-                            FileDigest::new(&path).hash_counted(Some(&bytes))
-                        })
-                    })
-                    .buffer_unordered(n);
-                while let Some(result) = hashes.next().await {
-                    result??;
-                }
-                let standalone = start.elapsed();
-                assert_eq!(bytes.load(Ordering::Relaxed), total);
-
-                let db = OwnDb::connect(&dir.path().join(format!("{n}.db"))).await?;
-                let scan = DirectoryScan::new(FileStore::new(db)).with_workers(Some(n as u8));
-                let (tx, _) = mpsc::channel(1);
-                let start = Instant::now();
-                let result = scan
-                    .scan_directories(&[root.display().to_string()], false, &tx)
-                    .await?;
-                let elapsed = start.elapsed();
-                assert!(result.errors.is_empty(), "{:?}", result.errors);
-                assert_eq!(result.files_registered, count as u64);
-                assert_eq!(result.seen_files.len(), count);
-                let mib = total as f64 / 1048576.0;
-                eprintln!(
-                    "{workload} workers={n} files={count} MiB={mib:.1} standalone_MiB_s={:.1} scan_MiB_s={:.1} efficiency={:.1}%",
-                    mib / standalone.as_secs_f64(),
-                    mib / elapsed.as_secs_f64(),
-                    100.0 * standalone.as_secs_f64() / elapsed.as_secs_f64()
-                );
-            }
-        }
-        Ok(())
     }
 
     #[tokio::test]
