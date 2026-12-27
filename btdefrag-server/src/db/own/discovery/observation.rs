@@ -10,6 +10,9 @@ use crate::storage::file_store::Stamp;
 pub(crate) struct Observation {
     pub(super) cursor: i64,
     pub(super) observed_size: i64,
+    pub(super) failures: u32,
+    pub(super) retry_at_ms: Option<i64>,
+    pub(super) terminal_error: Option<String>,
     #[sqlx(flatten)]
     pub(super) claim: Claim,
     #[sqlx(flatten)]

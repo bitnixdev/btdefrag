@@ -17,6 +17,8 @@ use crate::storage::file_store::metadata_mtime_ns;
 
 mod observation;
 mod ready;
+mod retries;
+pub(crate) use retries::{Retry, RetryQueue};
 mod recovery;
 pub(crate) use observation::{Claim, Digest, Observation};
 pub(crate) use ready::Receipt;
@@ -264,6 +266,7 @@ impl Discovery {
     async fn page(&self, cursor: i64, remaining: u64) -> Result<Vec<Observation>> {
         Ok(sqlx::query_as(
             "SELECT o.id AS cursor, o.run_id, o.path, o.size AS observed_size,
+                    o.failures, o.retry_at_ms, o.terminal_error,
                     i.generation, i.device, i.inode, i.size, i.mtime_ns AS mtime,
                     i.sha256, i.pieces_root
              FROM scan_observations o JOIN scan_inputs i USING(path)

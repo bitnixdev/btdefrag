@@ -74,8 +74,10 @@ impl Identity {
                             device,
                             mtime
                         },
-                    "file changed before hashing: {}",
-                    canonical.display()
+                    std::io::Error::new(
+                        std::io::ErrorKind::ResourceBusy,
+                        format!("file changed before hashing: {}", canonical.display())
+                    )
                 );
                 log::debug!("SHA-256 {} -> {}", canonical.display(), hex::encode(sha));
                 Ok::<_, anyhow::Error>(ScanDigest { sha, root })

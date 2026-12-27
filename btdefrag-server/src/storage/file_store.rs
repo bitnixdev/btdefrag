@@ -476,8 +476,10 @@ impl FileDigest<'_> {
                 && on_path.dev() == before.dev()
                 && on_path.len() == before.len()
                 && path_mtime == before_mtime,
-            "file changed while hashing: {}",
-            self.0.display()
+            std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                format!("file changed while hashing: {}", self.0.display())
+            )
         );
         Ok((
             hasher.finalize().into(),
@@ -493,6 +495,24 @@ impl FileDigest<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replaced_input_returns_retryable_error_not_the_new_digest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        std::fs::write(&path, b"original")?;
+        let meta = path.metadata()?;
+        let stamp = Stamp::from(&meta);
+        std::fs::write(&path, b"replacement")?;
+        let Err(error) = Identity::hash(path, stamp, &meta, None).await else {
+            panic!("accepted replacement for an earlier observation")
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::ResourceBusy
+        );
+        Ok(())
+    }
 
     #[test]
     fn pipelined_digest_matches_serial_across_buffer_and_merkle_boundaries() -> Result<()> {

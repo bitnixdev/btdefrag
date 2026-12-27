@@ -225,7 +225,13 @@ impl DirectoryScan {
         let hashes = Arc::new(ScanHashes::default());
         let mut accounted = 0u64;
         let mut hashed_done = 0u64;
-        let work = work::scheduled(paths, self.file_store.clone(), hashes.clone(), concurrency);
+        let work = work::scheduled(
+            paths,
+            self.file_store.clone(),
+            hashes.clone(),
+            concurrency,
+            discovery.clone(),
+        );
         let chunks = tokio_stream::StreamExt::chunks_timeout(work, 32, Duration::from_millis(100));
         tokio::pin!(chunks);
         let mut timer = tokio::time::interval(Duration::from_secs(1));
