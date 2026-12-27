@@ -3,6 +3,72 @@ use super::OwnDb;
 use crate::storage::file_store::Stamp;
 use anyhow::{Context, Result, ensure};
 use sqlx::{SqliteConnection, types::Json};
+use std::os::unix::fs::MetadataExt;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChangeTime(i64, i64);
+
+impl From<&std::fs::Metadata> for ChangeTime {
+    fn from(meta: &std::fs::Metadata) -> Self {
+        Self(meta.ctime(), meta.ctime_nsec())
+    }
+}
+
+pub(crate) struct WholeFile<'a> {
+    pub(crate) before: ChangeTime,
+    pub(crate) pieces: &'a [[u8; 20]],
+}
+
+impl WholeFile<'_> {
+    async fn credit(
+        &self,
+        tx: &mut SqliteConnection,
+        slot: &super::MatchableTorrentFile,
+    ) -> Result<()> {
+        let count = self.pieces.len() as i64;
+        ensure!(
+            slot.size > 0
+                && slot.piece_length > 0
+                && count == 1 + (slot.size - 1) / slot.piece_length
+                && slot.file_offset == 0
+                && slot.file_index == 0
+                && slot.current_disk_path.is_none()
+                && slot.bound_file_id.is_none()
+                && slot.meta_version == super::TorrentVersion::V1Only,
+            "not a whole v1 file"
+        );
+        // Compare each ordered hash in SQLite without round trips per piece.
+        // The unique (topic,index) key and exact row count forbid gaps/extras.
+        let current:bool=sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM torrents t WHERE t.info_hash=?1
+              AND t.state='registered' AND t.meta_version=?2 AND t.piece_length=?3 AND t.total_size=?4
+              AND NOT EXISTS(SELECT 1 FROM manifest_matches WHERE info_hash=?1)
+              AND (SELECT count(*) FROM torrent_files WHERE info_hash=?1 AND file_index<>0)=0
+              AND EXISTS(SELECT 1 FROM torrent_files WHERE info_hash=?1 AND file_index=0 AND is_padding=0)
+              AND (SELECT count(*) FROM torrent_pieces WHERE info_hash=?1)=?5)"
+        ).bind(&slot.info_hash).bind(slot.meta_version.to_db_int()).bind(slot.piece_length).bind(slot.size).bind(count)
+        .fetch_one(&mut *tx).await?;
+        ensure!(current, "verified layout superseded");
+        let updated = sqlx::query(
+            "UPDATE torrent_pieces SET have=1 WHERE info_hash=?1
+             AND piece_index>=0 AND piece_index<?2 AND sha1_hash=substr(?3,1+piece_index*20,20)",
+        )
+        .bind(&slot.info_hash)
+        .bind(count)
+        .bind(self.pieces.as_flattened())
+        .execute(&mut *tx)
+        .await?;
+        ensure!(
+            updated.rows_affected() == count as u64,
+            "verified pieces superseded"
+        );
+        sqlx::query("UPDATE torrents SET state='seeding' WHERE info_hash=?")
+            .bind(&slot.info_hash)
+            .execute(tx)
+            .await?;
+        Ok(())
+    }
+}
 
 /// A scan proves one previously registered location. Unlike an explicit
 /// import, publishing a match must never recreate or reassign that path.
@@ -19,9 +85,10 @@ pub struct ScanCandidate {
 }
 
 impl ScanCandidate {
-    pub(crate) fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<ChangeTime> {
         let meta = std::fs::symlink_metadata(&self.disk_path)?;
-        self.check_metadata(&meta)
+        self.check_metadata(&meta)?;
+        Ok(ChangeTime::from(&meta))
     }
     fn check_metadata(&self, meta: &std::fs::Metadata) -> Result<()> {
         let stamp = Stamp::from(meta);
@@ -41,9 +108,16 @@ impl ScanCandidate {
         db: &OwnDb,
         slot: &super::MatchableTorrentFile,
         run: Option<&super::discovery::Discovery>,
+        verified: Option<WholeFile<'_>>,
     ) -> Result<()> {
         let meta = tokio::fs::symlink_metadata(&self.disk_path).await?;
         self.check_metadata(&meta)?;
+        if let Some(proof) = &verified {
+            ensure!(
+                self.size == slot.size && ChangeTime::from(&meta) == proof.before,
+                "verified candidate changed"
+            );
+        }
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
         if let Some(run) = run {
@@ -72,6 +146,9 @@ impl ScanCandidate {
             .bind(self.file_id).bind(self.inode).bind(self.device).bind(self.mtime_ns).bind(self.size).bind(slot.bound_file_id)
             .fetch_one(&mut *tx).await?;
         ensure!(current, "scan binding superseded");
+        if let Some(proof) = verified {
+            proof.credit(&mut tx, slot).await?;
+        }
         OwnDb::bind_file(
             &mut tx,
             &slot.info_hash,
