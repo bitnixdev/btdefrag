@@ -124,6 +124,7 @@ mod tests {
                 .execute(&db.pool)
                 .await?;
             let slots = db.list_matchable_torrent_files().await?;
+            assert_eq!(db.matchable_topic(&slots[0]).await?, slots);
             let mut offset = 0;
             let mut iter = slots.iter();
             for (i, &size) in sizes.iter().enumerate() {

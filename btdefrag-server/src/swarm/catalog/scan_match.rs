@@ -395,16 +395,21 @@ impl SeedCatalog {
                     return Ok(None);
                 }
             }
-            let slots: HashMap<_, _> = db
-                .list_matchable_torrent_files()
-                .await?
-                .into_iter()
-                .map(|s| ((s.info_hash.clone(), s.file_index), s))
-                .collect();
-            let current = evidence.metas.iter().all(|m| {
-                slots.get(&(m.slot.info_hash.clone(), m.slot.file_index)) == Some(&m.slot)
-            });
-            Ok(current.then_some(evidence))
+            // Targets are grouped by topic, in layout order. The snapshot
+            // may omit slots (padding, paused or complete), so compare by
+            // actual file index rather than position in the target vector.
+            for targets in evidence.metas.chunk_by(|a, b| a.info_hash == b.info_hash) {
+                let slots = db.matchable_topic(&targets[0].slot).await?;
+                let mut current = slots.iter();
+                for target in targets {
+                    if current.find(|slot| slot.file_index >= target.slot.file_index)
+                        != Some(&target.slot)
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(Some(evidence))
         }
     }
 

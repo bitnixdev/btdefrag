@@ -27,6 +27,17 @@ pub(crate) use updates::Admission;
 mod admission_faults;
 mod web_seeds;
 
+struct SlotLayout<'a> {
+    info_hash: &'a [u8],
+    piece_length: i64,
+    meta_version: TorrentVersion,
+    torrent_state: TorrentState,
+}
+enum SlotSelection<'a> {
+    Snapshot(Option<&'a [i64]>),
+    Recheck,
+}
+
 /// btdefrag's own SQLite database for tracking managed files,
 /// locations, and torrent memberships.
 #[derive(Clone)]
@@ -737,9 +748,55 @@ impl OwnDb {
                 }
                 budget -= total_size;
             }
-            let meta_version = TorrentVersion::from_db_int(meta_version_int);
-            let alignment = meta_version.implicit_alignment(piece_length);
-            let files = sqlx::query_as::<
+            let layout = SlotLayout {
+                info_hash: &info_hash,
+                piece_length,
+                meta_version: TorrentVersion::from_db_int(meta_version_int),
+                torrent_state,
+            };
+            self.append_slots(layout, SlotSelection::Snapshot(early), &mut results)
+                .await?;
+        }
+        Ok(results)
+    }
+
+    /// Recheck a probed topic without another catalog-wide metadata pass.
+    /// The uncorrelated EXISTS checks the expected header and current
+    /// download eligibility in the same read as the file bindings.
+    pub(crate) async fn matchable_topic(
+        &self,
+        expected: &MatchableTorrentFile,
+    ) -> Result<Vec<MatchableTorrentFile>> {
+        let layout = SlotLayout {
+            info_hash: &expected.info_hash,
+            piece_length: expected.piece_length,
+            meta_version: expected.meta_version,
+            torrent_state: expected.torrent_state,
+        };
+        let mut results = Vec::new();
+        self.append_slots(layout, SlotSelection::Recheck, &mut results)
+            .await?;
+        Ok(results)
+    }
+
+    async fn append_slots(
+        &self,
+        layout: SlotLayout<'_>,
+        selection: SlotSelection<'_>,
+        results: &mut Vec<MatchableTorrentFile>,
+    ) -> Result<()> {
+        let SlotLayout {
+            info_hash,
+            piece_length,
+            meta_version,
+            torrent_state,
+        } = layout;
+        let early = match selection {
+            SlotSelection::Snapshot(sizes) => sizes,
+            SlotSelection::Recheck => None,
+        };
+        let alignment = meta_version.implicit_alignment(piece_length);
+        let files = sqlx::query_as::<
                 _,
                 (
                     i32,
@@ -767,73 +824,85 @@ impl OwnDb {
                          WHERE tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index), 0) AS bound_paused
                  FROM torrent_files tf
                  WHERE tf.info_hash = ?1
+                   AND (NOT ?2 OR EXISTS(
+                     SELECT 1 FROM torrents t
+                     WHERE t.info_hash=?1 AND t.piece_length=?3 AND t.meta_version=?4 AND t.state=?5
+                       AND NOT EXISTS(
+                         SELECT 1 FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
+                         WHERE ds.info_hash=?1 AND d.state IN ('pending','downloading')
+                       )
+                   ))
                  ORDER BY tf.file_index",
             )
-            .bind(&info_hash)
+            .bind(info_hash)
+            .bind(matches!(selection,SlotSelection::Recheck))
+            .bind(piece_length)
+            .bind(meta_version.to_db_int())
+            .bind(torrent_state)
             .fetch_all(&self.pool)
             .await
             .context("list_matchable_torrent_files: query files failed")?;
 
-            let start = results.len();
-            let mut offset = 0i64;
-            for (
+        let start = results.len();
+        let mut offset = 0i64;
+        for (
+            file_index,
+            path_in_torrent,
+            size,
+            disk_path,
+            is_padding,
+            pieces_root,
+            bound_file_id,
+            bound_file_size,
+            bound_paused,
+        ) in files
+        {
+            if size > 0
+                && let Some(align) = alignment
+            {
+                offset = align.aligned_end(offset);
+            }
+            let file_offset = offset;
+            offset += size;
+            if is_padding {
+                continue;
+            }
+            let current_disk_path = disk_path.filter(|p| !p.is_empty());
+            if let Some(sizes) = early
+                && (current_disk_path.is_some()
+                    || bound_file_id.is_some()
+                    || !sizes.contains(&size))
+            {
+                continue;
+            }
+            results.push(MatchableTorrentFile {
+                info_hash: info_hash.to_vec(),
                 file_index,
                 path_in_torrent,
                 size,
-                disk_path,
-                is_padding,
+                piece_length,
+                file_offset,
+                meta_version,
+                torrent_state,
                 pieces_root,
+                current_disk_path,
                 bound_file_id,
                 bound_file_size,
-                bound_paused,
-            ) in files
-            {
-                if size > 0
-                    && let Some(align) = alignment
-                {
-                    offset = align.aligned_end(offset);
-                }
-                let file_offset = offset;
-                offset += size;
-                if is_padding {
-                    continue;
-                }
-                let current_disk_path = disk_path.filter(|p| !p.is_empty());
-                if let Some(sizes) = early
-                    && (current_disk_path.is_some()
-                        || bound_file_id.is_some()
-                        || !sizes.contains(&size))
-                {
-                    continue;
-                }
-                results.push(MatchableTorrentFile {
-                    info_hash: info_hash.clone(),
-                    file_index,
-                    path_in_torrent,
-                    size,
-                    piece_length,
-                    file_offset,
-                    meta_version,
-                    torrent_state,
-                    pieces_root,
-                    current_disk_path,
-                    bound_file_id,
-                    bound_file_size,
-                    bound_paused: bound_paused != 0,
-                    have_pieces: 0,
-                    total_pieces: 0,
-                });
-            }
-            self.count_slot_pieces(&info_hash, &mut results[start..])
-                .await
-                .with_context(|| {
-                    format!(
-                        "list_matchable_torrent_files: count pieces for {}",
-                        hex::encode(&info_hash)
-                    )
-                })?;
+                bound_paused: bound_paused != 0,
+                have_pieces: 0,
+                total_pieces: 0,
+            });
         }
-        Ok(results)
+        self.count_slot_pieces(info_hash, &mut results[start..])
+            .await
+            .with_context(|| {
+                format!(
+                    "list_matchable_torrent_files: count pieces for {}",
+                    hex::encode(info_hash)
+                )
+            })?;
+
+        Ok(())
     }
 
     /// List all managed files with their locations.

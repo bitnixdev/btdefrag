@@ -5,6 +5,92 @@ use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+/// A complete leading file and zero-length middle slot are absent from
+/// the probe list. Recheck by file index, not compressed probe position.
+#[tokio::test]
+async fn sparse_target_recheck_rejects_new_binding_and_active_download() -> anyhow::Result<()> {
+    use crate::db::own::DownloadInput;
+    use sha1::{Digest, Sha1};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let path = root.join("copy");
+    std::fs::write(&path, [7; 16384])?;
+    let db = OwnDb::connect_in_memory().await?;
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    catalog.register_file(&path).await?;
+    let (id, disk_path) = db.find_managed_files_by_size(16384).await?.remove(0);
+    let mut topics = Vec::new();
+    for name in ['x', 'y'] {
+        let mut raw = b"d4:infod5:filesl".to_vec();
+        for (i, size) in [16384, 16384, 0, 16384].into_iter().enumerate() {
+            raw.extend(format!("d6:lengthi{size}e4:pathl1:{i}ee").as_bytes());
+        }
+        raw.extend(format!("e4:name1:{name}12:piece lengthi16384e6:pieces60:").as_bytes());
+        raw.extend(Sha1::digest([7; 16384]).repeat(3));
+        raw.extend(b"ee");
+        let meta = crate::torrent::Metainfo::parse(&raw)?;
+        let topic = meta.info_hash;
+        db.register_manifest(&meta, &[1; 20], None, None).await?;
+        db.replace_torrent_file_binding(&topic, 0, id, &disk_path, "0")
+            .await?;
+        db.mark_pieces_have(&topic, &[0]).await?;
+        topics.push(topic);
+    }
+    let (progress, _) = mpsc::channel(1);
+    let result = catalog
+        .directory_scan()
+        .scan_directories(&[root.display().to_string()], false, &progress)
+        .await?;
+    let mut pass = catalog.begin_reconciliation(result, &progress).await?;
+    let search = catalog.prepare_scan_search(&mut pass).await?.unwrap();
+    let checked = search.evaluate().await?;
+    let checked = catalog
+        .search_current(&pass, checked)
+        .await?
+        .expect("unchanged sparse layouts");
+    db.replace_torrent_file_binding(&topics[1], 3, id, &disk_path, "3")
+        .await?;
+    assert!(catalog.search_current(&pass, checked).await?.is_none());
+    let search = catalog.prepare_scan_search(&mut pass).await?.unwrap();
+    let checked = search.evaluate().await?;
+    let all = db.list_matchable_torrent_files().await?;
+    let expected = topics
+        .iter()
+        .map(|topic| all.iter().find(|s| s.info_hash == *topic).unwrap())
+        .collect::<Vec<_>>();
+    let download = db
+        .create_download(
+            "target",
+            16384,
+            &[DownloadInput {
+                info_hash: topics[0],
+                file_index: 1,
+                file_offset: 16384,
+                torrent: None,
+                direct: None,
+            }],
+        )
+        .await?;
+    assert!(catalog.search_current(&pass, checked).await?.is_none());
+    assert!(db.matchable_topic(expected[0]).await?.is_empty());
+    assert_eq!(
+        db.matchable_topic(expected[1]).await?,
+        db.list_matchable_torrent_files().await?
+    );
+    assert!(db.cancel_resumable_download(download).await?);
+    assert_eq!(db.matchable_topic(expected[0]).await?.len(), 4);
+    db.update_torrent_state(&topics[0], crate::db::own::TorrentState::Stopped)
+        .await?;
+    assert!(db.matchable_topic(expected[0]).await?.is_empty());
+    Ok(())
+}
+
 /// A miss belongs to one target fingerprint, not to the file forever.
 #[tokio::test]
 async fn new_target_reconsiders_a_cached_miss() -> anyhow::Result<()> {
