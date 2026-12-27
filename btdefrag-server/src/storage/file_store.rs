@@ -23,7 +23,7 @@ pub enum RegisterResult {
     AlreadyKnown(i64),
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq, sqlx::FromRow, serde::Serialize)]
 pub(crate) struct Stamp {
     pub(crate) size: i64,
     pub(crate) inode: i64,
@@ -152,6 +152,31 @@ impl FileStore {
         let mut rows = self.commit_batch(vec![prepared]).await?;
         let row = rows.pop().context("missing file registration")??;
         Ok((row.result, row.edited))
+    }
+
+    /// Unlike an explicit import, a managed match may refresh a location
+    /// but must never recreate one that disappeared while checking pieces.
+    pub(crate) async fn refresh_match(
+        &self,
+        attempt: &crate::db::own::matching::Attempt,
+        index: i32,
+        path: &str,
+        expected: Option<i64>,
+    ) -> Result<(crate::db::own::matching::Binding, Vec<String>)> {
+        let file = self.prepare(Path::new(path), None).await?;
+        anyhow::ensure!(file.path == path, "match path redirected");
+        let stamp = file.stamp;
+        let mut tx = self.db.begin_scan_batch().await?;
+        attempt.check(&mut tx, path, expected).await?;
+        let mut rows = Self::register(&mut tx, vec![file]).await?;
+        let row = rows.pop().context("missing candidate registration")??;
+        let id = match row.result {
+            RegisterResult::Registered(id) | RegisterResult::AlreadyKnown(id) => id,
+        };
+        let binding =
+            crate::db::own::matching::Binding::capture(&mut tx, index, id, row.path, stamp).await?;
+        tx.commit().await?;
+        Ok((binding, row.edited))
     }
 
     pub(crate) async fn prepare(

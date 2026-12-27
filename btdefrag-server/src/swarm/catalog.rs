@@ -2391,6 +2391,7 @@ impl SeedCatalog {
         if self.active_swarms.contains_key(&meta.info_hash) {
             return Err(CatalogError::conflict("torrent already seeding").into());
         }
+        let attempt = self.db.begin_matching(meta.info_hash).await?;
         let version = meta.version();
         let info_hash_hex = hex::encode(meta.info_hash);
         let total_pieces = meta.piece_count();
@@ -2452,7 +2453,7 @@ impl SeedCatalog {
         }
 
         let mut torrent_files = Vec::new();
-        let mut memberships: Vec<(i32, i64, String)> = Vec::new();
+        let mut bindings = Vec::new();
         let mut provisional_merkle_indices: Vec<i32> = Vec::new();
 
         for (fm, &current_offset) in meta.file_metas.iter().zip(file_offsets.iter()) {
@@ -2537,48 +2538,49 @@ impl SeedCatalog {
                 _ => false,
             };
 
-            let resolved_path = if prefer_explicit {
-                let (fallback, explicit_outcome) = explicit_fallback.expect("checked above");
-                let fallback_path = fallback.to_string_lossy().into_owned();
-                info!(
-                    "resolved torrent file {:?} via data_directory fallback → {:?}",
-                    fm.path, fallback
-                );
-                match self.file_store.register_file(&fallback).await {
-                    Ok(RegisterResult::Registered(file_id))
-                    | Ok(RegisterResult::AlreadyKnown(file_id)) => {
-                        if explicit_outcome == crate::storage::resolve::MatchOutcome::Mismatch {
+            let candidate = if prefer_explicit {
+                let (fallback, outcome) = explicit_fallback.expect("checked above");
+                Some((None, fallback.to_string_lossy().into_owned(), outcome))
+            } else {
+                matched.map(|(id, path, outcome)| (Some(id), path, outcome))
+            };
+            let resolved_path = if let Some((expected, path, outcome)) = candidate {
+                match self
+                    .file_store
+                    .refresh_match(&attempt, fm.file_index, &path, expected)
+                    .await
+                {
+                    Ok((binding, edited)) => {
+                        self.invalidate_scan_edits(&edited).await?;
+                        if binding.needs_recheck(expected) {
+                            // A stale registered identity may have become a valid
+                            // match on disk. Authenticate the replacement itself.
+                            let check = proof.clone();
+                            let index = fm.file_index;
+                            let size = fm.size;
+                            let refreshed = tokio::task::spawn_blocking(move || {
+                                check.verify_path_sync(
+                                    index,
+                                    current_offset,
+                                    size,
+                                    std::path::Path::new(&path),
+                                )
+                            })
+                            .await?;
+                            anyhow::ensure!(
+                                refreshed == outcome,
+                                "candidate evidence changed during refresh"
+                            );
+                        }
+                        if outcome == MatchOutcome::Mismatch {
                             provisional_merkle_indices.push(fm.file_index);
                         }
-                        memberships.push((fm.file_index, file_id, fm.path.clone()));
-                        if self.db.is_managed_file_paused(file_id).await? {
-                            info!(
-                                "skipping paused file {:?} (file_id={}) during data_directory fallback",
-                                fallback, file_id
-                            );
-                            String::new()
-                        } else {
-                            fallback_path
-                        }
+                        let resolved = binding.resolved_path();
+                        bindings.push(binding);
+                        resolved
                     }
                     Err(e) => {
-                        warn!("failed to register fallback file {:?}: {e}", fallback);
-                        String::new()
-                    }
-                }
-            } else if let Some((_file_id, disk_path, outcome)) = matched {
-                match self.refresh_candidate_identity(&disk_path).await {
-                    Ok(Some(actual_id)) => {
-                        info!(
-                            "resolved torrent file {:?} ({:?}, size={}) → {} (file_id={})",
-                            fm.path, outcome, fm.size, disk_path, actual_id
-                        );
-                        memberships.push((fm.file_index, actual_id, fm.path.clone()));
-                        disk_path
-                    }
-                    Ok(None) => String::new(),
-                    Err(e) => {
-                        warn!("failed to refresh matched file {disk_path}: {e}");
+                        warn!("failed to refresh matched file {path}: {e}");
                         String::new()
                     }
                 }
@@ -2609,30 +2611,7 @@ impl SeedCatalog {
             })
             .await;
 
-        // The layout and verification material were committed together. Do not
-        // overwrite a binding created while this manifest waited for matching.
-        for file in &torrent_files {
-            if !file.disk_path.is_empty() {
-                self.db
-                    .update_torrent_file_disk_path(
-                        &meta.info_hash,
-                        file.file_index,
-                        &file.disk_path,
-                    )
-                    .await?;
-            }
-        }
-        // Create torrent memberships for content-resolved files
-        for (file_index, file_id, path_in_torrent) in &memberships {
-            self.db
-                .insert_torrent_membership(*file_id, &meta.info_hash, *file_index, path_in_torrent)
-                .await?;
-        }
-
-        // Update state to verifying
-        self.db
-            .update_torrent_state(&meta.info_hash, TorrentState::Verifying)
-            .await?;
+        attempt.publish(&self.db, &bindings).await?;
 
         // Warn about files that have a disk_path set but the file is missing on disk
         for tf in &torrent_files {

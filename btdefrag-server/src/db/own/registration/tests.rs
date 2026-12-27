@@ -12,6 +12,8 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::{collections::HashMap, sync::Arc};
 
+mod matching;
+
 fn torrent(format: u8, web: bool) -> Result<Vec<u8>> {
     let mut info = HashMap::from([
         (b"name".to_vec(), Bytes(b"asset".to_vec())),

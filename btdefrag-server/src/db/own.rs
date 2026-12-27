@@ -3,6 +3,7 @@ mod detach;
 pub(crate) mod discovery;
 mod edits;
 mod library;
+pub(crate) mod matching;
 pub(crate) use detach::{ResumeTorrentUpdate, UnregisterTarget};
 pub(crate) mod hints;
 mod magnets;
