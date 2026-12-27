@@ -1,12 +1,13 @@
-//! Bulk reads must not hold the catalog actor. Complete relocations stay
-//! on the actor and run only after any overlapping controls have settled.
+//! Bulk reads and relocation checks run off the actor. Only the actor
+//! publishes moves, after any overlapping controls have settled.
 use super::*;
 use crate::swarm::catalog::stored::Stored;
+use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(in crate::swarm) struct Snapshot {
     pub(super) candidates: Vec<ScanCandidate>,
-    pub(super) relocations: Vec<(Topic, MatchableTorrentFile, usize)>,
+    pub(super) relocations: VecDeque<(Topic, MatchableTorrentFile, usize)>,
     pub(super) targets: Vec<Target>,
     pub(super) dependencies: HashSet<Topic>,
     pub(super) index_fingerprint: u64,
@@ -26,7 +27,37 @@ fn complete(entry: &MatchableTorrentFile) -> bool {
         && entry.total_pieces > 0
         && entry.have_pieces >= entry.total_pieces
 }
+// An inaccessible path is a per-file error. A failed blocking worker
+// interrupts the scan instead, via the outer result returned to scan_work.
+pub(in crate::swarm) type CheckedMove = Result<Option<Relocation>>;
+
 impl Snapshot {
+    /// One pair of filesystem checks per turn. Keep the rest of the
+    /// snapshot local so a command can invalidate even the last check.
+    pub(in crate::swarm) fn next_relocation(
+        &mut self,
+        pass: &Reconciliation,
+    ) -> Option<impl Future<Output = Result<CheckedMove>> + Send + 'static + use<>> {
+        while let Some((topic, slot, index)) = self.relocations.pop_front() {
+            let candidate = &self.candidates[index];
+            if pass
+                .detached
+                .get(&topic)
+                .is_some_and(|paths| paths.contains(&candidate.disk_path))
+            {
+                continue;
+            }
+            let candidate = candidate.clone();
+            return Some(async move {
+                Ok(
+                    tokio::task::spawn_blocking(move || Relocation::checked(candidate, slot))
+                        .await?,
+                )
+            });
+        }
+        None
+    }
+
     pub(in crate::swarm) fn affected(&self, topics: &HashSet<Topic>) -> bool {
         !self.dependencies.is_disjoint(topics)
     }
@@ -138,7 +169,7 @@ impl Snapshot {
         }
 
         let mut targets = Vec::new();
-        let mut relocations = Vec::new();
+        let mut relocations = VecDeque::new();
         let mut dependencies = HashSet::new();
         // Most pages have no complete relocation at all. Build the file
         // lookup lazily, preserving the last scanned path per content ID.
@@ -170,7 +201,7 @@ impl Snapshot {
                     && entry.current_disk_path.as_deref() != Some(&candidates[index].disk_path)
                 {
                     dependencies.insert(hash_arr);
-                    relocations.push((hash_arr, entry, index));
+                    relocations.push_back((hash_arr, entry, index));
                 }
                 continue;
             }

@@ -707,6 +707,128 @@ fn final_verification_serves_controls_and_never_reopens_a_stopped_view() -> anyh
 /// Freeze only the blocking pool after registration. A command can finish
 /// before the search returns, and a removed winner cannot be re-imported.
 #[test]
+fn relocation_serves_controls_and_rolls_back_a_failed_prune() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    for remove in [true, false] {
+        runtime.block_on(relocate_during_control(remove))?;
+    }
+    Ok(())
+}
+
+async fn relocate_during_control(remove: bool) -> anyhow::Result<()> {
+    use sha1::{Digest, Sha1};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let old = root.join("old");
+    let moved = root.join("new");
+    std::fs::write(&old, [9; 16384])?;
+    let mut raw = b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+    raw.extend(Sha1::digest([9; 16384]));
+    raw.extend(b"ee");
+    let meta = crate::torrent::Metainfo::parse(&raw)?;
+    let topic = meta.info_hash;
+    let db = OwnDb::connect_in_memory().await?;
+    db.register_manifest(&meta, &[1; 20], None, None).await?;
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    catalog.register_file(&old).await?;
+    let (id, path) = db.find_managed_files_by_size(16384).await?.remove(0);
+    db.replace_torrent_file_binding(&topic, 0, id, &path, &meta.name)
+        .await?;
+    db.mark_pieces_have(&topic, &[0]).await?;
+    std::fs::rename(&old, &moved)?;
+    let (progress, _) = mpsc::channel(1);
+    // Use the durable registration lane, not the inline catalog scan.
+    // A same-identity move is additive and needs no edit acknowledgement.
+    let (edits, _rx) = mpsc::channel(1);
+    let scan = catalog.directory_scan();
+    let roots = [root.display().to_string()];
+    let result = timeout(
+        LIMIT,
+        scan.run(&roots, false, &progress, Some(edits.clone()), false),
+    )
+    .await??;
+    let run = result.pending.clone().unwrap();
+    let mut pass = catalog.begin_reconciliation(result, &progress).await?;
+    let mut snapshot = catalog.scan_snapshot(&pass).await?;
+    if !remove {
+        db.execute_raw("CREATE TRIGGER refuse_prune BEFORE DELETE ON file_locations BEGIN SELECT RAISE(ABORT,'prune failed'); END").await?;
+    }
+    let (tx, rx) = CommandQueue::channel(2);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let (release, held) = oneshot::channel::<()>();
+    let (ready, started) = oneshot::channel();
+    let block = tokio::task::spawn_blocking(move || {
+        let _ = ready.send(());
+        let _ = held.blocking_recv();
+    });
+    timeout(LIMIT, started).await??;
+    let task = tokio::spawn(async move {
+        let current = actor.relocate_scan(&mut pass, &mut snapshot).await?;
+        anyhow::Ok((actor, pass, current))
+    });
+    let (reply, removed) = oneshot::channel();
+    tx.send(Command::UnregisterFile {
+        file: if remove {
+            FileRef::Path(moved.clone())
+        } else {
+            FileRef::Id(i64::MAX)
+        },
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(timeout(LIMIT, removed).await???.0, remove);
+    assert!(!task.is_finished());
+    release.send(()).unwrap();
+    block.await?;
+    let (mut actor, pass, current) = timeout(LIMIT, task).await???;
+    assert_eq!(current, !remove);
+    assert!(run.refresh_page(None).await?.1.is_empty());
+    if remove {
+        assert!(
+            db.find_managed_files_by_size(16384)
+                .await?
+                .iter()
+                .all(|(_, p)| p != moved.to_str().unwrap())
+        );
+        return Ok(());
+    }
+    assert_eq!(
+        db.list_matchable_torrent_files().await?[0]
+            .current_disk_path
+            .as_deref(),
+        old.to_str()
+    );
+    assert_eq!(db.find_managed_files_by_size(16384).await?.len(), 2);
+    assert!(actor.catalog.finish_scan(pass, Ok(None)).await.is_err());
+    db.execute_raw("DROP TRIGGER refuse_prune").await?;
+    let retry = timeout(
+        LIMIT,
+        scan.run(&roots, false, &progress, Some(edits), false),
+    )
+    .await??;
+    let mut pass = actor.catalog.begin_reconciliation(retry, &progress).await?;
+    let checked = actor.match_scan(&mut pass).await;
+    actor.catalog.finish_scan(pass, checked).await?;
+    assert_eq!(
+        db.find_managed_files_by_size(16384).await?,
+        vec![(id, moved.display().to_string())]
+    );
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0]);
+    Ok(())
+}
+
+#[test]
 fn scan_probe_services_removal_and_reselects_surviving_partial() -> anyhow::Result<()> {
     use sha1::{Digest, Sha1};
     tokio::runtime::Builder::new_current_thread()

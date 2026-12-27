@@ -156,7 +156,7 @@ impl WholeFile<'_> {
 
 /// A scan proves one previously registered location. Unlike an explicit
 /// import, publishing a match must never recreate or reassign that path.
-#[derive(sqlx::FromRow, Debug, PartialEq, Eq)]
+#[derive(sqlx::FromRow, Debug, Clone, PartialEq, Eq)]
 pub struct ScanCandidate {
     pub file_id: i64,
     pub size: i64,
@@ -166,6 +166,85 @@ pub struct ScanCandidate {
     inode: i64,
     device: i64,
     mtime_ns: Option<i64>,
+}
+
+/// A complete same-content move, checked off the catalog actor. Only this
+/// capability may prune the absent source during guarded publication.
+pub(crate) struct Relocation {
+    candidate: ScanCandidate,
+    slot: super::MatchableTorrentFile,
+}
+
+impl Relocation {
+    pub(crate) fn checked(
+        candidate: ScanCandidate,
+        slot: super::MatchableTorrentFile,
+    ) -> Result<Option<Self>> {
+        let old = slot
+            .current_disk_path
+            .as_deref()
+            .context("missing relocation source")?;
+        ensure!(
+            slot.bound_file_id == Some(candidate.file_id) && old != candidate.disk_path,
+            "invalid relocation"
+        );
+        if std::path::Path::new(old)
+            .try_exists()
+            .with_context(|| format!("{old}: failed to verify relocated source path"))?
+        {
+            return Ok(None);
+        }
+        candidate
+            .check()
+            .with_context(|| format!("{}: relocation candidate changed", candidate.disk_path))?;
+        Ok(Some(Self { candidate, slot }))
+    }
+
+    pub(crate) async fn publish(
+        self,
+        db: &OwnDb,
+        run: Option<&super::discovery::Discovery>,
+    ) -> Result<super::discovery::Refresh> {
+        let Self { candidate, slot } = self;
+        let old = slot
+            .current_disk_path
+            .as_deref()
+            .context("missing relocation source")?;
+        let topic: [u8; 20] = slot.info_hash.as_slice().try_into()?;
+        let mut writer = db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        candidate
+            .bind_in(&mut tx, &slot, run)
+            .await
+            .with_context(|| {
+                format!(
+                    "{}: relocate binding failed for {}:{}",
+                    candidate.disk_path,
+                    hex::encode(topic),
+                    slot.file_index
+                )
+            })?;
+        sqlx::query("DELETE FROM file_locations WHERE file_id=? AND path=?")
+            .bind(candidate.file_id)
+            .bind(old)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("{old}: failed to prune vanished location"))?;
+        let refresh = match run {
+            Some(scan) => scan.queue_refresh(&mut tx, topic).await?,
+            None => super::discovery::Refresh::inline(topic),
+        };
+        tx.commit().await?;
+        log::info!(
+            "rebound relocated complete file_id={} ({} → {}) for {}:{}",
+            candidate.file_id,
+            old,
+            candidate.disk_path,
+            hex::encode(topic),
+            slot.file_index
+        );
+        Ok(refresh)
+    }
 }
 
 impl ScanCandidate {

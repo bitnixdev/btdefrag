@@ -4,14 +4,16 @@ use super::*;
 use crate::db::own::{
     MatchableTorrentFile,
     discovery::Refresh,
-    matching::{ChangeTime, Neighbors, Rechecked, ScanCandidate, VerificationRead, WholeFile},
+    matching::{
+        ChangeTime, Neighbors, Rechecked, Relocation, ScanCandidate, VerificationRead, WholeFile,
+    },
 };
 use std::collections::HashSet;
 
 mod boundary;
 mod ranking;
 mod snapshot;
-use snapshot::Snapshot;
+pub(in crate::swarm) use snapshot::Snapshot;
 
 type Topic = [u8; 20];
 
@@ -225,8 +227,31 @@ impl SeedCatalog {
         &self,
         pass: &mut Reconciliation,
     ) -> Result<Option<Search>> {
-        let snapshot = self.scan_snapshot(pass).await?;
+        let mut snapshot = self.scan_snapshot(pass).await?;
+        while let Some(check) = snapshot.next_relocation(pass) {
+            self.publish_relocation(pass, check.await?).await;
+        }
         self.prepare_snapshot(pass, snapshot).await
+    }
+
+    pub(in crate::swarm) async fn publish_relocation(
+        &self,
+        pass: &mut Reconciliation,
+        checked: snapshot::CheckedMove,
+    ) {
+        let outcome = match checked {
+            Ok(Some(moved)) => moved.publish(&self.db, pass.result.pending.as_ref()).await,
+            Ok(None) => return,
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(refresh) if pass.result.pending.is_none() => pass.changed.push(refresh),
+            Ok(_) => {}
+            Err(error) => {
+                pass.result.errors.push(format!("{error:#}"));
+                pass.interrupted.infrastructure(error);
+            }
+        }
     }
 
     pub(in crate::swarm) fn scan_snapshot(
@@ -256,72 +281,8 @@ impl SeedCatalog {
         if let Some(error) = interrupted.0 {
             pass.interrupted.0.get_or_insert(error);
         }
-        let changed_topics = &mut pass.changed;
-        let errors = &mut pass.result.errors;
-        errors.append(&mut read_errors);
-
-        for (hash_arr, entry, index) in &relocations {
-            let hash_arr = *hash_arr;
-            let candidate = &candidates[*index];
-            // Fast check: if the bound file_id was freshly scanned at a new path and
-            // the previously bound location is confirmed absent on disk, rebind it
-            // and remove the vanished location so Matched Files shows only live paths.
-            if let (Some(bound_id), Some(cur_path)) =
-                (entry.bound_file_id, entry.current_disk_path.as_deref())
-                && !pass
-                    .detached
-                    .get(&hash_arr)
-                    .is_some_and(|paths| paths.contains(&candidate.disk_path))
-            {
-                let new_path = &candidate.disk_path;
-                match tokio::fs::try_exists(cur_path).await {
-                    Ok(false) => {
-                        match candidate
-                            .bind(&self.db, entry, pass.result.pending.as_ref())
-                            .await
-                        {
-                            Ok((refresh, _)) => {
-                                if let Err(e) = self
-                                    .db
-                                    .delete_file_location_by_path(bound_id, cur_path)
-                                    .await
-                                {
-                                    errors.push(format!(
-                                        "{cur_path}: failed to prune vanished location: {e:#}"
-                                    ));
-                                }
-                                info!(
-                                    "rebound relocated complete file_id={} ({} → {}) for {}:{}",
-                                    bound_id,
-                                    cur_path,
-                                    new_path,
-                                    hex::encode(hash_arr),
-                                    entry.file_index
-                                );
-                                if pass.result.pending.is_none() {
-                                    changed_topics.push(refresh);
-                                }
-                            }
-                            Err(e) => {
-                                errors.push(format!(
-                                    "{}: relocate binding failed for {}:{}: {e:#}",
-                                    new_path,
-                                    hex::encode(hash_arr),
-                                    entry.file_index
-                                ));
-                                pass.interrupted.infrastructure(e);
-                            }
-                        }
-                    }
-                    Ok(true) => {}
-                    Err(e) => {
-                        errors.push(format!(
-                            "{cur_path}: failed to verify relocated source path: {e}"
-                        ));
-                    }
-                }
-            }
-        }
+        pass.result.errors.append(&mut read_errors);
+        anyhow::ensure!(relocations.is_empty(), "unprocessed scan relocations");
 
         let mut metas = Vec::with_capacity(targets.len());
         let mut indexed = Vec::with_capacity(targets.len());

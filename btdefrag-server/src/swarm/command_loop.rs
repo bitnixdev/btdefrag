@@ -12,7 +12,7 @@ use crate::db::own::{OwnDb, discovery::PendingScan, matching::VerificationRead};
 use crate::storage::scan::{ScanProgress, ScanResult, observe_ingest};
 use crate::swarm::catalog::{
     SeedCatalog,
-    scan_match::{Check, Evidence, Reconciliation},
+    scan_match::{Check, Evidence, Reconciliation, Snapshot},
 };
 use crate::swarm::commands::Command;
 use crate::web::ScanTracker;
@@ -408,10 +408,13 @@ impl SeedingLoop {
     // forever or retire a run with incomplete matching.
     async fn match_scan(&mut self, pass: &mut Reconciliation) -> anyhow::Result<Option<Evidence>> {
         for _ in 0..4 {
-            let (snapshot, changed) = self
+            let (mut snapshot, changed) = self
                 .scan_work(self.catalog.scan_snapshot(pass), Some(pass))
                 .await?;
             if changed.library || snapshot.affected(&changed.topics) {
+                continue;
+            }
+            if !self.relocate_scan(pass, &mut snapshot).await? {
                 continue;
             }
             let Some(search) = self.catalog.prepare_snapshot(pass, snapshot).await? else {
@@ -429,6 +432,21 @@ impl SeedingLoop {
             }
         }
         anyhow::bail!("library kept changing during matching; retry scan")
+    }
+
+    async fn relocate_scan(
+        &mut self,
+        pass: &mut Reconciliation,
+        snapshot: &mut Snapshot,
+    ) -> anyhow::Result<bool> {
+        while let Some(check) = snapshot.next_relocation(pass) {
+            let (checked, overlap) = self.scan_work(check, Some(pass)).await?;
+            if overlap.library || snapshot.affected(&overlap.topics) {
+                return Ok(false);
+            }
+            self.catalog.publish_relocation(pass, checked).await;
+        }
+        Ok(true)
     }
 
     async fn revalidate_scan(
