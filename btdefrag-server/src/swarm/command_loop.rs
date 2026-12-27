@@ -30,7 +30,26 @@ mod manifests;
 enum ScanEffect {
     Unchanged,
     Recheck,
+    Seeding([u8; 20]),
     Detached([u8; 20], Vec<String>),
+}
+
+// Coalesce start/stop commands without losing shared-file changes.
+// A long search must not accumulate an unbounded log of commands.
+#[derive(Default)]
+struct Overlap {
+    library: bool,
+    topics: std::collections::HashSet<[u8; 20]>,
+}
+
+impl Overlap {
+    fn seeding(&mut self, topic: [u8; 20]) {
+        if self.topics.len() < 256 {
+            self.topics.insert(topic);
+        } else if !self.topics.contains(&topic) {
+            self.library = true;
+        }
+    }
 }
 
 enum ScanRequest {
@@ -327,7 +346,7 @@ impl SeedingLoop {
         };
         match observe_ingest(stage, self.dispatch(other)).await {
             ScanEffect::Unchanged => {}
-            ScanEffect::Recheck => early.invalidate(),
+            ScanEffect::Recheck | ScanEffect::Seeding(_) => early.invalidate(),
             ScanEffect::Detached(topic, paths) => {
                 early.invalidate();
                 detached.push((topic, paths));
@@ -341,7 +360,7 @@ impl SeedingLoop {
             .scan_work(self.catalog.final_check(topic), None)
             .await?;
         match self.catalog.publish_check(refresh, checked).await {
-            Err(error) if overlap => {
+            Err(error) if overlap.library || overlap.topics.contains(&topic) => {
                 // A control may have changed only part of this layout. Give
                 // surviving paths one fresh pass, never spin on a hot topic.
                 log::debug!("retrying overlapping scan verification: {error:#}");
@@ -358,27 +377,28 @@ impl SeedingLoop {
         &mut self,
         work_item: impl Future<Output = anyhow::Result<T>> + Send + 'static,
         mut pass: Option<&mut Reconciliation>,
-    ) -> anyhow::Result<(T, bool)> {
+    ) -> anyhow::Result<(T, Overlap)> {
         let mut work = tokio::task::JoinSet::new();
         work.spawn(work_item);
-        let mut overlap = false;
+        let mut overlap = Overlap::default();
         let evidence = loop {
             tokio::select! {
                 Some(done)=work.join_next()=>break done??,
                 result=self.attachments.completed(),if self.attachments.running()=>{
                     self.complete_attach(result).await;
-                    overlap=true;
+                    overlap.library=true;
                 }
                 result=self.manifests.completed(),if self.manifests.running()=>{
                     self.complete_manifest(result).await;
-                    overlap=true;
+                    overlap.library=true;
                 }
                 Some(command)=self.rx.recv()=>{
                     match self.dispatch(command).await {
                         ScanEffect::Unchanged=>{},
-                        ScanEffect::Recheck=>overlap=true,
+                        ScanEffect::Seeding(topic)=>overlap.seeding(topic),
+                        ScanEffect::Recheck=>overlap.library=true,
                         ScanEffect::Detached(topic,paths)=>{
-                            overlap=true;
+                            overlap.library=true;
                             if let Some(pass)=pass.as_mut(){pass.detached(topic,paths);}
                         }
                     }
@@ -388,27 +408,49 @@ impl SeedingLoop {
         Ok((evidence, overlap))
     }
 
-    // All overlapping commands share one revalidation. Never abandon an
-    // in-flight blocking read and launch another copy on each mutation.
+    // Finish each worker before retrying. Persistent churn must not spin
+    // forever or retire a run with incomplete matching.
     async fn match_scan(&mut self, pass: &mut Reconciliation) -> anyhow::Result<Option<Evidence>> {
-        loop {
-            // A query page can span a removal, pause or manifest completion.
-            // Never act on the old slots, even if that snapshot was empty.
+        for _ in 0..4 {
             let (snapshot, changed) = self
                 .scan_work(self.catalog.scan_snapshot(pass), Some(pass))
                 .await?;
-            if changed {
+            if changed.library || snapshot.affected(&changed.topics) {
                 continue;
             }
             let Some(search) = self.catalog.prepare_snapshot(pass, snapshot).await? else {
-                break;
+                return Ok(None);
             };
             let (evidence, overlap) = self.scan_work(search.evaluate(), Some(pass)).await?;
-            if !overlap || self.catalog.search_current(pass, &evidence).await? {
+            if evidence.affected(&overlap.topics) {
+                continue;
+            }
+            if !overlap.library {
                 return Ok(Some(evidence));
             }
+            if let Some(current) = self.revalidate_scan(pass, evidence).await? {
+                return Ok(Some(current));
+            }
         }
-        Ok(None)
+        anyhow::bail!("library kept changing during matching; retry scan")
+    }
+
+    async fn revalidate_scan(
+        &mut self,
+        pass: &mut Reconciliation,
+        evidence: Evidence,
+    ) -> anyhow::Result<Option<Evidence>> {
+        if !self.catalog.views_current(pass, &evidence) {
+            return Ok(None);
+        }
+        let (current, overlap) = self
+            .scan_work(self.catalog.search_current(pass, evidence), Some(pass))
+            .await?;
+        // The comparison itself spans multiple queries. A late detach can
+        // leave the same path registered, so also compare live exclusions.
+        Ok(current.filter(|e| {
+            !overlap.library && !e.affected(&overlap.topics) && self.catalog.views_current(pass, e)
+        }))
     }
 
     fn emit_event(&self) {
@@ -502,6 +544,7 @@ impl SeedingLoop {
                     self.emit_event();
                 }
                 let _ = reply.send(result);
+                return ScanEffect::Seeding(info_hash);
             }
 
             Command::StopTorrent { info_hash, reply } => {
@@ -510,6 +553,7 @@ impl SeedingLoop {
                     self.emit_event();
                 }
                 let _ = reply.send(result);
+                return ScanEffect::Seeding(info_hash);
             }
 
             Command::StopFile { disk_path, reply } => {

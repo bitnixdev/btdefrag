@@ -100,6 +100,12 @@ impl Reconciliation {
     }
 }
 
+impl Evidence {
+    pub(in crate::swarm) fn affected(&self, topics: &HashSet<Topic>) -> bool {
+        !self.dependencies.is_disjoint(topics)
+    }
+}
+
 struct TargetMeta {
     info_hash: Topic,
     slot: MatchableTorrentFile,
@@ -120,6 +126,7 @@ enum TargetSelection {
 }
 
 pub(in crate::swarm) struct Search {
+    dependencies: HashSet<Topic>,
     db: OwnDb,
     candidates: Arc<Vec<ScanCandidate>>,
     metas: Arc<Vec<TargetMeta>>,
@@ -130,6 +137,7 @@ pub(in crate::swarm) struct Search {
 }
 
 pub(in crate::swarm) struct Evidence {
+    dependencies: HashSet<Topic>,
     interrupted: Interruption,
     candidates: Arc<Vec<ScanCandidate>>,
     metas: Arc<Vec<TargetMeta>>,
@@ -234,6 +242,7 @@ impl SeedCatalog {
         snapshot: Snapshot,
     ) -> Result<Option<Search>> {
         let Snapshot {
+            dependencies,
             candidates,
             relocations,
             targets,
@@ -348,6 +357,7 @@ impl SeedCatalog {
         let cached_misses = Arc::clone(&self.scan_miss_cache);
 
         Ok(Some(Search {
+            dependencies,
             db: self.db.clone(),
             candidates: Arc::new(candidates),
             metas: Arc::new(metas),
@@ -358,45 +368,52 @@ impl SeedCatalog {
         }))
     }
 
-    pub(in crate::swarm) async fn search_current(
+    pub(in crate::swarm) fn search_current(
+        &self,
+        pass: &Reconciliation,
+        evidence: Evidence,
+    ) -> impl Future<Output = Result<Option<Evidence>>> + Send + 'static + use<> {
+        let db = self.db.clone();
+        let seen = Arc::clone(&pass.seen);
+        async move {
+            if db.find_managed_files_for_scanned(&seen).await? != *evidence.candidates {
+                return Ok(None);
+            }
+            for (index, before) in &evidence.boundaries {
+                let target = &evidence.metas[*index];
+                let now = db
+                    .get_torrent_layout(
+                        &target.info_hash,
+                        target.slot.meta_version,
+                        target.slot.piece_length,
+                    )
+                    .await?;
+                if now.files != before.files {
+                    return Ok(None);
+                }
+            }
+            let slots: HashMap<_, _> = db
+                .list_matchable_torrent_files()
+                .await?
+                .into_iter()
+                .map(|s| ((s.info_hash.clone(), s.file_index), s))
+                .collect();
+            let current = evidence.metas.iter().all(|m| {
+                slots.get(&(m.slot.info_hash.clone(), m.slot.file_index)) == Some(&m.slot)
+            });
+            Ok(current.then_some(evidence))
+        }
+    }
+
+    pub(in crate::swarm) fn views_current(
         &self,
         pass: &Reconciliation,
         evidence: &Evidence,
-    ) -> Result<bool> {
-        if evidence.metas.iter().any(|m| {
-            pass.detached.get(&m.info_hash) != m.excluded.as_ref()
-                || self.active_swarms.contains_key(&m.info_hash) != m.is_active_swarm
-        }) {
-            return Ok(false);
-        }
-        if self.db.find_managed_files_for_scanned(&pass.seen).await? != *evidence.candidates {
-            return Ok(false);
-        }
-        for (index, before) in &evidence.boundaries {
-            let target = &evidence.metas[*index];
-            let now = self
-                .db
-                .get_torrent_layout(
-                    &target.info_hash,
-                    target.slot.meta_version,
-                    target.slot.piece_length,
-                )
-                .await?;
-            if now.files != before.files {
-                return Ok(false);
-            }
-        }
-        let slots: HashMap<_, _> = self
-            .db
-            .list_matchable_torrent_files()
-            .await?
-            .into_iter()
-            .map(|s| ((s.info_hash.clone(), s.file_index), s))
-            .collect();
-        Ok(evidence
-            .metas
-            .iter()
-            .all(|m| slots.get(&(m.slot.info_hash.clone(), m.slot.file_index)) == Some(&m.slot)))
+    ) -> bool {
+        evidence.metas.iter().all(|m| {
+            pass.detached.get(&m.info_hash) == m.excluded.as_ref()
+                && self.active_swarms.contains_key(&m.info_hash) == m.is_active_swarm
+        })
     }
 
     // Keep the bind and refresh of one topic in the same actor turn.
@@ -483,6 +500,7 @@ impl SeedCatalog {
 impl Search {
     pub(in crate::swarm) async fn evaluate(self) -> Result<Evidence> {
         let Self {
+            dependencies,
             db,
             candidates,
             metas,
@@ -864,6 +882,7 @@ impl Search {
             winners.retain(|&id, _| !incomplete.contains(&metas[id].info_hash));
         }
         Ok(Evidence {
+            dependencies,
             interrupted,
             neighbors,
             changes,

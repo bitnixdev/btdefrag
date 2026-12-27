@@ -8,6 +8,7 @@ pub(in crate::swarm) struct Snapshot {
     pub(super) candidates: Vec<ScanCandidate>,
     pub(super) relocations: Vec<(Topic, MatchableTorrentFile, usize)>,
     pub(super) targets: Vec<Target>,
+    pub(super) dependencies: HashSet<Topic>,
     pub(super) index_fingerprint: u64,
     pub(super) interrupted: Interruption,
     pub(super) errors: Vec<String>,
@@ -26,6 +27,10 @@ fn complete(entry: &MatchableTorrentFile) -> bool {
         && entry.have_pieces >= entry.total_pieces
 }
 impl Snapshot {
+    pub(in crate::swarm) fn affected(&self, topics: &HashSet<Topic>) -> bool {
+        !self.dependencies.is_disjoint(topics)
+    }
+
     pub(super) async fn load(
         db: &OwnDb,
         seen_files: &[(i64, String)],
@@ -134,6 +139,7 @@ impl Snapshot {
 
         let mut targets = Vec::new();
         let mut relocations = Vec::new();
+        let mut dependencies = HashSet::new();
         // Most pages have no complete relocation at all. Build the file
         // lookup lazily, preserving the last scanned path per content ID.
         let scanned = std::cell::OnceCell::new();
@@ -144,6 +150,14 @@ impl Snapshot {
             let Ok(hash_arr): Result<Topic, _> = entry.info_hash.as_slice().try_into() else {
                 continue;
             };
+            // Starting Merkle or hybrid seeding can reverify existing
+            // credit and make a previously complete slot matchable.
+            if matches!(
+                entry.meta_version,
+                TorrentVersion::Merkle | TorrentVersion::Hybrid
+            ) {
+                dependencies.insert(hash_arr);
+            }
             if complete(&entry) {
                 let by_id = scanned.get_or_init(|| {
                     candidates
@@ -155,6 +169,7 @@ impl Snapshot {
                 if let Some(index) = entry.bound_file_id.and_then(|id| by_id.get(&id).copied())
                     && entry.current_disk_path.as_deref() != Some(&candidates[index].disk_path)
                 {
+                    dependencies.insert(hash_arr);
                     relocations.push((hash_arr, entry, index));
                 }
                 continue;
@@ -169,6 +184,7 @@ impl Snapshot {
                 continue;
             }
 
+            dependencies.insert(hash_arr);
             targets.push(Target {
                 info_hash: hash_arr,
                 slot: entry,
@@ -200,6 +216,7 @@ impl Snapshot {
         Ok(Self {
             candidates,
             relocations,
+            dependencies,
             targets,
             index_fingerprint,
             interrupted,

@@ -52,6 +52,213 @@ async fn new_target_reconsiders_a_cached_miss() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A continuously toggled *target* cannot use a mixed snapshot. Each
+/// fresh worker starts with another command ready on the current-thread
+/// runtime. Exhaustion must leave a recoverable run, not a false success.
+#[tokio::test]
+async fn continuous_target_changes_defer_matching_without_losing_the_scan() -> anyhow::Result<()> {
+    use sha1::{Digest, Sha1};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let partial = root.join("partial");
+    std::fs::write(&partial, [7; 16384])?;
+    let mut raw = b"d4:infod6:lengthi32768e4:name1:x12:piece lengthi16384e6:pieces40:".to_vec();
+    raw.extend(Sha1::digest([7; 16384]).repeat(2));
+    raw.extend(b"ee");
+    let meta = crate::torrent::Metainfo::parse(&raw)?;
+    let topic = meta.info_hash;
+    let db = OwnDb::connect_in_memory().await?;
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    catalog.register_file(&partial).await?;
+    catalog.register_metainfo(meta, None, None, None).await?;
+    assert_eq!(db.count_have_pieces(&topic).await?, (1, 2));
+    let complete = root.join("complete");
+    std::fs::write(&complete, [7; 32768])?;
+    let roots = [complete.display().to_string()];
+    let (progress, _) = mpsc::channel(1);
+    let (tx, rx) = CommandQueue::channel(16);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    for churn in [true, false] {
+        let (edits, _) = mpsc::channel(1);
+        let result = actor
+            .catalog
+            .directory_scan()
+            .run(&roots, false, &progress, Some(edits), false)
+            .await?;
+        let mut pass = actor
+            .catalog
+            .begin_reconciliation(result, &progress)
+            .await?;
+        if churn {
+            let controls = async {
+                loop {
+                    let (reply, _) = oneshot::channel();
+                    tx.send(Command::StopTorrent {
+                        info_hash: topic,
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                    let (reply, _) = oneshot::channel();
+                    tx.send(Command::StartTorrent {
+                        info_hash: topic,
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                }
+            };
+            let failed = tokio::select! {
+                biased;
+                _=controls=>unreachable!(),
+                result=timeout(LIMIT,actor.match_scan(&mut pass))=>result?,
+            };
+            let Err(error) = failed else {
+                panic!("accepted a constantly changing target")
+            };
+            assert!(error.to_string().contains("kept changing"), "{error:#}");
+            assert!(actor.catalog.finish_scan(pass, Err(error)).await.is_err());
+            assert_eq!(db.interrupted_scans().await?.len(), 1);
+            assert_eq!(db.count_have_pieces(&topic).await?, (1, 2));
+            while let Ok(command) = actor.rx.try_recv() {
+                actor.handle_command(command).await;
+            }
+        } else {
+            let evidence = actor.match_scan(&mut pass).await;
+            let done = actor
+                .catalog
+                .finish_scan(pass, evidence)
+                .await?
+                .reconciled()
+                .await?;
+            assert!(done.errors.is_empty(), "{:?}", done.errors);
+            assert_eq!(db.count_have_pieces(&topic).await?, (2, 2));
+            assert!(db.interrupted_scans().await?.is_empty());
+        }
+    }
+    Ok(())
+}
+
+/// The recheck may span thousands of SQL reads. Hold its first checkout
+/// and force a control to be dispatched while that read is still pending.
+#[tokio::test]
+async fn revalidation_keeps_unrelated_seeding_controls_but_rejects_removal() -> anyhow::Result<()> {
+    use sha1::{Digest, Sha1};
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    let db = OwnDb::new(pool.clone());
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let mut catalog = SeedCatalog::new(
+        db.clone(),
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    );
+    let meta = |byte: u8| {
+        let mut raw = b"d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+        raw.extend(Sha1::digest([byte; 16384]));
+        raw.extend(b"ee");
+        crate::torrent::Metainfo::parse(&raw)
+    };
+    let old = meta(8)?;
+    let topic = old.info_hash;
+    let old_path = root.join("already-complete");
+    std::fs::write(&old_path, [8; 16384])?;
+    catalog.register_file(&old_path).await?;
+    catalog.register_metainfo(old, None, None, None).await?;
+    let next = meta(7)?;
+    db.register_manifest(&next, &[1; 20], None, None).await?;
+    let path = root.join("new-candidate");
+    std::fs::write(&path, [7; 16384])?;
+    let (progress, _) = mpsc::channel(1);
+    let roots = vec![root.display().to_string()];
+    let scan = catalog
+        .directory_scan()
+        .scan_directories(&roots, false, &progress)
+        .await?;
+    let mut pass = catalog.begin_reconciliation(scan, &progress).await?;
+    let (tx, rx) = CommandQueue::channel(2);
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let snapshot = actor.catalog.scan_snapshot(&pass).await?;
+    assert!(!snapshot.affected(&[topic].into_iter().collect()));
+    assert!(snapshot.affected(&[next.info_hash].into_iter().collect()));
+    let search = actor
+        .catalog
+        .prepare_snapshot(&mut pass, snapshot)
+        .await?
+        .unwrap();
+    let mut evidence = search.evaluate().await?;
+    for turn in 0..8 {
+        let held = pool.acquire().await?;
+        let (reply, changed) = oneshot::channel();
+        tx.send(if turn % 2 == 0 {
+            Command::StopTorrent {
+                info_hash: topic,
+                reply,
+            }
+        } else {
+            Command::StartTorrent {
+                info_hash: topic,
+                reply,
+            }
+        })
+        .await
+        .unwrap();
+        let mut check = Box::pin(actor.revalidate_scan(&mut pass, evidence));
+        assert!(futures::poll!(&mut check).is_pending());
+        drop(held);
+        evidence = timeout(LIMIT, check)
+            .await??
+            .expect("unrelated seeding invalidated search");
+        timeout(LIMIT, changed).await???;
+    }
+
+    let held = pool.acquire().await?;
+    let (reply, busy) = oneshot::channel();
+    tx.send(Command::Scan {
+        paths: roots,
+        include_dotfiles: false,
+        include_paths: false,
+        progress_tx: progress,
+        reply,
+    })
+    .await
+    .unwrap();
+    let mut check = Box::pin(actor.revalidate_scan(&mut pass, evidence));
+    assert!(futures::poll!(&mut check).is_pending());
+    assert!(timeout(LIMIT, busy).await??.is_err());
+    let (reply, removed) = oneshot::channel();
+    tx.send(Command::UnregisterFile {
+        file: FileRef::Path(path),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert!(futures::poll!(&mut check).is_pending());
+    drop(held);
+    assert!(timeout(LIMIT, check).await??.is_none());
+    assert!(timeout(LIMIT, removed).await???.0);
+    let fresh = actor.match_scan(&mut pass).await;
+    let done = actor.catalog.finish_scan(pass, fresh).await?;
+    assert!(done.errors.is_empty(), "{:?}", done.errors);
+    assert_eq!(db.count_have_pieces(&next.info_hash).await?.0, 0);
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 1);
+    Ok(())
+}
+
 /// Hold the only SQLite connection after registration. An unrelated scan
 /// admission must still receive its busy reply before even the first lookup
 /// can finish. The path list must survive the worker round-trip intact.
