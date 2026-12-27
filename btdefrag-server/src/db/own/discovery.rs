@@ -27,7 +27,7 @@ pub(crate) use retries::{Retry, RetryQueue};
 mod recovery;
 pub(crate) use observation::{Claim, Digest, Observation};
 pub(crate) use ready::Receipt;
-pub(crate) use recovery::PendingScan;
+pub use recovery::PendingScan;
 
 #[cfg(test)]
 mod tests;

@@ -64,10 +64,13 @@ async fn new_input_does_not_hide_stalled_consumers() {
     let frozen = tracker.snapshot();
     tokio::time::advance(Duration::from_secs(60)).await;
     assert_eq!(tracker.snapshot(), frozen);
-    tracker.advance("other".into());
+    tracker.advance("other".into(), 29);
     assert_eq!(
         tracker.snapshot().unwrap().pipeline,
-        Some(Default::default())
+        Some(ScanPipeline {
+            run_id: Some(29),
+            ..Default::default()
+        })
     );
 }
 

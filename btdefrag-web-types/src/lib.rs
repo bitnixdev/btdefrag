@@ -309,6 +309,7 @@ pub struct ScanRunPage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanRun {
     pub id: i64,
+    pub lease: i64,
     pub first_root: String,
     pub root_count: u64,
     pub include_dotfiles: bool,

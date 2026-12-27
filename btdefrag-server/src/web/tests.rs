@@ -199,6 +199,120 @@ async fn unfinished_runs_page_independently_of_the_live_scan_and_survive_reopen(
 }
 
 #[tokio::test]
+async fn resume_scan_validates_every_root_without_rewalking_or_recreating_a_run()
+-> anyhow::Result<()> {
+    use crate::swarm::{catalog::SeedCatalog, command_loop::SeedingLoop, inbound::SwarmRoutes};
+    use futures::TryStreamExt;
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("one");
+    let second = dir.path().join("two");
+    let offline = dir.path().join("offline");
+    std::fs::create_dir(&first)?;
+    std::fs::create_dir(&second)?;
+    std::fs::write(first.join(".hidden"), b"first")?;
+    std::fs::write(second.join("file"), b"second")?;
+    let db = OwnDb::connect_in_memory().await?;
+    let run = db
+        .discovery(
+            &[first.display().to_string(), second.display().to_string()],
+            true,
+        )
+        .await?;
+    assert_eq!(run.start().1.try_collect::<Vec<_>>().await?.len(), 2);
+    std::fs::write(first.join("late"), b"not in saved walk")?;
+    std::fs::rename(&second, &offline)?;
+    std::fs::create_dir(&second)?;
+    let checkpoint = db.unfinished_scans(None, None).await?.runs.remove(0);
+    let mut state = base_state(db.clone(), None).await;
+    let (tx, rx) = CommandQueue::channel(8);
+    state.command_tx = Some(tx);
+    let actor = SeedingLoop::new(
+        SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::default(),
+            [2; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        ),
+        rx,
+        state.events.clone(),
+    );
+    let task = tokio::spawn(actor.run());
+    let server = TestServer::start(state).await;
+    let endpoint = |lease| {
+        server.url(&format!(
+            "/api/scans/{}/resume?lease={lease}",
+            checkpoint.id
+        ))
+    };
+    assert_eq!(
+        server
+            .client
+            .post(endpoint(checkpoint.lease + 1))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    for phase in ["error", "done"] {
+        server
+            .client
+            .post(endpoint(checkpoint.lease))
+            .send()
+            .await?
+            .error_for_status()?;
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let dash: DashboardSnapshot = read_json(
+                    server
+                        .client
+                        .get(server.url("/api/dashboard"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap(),
+                )
+                .await;
+                if let Some(scan) = dash.scan
+                    && !scan.active
+                {
+                    break scan;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert_eq!(status.phase, phase, "{status:?}");
+        assert_eq!(status.pipeline.unwrap().run_id, Some(checkpoint.id));
+        if phase == "error" {
+            assert_eq!(db.count_managed_files().await?, 0);
+            assert_eq!(
+                db.unfinished_scans(None, None).await?.runs[0].recovery_issue,
+                Some(btdefrag_web_types::ScanRootIssue::Changed)
+            );
+            std::fs::remove_dir(&second)?;
+            std::fs::rename(&offline, &second)?;
+        } else {
+            assert_eq!(status.files_registered, 2);
+        }
+    }
+    assert!(db.interrupted_scans().await?.is_empty());
+    assert_eq!(
+        server
+            .client
+            .post(endpoint(checkpoint.lease))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    drop(server);
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn dashboard_empty_and_populated() {
     let db = OwnDb::connect_in_memory().await.unwrap();
     let server = TestServer::start(base_state(db.clone(), None).await).await;

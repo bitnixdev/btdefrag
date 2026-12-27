@@ -142,7 +142,7 @@ impl SeedingLoop {
         let pending = db.interrupted_scans().await?;
         if let Some(first) = pending.first() {
             tracker
-                .try_start(first.label())
+                .try_run(first.label(), Some(first.run_id()))
                 .map_err(|_| anyhow::anyhow!("scan already active during startup"))?;
             self.recovery = Some((tracker, pending));
         }
@@ -171,7 +171,7 @@ impl SeedingLoop {
                     warn!("scan recovery failed: {err:#}");
                 }
                 if let Some((_, next)) = requests.peek() {
-                    tracker.advance(next.label());
+                    tracker.advance(next.label(), next.run_id());
                 } else {
                     match result {
                         Ok(scan) => tracker.finish_ok(scan),
@@ -207,27 +207,37 @@ impl SeedingLoop {
                 }
                 else => break,
             };
-            if let Command::Scan {
-                paths,
-                include_dotfiles,
-                include_paths,
-                progress_tx,
-                reply,
-            } = cmd
-            {
-                let request = ScanRequest::New {
+            let (request, progress_tx, reply) = match cmd {
+                Command::Scan {
                     paths,
                     include_dotfiles,
                     include_paths,
-                };
-                let result = self.run_scan(request, progress_tx, false).await;
-                if result.is_ok() {
-                    self.emit_event();
+                    progress_tx,
+                    reply,
+                } => (
+                    ScanRequest::New {
+                        paths,
+                        include_dotfiles,
+                        include_paths,
+                    },
+                    progress_tx,
+                    reply,
+                ),
+                Command::ResumeScan {
+                    pending,
+                    progress_tx,
+                    reply,
+                } => (ScanRequest::Resume(pending), progress_tx, reply),
+                other => {
+                    self.handle_command(other).await;
+                    continue;
                 }
-                let _ = reply.send(result);
-            } else {
-                self.handle_command(cmd).await;
+            };
+            let result = self.run_scan(request, progress_tx, false).await;
+            if result.is_ok() {
+                self.emit_event();
             }
+            let _ = reply.send(result);
         }
         info!("seeding loop shutting down (channel closed)");
     }
@@ -706,7 +716,7 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
 
-            Command::Scan { reply, .. } => {
+            Command::Scan { reply, .. } | Command::ResumeScan { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!("directory scan already running")));
                 return ScanEffect::Unchanged;
             }

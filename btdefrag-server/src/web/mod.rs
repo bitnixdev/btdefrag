@@ -48,6 +48,7 @@ pub fn routes_with_scans(state: AppState, scans: ScanTracker) -> Router {
         .route("/api/library", get(api::library))
         .route("/api/scan", post(api::scan_directory))
         .route("/api/scans", get(api::scans))
+        .route("/api/scans/{id}/resume", post(api::resume_scan))
         .route(
             "/api/settings/trackers",
             get(api::tracker_list_settings).put(api::update_tracker_list_settings),

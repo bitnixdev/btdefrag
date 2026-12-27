@@ -759,6 +759,10 @@ pub enum ActionKind {
         bytes: Vec<u8>,
         data_directory: Option<String>,
     },
+    ResumeScan {
+        id: i64,
+        lease: i64,
+    },
     ScanDirectory {
         path: String,
         include_dotfiles: bool,
@@ -782,7 +786,9 @@ impl ActionKind {
             Self::AddMagnet { .. } => ActionKey::new("add-magnet"),
             Self::CancelMagnet(hash) => hash.cancel_magnet_key(),
             Self::UploadTorrent { .. } => ActionKey::new("upload-torrent"),
-            Self::ScanDirectory { .. } => ActionKey::new("scan-directory"),
+            Self::ResumeScan { .. } | Self::ScanDirectory { .. } => {
+                ActionKey::new("scan-directory")
+            }
             Self::StartTorrent(hash) => hash.start_key(),
             Self::StopTorrent(hash) => hash.stop_key(),
             Self::PauseFile(id) => id.pause_key(),
@@ -806,6 +812,9 @@ impl ActionKind {
             Self::CancelMagnet(hash) => ("DELETE", hash.cancel_magnet_path()),
             Self::UploadTorrent { data_directory, .. } => {
                 ("POST", upload_torrent_path(data_directory.as_deref()))
+            }
+            Self::ResumeScan { id, lease } => {
+                ("POST", format!("/api/scans/{id}/resume?lease={lease}"))
             }
             Self::ScanDirectory { .. } => ("POST", "/api/scan".to_owned()),
             Self::StartTorrent(hash) => ("POST", hash.start_path()),

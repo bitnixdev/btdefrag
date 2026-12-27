@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use btdefrag_proto::btdefrag::AddTorrentProgress;
 
+pub use crate::db::own::discovery::PendingScan;
 use crate::storage::scan::{ScanProgress, ScanResult};
 use crate::swarm::catalog::{AddTorrentResult, AttachResult, DetachResult, FillFileResult};
 use crate::torrent::Metainfo;
@@ -209,6 +210,11 @@ pub enum Command {
     UnregisterFile {
         file: FileRef,
         reply: oneshot::Sender<Result<(bool, String)>>,
+    },
+    ResumeScan {
+        pending: PendingScan,
+        progress_tx: mpsc::Sender<ScanProgress>,
+        reply: oneshot::Sender<Result<ScanResult>>,
     },
     Scan {
         paths: Vec<String>,

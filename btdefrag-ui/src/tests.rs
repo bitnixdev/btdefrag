@@ -2361,6 +2361,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
             .runs
             .push(btdefrag_web_types::ScanRun {
                 id: 31,
+                lease: 4,
                 first_root: "/offline/media".into(),
                 root_count: 2,
                 include_dotfiles: true,
@@ -2402,8 +2403,60 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
             assert!(tree.contains(output), "{width}: {output}");
         }
         assert!(!tree.contains("ETA "));
+        assert!(tree.contains("Resume scan"));
+        assert!(!fake.history().iter().any(|entry| matches!(
+            entry,
+            FakeRequest::Action {
+                action: ActionKind::ResumeScan { .. },
+                ..
+            }
+        )));
         clear_event_subscription();
     }
+}
+
+#[test]
+fn resume_checkpoint_sends_only_the_displayed_id_and_lease() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(
+        &fake,
+        Route::Files,
+        (390., 1200.),
+        Some("http://localhost:3000/"),
+    );
+    let mut page = library_page("/linux.iso", sample_hash().into(), None);
+    Arc::make_mut(&mut page)
+        .unfinished_scans
+        .runs
+        .push(btdefrag_web_types::ScanRun {
+            id: 19,
+            lease: 7,
+            first_root: "/offline".into(),
+            root_count: 3,
+            include_dotfiles: false,
+            discovery_pending: false,
+            registration_pending: true,
+            verification_pending: true,
+            recovery_issue: Some(btdefrag_web_types::ScanRootIssue::Unavailable),
+        });
+    assert!(fake.reply_next_library(Ok(page)));
+    let _ = rt.frame(0.048);
+    rt.click("resume-scan-19");
+    let _ = rt.frame(0.064);
+    let action = ActionKind::ResumeScan { id: 19, lease: 7 };
+    assert_eq!(
+        action.method_and_path(),
+        ("POST", "/api/scans/19/resume?lease=7".to_owned())
+    );
+    assert!(matches!(
+        fake.history().last(),
+        Some(FakeRequest::Action {
+            action: ActionKind::ResumeScan { id: 19, lease: 7 },
+            ..
+        })
+    ));
+    assert!(rt.state.is_action_pending(&action.key()));
+    clear_event_subscription();
 }
 
 #[test]

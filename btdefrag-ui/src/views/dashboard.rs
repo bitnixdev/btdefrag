@@ -84,7 +84,12 @@ impl View for DashboardView {
             if let Some(library) = state.library().ready()
                 && !library.unfinished_scans.runs.is_empty()
             {
-                page = page.child(unfinished_scans(kit, &library.unfinished_scans));
+                page = page.child(unfinished_scans(
+                    kit,
+                    state,
+                    library.scan.as_ref().is_some_and(|s| s.active),
+                    &library.unfinished_scans,
+                ));
             }
             return page.child(super::files::library(kit, state, query, narrow));
         }
@@ -162,7 +167,12 @@ impl View for DashboardView {
                 }
 
                 if !data.unfinished_scans.runs.is_empty() {
-                    sections = sections.child(unfinished_scans(kit, &data.unfinished_scans));
+                    sections = sections.child(unfinished_scans(
+                        kit,
+                        state,
+                        data.has_active_scan(),
+                        &data.unfinished_scans,
+                    ));
                 }
                 if !data.downloads.is_empty() || state.filter() == TransferFilter::Downloading {
                     sections = sections.child(downloads_section(kit, state, data, narrow));
@@ -616,7 +626,12 @@ fn composer_section(kit: &Kit, state: &UiState) -> Option<El> {
     }
 }
 
-fn unfinished_scans(kit: &Kit, page: &btdefrag_web_types::ScanRunPage) -> El {
+fn unfinished_scans(
+    kit: &Kit,
+    state: &UiState,
+    active: bool,
+    page: &btdefrag_web_types::ScanRunPage,
+) -> El {
     use btdefrag_web_types::ScanRootIssue;
     let mut list = card_box(14.).key("unfinished-scans").gap(10.).child(
         text("Unfinished scans")
@@ -626,7 +641,7 @@ fn unfinished_scans(kit: &Kit, page: &btdefrag_web_types::ScanRunPage) -> El {
     for run in &page.runs {
         let issue = match run.recovery_issue {
             Some(ScanRootIssue::Unavailable) => {
-                Some("Root unavailable at last restart. Check the mount.")
+                Some("Root unavailable at last check. Check the mount.")
             }
             Some(ScanRootIssue::Changed) => {
                 Some("Root changed. Restore the original mount before retrying.")
@@ -679,6 +694,23 @@ fn unfinished_scans(kit: &Kit, page: &btdefrag_web_types::ScanRunPage) -> El {
             );
         if let Some(message) = issue {
             item = item.child(text(message).font(kit.ty.text_small).color(TEXT_WARN));
+        }
+        if run.recovery_issue != Some(ScanRootIssue::Incomplete) {
+            let action = ActionKind::ResumeScan {
+                id: run.id,
+                lease: run.lease,
+            };
+            let busy = active || state.is_action_pending(&action.key());
+            let button = Button::new("Resume scan")
+                .control_size(ControlSize::Small)
+                .skin(ButtonSkin::for_variant(kit, ButtonVariant::Neutral))
+                .disabled(busy)
+                .on_press(move |s: &mut UiState| {
+                    s.trigger_action(action.clone());
+                })
+                .build(kit)
+                .key(format!("resume-scan-{}", run.id));
+            item = item.child(row().child(button));
         }
         list = list.child(item);
     }

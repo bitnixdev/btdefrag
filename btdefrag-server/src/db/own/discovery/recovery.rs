@@ -7,7 +7,7 @@ use super::{Discovery, OwnDb};
 
 /// Only the startup snapshot is eligible for automatic resumption. Never
 /// rediscover a completed request by reading a new request with the same roots.
-pub(crate) struct PendingScan {
+pub struct PendingScan {
     db: OwnDb,
     id: i64,
     lease: i64,
@@ -24,8 +24,8 @@ impl OwnDb {
         active: Option<i64>,
     ) -> Result<ScanRunPage> {
         const PAGE: usize = 4;
-        let rows = sqlx::query_as::<_, (i64, String, bool, bool, bool, Option<String>)>(
-            "SELECT r.id,r.request,
+        let rows = sqlx::query_as::<_, (i64, i64, String, bool, bool, bool, Option<String>)>(
+            "SELECT r.id,r.lease,r.request,
             EXISTS(SELECT 1 FROM scan_frontier WHERE run_id=r.id AND complete=0),
             EXISTS(SELECT 1 FROM scan_ready WHERE run_id=r.id),
             EXISTS(SELECT 1 FROM scan_refreshes WHERE run_id=r.id),
@@ -39,8 +39,15 @@ impl OwnDb {
         .await?;
         let more = rows.len() > PAGE;
         let mut runs = Vec::new();
-        for (id, request, discovery_pending, registration_pending, verification_pending, issue) in
-            rows.into_iter().take(PAGE)
+        for (
+            id,
+            lease,
+            request,
+            discovery_pending,
+            registration_pending,
+            verification_pending,
+            issue,
+        ) in rows.into_iter().take(PAGE)
         {
             let (paths, include_dotfiles): (Vec<String>, bool) = serde_json::from_str(&request)?;
             let root_count = paths.len() as u64;
@@ -54,6 +61,7 @@ impl OwnDb {
             };
             runs.push(ScanRun {
                 id,
+                lease,
                 first_root,
                 root_count,
                 include_dotfiles,
@@ -78,22 +86,40 @@ impl OwnDb {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|(id, lease, request)| {
-                let (paths, include_dotfiles) = serde_json::from_str(&request)
-                    .with_context(|| format!("invalid stored scan request {id}"))?;
-                Ok(PendingScan {
-                    db: self.clone(),
-                    id,
-                    lease,
-                    paths,
-                    include_dotfiles,
-                })
-            })
+            .map(|(id, lease, request)| self.pending(id, lease, &request))
             .collect()
+    }
+
+    pub(crate) async fn saved_scan(&self, id: i64, lease: i64) -> Result<Option<PendingScan>> {
+        let request: Option<String> = sqlx::query_scalar(
+            "SELECT request FROM scan_runs WHERE id=? AND lease=? AND retired=0",
+        )
+        .bind(id)
+        .bind(lease)
+        .fetch_optional(&self.pool)
+        .await?;
+        request
+            .map(|request| self.pending(id, lease, &request))
+            .transpose()
+    }
+
+    fn pending(&self, id: i64, lease: i64, request: &str) -> Result<PendingScan> {
+        let (paths, include_dotfiles) = serde_json::from_str(request)
+            .with_context(|| format!("invalid stored scan request {id}"))?;
+        Ok(PendingScan {
+            db: self.clone(),
+            id,
+            lease,
+            paths,
+            include_dotfiles,
+        })
     }
 }
 
 impl PendingScan {
+    pub(crate) fn run_id(&self) -> i64 {
+        self.id
+    }
     pub(crate) fn label(&self) -> String {
         self.paths.join(", ")
     }

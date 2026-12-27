@@ -75,23 +75,29 @@ impl ScanTracker {
     }
 
     /// Begin a new directory scan. Returns `Err(active_path)` if a scan is already running.
+    #[cfg(test)]
     pub(crate) fn try_start(&self, path: String) -> Result<(), String> {
+        self.try_run(path, None)
+    }
+
+    pub(crate) fn try_run(&self, path: String, run_id: Option<i64>) -> Result<(), String> {
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
         if let Some(current) = guard.as_ref()
             && current.status.active
         {
             return Err(current.status.path.clone());
         }
-        *guard = Some(Self::walking(path));
+        *guard = Some(Self::walking(path, run_id));
         Ok(())
     }
 
     /// Move directly to the next recovered root without reopening admission.
-    pub(crate) fn advance(&self, path: String) {
-        *self.inner.lock().expect("scan tracker poisoned") = Some(Self::walking(path));
+    pub(crate) fn advance(&self, path: String, run_id: i64) {
+        *self.inner.lock().expect("scan tracker poisoned") =
+            Some(Self::walking(path, Some(run_id)));
     }
 
-    fn walking(path: String) -> Tracked {
+    fn walking(path: String, run_id: Option<i64>) -> Tracked {
         let now = Instant::now();
         Tracked {
             started: now,
@@ -102,7 +108,10 @@ impl ScanTracker {
             registered: now,
             reconciling: None,
             status: ScanStatusSummary {
-                pipeline: Some(ScanPipeline::default()),
+                pipeline: Some(ScanPipeline {
+                    run_id,
+                    ..Default::default()
+                }),
                 active: true,
                 phase: "walking".to_owned(),
                 path,

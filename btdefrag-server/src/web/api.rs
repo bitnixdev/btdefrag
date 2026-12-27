@@ -1426,34 +1426,77 @@ pub(super) async fn scan_directory(
         .map_err(|e| ApiError::bad_request(format!("invalid directory path: {e}")))?;
     let dir_str = canonical.to_string_lossy().into_owned();
 
+    let path = dir_str.clone();
+    launch_scan(
+        state,
+        scan_tracker,
+        dir_str,
+        None,
+        move |progress_tx, reply| Command::Scan {
+            paths: vec![path],
+            include_dotfiles: req.include_dotfiles,
+            include_paths: false,
+            progress_tx,
+            reply,
+        },
+    )
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResumeQuery {
+    lease: i64,
+}
+
+pub(super) async fn resume_scan(
+    Path(id): Path<i64>,
+    Query(query): Query<ResumeQuery>,
+    State(state): State<AppState>,
+    Extension(tracker): Extension<ScanTracker>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let pending = state
+        .db
+        .saved_scan(id, query.lease)
+        .await
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::conflict("Scan is no longer current. Refresh the list."))?;
+    launch_scan(
+        state,
+        tracker,
+        pending.label(),
+        Some(id),
+        move |progress_tx, reply| Command::ResumeScan {
+            pending,
+            progress_tx,
+            reply,
+        },
+    )
+}
+
+fn launch_scan(
+    state: AppState,
+    tracker: ScanTracker,
+    dir_str: String,
+    run_id: Option<i64>,
+    command: impl FnOnce(
+        mpsc::Sender<crate::storage::scan::ScanProgress>,
+        oneshot::Sender<anyhow::Result<crate::storage::scan::ScanResult>>,
+    ) -> Command
+    + Send
+    + 'static,
+) -> Result<Json<ActionOutcome>, ApiError> {
     let command_tx = require_command_tx(&state)?;
-    if let Err(active_path) = scan_tracker.try_start(dir_str.clone()) {
+    if let Err(active_path) = tracker.try_run(dir_str.clone(), run_id) {
         return Err(ApiError::conflict(format!(
             "scan already in progress for {active_path}"
         )));
     }
-
     let events = state.events.clone();
     let _ = events.send(StateEvent::DataChanged);
-    let include_dotfiles = req.include_dotfiles;
-    let tracker = scan_tracker.clone();
-    let scan_path = dir_str.clone();
-
     tokio::spawn(async move {
         let (progress_tx, progress_rx) = mpsc::channel(64);
         let fwd = tokio::spawn(tracker.clone().follow(progress_rx, events.clone()));
-
         let (reply_tx, reply_rx) = oneshot::channel();
-        let result = match command_tx
-            .send(Command::Scan {
-                paths: vec![scan_path],
-                include_dotfiles,
-                include_paths: false,
-                progress_tx,
-                reply: reply_tx,
-            })
-            .await
-        {
+        let result = match command_tx.send(command(progress_tx, reply_tx)).await {
             Err(send_err) => {
                 // Explicitly drop SendError<Command> so progress_tx closes and `fwd` terminates.
                 drop(send_err);
