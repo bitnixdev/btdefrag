@@ -28,6 +28,107 @@ fn torrent() -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn final_verification_fences_shared_edges_and_replaces_credit_atomically() -> Result<()> {
+    use crate::db::own::{TorrentState, matching::Rechecked};
+    let raw = torrent();
+    let topic = Metainfo::parse(&raw)?.info_hash;
+    let data = stream();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let wal = root.join("catalog.db");
+    let db = OwnDb::connect(&wal).await?;
+    seed(&db, &raw).await?;
+    let store = FileStore::new(db.clone());
+    let path = |i: i32| root.join(format!("part-{i}"));
+    for slot in db.list_matchable_torrent_files().await? {
+        let i = slot.file_index;
+        let start = slot.file_offset as usize;
+        std::fs::write(path(i), &data[start..start + slot.size as usize])?;
+        let RegisterResult::Registered(id) = store.register_file(&path(i)).await? else {
+            panic!()
+        };
+        db.replace_torrent_file_binding(
+            &topic,
+            i,
+            id,
+            path(i).to_str().unwrap(),
+            &slot.path_in_torrent,
+        )
+        .await?;
+    }
+    let check = || Rechecked::evaluate(db.clone(), topic);
+    db.mark_pieces_have(&topic, &[0, 1, 2, 3, 4]).await?;
+    db.update_torrent_state(&topic, TorrentState::Seeding)
+        .await?;
+    let old = check().await?.unwrap();
+    std::fs::remove_file(path(2))?;
+    assert!(old.publish(&db).await.is_err());
+    let missing = check().await?.unwrap();
+    std::fs::write(path(2), [2])?;
+    assert!(missing.publish(&db).await.is_err());
+    std::fs::write(path(2), [7])?;
+    std::fs::write(path(3), &data[2 * P..3 * P])?;
+    let stopped = check().await?.unwrap();
+    db.update_torrent_state(&topic, TorrentState::Stopped)
+        .await?;
+    assert!(stopped.publish(&db).await.is_err());
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 5);
+    assert_eq!(
+        check().await?.unwrap().publish(&db).await?,
+        TorrentState::Stopped
+    );
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 2, 4]);
+    let stale = check().await?.unwrap();
+    db.mark_pieces_have(&topic, &[1]).await?;
+    assert!(stale.publish(&db).await.is_err());
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 1, 2, 4]);
+    std::fs::remove_file(path(2))?;
+    db.update_torrent_state(&topic, TorrentState::Registered)
+        .await?;
+    db.execute_raw(
+        "CREATE TRIGGER reject_seed BEFORE UPDATE OF state ON torrents
+        WHEN NEW.state='seeding' BEGIN SELECT RAISE(ABORT,'promotion rejected'); END",
+    )
+    .await?;
+    let error = check().await?.unwrap().publish(&db).await.unwrap_err();
+    assert!(format!("{error:#}").contains("promotion rejected"));
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 1, 2, 4]);
+    db.execute_raw("DROP TRIGGER reject_seed").await?;
+    assert_eq!(
+        check().await?.unwrap().publish(&db).await?,
+        TorrentState::Seeding
+    );
+    drop(store);
+    drop(db);
+    let db = OwnDb::connect(&wal).await?;
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 2, 4]);
+    // A non-regular replacement cannot satisfy a piece even when
+    // following it would produce the original bytes.
+    let alternate = root.join("elsewhere");
+    std::fs::rename(path(0), &alternate)?;
+    std::os::unix::fs::symlink(alternate, path(0))?;
+    Rechecked::evaluate(db.clone(), topic)
+        .await?
+        .unwrap()
+        .publish(&db)
+        .await?;
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![2, 4]);
+    for i in [3, 4] {
+        std::fs::remove_file(path(i))?;
+    }
+    assert_eq!(
+        Rechecked::evaluate(db.clone(), topic)
+            .await?
+            .unwrap()
+            .publish(&db)
+            .await?,
+        TorrentState::Registered
+    );
+    assert_eq!(db.count_have_pieces(&topic).await?.0, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn active_ranges_recheck_shared_edges_and_fence_late_changes() -> Result<()> {
     use crate::db::own::{TorrentState, matching::Neighbors};
     let raw = torrent();

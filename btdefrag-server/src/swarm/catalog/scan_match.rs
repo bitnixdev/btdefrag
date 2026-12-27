@@ -3,7 +3,7 @@
 use super::*;
 use crate::db::own::{
     MatchableTorrentFile,
-    matching::{ChangeTime, Neighbors, ScanCandidate, WholeFile},
+    matching::{ChangeTime, Neighbors, Rechecked, ScanCandidate, WholeFile},
 };
 use std::collections::HashSet;
 
@@ -1022,28 +1022,7 @@ impl SeedCatalog {
         };
         debug_assert!(pass.changed.is_empty());
         if credited {
-            let row = self
-                .db
-                .get_torrent_info(&topic)
-                .await?
-                .context("credited torrent removed")?;
-            anyhow::ensure!(
-                row.state == TorrentState::Seeding,
-                "credited torrent stopped"
-            );
-            if let Some(swarm) = self.active_swarms.get(&topic) {
-                let layout = self
-                    .db
-                    .get_torrent_layout(&topic, row.meta_version, row.piece_length)
-                    .await?;
-                let indices = self.db.get_have_piece_indices(&topic).await?;
-                let available = Bitfield::from_indices(layout.total_pieces, &indices);
-                swarm
-                    .publish(Arc::new(SeedView::measured(layout, available)?))
-                    .await;
-            } else {
-                self.restore_swarm(row).await?;
-            }
+            self.publish_credit(topic).await?;
         } else {
             self.refresh_verified_torrent(topic).await?;
         }
@@ -1054,11 +1033,78 @@ impl SeedCatalog {
         Ok(true)
     }
 
+    async fn publish_credit(&mut self, topic: Topic) -> Result<()> {
+        let row = self
+            .db
+            .get_torrent_info(&topic)
+            .await?
+            .context("credited torrent removed")?;
+        anyhow::ensure!(
+            row.state == TorrentState::Seeding,
+            "credited torrent stopped"
+        );
+        if let Some(swarm) = self.active_swarms.get(&topic) {
+            let layout = self
+                .db
+                .get_torrent_layout(&topic, row.meta_version, row.piece_length)
+                .await?;
+            let indices = self.db.get_have_piece_indices(&topic).await?;
+            let available = Bitfield::from_indices(layout.total_pieces, &indices);
+            swarm
+                .publish(Arc::new(SeedView::measured(layout, available)?))
+                .await;
+        } else {
+            self.restore_swarm(row).await?;
+        }
+
+        Ok(())
+    }
+
+    pub(in crate::swarm) fn final_check(
+        &self,
+        topic: Topic,
+    ) -> impl Future<Output = Result<Option<Rechecked>>> + Send + 'static + use<> {
+        Rechecked::evaluate(self.db.clone(), topic)
+    }
+
+    pub(in crate::swarm) async fn publish_check(
+        &mut self,
+        topic: Topic,
+        checked: Option<Rechecked>,
+    ) -> Result<()> {
+        let Some(verified) = checked else {
+            return self.refresh_verified_torrent(topic).await;
+        };
+        if verified.publish(&self.db).await? == TorrentState::Seeding {
+            self.publish_credit(topic).await?;
+        } else if let Some(old) = self.active_swarms.remove(&topic) {
+            self.routes.unregister(&old.cancel()).await;
+        }
+        Ok(())
+    }
+
     pub(in crate::swarm) async fn finish_scan(
+        &mut self,
+        pass: Reconciliation,
+        search: Result<Option<Evidence>>,
+    ) -> Result<ScanResult> {
+        let mut pending = self.apply_scan(pass, search).await;
+        while let Some(topic) = pending.next() {
+            let outcome = async {
+                let checked = self.final_check(topic).await?;
+                self.publish_check(topic, checked).await
+            }
+            .await;
+            pending.record(topic, outcome);
+        }
+        Ok(pending.finish())
+    }
+
+    pub(in crate::swarm) async fn apply_scan(
         &mut self,
         mut pass: Reconciliation,
         search: Result<Option<Evidence>>,
-    ) -> Result<ScanResult> {
+    ) -> FinalScan {
         match search {
             Ok(Some(mut evidence)) => {
                 self.apply_search(&mut pass, &mut evidence).await;
@@ -1081,27 +1127,44 @@ impl SeedCatalog {
                 .push(format!("membership reconciliation failed: {e:#}"));
         }
 
-        let started = std::time::Instant::now();
-        let mut refreshed = std::collections::HashSet::new();
-        for topic in affected_topics {
-            if refreshed.insert(topic)
-                && let Err(e) = self.refresh_verified_torrent(topic).await
-            {
-                warn!(
-                    "post-scan verification refresh failed for {}: {e}",
-                    hex::encode(topic)
-                );
-                result
-                    .errors
-                    .push(format!("refresh failed for {}: {e:#}", hex::encode(topic)));
-            }
+        let mut seen = HashSet::new();
+        let topics = affected_topics
+            .into_iter()
+            .filter(|topic| seen.insert(*topic))
+            .collect::<Vec<_>>();
+        FinalScan {
+            result,
+            topics: topics.into_iter(),
+            started: std::time::Instant::now(),
+            count: seen.len(),
         }
+    }
+}
 
+pub(in crate::swarm) struct FinalScan {
+    result: ScanResult,
+    topics: std::vec::IntoIter<Topic>,
+    started: std::time::Instant,
+    count: usize,
+}
+
+impl FinalScan {
+    pub(in crate::swarm) fn next(&mut self) -> Option<Topic> {
+        self.topics.next()
+    }
+    pub(in crate::swarm) fn record(&mut self, topic: Topic, outcome: Result<()>) {
+        if let Err(e) = outcome {
+            let error = format!("refresh failed for {}: {e:#}", hex::encode(topic));
+            warn!("post-scan {error}");
+            self.result.errors.push(error);
+        }
+    }
+    pub(in crate::swarm) fn finish(self) -> ScanResult {
         log::debug!(
             "final topics={} refresh_us={}",
-            refreshed.len(),
-            started.elapsed().as_micros()
+            self.count,
+            self.started.elapsed().as_micros()
         );
-        Ok(result)
+        self.result
     }
 }

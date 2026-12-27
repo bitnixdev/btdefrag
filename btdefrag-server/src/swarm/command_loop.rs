@@ -281,11 +281,13 @@ impl SeedingLoop {
             pass.detached(topic, paths);
         }
         let evidence = self.match_scan(&mut pass).await;
-        self.catalog
-            .finish_scan(pass, evidence)
-            .await?
-            .reconciled()
-            .await
+        let mut pending = self.catalog.apply_scan(pass, evidence).await;
+        while let Some(topic) = pending.next() {
+            let outcome = self.refresh_scan_topic(topic).await;
+            pending.record(topic, outcome);
+            self.emit_event();
+        }
+        pending.finish().reconciled().await
     }
 
     async fn publish_turn(
@@ -330,36 +332,63 @@ impl SeedingLoop {
         }
     }
 
+    async fn refresh_scan_topic(&mut self, topic: [u8; 20]) -> anyhow::Result<()> {
+        let (checked, overlap) = self
+            .scan_work(self.catalog.final_check(topic), None)
+            .await?;
+        match self.catalog.publish_check(topic, checked).await {
+            Err(error) if overlap => {
+                // A control may have changed only part of this layout. Give
+                // surviving paths one fresh pass, never spin on a hot topic.
+                log::debug!("retrying overlapping scan verification: {error:#}");
+                let (fresh, _) = self
+                    .scan_work(self.catalog.final_check(topic), None)
+                    .await?;
+                self.catalog.publish_check(topic, fresh).await
+            }
+            result => result,
+        }
+    }
+
+    async fn scan_work<T: Send + 'static>(
+        &mut self,
+        work_item: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+        mut pass: Option<&mut Reconciliation>,
+    ) -> anyhow::Result<(T, bool)> {
+        let mut work = tokio::task::JoinSet::new();
+        work.spawn(work_item);
+        let mut overlap = false;
+        let evidence = loop {
+            tokio::select! {
+                Some(done)=work.join_next()=>break done??,
+                result=self.attachments.completed(),if self.attachments.running()=>{
+                    self.complete_attach(result).await;
+                    overlap=true;
+                }
+                result=self.manifests.completed(),if self.manifests.running()=>{
+                    self.complete_manifest(result).await;
+                    overlap=true;
+                }
+                Some(command)=self.rx.recv()=>{
+                    match self.dispatch(command).await {
+                        ScanEffect::Unchanged=>{},
+                        ScanEffect::Recheck=>overlap=true,
+                        ScanEffect::Detached(topic,paths)=>{
+                            overlap=true;
+                            if let Some(pass)=pass.as_mut(){pass.detached(topic,paths);}
+                        }
+                    }
+                }
+            }
+        };
+        Ok((evidence, overlap))
+    }
+
     // All overlapping commands share one revalidation. Never abandon an
     // in-flight blocking read and launch another copy on each mutation.
     async fn match_scan(&mut self, pass: &mut Reconciliation) -> anyhow::Result<Option<Evidence>> {
         while let Some(search) = self.catalog.prepare_scan_search(pass).await? {
-            let mut work = tokio::task::JoinSet::new();
-            work.spawn(search.evaluate());
-            let mut overlap = false;
-            let evidence = loop {
-                tokio::select! {
-                    Some(done)=work.join_next()=>break done??,
-                    result=self.attachments.completed(),if self.attachments.running()=>{
-                        self.complete_attach(result).await;
-                        overlap=true;
-                    }
-                    result=self.manifests.completed(),if self.manifests.running()=>{
-                        self.complete_manifest(result).await;
-                        overlap=true;
-                    }
-                    Some(command)=self.rx.recv()=>{
-                        match self.dispatch(command).await {
-                            ScanEffect::Unchanged=>{},
-                            ScanEffect::Recheck=>overlap=true,
-                            ScanEffect::Detached(topic,paths)=>{
-                                overlap=true;
-                                pass.detached(topic,paths);
-                            }
-                        }
-                    }
-                }
-            };
+            let (evidence, overlap) = self.scan_work(search.evaluate(), Some(pass)).await?;
             if !overlap || self.catalog.search_current(pass, &evidence).await? {
                 return Ok(Some(evidence));
             }
