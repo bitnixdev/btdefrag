@@ -55,6 +55,7 @@ tempfile = "3"
 sha2 = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
+rustix = { version = "1", features = ["time"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [[test]]

@@ -1,3 +1,4 @@
+mod sustained;
 use super::*;
 use crate::swarm::{catalog::SeedCatalog, command_loop::SeedingLoop, inbound::SwarmRoutes};
 use std::{path::Path, time::Instant};
@@ -9,11 +10,13 @@ enum Load {
     Invalidations,
     Poll,
     Status,
+    Sustained,
     Baseline,
 }
 
 struct Samples {
     elapsed: Duration,
+    window: Option<sustained::Window>,
     dashboard: Vec<Duration>,
     controls: Vec<Duration>,
     live: usize,
@@ -29,6 +32,8 @@ async fn catalog_scan(
     load: Load,
 ) -> anyhow::Result<Samples> {
     let state = base_state(db.clone(), None).await;
+    let observed = db.clone();
+    let status = matches!(load, Load::Status | Load::Sustained);
     let tracker = ScanTracker::default();
     let (tx, rx) = CommandQueue::channel(4);
     let catalog = SeedCatalog::new(
@@ -45,7 +50,7 @@ async fn catalog_scan(
     let read = || async {
         server
             .client
-            .get(server.url(if load == Load::Status {
+            .get(server.url(if status {
                 "/api/scans/status"
             } else {
                 "/api/dashboard"
@@ -71,8 +76,10 @@ async fn catalog_scan(
     };
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let mut done = stopped.clone();
+    let start = Instant::now();
+    let clock = (load == Load::Sustained).then(|| sustained::Clock::new(start));
+    let mut samples = Vec::new();
     let run = async {
-        let start = Instant::now();
         let result = if matches!(load, Load::Bare | Load::Baseline) {
             let (progress, _) = mpsc::channel(1);
             let (reply, result) = tokio::sync::oneshot::channel();
@@ -86,11 +93,12 @@ async fn catalog_scan(
                 .await?
         };
         let elapsed = start.elapsed();
+        let end = clock.map(|c| c.sample(count));
         stop.send_replace(true);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(result.files_registered, count as u64);
         assert_eq!(result.seen_files.len(), count);
-        Ok::<_, anyhow::Error>(elapsed)
+        Ok::<_, anyhow::Error>((elapsed, end))
     };
     let probe = async {
         if matches!(load, Load::Tracked | Load::Bare) {
@@ -108,7 +116,7 @@ async fn catalog_scan(
             let bytes = read().await?;
             dashboard.push(now.elapsed());
             if load != Load::Baseline {
-                let scan = if load == Load::Status {
+                let scan = if status {
                     serde_json::from_slice(&bytes)?
                 } else {
                     serde_json::from_slice::<DashboardSnapshot>(&bytes)?.scan
@@ -117,6 +125,11 @@ async fn catalog_scan(
                 {
                     live += 1;
                 }
+            }
+            if let Some(clock) = clock {
+                // Test-only WAL observation, outside HTTP latency. Every
+                // input has a unique digest in a fresh empty database.
+                samples.push(clock.sample(observed.count_managed_files().await? as usize));
             }
             if load != Load::Invalidations {
                 tokio::select! {_=stopped.changed()=>break,_=tokio::time::sleep(Duration::from_millis(5))=>{}}
@@ -143,11 +156,12 @@ async fn catalog_scan(
         Ok::<_, anyhow::Error>(())
     };
     // Include any in-flight response in the tail, not in scan elapsed time.
-    let (elapsed, (), ()) = tokio::try_join!(run, probe, control)?;
+    let ((elapsed, end), (), ()) = tokio::try_join!(run, probe, control)?;
     drop(tx);
     actor.await?;
     Ok(Samples {
         elapsed,
+        window: end.map(|last| sustained::Window::new(samples, last)),
         dashboard,
         controls,
         live,
@@ -171,20 +185,21 @@ async fn scan_status_reads() -> anyhow::Result<()> {
     status_trials(&[Load::Poll, Load::Status], &[0, 1]).await
 }
 
+fn latency(mut values: Vec<Duration>) -> String {
+    if values.is_empty() {
+        return "n=0".into();
+    }
+    values.sort_unstable();
+    let n = values.len();
+    format!(
+        "n={n},p95_ms={:.2},max_ms={:.2}",
+        values[(95 * n).div_ceil(100) - 1].as_secs_f64() * 1000.,
+        values[n - 1].as_secs_f64() * 1000.
+    )
+}
+
 async fn status_trials(modes: &[Load], order: &[usize]) -> anyhow::Result<()> {
     use rand::{RngCore, SeedableRng};
-    fn latency(mut values: Vec<Duration>) -> String {
-        if values.is_empty() {
-            return "n=0".into();
-        }
-        values.sort_unstable();
-        let n = values.len();
-        format!(
-            "n={n},p95_ms={:.2},max_ms={:.2}",
-            values[(95 * n).div_ceil(100) - 1].as_secs_f64() * 1000.,
-            values[n - 1].as_secs_f64() * 1000.
-        )
-    }
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("input");
     std::fs::create_dir(&root)?;

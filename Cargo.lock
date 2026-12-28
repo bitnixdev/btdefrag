@@ -328,6 +328,7 @@ dependencies = [
  "rand 0.9.2",
  "reqwest",
  "roxmltree",
+ "rustix",
  "serde",
  "serde_bencode",
  "serde_json",
