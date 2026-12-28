@@ -1,3 +1,4 @@
+mod aliases;
 use super::*;
 use crate::storage::file_store::RegistrationSample;
 use std::time::Instant;
