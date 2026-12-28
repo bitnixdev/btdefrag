@@ -55,7 +55,7 @@ impl Receipt {
         range: &RangeInclusive<i64>,
     ) -> Result<std::collections::HashSet<String>> {
         let changed=sqlx::query("INSERT INTO scan_withdrawals SELECT * FROM scan_replacements WHERE receipt BETWEEN ? AND ?
-            ON CONFLICT(receipt) DO UPDATE SET path=excluded.path,device=excluded.device,inode=excluded.inode")
+            ON CONFLICT(receipt,path,device,inode) DO NOTHING")
             .bind(*range.start()).bind(*range.end()).execute(&mut *tx).await?;
         if changed.rows_affected() == 0 {
             return Ok(Default::default());

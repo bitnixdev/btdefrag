@@ -105,7 +105,34 @@ impl Claim {
                         AND e.subtree=1 AND (e.path IN (w.path,w.canonical)
                           OR instr(w.path,e.path||'/')=1 OR instr(w.canonical,e.path||'/')=1))";
 
-    pub(crate) async fn consume_edit(&self, tx: &mut SqliteConnection) -> Result<()> {
+    // A replacement can validate its own path and present siblings, but
+    // cannot vouch for names left behind on a previously withdrawn inode.
+    async fn displaced<'a>(
+        &self,
+        db: impl sqlx::sqlite::SqliteExecutor<'a>,
+    ) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT fl.path FROM scan_ready r
+             JOIN scan_inputs i ON i.path=r.path
+             JOIN scan_withdrawals w ON w.receipt=r.id
+             JOIN file_locations fl ON fl.inode=w.inode AND fl.device=w.device
+             WHERE r.run_id=? AND r.lease=? AND r.path=? AND r.generation=?
+               AND (w.device<>i.device OR w.inode<>i.inode) AND fl.path<>r.canonical",
+        )
+        .bind(self.run_id)
+        .bind(self.lease)
+        .bind(&self.path)
+        .bind(self.generation)
+        .fetch_all(db)
+        .await?)
+    }
+
+    pub(crate) async fn displaced_paths(&self, db: &OwnDb) -> Result<Vec<String>> {
+        self.displaced(&db.pool).await
+    }
+
+    pub(crate) async fn consume_edit(&self, tx: &mut SqliteConnection) -> Result<Vec<String>> {
+        let displaced = self.displaced(&mut *tx).await?;
         let result = sqlx::query(
             "DELETE FROM scan_ready WHERE run_id=? AND lease=? AND path=? AND generation=?",
         )
@@ -116,7 +143,7 @@ impl Claim {
         .execute(tx)
         .await?;
         ensure!(result.rows_affected() == 1, "missing edit receipt");
-        Ok(())
+        Ok(displaced)
     }
 
     pub(crate) async fn current(

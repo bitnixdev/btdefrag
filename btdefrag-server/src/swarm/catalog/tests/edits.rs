@@ -361,6 +361,77 @@ async fn unseen_hardlink_edit_survives_rollback_detach_and_overlapping_root_reco
 }
 
 #[tokio::test]
+async fn replay_through_replaced_link_keeps_each_previous_inode_withdrawn() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let database = tmp.path().join("index.db");
+    let open = |db| {
+        SeedCatalog::new(
+            db,
+            SwarmRoutes::default(),
+            [2; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        )
+    };
+    let mut catalog = open(OwnDb::connect(&database).await?);
+    let first = tmp.path().join("first");
+    let second = tmp.path().join("second");
+    let topics = [
+        seed(&mut catalog, &first, b"first").await?,
+        seed(&mut catalog, &second, b"second seed").await?,
+    ];
+    let link = tmp.path().join("scanned");
+    catalog.db.execute_raw("CREATE TRIGGER rollback_alias BEFORE UPDATE OF have ON torrent_pieces WHEN NEW.have=0 BEGIN SELECT RAISE(ABORT,'keep receipt'); END").await?;
+    for (n, path) in [first, second].iter().enumerate() {
+        fs::hard_link(path, &link)?;
+        fs::write(&link, vec![9; 30 + n])?;
+        let err = register_edit(&mut catalog, &link)
+            .await
+            .err()
+            .expect("invalidation fault");
+        assert!(format!("{err:#}").contains("keep receipt"), "{err:#}");
+        fs::remove_file(&link)?;
+        for topic in &topics[..=n] {
+            assert!(!catalog.active_swarms[topic].current_view().serves(0));
+        }
+    }
+    catalog
+        .db
+        .execute_raw("DROP TRIGGER rollback_alias")
+        .await?;
+    for topic in &topics {
+        catalog.stop_torrent(topic).await?;
+    }
+    drop(catalog);
+
+    // The only scanned name is now an unrelated file. Its bytes cannot
+    // reauthorize either old inode, even if it registers successfully.
+    fs::write(&link, b"new file")?;
+    let mut catalog = open(OwnDb::connect(&database).await?);
+    for topic in &topics {
+        catalog.start_torrent(topic).await?;
+        assert!(
+            !catalog.active_swarms[topic].current_view().serves(0),
+            "restart unmasked an interrupted edit"
+        );
+    }
+    let result = register_edit(&mut catalog, &link).await?;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    result.reconciled().await?;
+    drop(catalog);
+    let db = OwnDb::connect(&database).await?;
+    for topic in &topics {
+        assert_eq!(db.count_have_pieces(topic).await?, (0, 1));
+        assert_eq!(
+            db.get_torrent_info(topic).await?.unwrap().state,
+            TorrentState::Registered
+        );
+    }
+    assert!(db.interrupted_scans().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_withdrawal_keeps_old_database_atomic_but_closes_the_live_alias() -> Result<()> {
     let dir = TempDir::new()?;
     let mut catalog = test_catalog().await;

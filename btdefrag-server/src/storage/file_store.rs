@@ -369,6 +369,9 @@ impl FileStore {
         let mut paths = std::collections::HashSet::new();
         for file in files {
             paths.insert(file.path.clone());
+            if let Some(claim) = &file.claim {
+                paths.extend(claim.displaced_paths(&self.db).await?);
+            }
             paths.extend(
                 self.db
                     .edit_aliases(file.stamp.inode, file.stamp.device)
@@ -420,9 +423,12 @@ impl FileStore {
         let proofs = self.db.verify_alternates(&paths).await?;
         let mut conn = self.db.scan_writer().await?;
         let (mut tx, write) = timing_page.begin(&mut conn).await?;
+        let mut edited = Vec::new();
         for file in &files {
             match (source, &file.claim) {
-                (EditSource::Receipt, Some(claim)) => claim.consume_edit(&mut tx).await?,
+                (EditSource::Receipt, Some(claim)) => {
+                    edited.extend(claim.consume_edit(&mut tx).await?)
+                }
                 (EditSource::Attachment, None) => {}
                 _ => anyhow::bail!("edit claim does not match registration source"),
             }
@@ -430,7 +436,6 @@ impl FileStore {
         // A rejected edit must not consume its receipt or leave old piece
         // credit behind an apparently successful registration.
         let mut rows = Vec::with_capacity(files.len());
-        let mut edited = Vec::new();
         let (registered, _) = Self::register(&mut tx, files).await?;
         for result in registered {
             match result {
