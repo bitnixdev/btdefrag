@@ -361,6 +361,126 @@ async fn unseen_hardlink_edit_survives_rollback_detach_and_overlapping_root_reco
 }
 
 #[tokio::test]
+async fn removed_only_replay_name_settles_siblings_after_restart() -> Result<()> {
+    use crate::swarm::command_loop::SeedingLoop;
+    use crate::web::ScanTracker;
+    for restored in [false, true] {
+        let tmp = TempDir::new()?;
+        let base = tmp.path().canonicalize()?;
+        let database = base.join("catalog.db");
+        let open = |db| {
+            SeedCatalog::new(
+                db,
+                SwarmRoutes::default(),
+                [5; 20],
+                None,
+                Arc::new(TrackerClient::new()),
+            )
+        };
+        let mut catalog = open(OwnDb::connect(&database).await?);
+        let original = base.join("original");
+        let topic = seed(&mut catalog, &original, b"old bytes").await?;
+        let root = base.join("scan");
+        fs::create_dir(&root)?;
+        let alias = root.join("only");
+        fs::hard_link(&original, &alias)?;
+        fs::write(&alias, b"new bytes")?;
+        let roots = [root.display().to_string()];
+        catalog.db.execute_raw("CREATE TRIGGER rollback_removed BEFORE UPDATE OF have ON torrent_pieces WHEN NEW.have=0 BEGIN SELECT RAISE(ABORT,'keep withdrawal'); END").await?;
+        let failed = register_roots(&mut catalog, &roots)
+            .await
+            .err()
+            .expect("edit fault");
+        assert!(format!("{failed:#}").contains("keep withdrawal"));
+        assert!(!catalog.active_swarms[&topic].current_view().serves(0));
+        let removed = if restored { &root } else { &alias }.display().to_string();
+        catalog.detach_all(&[removed]).await?;
+        if restored {
+            fs::write(&original, b"old bytes")?;
+        } else {
+            let stale = register_roots(&mut catalog, &roots).await?;
+            let current = register_roots(&mut catalog, &roots).await?;
+            let stale = catalog
+                .begin_reconciliation(stale, &mpsc::channel(1).0)
+                .await
+                .err()
+                .expect("superseded lease");
+            assert!(
+                format!("{stale:#}").contains("scan lease superseded"),
+                "{stale:#}"
+            );
+            let hidden = base.join("offline");
+            fs::rename(&original, &hidden)?;
+            let missing = catalog
+                .begin_reconciliation(current, &mpsc::channel(1).0)
+                .await
+                .err()
+                .expect("unavailable sibling");
+            assert!(
+                format!("{missing:#}").contains("verify remaining copy"),
+                "{missing:#}"
+            );
+            fs::rename(&hidden, &original)?;
+            // The receipt is excluded, not replayable. A failed settlement
+            // must leave both its old bitmap and its guard in place.
+            let scan = register_roots(&mut catalog, &roots).await?;
+            let failed = catalog
+                .begin_reconciliation(scan, &mpsc::channel(1).0)
+                .await
+                .err()
+                .expect("settlement fault");
+            assert!(
+                format!("{failed:#}").contains("keep withdrawal"),
+                "{failed:#}"
+            );
+            assert_eq!(catalog.db.count_have_pieces(&topic).await?, (1, 1));
+        }
+        catalog
+            .db
+            .execute_raw("DROP TRIGGER rollback_removed")
+            .await?;
+        catalog.stop_torrent(&topic).await?;
+        drop(catalog);
+        let db = OwnDb::connect(&database).await?;
+        let mut catalog = open(db.clone());
+        catalog.start_torrent(&topic).await?;
+        let live = catalog.active_swarms[&topic].subscribe();
+        assert!(!live.borrow().serves(0));
+        let (tx, rx) = mpsc::channel(4);
+        let tracker = ScanTracker::default();
+        let actor = SeedingLoop::new(catalog, rx, tokio::sync::broadcast::channel(8).0)
+            .with_scan_recovery(&db, tracker.clone())
+            .await?;
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(10), actor.run()).await?;
+        let status = tracker.snapshot().unwrap();
+        assert!(status.error.is_none(), "{status:?}");
+        assert!(db.interrupted_scans().await?.is_empty());
+        assert!(
+            db.find_file_paths_matching(&[alias.display().to_string()])
+                .await?
+                .is_empty()
+        );
+        assert_eq!(
+            db.count_have_pieces(&topic).await?,
+            (if restored { 1 } else { 0 }, 1)
+        );
+        let layout = db
+            .get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+            .await?;
+        assert_eq!(
+            layout.files[0].disk_path,
+            if restored {
+                original
+            } else {
+                Default::default()
+            }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn replay_through_replaced_link_keeps_each_previous_inode_withdrawn() -> Result<()> {
     let tmp = TempDir::new()?;
     let database = tmp.path().join("index.db");

@@ -672,6 +672,11 @@ impl SeedCatalog {
         progress_tx: &mpsc::Sender<ScanProgress>,
     ) -> Result<Reconciliation> {
         self.invalidate_scan_edits(&result.edited_paths).await?;
+        if let Some(run) = &result.pending {
+            while let Some(topics) = run.settle_removed_edit(self.live.as_ref()).await? {
+                self.sync_invalidated_swarms(&topics).await;
+            }
+        }
 
         let activity = crate::storage::scan::MatchActivity::default();
         let _ = progress_tx

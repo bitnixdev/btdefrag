@@ -148,6 +148,68 @@ impl OwnDb {
     }
 }
 
+// The original receipt can predate this lease. Only explicit global
+// exclusions make a withdrawal non-replayable; a missing file, stale
+// generation or topic-only detach is not permission to forget it.
+impl Discovery {
+    async fn excluded_edit<'a>(
+        &self,
+        db: impl sqlx::sqlite::SqliteExecutor<'a>,
+    ) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT r.id FROM scan_ready r WHERE r.run_id=?1
+             AND EXISTS(SELECT 1 FROM scan_withdrawals WHERE receipt=r.id)
+             AND EXISTS(SELECT 1 FROM scan_exclusions e WHERE e.run_id=r.run_id
+                AND (e.path IN (r.path,r.canonical) OR (e.subtree=1 AND
+                     (instr(r.path,e.path||'/')=1 OR instr(r.canonical,e.path||'/')=1))))
+             ORDER BY r.id LIMIT 1",
+        )
+        .bind(self.id)
+        .fetch_optional(db)
+        .await?)
+    }
+
+    /// Settle a single excluded receipt, never registering its removed
+    /// name. Verify remaining copies before acquiring the writer.
+    pub(crate) async fn settle_removed_edit(
+        &self,
+        live: &dyn crate::storage::file_store::ScanWithdrawals,
+    ) -> Result<Option<Vec<[u8; 20]>>> {
+        let Some(id) = self.excluded_edit(&self.db.pool).await? else {
+            return Ok(None);
+        };
+        let paths = guarded(&self.db.pool, id).await?;
+        live.withdraw(&paths.iter().cloned().collect());
+        let proofs = self.db.verify_remaining(&paths, self.id).await?;
+        let mut writer = self.db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        super::ensure_lease(&mut tx, self.id, self.lease).await?;
+        anyhow::ensure!(
+            self.excluded_edit(&mut *tx).await? == Some(id)
+                && guarded(&mut *tx, id).await? == paths,
+            "excluded edit changed during recovery"
+        );
+        let topics = OwnDb::invalidate_edits_in(&mut tx, &paths, &proofs).await?;
+        let deleted = sqlx::query("DELETE FROM scan_ready WHERE id=? AND run_id=?")
+            .bind(id)
+            .bind(self.id)
+            .execute(&mut *tx)
+            .await?;
+        anyhow::ensure!(deleted.rows_affected() == 1, "missing excluded edit");
+        tx.commit().await?;
+        Ok(Some(topics))
+    }
+}
+
+async fn guarded<'a>(db: impl sqlx::sqlite::SqliteExecutor<'a>, id: i64) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT path FROM scan_guard_paths WHERE receipt=? ORDER BY path",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await?)
+}
+
 impl Discovery {
     pub(crate) async fn receipts(&self, range: RangeInclusive<i64>) -> Result<Vec<Receipt>> {
         Ok(sqlx::query_as(

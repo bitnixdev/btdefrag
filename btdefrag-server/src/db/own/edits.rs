@@ -56,28 +56,31 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn read(path: &str) -> Option<Self> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        meta.is_file().then(|| Self {
+    fn read(path: &str) -> Result<Option<Self>> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(meta.is_file().then(|| Self {
             stamp: Stamp::from(&meta),
             ctime: (meta.ctime(), meta.ctime_nsec()),
-        })
+        }))
     }
 
-    fn verify(candidate: &Candidate) -> Option<Self> {
+    fn verify(candidate: &Candidate) -> Result<Option<Self>> {
         let (path, size, inode, device, digest) = candidate;
-        let before = Self::read(path)?;
+        let Some(before) = Self::read(path)? else {
+            return Ok(None);
+        };
         let stamp = &before.stamp;
         if (stamp.size, stamp.inode, stamp.device) != (*size, *inode, *device) {
-            return None;
+            return Ok(None);
         }
-        let (actual, len, ino, dev, mtime) = FileDigest::new(std::path::Path::new(path))
-            .sha256_checked()
-            .ok()?;
-        (actual.as_slice() == digest
-            && (len, ino, dev, mtime) == (*size, *inode, *device, stamp.mtime)
-            && before == Self::read(path)?)
-        .then_some(before)
+        let (actual, len, ino, dev, mtime) =
+            FileDigest::new(std::path::Path::new(path)).sha256_checked()?;
+        anyhow::ensure!(
+            (len, ino, dev, mtime) == (*size, *inode, *device, stamp.mtime)
+                && Self::read(path)?.as_ref() == Some(&before),
+            "copy changed during verification: {path}"
+        );
+        Ok((actual.as_slice() == digest).then_some(before))
     }
 }
 
@@ -100,6 +103,7 @@ async fn candidates<'a>(
     hash: &[u8],
     file_index: i32,
     edited_paths: &[String],
+    recovery: Option<i64>,
 ) -> Result<Vec<Candidate>> {
     Ok(sqlx::query_as::<_, (String, i64, i64, i64, Vec<u8>)>(
         "SELECT fl.path, mf.size, fl.inode, fl.device, mf.content_sha256
@@ -110,18 +114,29 @@ async fn candidates<'a>(
                      WHERE info_hash = ?1 AND file_index = ?2 HAVING COUNT(*) = 1
                  )
                  AND mf.paused = 0
-                 AND fl.path NOT IN (SELECT value FROM json_each(?3))
+                 AND (?4 IS NOT NULL OR fl.path NOT IN (SELECT value FROM json_each(?3)))
+                 AND NOT EXISTS (SELECT 1 FROM scan_exclusions e WHERE e.run_id=?4
+                   AND (fl.path=e.path OR (e.subtree=1 AND instr(fl.path,e.path||'/')=1)))
+                 AND NOT EXISTS (SELECT 1 FROM scan_topic_exclusions e WHERE e.run_id=?4
+                   AND e.info_hash=?1 AND (fl.path=e.path OR instr(fl.path,e.path||'/')=1))
                  ORDER BY fl.verified_at DESC, fl.id ASC",
     )
     .bind(hash)
     .bind(file_index)
     .bind(sqlx::types::Json(edited_paths))
+    .bind(recovery)
     .fetch_all(db)
     .await?)
 }
 
 #[derive(Default)]
-pub(crate) struct VerifiedAlternates(HashMap<Candidate, Evidence>);
+pub(crate) struct VerifiedAlternates {
+    verified: HashMap<Candidate, Evidence>,
+    // An excluded receipt has no replacement digest to publish. Allow
+    // even the original binding to prove its old bytes again, but only
+    // among copies still permitted for this run and topic.
+    recovery: Option<i64>,
+}
 
 impl VerifiedAlternates {
     async fn replacement(
@@ -131,14 +146,18 @@ impl VerifiedAlternates {
         index: i32,
         paths: &[String],
     ) -> Result<Option<String>> {
-        if self.0.is_empty() {
+        if self.verified.is_empty() {
             return Ok(None);
         }
-        for candidate in candidates(tx, hash, index, paths).await? {
-            if let Some(expected) = self.0.get(&candidate) {
+        for candidate in candidates(tx, hash, index, paths, self.recovery).await? {
+            if let Some(expected) = self.verified.get(&candidate) {
                 let path = candidate.0;
-                let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
-                    continue;
+                let meta = match tokio::fs::symlink_metadata(&path).await {
+                    Ok(meta) => meta,
+                    Err(error) if self.recovery.is_some() => {
+                        return Err(error).context("recheck remaining copy");
+                    }
+                    Err(_) => continue,
                 };
                 if meta.is_file()
                     && Stamp::from(&meta) == expected.stamp
@@ -146,6 +165,10 @@ impl VerifiedAlternates {
                 {
                     return Ok(Some(path));
                 }
+                anyhow::ensure!(
+                    self.recovery.is_none(),
+                    "remaining copy changed before recovery: {path}"
+                );
             }
         }
         Ok(None)
@@ -215,13 +238,34 @@ impl OwnDb {
     }
 
     pub(crate) async fn verify_alternates(&self, paths: &[String]) -> Result<VerifiedAlternates> {
-        let mut proofs = VerifiedAlternates::default();
+        self.verify_copies(paths, None).await
+    }
+
+    pub(super) async fn verify_remaining(
+        &self,
+        paths: &[String],
+        run: i64,
+    ) -> Result<VerifiedAlternates> {
+        self.verify_copies(paths, Some(run)).await
+    }
+
+    async fn verify_copies(
+        &self,
+        paths: &[String],
+        recovery: Option<i64>,
+    ) -> Result<VerifiedAlternates> {
+        let mut proofs = VerifiedAlternates {
+            recovery,
+            ..Default::default()
+        };
         if paths.is_empty() {
             return Ok(proofs);
         }
         for (hash, index) in affected(&self.pool, paths).await? {
-            for candidate in candidates(&self.pool, &hash, index, paths).await? {
-                if proofs.0.contains_key(&candidate) {
+            let mut unreadable = None;
+            for candidate in candidates(&self.pool, &hash, index, paths, recovery).await? {
+                if proofs.verified.contains_key(&candidate) {
+                    unreadable = None;
                     break;
                 }
                 let (candidate, proof) = tokio::task::spawn_blocking(move || {
@@ -229,10 +273,21 @@ impl OwnDb {
                     (candidate, proof)
                 })
                 .await?;
-                if let Some(proof) = proof {
-                    proofs.0.insert(candidate, proof);
-                    break;
+                match proof {
+                    Ok(Some(proof)) => {
+                        proofs.verified.insert(candidate, proof);
+                        unreadable = None;
+                        break;
+                    }
+                    // An ordinary edit already disproved the binding.
+                    // For an excluded edit the remaining copy may itself
+                    // be the incumbent. Do not discard it on an I/O error.
+                    Err(error) if recovery.is_some() => unreadable = Some(error),
+                    _ => {}
                 }
+            }
+            if let Some(error) = unreadable {
+                return Err(error).context("verify remaining copy");
             }
         }
         Ok(proofs)
