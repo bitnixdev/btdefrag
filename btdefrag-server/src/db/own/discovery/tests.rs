@@ -272,11 +272,19 @@ async fn hardlinks_share_hash_work_but_every_location_is_verified() -> Result<()
     for i in 0..(PAGE + 7) {
         fs::hard_link(&original, dir.path().join(format!("alias-{i}")))?;
     }
+    let parent = dir.path().canonicalize()?;
+    let mut expected = fs::read_dir(&parent)?
+        .map(|e| e.map(|e| e.path().display().to_string()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    expected.sort();
+    let mount = tempfile::tempdir()?;
+    let link = mount.path().join("linked-root");
+    symlink(&parent, &link)?;
     for workers in [1, 4, 24] {
         let db = OwnDb::connect_in_memory().await?;
         let store = FileStore::new(db.clone());
         let scan = DirectoryScan::new(store.clone()).with_workers(Some(workers));
-        let paths = [dir.path().display().to_string()];
+        let paths = [link.display().to_string()];
         let (progress, mut events) = mpsc::channel(64);
         let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
         let catalog = async {
@@ -304,7 +312,10 @@ async fn hardlinks_share_hash_work_but_every_location_is_verified() -> Result<()
         assert_eq!(rates.processed, (PAGE + 9) as u64 * data.len() as u64);
         let files = db.list_managed_files().await?;
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].1.len(), PAGE + 9);
+        assert_eq!(
+            db.file_location_paths_for_id(files[0].0.id).await?,
+            expected
+        );
     }
     Ok(())
 }

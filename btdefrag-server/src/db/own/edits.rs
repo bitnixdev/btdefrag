@@ -6,6 +6,47 @@ use anyhow::{Context, Result};
 use sqlx::{SqliteConnection, sqlite::SqliteExecutor};
 use std::{collections::HashMap, os::unix::fs::MetadataExt};
 
+/// A recorded inode warrants withdrawal but does not prove a name still
+/// resolves to the same bytes. Keep these checks inside publication. Group
+/// blocking dispatches, not transactions: cancellation leaves at most one
+/// read-only batch running, and an error rolls back the entire edit.
+pub(super) async fn linked(
+    aliases: Vec<(String, i64)>,
+    inode: i64,
+    device: i64,
+    mtime_ns: Option<i64>,
+) -> Result<Vec<String>> {
+    let mut pending = aliases.into_iter();
+    let mut linked = Vec::new();
+    while !pending.as_slice().is_empty() {
+        let batch: Vec<_> = pending.by_ref().take(64).collect();
+        let confirmed = tokio::task::spawn_blocking(move || {
+            let mut confirmed = Vec::new();
+            for (path, size) in batch {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(m) if m.is_file() => {
+                        let actual = Stamp::from(&m);
+                        if actual.inode == inode
+                            && actual.device == device
+                            && actual.size == size
+                            && mtime_ns == Some(actual.mtime)
+                        {
+                            confirmed.push(path);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).context("check edited hardlink"),
+                }
+            }
+            Ok::<_, anyhow::Error>(confirmed)
+        })
+        .await??;
+        linked.extend(confirmed);
+    }
+    Ok(linked)
+}
+
 type Candidate = (String, i64, i64, i64, Vec<u8>);
 
 #[derive(PartialEq, Eq)]

@@ -199,17 +199,24 @@ impl FileStore {
         scan: Option<std::sync::Arc<ScanHashes>>,
         observation: Option<Observation>,
     ) -> Result<PreparedFile> {
-        if observation.is_some() {
-            anyhow::ensure!(
-                tokio::fs::symlink_metadata(path).await?.is_file(),
-                "scan path is no longer a regular file"
-            );
-        }
-        let canonical = tokio::fs::canonicalize(path)
-            .await
-            .with_context(|| format!("canonicalize failed: {}", path.display()))?;
+        // A walker names a directory entry, not just an inode. Resolving
+        // the entire path concurrently can substitute a different hardlink
+        // on macOS. Resolve directory symlinks but keep the observed leaf.
+        let canonical = if observation.is_some() || scan.is_some() {
+            let absolute = std::path::absolute(path)?;
+            let parent = absolute.parent().context("scan file without parent")?;
+            let name = absolute.file_name().context("scan file without name")?;
+            tokio::fs::canonicalize(parent)
+                .await
+                .with_context(|| format!("canonicalize failed: {}", parent.display()))?
+                .join(name)
+        } else {
+            tokio::fs::canonicalize(path)
+                .await
+                .with_context(|| format!("canonicalize failed: {}", path.display()))?
+        };
         let path = canonical.to_str().context("non-UTF-8 path")?.to_owned();
-        let meta = tokio::fs::metadata(&canonical).await?;
+        let meta = tokio::fs::symlink_metadata(&canonical).await?;
         anyhow::ensure!(meta.is_file(), "not a regular file: {path}");
         let stamp = Stamp::from(&meta);
         let (claim, restored) = match observation {
@@ -895,6 +902,62 @@ mod tests {
         assert!(rows[1].is_ok());
         assert_eq!(db.list_managed_files().await?.len(), 1);
         assert!(!store.is_registered(&path).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alias_batches_recheck_each_name_and_roll_back_on_lookup_failure() -> Result<()> {
+        use std::fs;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let db = OwnDb::connect_in_memory().await?;
+        let store = FileStore::new(db.clone());
+        let new_link = root.join("new");
+        fs::write(&new_link, b"before")?;
+        let mut unchanged = Vec::new();
+        for i in 0..137 {
+            let path = root.join(format!("alias-{i:03}"));
+            fs::hard_link(&new_link, &path)?;
+            store.register_file(&path).await?;
+            if i % 16 == 0 {
+                fs::remove_file(&path)?;
+                match i % 3 {
+                    0 => std::os::unix::fs::symlink(&new_link, &path)?,
+                    1 => fs::write(&path, b"unrelated")?,
+                    _ => {}
+                }
+            } else {
+                unchanged.push(path.display().to_string());
+            }
+        }
+        let parent = root.join("nested");
+        fs::create_dir(&parent)?;
+        let child = parent.join("child");
+        fs::hard_link(&new_link, &child)?;
+        store.register_file(&child).await?;
+        fs::remove_file(&child)?;
+        fs::remove_dir(&parent)?;
+        fs::write(&parent, b"not a directory")?;
+        fs::write(&new_link, b"after edit")?;
+        let err = store
+            .register_file(&new_link)
+            .await
+            .err()
+            .expect("lookup failure");
+        assert!(
+            format!("{err:#}").contains("check edited hardlink"),
+            "{err:#}"
+        );
+        assert_eq!(db.count_managed_files().await?, 1);
+        fs::remove_file(&parent)?;
+        let (RegisterResult::Registered(id), edited) =
+            store.register_file_tracking(&new_link).await?
+        else {
+            panic!("new digest was not rolled back")
+        };
+        assert_eq!(edited.len(), 138);
+        unchanged.push(new_link.display().to_string());
+        assert_eq!(db.file_location_paths_for_id(id).await?, unchanged);
         Ok(())
     }
 

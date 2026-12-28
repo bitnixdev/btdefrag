@@ -130,15 +130,18 @@ async fn trial(links: usize) -> Result<()> {
             Some(tx),
             false,
         )
-        .await?
-        .reconciled()
         .await?;
-    assert!(initial.errors.is_empty());
+    let initial = initial.reconciled().await?;
+    assert!(initial.errors.is_empty(), "{:?}", initial.errors);
+    let parent = library.canonicalize()?;
+    let mut expected = (0..LOCATIONS)
+        .map(|n| parent.join(n.to_string()).display().to_string())
+        .collect::<Vec<_>>();
+    expected.sort();
     assert_eq!(
         db.file_location_paths_for_id(initial.seen_files[0].0)
-            .await?
-            .len(),
-        LOCATIONS
+            .await?,
+        expected
     );
     observe(&db, &library, "unchanged", links).await?;
     let new = incoming.join("new-link");

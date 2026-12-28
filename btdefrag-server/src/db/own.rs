@@ -363,31 +363,16 @@ impl OwnDb {
         .context("upsert_file_location failed")?;
 
         let mut edited_paths = Vec::with_capacity(conflicts.len());
-        let mut linked = Vec::new();
+        let mut aliases = Vec::new();
         let mut previous = std::collections::HashSet::new();
         for (alias, old_id, size) in conflicts {
             if alias != path {
-                // The recorded inode is a withdrawal hint, not proof. Do not
-                // give a removed or independently replaced name the new digest.
-                match tokio::fs::symlink_metadata(&alias).await {
-                    Ok(m) if m.is_file() => {
-                        let actual = crate::storage::file_store::Stamp::from(&m);
-                        if actual.inode == inode
-                            && actual.device == device
-                            && actual.size == size
-                            && mtime_ns == Some(actual.mtime)
-                        {
-                            linked.push(alias.clone());
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e).context("check edited hardlink"),
-                }
+                aliases.push((alias.clone(), size));
             }
             previous.insert(old_id);
             edited_paths.push(alias);
         }
+        let linked = edits::linked(aliases, inode, device, mtime_ns).await?;
         if !linked.is_empty() {
             sqlx::query(
                 "UPDATE file_locations SET file_id=?1,mtime_ns=?2,verified_at=datetime('now')
