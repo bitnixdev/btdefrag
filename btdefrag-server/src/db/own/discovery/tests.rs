@@ -14,6 +14,56 @@ use std::{collections::BTreeMap, fs, os::unix::fs::symlink, time::Duration};
 use tokio::time::timeout;
 
 #[tokio::test]
+async fn registration_rejects_only_revoked_slots_across_claim_pages() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    for n in 0..67u8 {
+        fs::write(root.join(n.to_string()), [n])?;
+    }
+    let db = OwnDb::connect_in_memory().await?;
+    let run = db.discovery(&[root.display().to_string()], false).await?;
+    let store = FileStore::new(db.clone());
+    let mut input = run.start().1.try_collect::<Vec<_>>().await?;
+    input.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut files = Vec::new();
+    for (path, _, row) in input {
+        files.push(store.prepare_observed(&path, None, row).await?);
+    }
+    let mut tx = db.pool.begin().await?;
+    for n in [0, 32, 65] {
+        sqlx::query("UPDATE scan_inputs SET generation=generation+1 WHERE path=?")
+            .bind(&files[n].path)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for n in [31, 63, 66] {
+        sqlx::query("INSERT INTO scan_exclusions(run_id,path,subtree) VALUES(?,?,?)")
+            .bind(run.id)
+            .bind(&files[n].path)
+            .bind(n == 63)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let rows = store.commit_batch(files).await?;
+    assert_eq!(rows.len(), 67);
+    for (n, row) in rows.into_iter().enumerate() {
+        if [0, 31, 32, 63, 65, 66].contains(&n) {
+            assert!(
+                row.err()
+                    .context("registered revoked claim")?
+                    .to_string()
+                    .contains("superseded or detached")
+            );
+        } else {
+            row?;
+        }
+    }
+    assert_eq!(db.count_managed_files().await?, 61);
+    Ok(())
+}
+
+#[tokio::test]
 async fn alias_guard_matches_exhaustive_path_and_inode_conflicts() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let mut tx = db.pool.begin().await?;

@@ -168,6 +168,36 @@ impl Claim {
             .await?)
     }
 
+    /// Check the exact prepared claims, not whichever generation now
+    /// occupies a receipt path. A missing input also rejects its row.
+    pub(crate) async fn revoked(
+        tx: &mut SqliteConnection,
+        claims: &[(usize, &Self, &str)],
+    ) -> Result<std::collections::HashSet<usize>> {
+        let mut stale = std::collections::HashSet::new();
+        for page in claims.chunks(32) {
+            let mut query =
+                sqlx::QueryBuilder::new("WITH w(slot,run_id,lease,path,generation,canonical) AS (");
+            query.push_values(page, |mut row, (slot, claim, canonical)| {
+                row.push_bind(*slot as i64)
+                    .push_bind(claim.run_id)
+                    .push_bind(claim.lease)
+                    .push_bind(&claim.path)
+                    .push_bind(claim.generation)
+                    .push_bind(*canonical);
+            });
+            let rejected = query
+                .push(") SELECT slot FROM w WHERE NOT EXISTS (SELECT 1 FROM scan_inputs i WHERE ")
+                .push(Self::ACTIVE)
+                .push(")")
+                .build_query_scalar::<i64>()
+                .fetch_all(&mut *tx)
+                .await?;
+            stale.extend(rejected.into_iter().map(|slot| slot as usize));
+        }
+        Ok(stale)
+    }
+
     pub(crate) async fn stage(
         tx: &mut SqliteConnection,
         digests: &[(&Self, &str, &Digest)],

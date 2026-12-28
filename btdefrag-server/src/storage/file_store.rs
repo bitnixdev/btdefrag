@@ -499,16 +499,23 @@ impl FileStore {
         let mut rows = Vec::with_capacity(files.len());
         let mut matching = Vec::new();
         let started = std::time::Instant::now();
-        for file in files {
+        // The writer excludes other mutations. These upserts never delete
+        // locations or change scan generations, leases or exclusions. Keep
+        // filesystem stamps and cached inode checks at each individual write.
+        let claims = files
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, file)| Some((slot, file.claim.as_ref()?, file.path.as_str())))
+            .collect::<Vec<_>>();
+        let revoked = Claim::revoked(tx, &claims).await?;
+        for (slot, file) in files.into_iter().enumerate() {
             let PreparedFile {
                 path,
                 stamp,
                 identity,
                 claim,
             } = file;
-            if let Some(claim) = &claim
-                && !claim.current(tx, &path).await?
-            {
+            if revoked.contains(&slot) {
                 rows.push(Err(anyhow::anyhow!(
                     "scan observation superseded or detached: {path}"
                 )));
