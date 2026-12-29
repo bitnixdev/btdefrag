@@ -1,18 +1,28 @@
 //! Persistent navigation. Search stays scoped to the active collection.
 use super::*;
-use crate::state::BrowseAction;
+use crate::state::{AddComposer, BrowseAction};
 
-fn add(title: &str, key: &str, open: fn(&mut UiState), p: Palette) -> El {
-    button(title, p)
-        .key(key)
-        .on_press(move |s: &mut UiState, tx: &mut Tx| {
-            s.open_activity(tx);
-            tx.scroll_to_instant("page-scroll", 0., 0.);
-            open(s);
-        })
+fn add(
+    title: &str,
+    key: &str,
+    target: &'static str,
+    open: fn(&mut UiState),
+    selected: bool,
+    p: Palette,
+) -> El {
+    let mut button = button(title, p).key(key).a11y_selected(selected);
+    if selected {
+        button = button.fill(p.selected).border(1., p.selected);
+    }
+    button.on_press(move |s: &mut UiState, tx: &mut Tx| {
+        s.open_activity(tx);
+        tx.scroll_to_instant("page-scroll", 0., 0.);
+        open(s);
+        tx.focus(target, tx.focus_visible());
+    })
 }
 
-pub(super) fn tools(p: Palette) -> El {
+pub(super) fn tools(composer: &AddComposer, p: Palette) -> El {
     row()
         .key("composer-triggers")
         .items_center()
@@ -20,19 +30,25 @@ pub(super) fn tools(p: Palette) -> El {
         .child(add(
             "+ Magnet",
             "open-magnet-composer",
+            "magnet-uri-input",
             UiState::open_magnet_composer,
+            matches!(composer, AddComposer::Magnet { .. }),
             p,
         ))
         .child(add(
             "Upload .torrent",
             "open-upload-composer",
+            "choose-torrent-file",
             UiState::open_upload_composer,
+            matches!(composer, AddComposer::Upload { .. }),
             p,
         ))
         .child(add(
             "Scan",
             "open-scan-composer",
+            "scan-path-input",
             UiState::open_scan_composer,
+            matches!(composer, AddComposer::Scan { .. }),
             p,
         ))
 }
@@ -152,8 +168,13 @@ pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
         } else {
             INLINE_SEARCH
         };
+    let composer = if activity {
+        s.composer()
+    } else {
+        &AddComposer::Closed
+    };
     if inline_tools && !welcome {
-        bar = bar.child(tools(p)).child(el().w(5.));
+        bar = bar.child(tools(composer, p)).child(el().w(5.));
     }
     if let Some(search) = search {
         if w >= INLINE_SEARCH && (!activity || inline_tools) {
@@ -161,7 +182,7 @@ pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
         } else {
             let mut line = search_row();
             if activity && w >= 560. {
-                line = line.child(tools(p));
+                line = line.child(tools(composer, p));
             }
             return nav_header(bar, p).child(line.child(flex().child(search)));
         }

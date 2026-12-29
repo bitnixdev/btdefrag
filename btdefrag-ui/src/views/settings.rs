@@ -52,9 +52,8 @@ fn sources(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData, width
         })
         .build(kit)
         .key("tracker-list-url-input");
-    let add = actions::control(
+    let add = actions::submit(
         if busy { "Saving…" } else { "+ Add URL" },
-        p.accent,
         !busy && !state.tracker_url_edit().text.trim().is_empty(),
         |s: &mut UiState| {
             s.add_tracker_list_url();

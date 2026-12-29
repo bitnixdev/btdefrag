@@ -505,7 +505,7 @@ fn scan_composer_round_trip_preserves_the_browse_selection() {
     assert!(
         rt.accessibility_json()
             .to_string()
-            .contains("Scan Directory")
+            .contains("Scan directory")
     );
     rt.click("nav-browse");
     assert_eq!(latest(&fake), q);

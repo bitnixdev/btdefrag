@@ -1,7 +1,8 @@
 use super::*;
 use crate::domain::{ActionKey, ByteSize};
 use crate::state::AddComposer;
-use rune::TextEdit;
+use rune::{Icon, TextEdit};
+use rune_kit_core::Checkbox;
 
 fn field(
     kit: &Kit,
@@ -29,51 +30,77 @@ fn field(
         )
 }
 
-fn footer(submit: El) -> El {
+fn panel(title: &str, glyph: &'static Icon, p: Palette) -> El {
+    item()
+        .gap(11.)
+        .py(13.)
+        .fill(p.stripe)
+        .role("form")
+        .label(title)
+        .child(
+            row()
+                .items_center()
+                .gap(7.)
+                .child(icon(glyph, 17.).color(p.accent))
+                .child(label(title, TITLE, p.ink).role("heading")),
+        )
+}
+
+fn footer(submit: El, trigger: &'static str) -> El {
+    let p = Palette::browse();
     line().child(submit).child(
-        button_with_ink("Cancel", Palette::browse().dim, Palette::browse())
-            .on_press(UiState::close_composer)
+        button_with_ink("Cancel", p.dim, p)
+            .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                s.close_composer();
+                tx.focus(trigger, tx.focus_visible());
+            })
             .key("cancel-composer"),
     )
 }
 
 pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
     let p = Palette::browse();
-    let form = item().gap(11.).py(14.).fill(p.stripe);
     Some(match state.composer() {
         AddComposer::Closed => return None,
         AddComposer::Magnet { uri, output_dir } => {
             let pending = state.is_action_pending(&ActionKey::new("add-magnet"));
-            let submit = actions::control(
-                if pending { "Adding…" } else { "Add Magnet" },
-                p.accent,
+            let submit = actions::submit(
+                if pending { "Adding…" } else { "Add magnet" },
                 !pending && !uri.text.trim().is_empty(),
                 |s: &mut UiState| {
                     s.submit_magnet();
                 },
             )
             .key("submit-magnet");
-            form.key("magnet-composer")
-                .child(label("Add Magnet Link", TITLE, p.ink))
-                .child(field(
-                    kit,
-                    "Magnet URI",
-                    "magnet:?xt=urn:btih:…",
-                    "magnet-uri-input",
-                    uri,
-                    UiState::magnet_uri_edit_mut,
-                    UiState::submit_magnet,
-                ))
-                .child(field(
-                    kit,
-                    "Data directory",
-                    "Optional folder to match existing files",
-                    "magnet-output-dir-input",
-                    output_dir,
-                    UiState::magnet_output_dir_edit_mut,
-                    UiState::submit_magnet,
-                ))
-                .child(footer(submit))
+            let uri = field(
+                kit,
+                "Magnet URI",
+                "magnet:?xt=urn:btih:…",
+                "magnet-uri-input",
+                uri,
+                UiState::magnet_uri_edit_mut,
+                UiState::submit_magnet,
+            );
+            let directory = field(
+                kit,
+                "Data directory (optional)",
+                "Folder to match existing files",
+                "magnet-output-dir-input",
+                output_dir,
+                UiState::magnet_output_dir_edit_mut,
+                UiState::submit_magnet,
+            );
+            panel("Add magnet link", &RELATED, p)
+                .key("magnet-composer")
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(12.)
+                        .child(flex().min_w(245.).child(uri))
+                        .child(flex().min_w(245.).child(directory)),
+                )
+                .child(footer(submit, "open-magnet-composer"))
         }
         AddComposer::Upload {
             data_dir,
@@ -90,12 +117,13 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
                 (Some(name), None) => name.clone(),
                 _ => "No file selected".to_owned(),
             };
-            let dropzone = col()
+            let dropzone = row()
                 .key("upload-dropzone")
                 .w_full()
-                .padding(14.)
+                .padding(12.)
+                .flex_wrap()
                 .items_center()
-                .gap(8.)
+                .gap(10.)
                 .radius(5.)
                 .fill(if *drag_hover { p.selected } else { p.base })
                 .border(1., if *drag_hover { p.accent } else { p.line })
@@ -110,90 +138,91 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
                     s.on_torrent_files_rejected(files);
                 })
                 .child(
-                    label(
-                        if *drag_hover {
-                            "Release to attach .torrent file"
+                    flex()
+                        .min_w(218.)
+                        .gap(4.)
+                        .child(
+                            label(
+                                if *drag_hover {
+                                    "Release to attach this file"
+                                } else if has_file {
+                                    "Selected file"
+                                } else {
+                                    "Drop a .torrent file here"
+                                },
+                                STRONG,
+                                if *drag_hover { p.accent } else { p.ink },
+                            )
+                            .wrap(),
+                        )
+                        .child(
+                            label(selection, NUM, if has_file { p.good } else { p.dim })
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    button(
+                        if has_file {
+                            "Change file…"
                         } else {
-                            "Drop a .torrent file here or browse"
+                            "Choose .torrent file…"
                         },
-                        NAME,
-                        if *drag_hover { p.accent } else { p.ink },
+                        p,
                     )
-                    .wrap(),
-                )
-                .child(
-                    label(selection, NUM, if has_file { p.good } else { p.dim })
-                        .max_w_full()
-                        .wrap_anywhere(),
-                )
-                .child(
-                    button("Choose .torrent file…", p)
-                        .key("choose-torrent-file")
-                        .on_press(UiState::open_file_picker),
+                    .key("choose-torrent-file")
+                    .on_press(UiState::open_file_picker),
                 );
-            let submit = actions::control(
+            let submit = actions::submit(
                 if pending {
                     "Uploading…"
                 } else {
-                    "Upload & Inspect"
+                    "Upload & inspect"
                 },
-                p.accent,
                 has_file && !pending,
                 |s: &mut UiState| {
                     s.submit_upload();
                 },
             )
             .key("submit-upload");
-            form.key("upload-composer")
-                .child(label("Upload .torrent", TITLE, p.ink))
+            panel("Upload .torrent", &FILE, p)
+                .key("upload-composer")
                 .child(dropzone)
                 .child(field(
                     kit,
-                    "Data directory",
-                    "Optional folder on disk",
+                    "Data directory (optional)",
+                    "Folder to match existing files",
                     "upload-data-dir-input",
                     data_dir,
                     UiState::upload_data_dir_edit_mut,
                     UiState::submit_upload,
                 ))
-                .child(footer(submit))
+                .child(footer(submit, "open-upload-composer"))
         }
         AddComposer::Scan {
             path,
             include_dotfiles,
         } => {
             let pending = state.is_action_pending(&ActionKey::new("scan-directory"));
-            let toggle = button(
-                if *include_dotfiles {
-                    "Include dotfiles: On"
-                } else {
-                    "Include dotfiles: Off"
-                },
-                p,
-            )
-            .key("scan-include-dotfiles")
-            .a11y_selected(*include_dotfiles)
-            .fill(if *include_dotfiles {
-                p.selected
-            } else {
-                p.base
-            })
-            .on_press(UiState::toggle_scan_dotfiles);
-            let submit = actions::control(
-                if pending { "Starting…" } else { "Start Scan" },
-                p.accent,
+            let toggle = Checkbox::new(*include_dotfiles)
+                .label("Include dotfiles")
+                .label_with(move |_, _| label("Include dotfiles", BODY, p.ink))
+                .on_toggle(UiState::toggle_scan_dotfiles)
+                .build(kit)
+                .key("scan-include-dotfiles");
+            let submit = actions::submit(
+                if pending { "Starting…" } else { "Start scan" },
                 !pending && !path.text.trim().is_empty(),
                 |s: &mut UiState| {
                     s.submit_scan();
                 },
             )
             .key("submit-scan");
-            form.key("scan-composer")
-                .child(label("Scan Directory", TITLE, p.ink))
-                .child(label("Find complete and partial files and verify their pieces against v1 and v2 torrents.", BODY, p.dim).w_full().wrap())
+            panel("Scan directory", &FOLDER, p).key("scan-composer")
+                .child(label("Find complete and partial files. Verify their pieces against v1 and v2 torrents.", BODY, p.dim).w_full().wrap())
                 .child(field(kit, "Directory path", "/path/to/directory", "scan-path-input",
                     path, UiState::scan_path_edit_mut, UiState::submit_scan))
-                .child(footer(submit).child(toggle))
+                .child(toggle).child(footer(submit, "open-scan-composer"))
         }
     })
 }

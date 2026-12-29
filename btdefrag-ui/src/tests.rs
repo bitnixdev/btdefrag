@@ -580,6 +580,80 @@ fn activity_limits_search_to_downloads_and_pending_magnets() {
 }
 
 #[test]
+fn composers_focus_their_first_control_and_cancel_returns_to_the_trigger() {
+    for width in [320., 560., 1040., 1280.] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, Route::Activity, (width, 800.), None);
+        assert!(fake.reply_next_activity(Ok(empty_activity())));
+        let _ = rt.frame(0.032);
+        for (i, (trigger, control)) in [
+            ("open-magnet-composer", "magnet-uri-input"),
+            ("open-upload-composer", "choose-torrent-file"),
+            ("open-scan-composer", "scan-path-input"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = i as f64 * 0.1;
+            rt.click(trigger);
+            let _ = rt.frame(start + 0.048);
+            // Rune puts keyboard focus on the editor inside the field. Exercise
+            // that control directly without another click or a model update.
+            if control == "magnet-uri-input" {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Text("magnet:?".into()),
+                    mods: Default::default(),
+                });
+                let _ = rt.frame(start + 0.064);
+                assert!(
+                    matches!(rt.state.composer(), AddComposer::Magnet { uri, .. } if uri.text == "magnet:?")
+                );
+            } else if control == "choose-torrent-file" {
+                let focused = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.focused)
+                    .and_then(|e| e.key);
+                assert_eq!(focused.as_deref(), Some(control), "choose at {width}");
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Enter,
+                    mods: Default::default(),
+                });
+                let _ = rt.frame(start + 0.064);
+                assert_eq!(fake.pick_request_count(), 1, "picker at {width}");
+            } else {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Text("/srv/public".into()),
+                    mods: Default::default(),
+                });
+                let _ = rt.frame(start + 0.064);
+                assert!(
+                    matches!(rt.state.composer(), AddComposer::Scan { path, .. } if path.text == "/srv/public")
+                );
+                rt.click_by_role("checkbox", "Include dotfiles");
+                assert!(matches!(
+                    rt.state.composer(),
+                    AddComposer::Scan {
+                        include_dotfiles: true,
+                        ..
+                    }
+                ));
+            }
+            rt.click("cancel-composer");
+            let _ = rt.frame(start + 0.080);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|el| el.key.as_deref() == Some(trigger) && el.focused),
+                "{trigger} at {width}"
+            );
+        }
+        assert_eq!(fake.pending_count(), 0);
+        clear_event_subscription();
+    }
+}
+
+#[test]
 fn retry_activity_keeps_the_open_magnet_draft_and_history() {
     for width in [320., 840., 1280.] {
         let fake = FakeBackend::new();
@@ -632,8 +706,8 @@ fn magnet_and_upload_composers_submit_and_navigate() {
     let tree = a11y_value(&rt);
     let submit_btn = find_nodes_by_role(&tree, "button")
         .into_iter()
-        .find(|n| node_text(n) == "Add Magnet")
-        .expect("expected Add Magnet submit button");
+        .find(|n| node_text(n) == "Add magnet")
+        .expect("expected Add magnet submit button");
     assert!(is_disabled(submit_btn));
 
     // Populate URI via Runtime::update so Rune marks the view dirty and enables submit.
@@ -677,8 +751,8 @@ fn magnet_and_upload_composers_submit_and_navigate() {
     let tree = a11y_value(&rt);
     let upload_btn = find_nodes_by_role(&tree, "button")
         .into_iter()
-        .find(|n| node_text(n) == "Upload & Inspect")
-        .expect("expected Upload & Inspect button");
+        .find(|n| node_text(n) == "Upload & inspect")
+        .expect("expected Upload & inspect button");
     assert!(is_disabled(upload_btn));
 
     let bad_file = FileHandle::from_bytes("notes.txt", b"hello".to_vec());
@@ -2014,13 +2088,13 @@ fn scan_composer_dispatches_scan_and_renders_progress() {
     assert!(fake.reply_next_activity(Ok(empty_activity())));
     let _ = rt.frame(0.032);
 
-    // Open Scan Directory composer, toggle dotfiles, enter directory path, submit.
+    // Open Scan directory composer, toggle dotfiles, enter directory path, submit.
     rt.click("open-scan-composer");
     let _ = rt.frame(0.048);
     assert!(
         rt.accessibility_json()
             .to_string()
-            .contains("Scan Directory")
+            .contains("Scan directory")
     );
 
     rt.click("scan-include-dotfiles");

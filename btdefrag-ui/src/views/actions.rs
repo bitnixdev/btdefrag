@@ -20,6 +20,19 @@ pub(super) fn control<M>(
     }
 }
 
+pub(super) fn submit<M>(title: &str, enabled: bool, press: impl IntoPressHandler<M>) -> El {
+    let p = Palette::browse();
+    let button = control(title, p.base, enabled, press);
+    if enabled {
+        button
+            .fill(p.accent)
+            .border(1., p.accent)
+            .hover_fill(p.accent.mix(p.ink, 0.18))
+    } else {
+        button
+    }
+}
+
 pub(in crate::views) fn copy(kit: &Kit, name: &'static str, value: &str, p: Palette) -> El {
     let value = value.to_owned();
     let title = format!("Copy {name}");

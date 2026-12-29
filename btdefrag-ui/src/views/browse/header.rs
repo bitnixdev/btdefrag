@@ -161,5 +161,8 @@ pub(super) fn welcome(p: Palette) -> El {
             )
             .wrap(),
         )
-        .child(super::super::navigation::tools(p))
+        .child(super::super::navigation::tools(
+            &crate::state::AddComposer::Closed,
+            p,
+        ))
 }

@@ -20,7 +20,13 @@ impl View for ActivityView {
         let w = width(cx);
         let mut main = col().key("activity-view").w_full();
         if w < 560. {
-            main = main.child(row().w_full().px(10.).py(8.).child(navigation::tools(p)));
+            main = main.child(
+                row()
+                    .w_full()
+                    .px(10.)
+                    .py(8.)
+                    .child(navigation::tools(state.composer(), p)),
+            );
         }
         if let Some(form) = composer::form(kit, state) {
             main = main.child(form);
