@@ -667,6 +667,7 @@ fn filtering_a_folder_and_showing_the_entire_source_preserves_the_selected_file(
     let _ = rt.frame(0.064);
     assert!(rt.state.scope == Scope::All);
     assert_eq!(selected, rt.state.focus.file);
+    assert!(Preview::new(&rt.state.url()).scope == Scope::All);
     assert_eq!(rt.state.members(&rt.state.focus.base).len(), 32);
     rt.click("Last-torrents");
     let _ = rt.frame(0.080);
@@ -878,4 +879,135 @@ fn missing_pieces_selects_the_source_with_a_gap_even_when_the_path_is_full_size(
         Some(super::catalog::Condition::Pieces)
     );
     assert_eq!(restored.focus.file, rt.state.focus.file);
+}
+
+#[test]
+fn browse_filters_sample_files_by_pieces_in_the_selected_torrent() {
+    for width in [320., 960., 1440.] {
+        let mut rt = screen("browse", (width, 760.));
+        let base = rt.state.focus.base.clone();
+        let ids = rt
+            .state
+            .members(&base)
+            .into_iter()
+            .map(|f| f.digest().to_owned())
+            .collect::<Vec<_>>();
+        // A full copy in another torrent must not make this source look complete.
+        let original = rt.state.focus.file.clone();
+        rt.update(|s, _| {
+            let selected = s
+                .files
+                .iter_mut()
+                .find(|f| f.file.sha256 == original)
+                .unwrap();
+            for entry in &mut selected.file.torrents {
+                if entry.info_hash == base {
+                    entry.pieces = PieceRatio::new(0, 1000);
+                }
+            }
+        });
+        for (tab, matches) in [
+            ("Has pieces", PieceRatio::has_any as fn(&PieceRatio) -> bool),
+            ("Gaps", PieceRatio::is_partial),
+            ("Files", |_| true),
+        ] {
+            let key = format!("filter-{tab}");
+            assert!(rt.find(&key).is_some(), "{key} at {width}");
+            rt.click(&key);
+            rt.frame(0.016);
+            let mut visible = Vec::new();
+            for sha in &ids {
+                let file = rt.state.files.iter().find(|f| f.digest() == sha).unwrap();
+                let expected = file
+                    .file
+                    .torrents
+                    .iter()
+                    .any(|r| r.info_hash == base && matches(&r.pieces));
+                assert_eq!(
+                    rt.find(&format!("file-{sha}")).is_some(),
+                    expected,
+                    "{tab} {sha} at {width}"
+                );
+                if expected {
+                    visible.push(sha.as_str());
+                }
+            }
+            assert!(visible.contains(&rt.state.selected().unwrap().digest()));
+        }
+    }
+}
+
+#[test]
+fn sample_piece_filters_select_the_matching_occurrence_of_a_repeated_digest() {
+    let s = Preview::new("/");
+    let mut f = s
+        .files
+        .iter()
+        .find(|f| f.file.display_name() == "README.txt")
+        .unwrap()
+        .clone();
+    let base = f.file.torrents[0].info_hash.clone();
+    let other = f.file.torrents[2].info_hash.clone();
+    f.file.torrents[0].pieces = PieceRatio::new(0, 1000);
+    f.file.torrents[1].pieces = PieceRatio::new(1, 1);
+    f.file.torrents[2].pieces = PieceRatio::new(0, 0);
+    for _ in 0..3 {
+        f.file.torrents.rotate_left(1);
+        assert_eq!(
+            Scope::HasPieces.piece_entry(&f, &base).unwrap().pieces,
+            PieceRatio::new(1, 1)
+        );
+        assert_eq!(
+            Scope::Gaps.piece_entry(&f, &base).unwrap().pieces,
+            PieceRatio::new(0, 1000)
+        );
+        assert!(Scope::HasPieces.piece_entry(&f, &other).is_none());
+        assert!(Scope::Gaps.piece_entry(&f, &other).is_none());
+    }
+}
+
+#[test]
+fn preview_links_reopen_the_piece_filter_even_when_selection_is_unchanged() {
+    let mut rt = screen("browse", (1180., 720.));
+    let original = rt.state.focus.file.clone();
+    for (tab, scope, query) in [
+        ("Has pieces", Scope::HasPieces, "has_pieces"),
+        ("Gaps", Scope::Gaps, "gaps"),
+    ] {
+        rt.click(&format!("filter-{tab}"));
+        rt.frame(0.016);
+        if scope == Scope::HasPieces {
+            assert_eq!(rt.state.focus.file, original);
+        }
+        let link = rt.take_history_requests().pop().unwrap().url;
+        assert!(link.contains(&format!("&subset={query}")));
+        let reopened = Preview::new(&link);
+        assert!(reopened.scope == scope);
+        assert_eq!(reopened.focus.file, rt.state.focus.file);
+        assert!(scope.matches(reopened.selected().unwrap(), &reopened));
+    }
+}
+
+#[test]
+fn preview_empty_piece_filter_clears_selection_and_recovers_the_whole_torrent() {
+    let mut rt = screen("browse", (320., 600.));
+    let base = rt.state.focus.base.clone();
+    rt.update(|s, _| {
+        for file in &mut s.files {
+            for entry in &mut file.file.torrents {
+                if entry.info_hash == base {
+                    entry.pieces = PieceRatio::new(0, 1);
+                }
+            }
+        }
+    });
+    rt.frame(0.016);
+    rt.click("filter-Has pieces");
+    rt.frame(0.016);
+    assert!(rt.state.focus.file.is_none());
+    rt.click_by_role("button", "Show all files");
+    rt.frame(0.016);
+    assert!(rt.state.scope == Scope::All);
+    assert_eq!(rt.state.focus.base, base);
+    assert!(rt.state.selected().unwrap().in_torrent(&base));
 }

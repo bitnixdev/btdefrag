@@ -41,15 +41,50 @@ pub(super) enum Scope {
     Matched,
     All,
     Shared,
+    HasPieces,
+    Gaps,
     Attention,
 }
 
 impl Scope {
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Matched => "matched",
+            Self::All => "all",
+            Self::Shared => "shared",
+            Self::HasPieces => "has_pieces",
+            Self::Gaps => "gaps",
+            Self::Attention => "attention",
+        }
+    }
+
+    // A sample digest can occupy several slots. Show the name and meter of
+    // the matching slot, even if another slot has no pieces at all.
+    pub fn piece_entry<'a>(
+        self,
+        file: &'a FileViewData,
+        base: &InfoHashHex,
+    ) -> Option<&'a TorrentRefItem> {
+        if file.size == 0 {
+            return None;
+        }
+        let matches: fn(&TorrentRefItem) -> bool = match self {
+            Self::HasPieces => |r| r.pieces.has_any(),
+            Self::Gaps => TorrentRefItem::is_partial,
+            _ => return None,
+        };
+        file.file
+            .torrents
+            .iter()
+            .find(|r| &r.info_hash == base && matches(r))
+    }
+
     pub fn matches(self, f: &FileViewData, s: &Preview) -> bool {
         match self {
             Self::Matched => s.nav.filters.contains(f, &s.focus.base),
             Self::All => true,
             Self::Shared => f.views().1 > 1,
+            Self::HasPieces | Self::Gaps => self.piece_entry(f, &s.focus.base).is_some(),
             Self::Attention => {
                 f.path_issue().is_some()
                     || f.full() == 0
@@ -220,7 +255,15 @@ impl Preview {
     }
 
     pub fn url(&self) -> String {
-        self.nav.url(self.focus.url())
+        let mut url = self.nav.url(self.focus.url());
+        if self.focus.design == Design::Browse
+            && self.scope != Scope::Matched
+            && (self.scope != Scope::All || self.nav.filters.files_scoped())
+        {
+            url.push_str("&subset=");
+            url.push_str(self.scope.slug());
+        }
+        url
     }
 
     pub fn search(&mut self, tx: &mut Tx) {
@@ -353,6 +396,20 @@ impl Preview {
             other,
             file,
         });
+        if design == Design::Browse
+            && let Some(value) = param("subset")
+            && let Some(scope) = [
+                Scope::All,
+                Scope::Shared,
+                Scope::HasPieces,
+                Scope::Gaps,
+                Scope::Attention,
+            ]
+            .into_iter()
+            .find(|scope| scope.slug() == value)
+        {
+            self.select_scope(scope);
+        }
     }
 
     fn apply(&mut self, mut next: Focus) {
@@ -510,7 +567,7 @@ impl Preview {
         let _ = tx.replace_url(&self.url());
     }
 
-    pub fn filter(&mut self, scope: Scope, tx: &mut Tx) {
+    fn select_scope(&mut self, scope: Scope) {
         self.scope = scope;
         if !self
             .selected()
@@ -523,8 +580,12 @@ impl Preview {
                 .and_then(|f| f.file.sha256.clone());
             self.copied = None;
             self.inspecting = false;
-            let _ = tx.replace_url(&self.url());
         }
+    }
+
+    pub fn filter(&mut self, scope: Scope, tx: &mut Tx) {
+        self.select_scope(scope);
+        let _ = tx.replace_url(&self.url());
         tx.scroll_to_y("contents", 0.0);
     }
 

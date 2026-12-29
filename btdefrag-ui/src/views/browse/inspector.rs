@@ -110,7 +110,7 @@ pub(super) fn pane(
         );
     }
     let Some(i) = page.inspector.as_ref() else {
-        return panel.child(message(
+        return panel.child(pane_message(
             if q.file.is_empty() {
                 "Select a linked file"
             } else {

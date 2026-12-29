@@ -66,6 +66,8 @@ The web UI opens **Browse** at `/`. Pick a disk folder, then a matching torrent.
 - Search a torrent name, original entry or disk path within the selected folder. In file results, search looks at disk paths. Text search is literal and ASCII case-insensitive. Press Enter for one or two characters.
 - Enter `/media/music/` to open that folder. Enter `/media/music/live` for a case-sensitive path prefix across subfolders. A SHA-256 or hexadecimal prefix searches globally. Use at least eight digits or qualify shorter prefixes with `sha256:`.
 - Bookmark your selection, including filters and pages. `/files` and `/torrents` open the corresponding Browse results. Detail links at `/files/<sha256>` and `/torrents/<hash>` still work. **Activity** holds downloads, pending magnets, uploads and directory scans.
+- In **Details**, filter torrent files by their original name, tracked path or SHA-256. Use **Has pieces** to open the matching entries in Browse. A partially verified file can appear in both **Has pieces** and **Gaps**.
+- In **Activity**, combine a text search with **Active**, **Failed** or **Complete**. In **Settings**, one search filters tracker lists and active tracker URLs.
 
 **Full size** compares the current length on disk with the catalog. Only piece verification establishes coverage for each source. A piece can span files. Peers and uploaded bytes belong to the torrent.
 
@@ -79,7 +81,7 @@ Run `btdefrag-server --help` and `btdefrag --help` for all flags and subcommands
 
 Run `nix run .#btdefrag-ui-preview` and open [Browse](http://127.0.0.1:8080/?preview=browse). Set `PORT` to choose another port. The preview uses the Browse toolbar across all three views and runs entirely on sample data. Pause and Resume affect one sample file across torrents until reload.
 
-- **Browse** starts with disk roots and folders. Filter matching torrents by name, state and file condition. Follow **Also in** to see the same content under another torrent's filename. Try **Move** on a full-size copy to rehearse a rename across all its sources. No disk writes.
+- **Browse** starts with disk roots and folders. Filter matching torrents by name, state and file condition. Follow **Also in** to see the same content under another torrent's filename. Choose **Has pieces** or **Gaps** to inspect coverage in the selected torrent. Try **Move** on a full-size copy to rehearse a rename across all its sources. No disk writes.
 - **Related** groups shared files by torrent. Expand **Ubuntu LTS** to see the renamed desktop ISO. A file can appear in several groups and counts once in the total.
 - **Compare** pairs filenames by SHA-256 and shows piece coverage on each side. Overlap measures shared bytes divided by the combined size of distinct files. Additional paths do not increase it.
 

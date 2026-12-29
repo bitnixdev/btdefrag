@@ -114,61 +114,98 @@ fn contents(s: &Preview, p: Palette, width: f32, members: Vec<&FileViewData>) ->
         .iter()
         .filter(|l| !l.files.is_empty())
         .count();
-    let mut filters = row()
-        .items_center()
-        .px(8.0)
-        .gap(2.0)
-        .w_full()
-        .py(6.0)
-        .flex_wrap()
-        .fill(p.stripe)
-        .border_sides([1.0, 0.0, 1.0, 0.0], p.line);
-    for (scope, title) in [
-        (Scope::Matched, "Matched"),
-        (Scope::All, "Files"),
-        (Scope::Shared, "Shared"),
-        (Scope::Attention, "Attention"),
+    let mut filters = filter_bar(p);
+    let mut coverage = row().items_center().gap(3.);
+    let scoped = s.nav.filters.files_scoped();
+    let show_counts = width >= if scoped { 660. } else { 560. };
+    for (scope, title, help) in [
+        (
+            Scope::Matched,
+            "Matches",
+            "Files matching the current filters",
+        ),
+        (Scope::All, "Files", "All files in this torrent"),
+        (Scope::Shared, "Shared", "Files shared with another torrent"),
+        (
+            Scope::Attention,
+            "Attention",
+            "Paused files, path issues or incomplete coverage",
+        ),
+        (
+            Scope::HasPieces,
+            "Has pieces",
+            "Files with at least one verified piece in this torrent",
+        ),
+        (Scope::Gaps, "Gaps", "Files missing a piece in this torrent"),
     ] {
-        if scope == Scope::Matched && !s.nav.filters.files_scoped() {
+        if scope == Scope::Matched && !scoped {
             continue;
         }
         let n = members.iter().filter(|f| scope.matches(f, s)).count();
-        let ink = if scope == s.scope { p.accent } else { p.dim };
-        let mut item = action(row().items_center().gap(6.0).h(26.0).px(9.0).radius(4.0), p)
+        let selected = scope == s.scope;
+        let ink = if selected {
+            p.accent
+        } else if n > 0 && scope == Scope::HasPieces {
+            p.good
+        } else if n > 0 && scope == Scope::Gaps {
+            p.warn
+        } else {
+            p.dim
+        };
+        let mut item = filter_tab(title, selected, ink, width, p)
             .key(format!("filter-{title}"))
             .label(format!("{title} {n}"))
-            .child(label(title, STRONG, ink))
-            .child(label(n.to_string(), NUM, ink))
+            .help(help)
             .on_press(move |s: &mut Preview, tx: &mut Tx| s.filter(scope, tx));
-        if scope == s.scope {
-            item = item.fill(p.selected);
+        if show_counts || (scope == Scope::All && width > 460.) {
+            item = item.child(label(number(n), NUM, ink));
         }
-        filters = filters.child(item);
+        if matches!(scope, Scope::HasPieces | Scope::Gaps) {
+            coverage = coverage.child(item);
+        } else {
+            filters = filters.child(item);
+        }
     }
-    let related = action(row().items_center().px(7.0).gap(6.0).h(26.0).radius(4.0), p)
+    filters = filters.child(coverage);
+    let mut related = action(row().items_center().px(5.).gap(5.).h(26.).radius(4.), p)
         .key("open-related")
         .label("Show related torrents")
-        .child(icon(&RELATED, 15.0).color(p.accent))
-        .child(label(
-            if width < 460.0 {
-                linked.to_string()
-            } else {
-                count(linked, "related torrent")
-            },
-            STRONG,
-            p.accent,
-        ))
+        .help(count(linked, "related torrent"))
+        .child(icon(&RELATED, 15.).color(p.accent))
         .on_press(|s: &mut Preview, tx: &mut Tx| s.switch(Design::Related, tx));
+    if width >= 350. {
+        let text = if width < 650. {
+            linked.to_string()
+        } else {
+            count(linked, "related torrent")
+        };
+        related = related.child(label(text, STRONG, p.accent));
+    }
     filters = filters.child(el().grow(1.0)).child(related);
     let total = members.len();
     let visible: Vec<_> = members
         .into_iter()
         .filter(|f| s.scope.matches(f, s))
         .collect();
-    let mut contents = flex().w_full().key("contents").scroll(Default::default());
     if visible.is_empty() {
-        contents = contents.child(label("No files match this filter", BODY, p.dim).padding(20.0));
+        let mut empty = pane_message(
+            match s.scope {
+                Scope::HasPieces => "No files have verified pieces",
+                Scope::Gaps => "No entries have missing pieces",
+                _ => "No files match this filter",
+            },
+            p,
+        );
+        if total > 0 {
+            empty = empty.child(
+                button("Show all files", p)
+                    .key("show-whole-torrent")
+                    .on_press(|s: &mut Preview, tx: &mut Tx| s.filter(Scope::All, tx)),
+            );
+        }
+        return flex().w_full().child(filters).child(empty);
     }
+    let mut contents = flex().w_full().key("contents").scroll(Default::default());
     let hidden = total - visible.len();
     for f in visible {
         contents = contents.child(file(s, f, p, width));
@@ -190,7 +227,10 @@ fn contents(s: &Preview, p: Palette, width: f32, members: Vec<&FileViewData>) ->
 fn file(s: &Preview, f: &FileViewData, p: Palette, w: f32) -> El {
     let active = f.file.sha256 == s.focus.file;
     let ink = if active { p.accent } else { p.ink };
-    let name = f.name_in(&s.focus.base);
+    let entry = s.scope.piece_entry(f, &s.focus.base);
+    let name = entry
+        .and_then(|r| r.path_in_torrent.rsplit(['/', '\\']).next())
+        .unwrap_or_else(|| f.name_in(&s.focus.base));
     let mut title = row()
         .items_center()
         .w_full()
@@ -202,7 +242,10 @@ fn file(s: &Preview, f: &FileViewData, p: Palette, w: f32) -> El {
             clipped(name, NAME, ink)
         }))
         .child(label(f.file.size.to_string(), NUM, p.dim));
-    if let Some(pieces) = f.coverage(&s.focus.base) {
+    if let Some(pieces) = entry
+        .map(|r| r.pieces)
+        .or_else(|| f.coverage(&s.focus.base))
+    {
         let width = if w >= 510. { 65. } else { 0. };
         title = title
             .child(piece_meter(pieces, width, p).help(format!("{pieces} pieces in this torrent")));
@@ -277,6 +320,7 @@ fn file(s: &Preview, f: &FileViewData, p: Palette, w: f32) -> El {
         .w_full()
         .child(
             open_file(title.px(14.0).min_h(30.0).pt(7.0).pb(4.0), f, p)
+                .label(format!("Inspect {name}"))
                 .label(format!("Inspect {name}")),
         )
         .child(context)

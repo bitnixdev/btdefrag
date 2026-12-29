@@ -350,6 +350,29 @@ pub(crate) static PEOPLE: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6.5" cy="5.5" r="3"/><path d="M1.5 15a5 5 0 0110 0M12 3a3 3 0 010 5.5M13 10.5q3.5 1 3.5 4.5"/></g>"#,
 };
 
+pub(crate) fn pane_message(title: &str, p: Palette) -> El {
+    flex()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap(10.)
+        .px(16.)
+        .child(label(title, NAME, p.dim).wrap().align(rune::Align::Center))
+}
+
+pub(crate) fn filter_bar(p: Palette) -> El {
+    row()
+        .w_full()
+        .px(6.)
+        .min_h(38.)
+        .py(5.)
+        .flex_wrap()
+        .gap(3.)
+        .items_center()
+        .fill(p.stripe)
+        .border_sides([1., 0., 1., 0.], p.line)
+}
+
 pub(crate) fn filter_tab(title: &str, selected: bool, ink: Color, w: f32, p: Palette) -> El {
     let mut tab = action(
         row()

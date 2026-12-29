@@ -40,7 +40,7 @@ fn switch(view: BrowseView, n: i64, q: &BrowseQuery, p: Palette) -> El {
 fn empty(q: &BrowseQuery, page: &BrowsePage, p: Palette) -> El {
     let files = q.view == BrowseView::Files;
     if !q.results.is_empty() {
-        return message("No results left on this page", p).child(go(
+        return pane_message("No results left on this page", p).child(go(
             button("First page", p).key("first-results"),
             Go::Page(Window::Results, String::new()),
         ));
@@ -53,7 +53,7 @@ fn empty(q: &BrowseQuery, page: &BrowsePage, p: Palette) -> El {
     } else {
         "No matching torrents"
     };
-    let mut empty = message(title, p);
+    let mut empty = pane_message(title, p);
     if !files && page.total_files > 0 {
         if no_torrents {
             empty = empty.child(label(

@@ -184,16 +184,6 @@ fn reset(p: Palette) -> El {
     )
 }
 
-fn message(title: &str, p: Palette) -> El {
-    flex()
-        .w_full()
-        .items_center()
-        .justify_center()
-        .gap(10.)
-        .px(16.)
-        .child(label(title, NAME, p.dim).wrap())
-}
-
 fn filename(path: &str) -> &str {
     path.trim_end_matches('/')
         .rsplit('/')

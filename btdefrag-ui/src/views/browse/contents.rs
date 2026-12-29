@@ -100,16 +100,7 @@ fn tabs(
     p: Palette,
     w: f32,
 ) -> El {
-    let mut tabs = row()
-        .w_full()
-        .px(6.)
-        .min_h(38.)
-        .py(5.)
-        .flex_wrap()
-        .gap(3.)
-        .items_center()
-        .fill(p.stripe)
-        .border_sides([1., 0., 1., 0.], p.line);
+    let mut tabs = filter_bar(p);
     let mut coverage = row().items_center().gap(3.);
     let scoped = !q.folder.is_empty() || !q.q.is_empty() || q.has != FileFilter::Any;
     for (subset, title, help) in [
@@ -196,9 +187,9 @@ pub(super) fn pane(
 ) -> El {
     let Some(t) = page.active.as_ref() else {
         return if q.torrent.is_empty() {
-            message("No torrent selected", p)
+            pane_message("No torrent selected", p)
         } else {
-            message("Torrent no longer available", p).child(reset(p).key("reset-contents"))
+            pane_message("Torrent no longer available", p).child(reset(p).key("reset-contents"))
         };
     };
     let pieces = page.pieces.filter(|c| c.total > 0);
@@ -224,7 +215,7 @@ pub(super) fn pane(
     body = body.child(tabs(q, t, pieces, p, w).key("member-filters"));
     if updating {
         return body.child(
-            message("Loading files…", p)
+            pane_message("Loading files…", p)
                 .role("status")
                 .key("members-loading"),
         );
@@ -241,7 +232,7 @@ pub(super) fn pane(
             _ if t.files == 0 => "No file entries in this torrent",
             _ => "No entries match these filters",
         };
-        let mut notice = message(text, p);
+        let mut notice = pane_message(text, p);
         if t.files > 0 {
             notice = notice.child(go(
                 button("Show all files", p),
