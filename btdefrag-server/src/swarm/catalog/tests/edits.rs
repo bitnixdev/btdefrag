@@ -803,7 +803,16 @@ async fn removed_only_replay_name_settles_siblings_after_restart() -> Result<()>
 
 #[tokio::test]
 async fn displaced_copy_requires_fresh_proof_and_survives_outage() -> Result<()> {
-    for offline in [false, true] {
+    #[derive(Debug, Clone, Copy)]
+    enum Replay {
+        Restored,
+        Outage,
+        Alternate,
+        Detached,
+        Corrupt,
+    }
+    use Replay::*;
+    for replay in [Restored, Outage, Alternate, Detached, Corrupt] {
         let tmp = TempDir::new()?;
         let root = tmp.path().canonicalize()?;
         let db_path = root.join("catalog.db");
@@ -832,13 +841,56 @@ async fn displaced_copy_requires_fresh_proof_and_survives_outage() -> Result<()>
             .expect("invalidation fault");
         assert!(format!("{failed:#}").contains("hold receipt"));
         catalog.db.execute_raw("DROP TRIGGER hold_edit").await?;
+        let alternate = root.join("alternate");
+        if matches!(replay, Alternate | Detached | Corrupt) {
+            fs::write(&alternate, b"old bytes")?;
+            catalog.register_file(&alternate).await?;
+            match replay {
+                Detached => {
+                    // Detach must target a binding actually used by this
+                    // topic. Start on the good copy, with original bytes
+                    // temporarily available for the detach to reroute to.
+                    fs::write(&original, b"old bytes")?;
+                    catalog
+                        .db
+                        .update_torrent_file_disk_path(&topic, 0, &alternate.display().to_string())
+                        .await?;
+                    catalog
+                        .detach_paths(&topic, &[alternate.display().to_string()])
+                        .await?;
+                    assert_eq!(
+                        catalog
+                            .db
+                            .get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+                            .await?
+                            .files[0]
+                            .disk_path,
+                        original
+                    );
+                    // A separate registration makes the copy eligible
+                    // in the library, not for this topic's pending scan.
+                    catalog.register_file(&alternate).await?;
+                    assert!(
+                        !catalog
+                            .db
+                            .find_file_paths_matching(&[alternate.display().to_string()])
+                            .await?
+                            .is_empty()
+                    );
+                }
+                Corrupt => fs::write(&alternate, b"bad bytes")?,
+                _ => {}
+            }
+        }
         catalog.stop_torrent(&topic).await?;
         drop(catalog);
         fs::remove_file(&link)?;
         fs::write(&link, b"unrelated replacement")?;
         let hidden = root.join("offline");
-        if offline {
+        if matches!(replay, Outage | Alternate) {
             fs::rename(&original, &hidden)?;
+        }
+        if matches!(replay, Outage) {
             let db = OwnDb::connect(&db_path).await?;
             let status = recover_registration(open(db.clone()), &db).await?;
             assert_eq!(
@@ -854,7 +906,11 @@ async fn displaced_copy_requires_fresh_proof_and_survives_outage() -> Result<()>
             );
             fs::rename(&hidden, &original)?;
         }
-        fs::write(&original, b"old bytes")?;
+        match replay {
+            Restored | Outage => fs::write(&original, b"old bytes")?,
+            Detached | Corrupt => fs::write(&original, b"new bytes")?,
+            Alternate => {}
+        }
         let db = OwnDb::connect(&db_path).await?;
         let mut catalog = open(db.clone());
         catalog.start_torrent(&topic).await?;
@@ -863,19 +919,25 @@ async fn displaced_copy_requires_fresh_proof_and_survives_outage() -> Result<()>
         let result = register_roots(&mut catalog, &roots).await?;
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         result.reconciled().await?;
+        let expected = match replay {
+            Restored | Outage => Some(original),
+            Alternate => Some(alternate),
+            Detached | Corrupt => None,
+        };
         assert_eq!(
             db.count_have_pieces(&topic).await?,
-            (1, 1),
-            "restored copy lost credit"
+            (if expected.is_some() { 1 } else { 0 }, 1),
+            "{replay:?}"
         );
+        assert_eq!(live.borrow().serves(0), expected.is_some(), "{replay:?}");
         assert_eq!(
             db.get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
                 .await?
                 .files[0]
                 .disk_path,
-            original
+            expected.unwrap_or_default(),
+            "{replay:?}"
         );
-        assert!(live.borrow().serves(0));
         assert!(db.interrupted_scans().await?.is_empty());
     }
     Ok(())
