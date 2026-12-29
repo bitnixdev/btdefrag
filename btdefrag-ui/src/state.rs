@@ -881,6 +881,7 @@ impl UiState {
         }
         self.route = route;
         tx.scroll_to_instant("page-scroll", 0.0, 0.0);
+        tx.scroll_to_instant("page-aside", 0., 0.);
         self.refresh.reset_for_route();
         self.mark_active_loading();
         tx.instant();

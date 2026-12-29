@@ -6,6 +6,8 @@ mod header;
 mod inspector;
 mod results;
 
+pub(super) use header::input;
+
 use super::View;
 use crate::domain::{
     ByteSize, FileHash, InfoHashHex, PieceRatio, Route, TorrentMetaVersion, TorrentStatus,
@@ -22,14 +24,13 @@ pub struct Browse;
 
 impl View for Browse {
     fn element(&self, s: &UiState, cx: &mut Cx<UiState>, kit: &Kit) -> El {
-        let [top, right, bottom, left] = cx.safe_area();
-        let width = cx.window_size().0 - left - right;
+        let width = super::width(cx);
         let p = Palette::browse();
         let Some(q) = s.route().library_query() else {
             return el();
         };
         let body = match s.library() {
-            LoadState::Ready(page) if s.pane() == Pane::Scans => scans(s, page, p),
+            LoadState::Ready(page) if s.pane() == Pane::Scans => scans(s, page, kit, p, width),
             LoadState::Ready(page) => layout(s, q, page, kit, p, width),
             LoadState::Idle | LoadState::Loading => message("Opening library…", p),
             LoadState::NotFound(err) | LoadState::Unavailable(err) | LoadState::Error(err) => {
@@ -47,17 +48,9 @@ impl View for Browse {
                     )
             }
         };
-        col()
-            .key("browse")
+        flex()
             .w_full()
-            .h_full()
-            .min_h(0.)
-            .fill(p.base)
-            .pt(top)
-            .pl(left)
-            .pr(right)
-            .pb(bottom)
-            .child(header::bar(s, kit, p, width))
+            .key("browse")
             .child(body.grow(1.).shrink().min_h(0.))
     }
 }
@@ -136,42 +129,23 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
     body.child(panes)
 }
 
-fn scans(s: &UiState, page: &BrowsePage, p: Palette) -> El {
-    let kit = Kit::neutral(true);
-    let mut body = flex()
+fn scans(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, w: f32) -> El {
+    let scan = page.scan.clone().map(Into::into);
+    let back = show("Back to Browse", Pane::Results, p).key("close-scans");
+    let main = col()
         .w_full()
-        .key("scan-view")
-        .scroll(Default::default())
-        .fill(super::BG_PAGE)
-        .px(16.)
-        .py(16.)
-        .gap(14.);
-    if let Some(scan) = &page.scan {
-        body = body.child(super::activity::scan_status_card(
-            &kit,
-            s,
-            &scan.clone().into(),
-        ));
-    }
-    body = body.child(super::activity::unfinished_scans(
-        &kit,
+        .child(
+            super::band("Directory scans")
+                .child(el().grow(1.))
+                .child(back),
+        )
+        .child(super::scans::status(kit, s, scan.as_ref()));
+    let saved = super::scans::unfinished(
         s,
         page.scan.as_ref().is_some_and(|s| s.active),
         &page.unfinished_scans,
-    ));
-    col()
-        .w_full()
-        .child(
-            row()
-                .w_full()
-                .px(12.)
-                .h(40.)
-                .items_center()
-                .gap(10.)
-                .child(show("Back to Browse", Pane::Results, p).key("close-scans"))
-                .child(label("Directory scans", NAME, p.ink)),
-        )
-        .child(body)
+    );
+    super::columns(w, main.key("scan-view"), saved)
 }
 
 fn go(element: El, action: Go) -> El {
@@ -271,23 +245,10 @@ fn pager<T>(window: &BrowseWindow<T>, which: Window, noun: &str, p: Palette) -> 
 }
 
 fn coverage(have: u64, total: u64, p: Palette, width: f32) -> El {
+    let meter = super::piece_meter(PieceRatio::new(have, total), width, p);
     if total == 0 {
-        return label("—", NUM, p.dim).help("No piece count for this entry");
-    }
-    let ratio = PieceRatio::new(have, total);
-    let ink = if ratio.is_complete() {
-        p.good
-    } else if have == 0 {
-        p.bad
+        meter
     } else {
-        p.warn
-    };
-    let mut gauge = row()
-        .gap(6.)
-        .items_center()
-        .help(format!("{have} of {total} pieces verified"));
-    if width > 0. {
-        gauge = gauge.child(meter(ratio.fraction(), ink, p, width));
+        meter.help(format!("{have} of {total} pieces verified"))
     }
-    gauge.child(label(piece_percent(ratio), NUM, ink))
 }

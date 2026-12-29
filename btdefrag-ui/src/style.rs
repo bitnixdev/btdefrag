@@ -143,7 +143,10 @@ impl Palette {
     pub fn swarm(self, status: TorrentStatus) -> Color {
         match status {
             TorrentStatus::Seeding => self.good,
-            TorrentStatus::Verifying => self.accent,
+            TorrentStatus::Verifying
+            | TorrentStatus::FetchingMetadata
+            | TorrentStatus::AwaitingRegistration => self.accent,
+            TorrentStatus::Failed => self.bad,
             _ => self.dim,
         }
     }
@@ -278,6 +281,10 @@ pub(crate) static PEOPLE: Icon = Icon {
 };
 
 pub(crate) fn button(title: &str, p: Palette) -> El {
+    button_with_ink(title, p.accent, p)
+}
+
+pub(crate) fn button_with_ink(title: &str, ink: Color, p: Palette) -> El {
     action(
         row()
             .items_center()
@@ -290,8 +297,9 @@ pub(crate) fn button(title: &str, p: Palette) -> El {
             .border(1.0, p.line),
         p,
     )
+    .role("button")
     .label(title)
-    .child(label(title, STRONG, p.accent))
+    .child(label(title, STRONG, ink))
 }
 
 pub(crate) fn separator(p: Palette) -> El {

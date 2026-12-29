@@ -19,9 +19,7 @@ use rune_kit_core::Kit;
 use crate::backend::{Backend, BackendSink, EventSink, EventSubscription, FilePickSink};
 use crate::domain::Route;
 use crate::state::UiState;
-use crate::views::{
-    ActivityView, NotFoundView, PageShell, SettingsView, TorrentDetailView, View, WithToast,
-};
+use crate::views::{PageShell, View, WithToast};
 
 thread_local! {
     /// Holds the active SSE `EventSubscription` separately from immutable `Arc` snapshots
@@ -105,25 +103,7 @@ pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -
 }
 
 fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
-    let kit = Kit::neutral(true);
-    match state.route() {
-        Route::FileDetail(_) => {
-            WithToast::new(PageShell::new(views::FileDetailView)).element(state, cx, &kit)
-        }
-        Route::Browse(_) => WithToast::new(views::Browse).element(state, cx, &Kit::neutral(false)),
-        Route::Activity => {
-            WithToast::new(PageShell::new(ActivityView::new())).element(state, cx, &kit)
-        }
-        Route::TorrentDetail(_) => {
-            WithToast::new(PageShell::new(TorrentDetailView::new())).element(state, cx, &kit)
-        }
-        Route::Settings => {
-            WithToast::new(PageShell::new(SettingsView::new())).element(state, cx, &kit)
-        }
-        Route::NotFound(path) => {
-            WithToast::new(PageShell::new(NotFoundView::new(path.clone()))).element(state, cx, &kit)
-        }
-    }
+    WithToast::new(PageShell).element(state, cx, &Kit::neutral(false))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]

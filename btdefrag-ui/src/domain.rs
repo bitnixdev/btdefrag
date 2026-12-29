@@ -7,7 +7,6 @@ use btdefrag_web_types::{
     ScanStatusSummary, TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot,
     TrackerListSourceStatus,
 };
-use rune_kit_core::BadgeVariant;
 
 /// Unique identifier for a managed file row in btdefrag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -339,14 +338,6 @@ impl TorrentMetaVersion {
         }
     }
 
-    pub fn badge_variant(self) -> BadgeVariant {
-        match self {
-            Self::V2 => BadgeVariant::Accent,
-            Self::Hybrid => BadgeVariant::Success,
-            Self::V1 | Self::Merkle | Self::Unknown => BadgeVariant::Neutral,
-        }
-    }
-
     pub fn is_known(self) -> bool {
         self != Self::Unknown
     }
@@ -392,18 +383,6 @@ impl TorrentStatus {
         }
     }
 
-    pub fn badge_variant(self) -> BadgeVariant {
-        match self {
-            Self::FetchingMetadata | Self::AwaitingRegistration => BadgeVariant::Accent,
-            Self::Failed => BadgeVariant::Danger,
-            Self::Seeding => BadgeVariant::Success,
-            Self::Registered => BadgeVariant::Neutral,
-            Self::Verifying => BadgeVariant::Warning,
-            Self::Stopped => BadgeVariant::Danger,
-            Self::Unknown => BadgeVariant::Neutral,
-        }
-    }
-
     pub fn is_pending_magnet(self) -> bool {
         self.is_resolving() || self == Self::Failed
     }
@@ -444,17 +423,6 @@ impl DownloadStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn tone(self) -> BadgeVariant {
-        match self {
-            Self::Pending => BadgeVariant::Neutral,
-            Self::Downloading => BadgeVariant::Accent,
-            Self::Complete => BadgeVariant::Success,
-            Self::Failed => BadgeVariant::Danger,
-            Self::Cancelled => BadgeVariant::Warning,
-            Self::Unknown => BadgeVariant::Neutral,
         }
     }
 

@@ -1,18 +1,8 @@
-use rune::{Cx, El, Tx, col, row, text};
-use rune_kit_core::{
-    Badge, BadgeVariant, Button, ButtonSkin, ButtonVariant, CalloutVariant, ControlSize, Kit,
-    TextInput,
-};
-
+use super::*;
 use crate::domain::{ActionKey, TrackerListSettingsViewData, TrackerListSourceItem};
-use crate::state::{LoadState, UiState};
-use crate::views::{
-    ACCENT_BLUE, BG_BLUE_PILL, BG_DANGER_BTN, BG_SUBTLE, BORDER_ROW, DETAIL_TITLE_STYLE,
-    SECTION_STYLE, TEXT_BODY, TEXT_DANGER, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY, View, card_box,
-    empty_card, loading_card, section_heading, status_callout,
-};
+use rune_kit_core::TextInput;
 
-/// Settings page for managing global public tracker list URLs and inspecting resolved endpoints.
+#[derive(Default)]
 pub struct SettingsView;
 
 impl SettingsView {
@@ -21,281 +11,181 @@ impl SettingsView {
     }
 }
 
-impl Default for SettingsView {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl View for SettingsView {
-    fn element(&self, state: &UiState, _cx: &mut Cx<UiState>, kit: &Kit) -> El {
-        let back = super::files::tabs(kit, state);
-
-        let body = match state.tracker_settings() {
+    fn element(&self, state: &UiState, cx: &mut Cx<UiState>, kit: &Kit) -> El {
+        match state.tracker_settings() {
             LoadState::Idle | LoadState::Loading => {
-                loading_card(kit, "Loading settings\u{2026}", "settings-loading")
+                loading(kit, "Loading settings…").key("settings-loading")
             }
-            LoadState::Unavailable(msg) => status_callout(
-                kit,
-                CalloutVariant::Warning,
-                "Settings unavailable",
-                msg,
-                "settings-unavailable",
+            LoadState::Unavailable(msg) => {
+                error("Settings unavailable", msg).key("settings-unavailable")
+            }
+            LoadState::NotFound(msg) => error("Settings not found", msg).key("settings-not-found"),
+            LoadState::Error(msg) => error("Failed to load settings", msg).key("settings-error"),
+            LoadState::Ready(data) => columns(
+                width(cx),
+                sources(kit, state, data).key("settings-view"),
+                resolved(data),
             ),
-            LoadState::NotFound(msg) => status_callout(
-                kit,
-                CalloutVariant::Warning,
-                "Settings not found",
-                msg,
-                "settings-not-found",
-            ),
-            LoadState::Error(msg) => status_callout(
-                kit,
-                CalloutVariant::Danger,
-                "Failed to load settings",
-                msg,
-                "settings-error",
-            ),
-            LoadState::Ready(data) => col()
-                .key("settings-ready")
-                .w_full()
-                .gap(24.0)
-                .child(header(kit, state, data))
-                .child(tracker_lists_card(kit, state, data))
-                .child(resolved_trackers_card(kit, data)),
-        };
-
-        col()
-            .key("settings-view")
-            .w_full()
-            .gap(18.0)
-            .child(back)
-            .child(body)
+        }
     }
 }
 
-fn header(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData) -> El {
+fn sources(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData) -> El {
+    let p = Palette::browse();
     let busy = state.is_action_pending(&ActionKey::new("tracker-settings"));
-    let refresh_skin = ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
-        .fill(BG_SUBTLE)
-        .ink(TEXT_PRIMARY)
-        .icon(TEXT_PRIMARY);
-
-    let title_col = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(text("Settings").font(DETAIL_TITLE_STYLE).color(TEXT_PRIMARY))
-        .child(
-            text("Global public tracker lists always announced on active public torrents. Private torrents are excluded.")
-                .font(kit.ty.body)
-                .color(TEXT_FAINT)
-                .wrap(),
-        );
-
-    let refresh_btn = Button::new(if busy {
-        "Working\u{2026}"
-    } else {
-        "Refresh now"
-    })
-    .control_size(ControlSize::Small)
-    .skin(refresh_skin)
-    .disabled(busy || data.urls.is_empty())
-    .on_press(|s: &mut UiState| {
-        s.refresh_tracker_lists();
-    })
-    .build(kit)
+    let refresh = actions::control(
+        if busy { "Working…" } else { "Refresh now" },
+        p.accent,
+        !busy && !data.urls.is_empty(),
+        |s: &mut UiState| {
+            s.refresh_tracker_lists();
+        },
+    )
     .key("refresh-tracker-lists");
 
-    row()
-        .key("settings-header")
-        .w_full()
-        .gap(12.0)
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .child(title_col)
-        .child(refresh_btn)
-}
-
-fn tracker_lists_card(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData) -> El {
-    let busy = state.is_action_pending(&ActionKey::new("tracker-settings"));
-    let can_add = !busy && !state.tracker_url_edit().text.trim().is_empty();
-
-    let add_skin = ButtonSkin::for_variant(kit, ButtonVariant::Neutral)
-        .fill(BG_BLUE_PILL)
-        .ink(ACCENT_BLUE)
-        .icon(ACCENT_BLUE);
-
-    let input = TextInput::new(state.tracker_url_edit())
+    let field = TextInput::new(state.tracker_url_edit())
         .label("Tracker list URL")
-        .placeholder("https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_best.txt")
+        .placeholder("https://example.org/trackers.txt")
         .width(None)
-        .on_edit(|s: &mut UiState| s.tracker_url_edit_mut())
-        .on_submit(|s: &mut UiState, _tx: &mut Tx| {
+        .height(30.)
+        .text_style(BODY)
+        .on_edit(UiState::tracker_url_edit_mut)
+        .on_submit(|s: &mut UiState, _| {
             s.add_tracker_list_url();
         })
         .build(kit)
         .key("tracker-list-url-input");
-
-    let add_btn = Button::new(if busy { "Saving\u{2026}" } else { "+ Add URL" })
-        .control_size(ControlSize::Small)
-        .skin(add_skin)
-        .disabled(!can_add)
-        .on_press(|s: &mut UiState| {
+    let add = actions::control(
+        if busy { "Saving…" } else { "+ Add URL" },
+        p.accent,
+        !busy && !state.tracker_url_edit().text.trim().is_empty(),
+        |s: &mut UiState| {
             s.add_tracker_list_url();
-        })
-        .build(kit)
-        .key("add-tracker-list-url");
-
-    let add_row = row()
+        },
+    )
+    .key("add-tracker-list-url");
+    let heading = row()
+        .w_full()
+        .items_center()
+        .gap(8.)
+        .child(
+            label("Public trackers", HEADING, p.ink)
+                .wrap()
+                .grow(1.)
+                .shrink(),
+        )
+        .child(refresh);
+    let description = label(
+        "Active public torrents announce to these trackers. Private torrents are excluded.",
+        BODY,
+        p.dim,
+    )
+    .w_full()
+    .wrap();
+    let entry = row()
         .key("tracker-list-add-row")
         .w_full()
-        .gap(10.0)
-        .items_end()
-        .child(col().grow(1.0).shrink().min_w(0.0).child(input))
-        .child(add_btn);
-
-    let list = if data.sources.is_empty() {
-        empty_card(
-            kit,
-            "No tracker list URLs configured. Add an HTTP(S) plain-text tracker list URL above.",
-            "tracker-lists-empty",
-        )
-    } else {
-        col().key("tracker-list-sources").w_full().children(
-            data.sources
-                .iter()
-                .enumerate()
-                .map(|(idx, source)| source_row(kit, source, idx, busy)),
-        )
-    };
-
-    card_box(18.0)
-        .key("tracker-lists-card")
-        .gap(16.0)
-        .child(section_heading(
-            format!("Tracker List URLs ({})", data.urls.len()),
-            SECTION_STYLE,
-        ))
-        .child(add_row)
-        .child(list)
+        .gap(8.)
+        .items_center()
+        .child(flex().child(field))
+        .child(add);
+    let mut list = col()
+        .w_full()
+        .child(item().gap(9.).py(14.).child(heading).child(description))
+        .child(band(format!("Tracker List URLs ({})", data.urls.len())))
+        .child(
+            item()
+                .child(
+                    label(
+                        "Add an HTTP or HTTPS URL for a plain-text tracker list.",
+                        BODY,
+                        p.dim,
+                    )
+                    .w_full()
+                    .wrap(),
+                )
+                .child(entry),
+        );
+    if data.sources.is_empty() {
+        list = list.child(empty("No tracker list URLs configured.").key("tracker-lists-empty"));
+    }
+    list.children(
+        data.sources
+            .iter()
+            .enumerate()
+            .map(|(i, source)| source_row(source, i, busy)),
+    )
 }
 
-fn source_row(kit: &Kit, source: &TrackerListSourceItem, idx: usize, saving: bool) -> El {
-    let badge = if source.last_error.is_some() {
-        Badge::new("Fetch error")
-            .variant(BadgeVariant::Danger)
-            .non_live()
-            .build(kit)
+fn source_row(source: &TrackerListSourceItem, idx: usize, busy: bool) -> El {
+    let p = Palette::browse();
+    let fetched = if source.last_error.is_some() {
+        status("Fetch error", p.bad)
     } else if source.last_fetched_at.is_some() {
-        Badge::new(format!("{} tracker(s)", source.tracker_count))
-            .variant(BadgeVariant::Success)
-            .non_live()
-            .build(kit)
+        let n = source.tracker_count;
+        status(
+            format!("{n} tracker{}", if n == 1 { "" } else { "s" }),
+            p.good,
+        )
     } else {
-        Badge::new("Pending")
-            .variant(BadgeVariant::Neutral)
-            .non_live()
-            .build(kit)
+        status("Pending", p.dim)
     };
-
-    let remove_skin = ButtonSkin::for_variant(kit, ButtonVariant::Danger)
-        .fill(BG_DANGER_BTN)
-        .ink(TEXT_DANGER)
-        .icon(TEXT_DANGER);
-    let url_to_remove = source.url.clone();
-    let remove_btn = Button::new("Remove")
-        .control_size(ControlSize::Small)
-        .skin(remove_skin)
-        .disabled(saving)
-        .on_press(move |s: &mut UiState| {
-            s.remove_tracker_list_url(&url_to_remove);
-        })
-        .build(kit)
-        .key(format!("remove-tracker-list-{idx}"));
-
-    let mut info = col().grow(1.0).shrink().min_w(0.0).gap(4.0).child(
-        text(source.url.clone())
-            .font(kit.ty.body)
-            .color(TEXT_BODY)
-            .wrap(),
-    );
-
-    let mut meta = row().gap(8.0).items_center().flex_wrap().child(badge);
-    if let Some(fetched) = &source.last_fetched_at {
-        meta = meta.child(
-            text(format!("Fetched: {fetched}"))
-                .font(kit.ty.text_small)
-                .color(TEXT_FAINT),
-        );
+    let url = source.url.clone();
+    let remove = actions::control("Remove", p.bad, !busy, move |s: &mut UiState| {
+        s.remove_tracker_list_url(&url);
+    })
+    .key(format!("remove-tracker-list-{idx}"));
+    let mut details = line().child(fetched);
+    if let Some(time) = &source.last_fetched_at {
+        details = details.child(label(format!("Fetched {time}"), CAPTION, p.dim).wrap_anywhere());
     }
-    info = info.child(meta);
-
-    if let Some(err) = &source.last_error {
-        info = info.child(
-            text(err.clone())
-                .font(kit.ty.text_small)
-                .color(TEXT_DANGER)
-                .wrap(),
-        );
-    }
-
-    let mut container = row()
+    let mut entry = item()
         .key(format!("tracker-source-{idx}"))
-        .w_full()
-        .py(10.0)
-        .gap(12.0)
-        .items_center()
-        .justify_between()
-        .child(info)
-        .child(remove_btn);
-    if idx > 0 {
-        container = container.border_sides([1.0, 0.0, 0.0, 0.0], BORDER_ROW);
+        .child(
+            row()
+                .w_full()
+                .gap(10.)
+                .items_center()
+                .child(flex().child(endpoint(&source.url)))
+                .child(remove),
+        )
+        .child(details);
+    if let Some(err) = &source.last_error {
+        entry = entry.child(label(err, CAPTION, p.bad).w_full().wrap_anywhere());
     }
-    container
+    entry
 }
 
-fn resolved_trackers_card(kit: &Kit, data: &TrackerListSettingsViewData) -> El {
-    let mut header_row = row()
+pub(super) fn endpoint(url: &str) -> El {
+    label(url, NUM, Palette::browse().ink)
         .w_full()
-        .gap(10.0)
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .child(section_heading(
-            format!("Active Public Trackers ({})", data.active_tracker_count),
-            SECTION_STYLE,
-        ));
-    if let Some(refreshed) = &data.last_refreshed_at {
-        header_row = header_row.child(
-            text(format!("Last refresh: {refreshed}"))
-                .font(kit.ty.text_small)
-                .color(TEXT_FAINT),
+        .wrap_anywhere()
+        .selectable(true)
+}
+
+fn resolved(data: &TrackerListSettingsViewData) -> El {
+    let p = Palette::browse();
+    let mut list = col().w_full().child(band(format!(
+        "Active Public Trackers ({})",
+        data.active_tracker_count
+    )));
+    if let Some(time) = &data.last_refreshed_at {
+        list = list.child(
+            item().child(
+                label(format!("Last refresh {time}"), CAPTION, p.dim)
+                    .w_full()
+                    .wrap_anywhere(),
+            ),
         );
     }
-
-    let body = if data.trackers.is_empty() {
-        text("No extra public trackers currently active.")
-            .font(kit.ty.body)
-            .color(TEXT_FAINT)
-    } else {
-        col()
-            .w_full()
-            .gap(4.0)
-            .children(data.trackers.iter().enumerate().map(|(i, url)| {
-                text(url.clone())
-                    .font(kit.ty.text_small)
-                    .color(TEXT_MUTED)
-                    .wrap()
-                    .key(format!("active-tracker-{i}"))
-            }))
-    };
-
-    card_box(18.0)
-        .key("resolved-trackers-card")
-        .gap(12.0)
-        .child(header_row)
-        .child(body)
+    if data.trackers.is_empty() {
+        return list.child(empty("No extra public trackers currently active."));
+    }
+    list.children(data.trackers.iter().enumerate().map(|(idx, url)| {
+        item()
+            .key(format!("active-tracker-{idx}"))
+            .py(8.)
+            .child(endpoint(url))
+    }))
 }

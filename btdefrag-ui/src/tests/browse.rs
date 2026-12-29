@@ -413,6 +413,35 @@ fn scan_composer_round_trip_preserves_the_browse_selection() {
 }
 
 #[test]
+fn shared_navigation_restores_the_selected_file_after_detail_and_settings_errors() {
+    let q = BrowseQuery {
+        folder: "/archive/Live + studio/".into(),
+        name: "Set A".into(),
+        torrent: sample_hash().into(),
+        file: "ab".repeat(32),
+        results: "page+2".into(),
+        ..Default::default()
+    };
+    for width in [320., 390., 768., 1280.] {
+        let fake = FakeBackend::new();
+        let mut rt = boot(&fake, Route::browse(q.clone()), width);
+        rt.click("file-details");
+        assert!(fake.reply_next_file(Err(BackendError::NotFound("File removed".into()))));
+        let _ = rt.frame(0.048);
+        rt.click("open-settings");
+        assert!(fake.reply_next_tracker_settings(Err(BackendError::Unavailable("Offline".into()))));
+        let _ = rt.frame(0.064);
+        assert_eq!(rt.state.route(), &Route::Settings);
+        rt.click("nav-browse");
+        assert_eq!(latest(&fake), q);
+        assert!(fake.reply_next_library(Ok(shared(false))));
+        let _ = rt.frame(0.080);
+        rt.click("nav-browse");
+        assert_eq!(latest(&fake), BrowseQuery::default());
+    }
+}
+
+#[test]
 fn narrow_screen_deep_links_open_the_file_or_the_target_manifest() {
     for (subset, inspector) in [(MemberFilter::Matched, true), (MemberFilter::All, false)] {
         let fake = FakeBackend::new();

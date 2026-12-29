@@ -1,6 +1,7 @@
 use super::*;
 use crate::domain::{ActionKind, FileId};
-use btdefrag_web_types::{BrowseFile, FileTorrentRef, LocationSnapshot, LocationState};
+use crate::views::files::{copy_hash, file_status, location};
+use btdefrag_web_types::{BrowseFile, FileTorrentRef};
 
 fn pause(s: &UiState, f: &BrowseFile, p: Palette) -> El {
     let id = FileId::new(f.id);
@@ -27,22 +28,12 @@ fn pause(s: &UiState, f: &BrowseFile, p: Palette) -> El {
 }
 
 fn identity(s: &UiState, f: &BrowseFile, path: &str, p: Palette, kit: &Kit) -> El {
-    let (state, color) = if f.paused {
-        ("Paused", p.idle)
-    } else if f.sources == 0 {
-        ("Unmatched", p.warn)
-    } else if f.sources > 1 {
-        ("Shared", p.good)
-    } else {
-        ("Linked", p.dim)
-    };
     let mut title = row()
         .w_full()
         .items_center()
         .gap(7.)
         .child(label("FILE", SMALL, p.dim))
-        .child(dot(color))
-        .child(label(state, STRONG, color))
+        .child(file_status(f.paused, f.sources, p))
         .child(el().grow(1.));
     if let Some(hash) = FileHash::parse(&f.sha256) {
         title = title.child(
@@ -54,24 +45,7 @@ fn identity(s: &UiState, f: &BrowseFile, path: &str, p: Palette, kit: &Kit) -> E
                 }),
         );
     }
-    let digest = f.sha256.clone();
-    let copy = action(
-        row()
-            .size(22., 22.)
-            .items_center()
-            .justify_center()
-            .radius(3.),
-        p,
-    )
-    .key("copy-digest")
-    .label("Copy SHA-256")
-    .help("Copy SHA-256")
-    .child(icon(kit.glyph.copy, 15.).color(p.dim))
-    .on_press(move |_: &mut UiState, tx: &mut Tx| {
-        tx.copy_then(digest.clone(), |s: &mut UiState, result, _| {
-            s.hash_copied(result.is_ok())
-        });
-    });
+    let copy = copy_hash(kit, &f.sha256, p).key("copy-digest");
     col()
         .w_full()
         .gap(8.)
@@ -213,7 +187,7 @@ pub(super) fn pane(
     }
     list = list.child(header).child(separator(p));
     for loc in &i.paths.rows {
-        list = list.child(location(loc, f.size, p));
+        list = list.child(location(loc, f.size, p, s.route()));
     }
     list = list.child(pager(&i.paths, Window::Paths, "paths", p));
     panel.child(identity(s, f, path, p, kit)).child(list)
@@ -295,57 +269,4 @@ fn entry(source: &FileTorrentRef, sha: &str, current: bool, p: Palette) -> El {
             },
         )
     }
-}
-
-fn location(loc: &LocationSnapshot, expected: i64, p: Palette) -> El {
-    let state = PathSize::at(loc, expected);
-    let mut meta =
-        row()
-            .w_full()
-            .items_center()
-            .gap(8.)
-            .child(label(state.label(), STRONG, p.path(state)));
-    if let LocationState::Present(bytes) = loc.state {
-        meta = meta.child(clipped(
-            format!("{} on disk", ByteSize::new(bytes as i64)),
-            CAPTION,
-            p.dim,
-        ));
-    }
-    if let Some(end) = loc.path.rfind('/')
-        && loc.path.starts_with('/')
-    {
-        let folder = &loc.path[..=end];
-        let link = action(row().items_center().gap(5.).h(22.).px(4.).radius(3.), p)
-            .key(format!("folder-{}", loc.path))
-            .label(format!("Browse folder {folder}"))
-            .child(icon(&FOLDER, 14.).color(p.accent))
-            .child(label("Folder", STRONG, p.accent));
-        meta = meta.child(el().grow(1.)).child(go(
-            link,
-            Go::Location(if folder == "/" {
-                String::new()
-            } else {
-                folder.to_owned()
-            }),
-        ));
-    }
-    row()
-        .w_full()
-        .gap(8.)
-        .px(13.)
-        .py(8.)
-        .border_sides([0., 0., 1., 0.], p.line)
-        .child(icon(&DRIVE, 15.).color(p.dim))
-        .child(
-            flex()
-                .gap(5.)
-                .child(
-                    label(&loc.path, NUM, p.ink)
-                        .w_full()
-                        .wrap_anywhere()
-                        .selectable(true),
-                )
-                .child(meta),
-        )
 }

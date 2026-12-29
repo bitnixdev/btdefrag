@@ -1,304 +1,279 @@
-//! File identity is independent of each swarm's piece boundaries.
+//! Content identity and physical copies are independent of per-source piece coverage.
 use super::*;
-use crate::domain::{FileHash, FileViewData, ManagedFileItem, Route, TorrentRefItem};
-use crate::state::LoadState;
-use btdefrag_web_types::{BrowseQuery, LocationState};
-use rune_kit_core::LinkUnderline;
+use crate::domain::{ByteSize, FileHash, FileViewData, TorrentRefItem};
+use crate::state::BrowseAction;
+use btdefrag_web_types::{BrowseQuery, BrowseView, LocationSnapshot, LocationState};
+use std::collections::HashMap;
 
-pub(super) fn file_link(kit: &Kit, name: String, hash: Option<&FileHash>) -> El {
-    let Some(hash) = hash.cloned() else {
-        return text(name)
-            .wrap()
-            .font(kit.ty.body_medium)
-            .color(TEXT_PRIMARY);
-    };
-    Link::new(name.clone())
-        .font(kit.ty.body_medium)
-        .color(ACCENT_BLUE)
-        .underline(LinkUnderline::None)
-        .truncate()
-        .href(hash.detail_path())
-        .on_press(move |s: &mut UiState, tx: &mut Tx| {
-            s.navigate(Route::FileDetail(hash.clone()), true, tx);
-        })
-        .build(kit)
-        .label(name)
-}
-
-pub(super) fn tabs(kit: &Kit, state: &UiState) -> El {
-    row().gap(20.0).items_center().children(
-        [
-            ("Browse", state.browse_route(), "nav-browse"),
-            ("Activity", Route::Activity, "nav-activity"),
-        ]
-        .into_iter()
-        .map(|(title, route, key)| {
-            let active = *state.route() == route;
-            Link::new(title)
-                .font(kit.ty.body_medium)
-                .color(if active { TEXT_PRIMARY } else { ACCENT_BLUE })
-                .href(route.canonical_path())
-                .on_press(move |s: &mut UiState, tx: &mut Tx| {
-                    s.navigate(route.clone(), true, tx);
-                })
-                .build(kit)
-                .key(key)
-        }),
+pub(super) fn link(title: &str, route: Route) -> El {
+    let p = Palette::browse();
+    action(
+        label(title, NAME, p.accent)
+            .min_w(0.)
+            .max_w_full()
+            .wrap_anywhere(),
+        p,
     )
-}
-
-fn swarm_count(file: &ManagedFileItem) -> usize {
-    file.torrents
-        .iter()
-        .map(|r| &r.info_hash)
-        .collect::<std::collections::HashSet<_>>()
-        .len()
-}
-
-fn browse_link(kit: &Kit, label: String, route: Route) -> El {
-    Link::new(label.clone())
-        .font(kit.ty.text_small_medium)
-        .color(ACCENT_BLUE)
-        .underline(LinkUnderline::None)
-        .truncate()
-        .href(route.canonical_path())
-        .on_press(move |s: &mut UiState, tx: &mut Tx| {
-            s.navigate(route.clone(), true, tx);
-        })
-        .build(kit)
-        .label(label)
-}
-
-fn directory(path: &str) -> Route {
-    Route::browse(BrowseQuery {
-        folder: path.to_owned(),
-        ..Default::default()
+    .label(title)
+    .href(route.canonical_path())
+    .on_press(move |s: &mut UiState, tx: &mut Tx| {
+        s.navigate(route.clone(), true, tx);
     })
 }
 
-pub struct FileDetailView;
-impl View for FileDetailView {
-    fn element(&self, state: &UiState, _cx: &mut Cx<UiState>, kit: &Kit) -> El {
-        let body = match state.file() {
-            LoadState::Idle | LoadState::Loading => {
-                loading_card(kit, "Loading file…", "file-loading")
-            }
-            LoadState::NotFound(msg) => status_callout(
-                kit,
-                CalloutVariant::Warning,
-                "File not found",
-                msg,
-                "file-not-found",
-            ),
-            LoadState::Unavailable(msg) | LoadState::Error(msg) => status_callout(
-                kit,
-                CalloutVariant::Danger,
-                "Cannot load file",
-                msg,
-                "file-error",
-            ),
-            LoadState::Ready(data) => detail(kit, state, data),
-        };
-        col()
-            .key("file-view")
+pub(super) fn file_link(name: &str, hash: Option<&FileHash>) -> El {
+    if let Some(hash) = hash {
+        link(name, Route::FileDetail(hash.clone()))
+    } else {
+        label(name, NAME, Palette::browse().ink)
             .w_full()
-            .gap(20.0)
-            .child(tabs(kit, state))
-            .child(body)
+            .wrap_anywhere()
     }
 }
 
-fn detail(kit: &Kit, state: &UiState, data: &FileViewData) -> El {
-    let f = &data.file;
-    let mut header = col()
-        .w_full()
-        .gap(8.0)
-        .child(
-            text(f.display_name())
-                .font(TITLE_STYLE)
-                .color(TEXT_PRIMARY)
-                .wrap_anywhere()
-                .w_full(),
-        )
-        .child(
-            text(format!("{}  ·  {} bytes", f.size, data.size))
-                .font(kit.ty.body)
-                .color(TEXT_MUTED),
-        );
-    if let Some(hash) = &f.sha256 {
-        let digest = hash.full().to_owned();
-        header = header
-            .child(
-                row()
-                    .gap(10.0)
-                    .items_center()
-                    .child(
-                        text("SHA-256")
-                            .font(kit.ty.text_small_medium)
-                            .color(TEXT_MUTED),
-                    )
-                    .child(
-                        Button::new("Copy hash")
-                            .control_size(ControlSize::Small)
-                            .on_press(move |_: &mut UiState, tx: &mut Tx| {
-                                tx.copy_then(digest.clone(), |s: &mut UiState, result, _| {
-                                    s.hash_copied(result.is_ok())
-                                });
-                            })
-                            .build(kit)
-                            .key("copy-sha256"),
-                    ),
-            )
-            .child(
-                text(hash.full().to_owned())
-                    .font(kit.ty.text_small.mono())
-                    .color(TEXT_BODY)
-                    .wrap_anywhere()
-                    .selectable(true)
-                    .w_full(),
-            );
+pub(super) fn file_status(paused: bool, sources: i64, p: Palette) -> El {
+    if paused {
+        status("Paused", p.idle)
+    } else if sources == 0 {
+        status("Unmatched", p.warn)
+    } else if sources > 1 {
+        status("Shared", p.good)
+    } else {
+        status("Linked", p.dim)
     }
-    header = header.child(activity::file_action_buttons(kit, state, f));
-    let mut body = col()
-        .w_full()
-        .gap(14.0)
-        .child(header)
-        .child(section_heading(
-            format!("Locations ({})", data.locations.len()),
-            SECTION_STYLE,
-        ));
-    if data.locations.is_empty() {
-        body = body.child(empty_card(kit, "No tracked paths", "locations-empty"));
-    }
-    for loc in &data.locations {
-        let (label, color) = match loc.state {
-            LocationState::Missing => ("Missing".to_owned(), TEXT_DANGER),
-            LocationState::Unavailable => ("Unavailable".to_owned(), TEXT_WARN),
-            LocationState::Present(bytes) if i64::try_from(bytes) == Ok(data.size) => {
-                ("Full size".to_owned(), TEXT_SUCCESS)
-            }
-            LocationState::Present(0) => ("Empty".to_owned(), TEXT_WARN),
-            LocationState::Present(bytes) if bytes < data.size as u64 => {
-                (format!("Partial · {bytes} bytes"), TEXT_WARN)
-            }
-            LocationState::Present(bytes) => {
-                (format!("Size mismatch · {bytes} bytes"), TEXT_DANGER)
-            }
-        };
-        body = body.child(
-            card_box(14.0)
-                .gap(6.0)
-                .child(
-                    text(loc.path.clone())
-                        .font(kit.ty.body.mono())
-                        .color(TEXT_BODY)
-                        .wrap_anywhere()
-                        .selectable(true)
-                        .w_full(),
+}
+
+pub(super) fn copy_hash(kit: &Kit, digest: &str, p: Palette) -> El {
+    let digest = digest.to_owned();
+    action(
+        row()
+            .size(22., 22.)
+            .items_center()
+            .justify_center()
+            .radius(3.),
+        p,
+    )
+    .label("Copy SHA-256")
+    .help("Copy SHA-256")
+    .child(icon(kit.glyph.copy, 15.).color(p.dim))
+    .on_press(move |_: &mut UiState, tx: &mut Tx| {
+        tx.copy_then(digest.clone(), |s: &mut UiState, result, _| {
+            s.hash_copied(result.is_ok())
+        });
+    })
+}
+
+pub(super) fn location(loc: &LocationSnapshot, expected: i64, p: Palette, route: &Route) -> El {
+    let size = PathSize::at(loc, expected);
+    let mut meta =
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.)
+            .child(label(size.label(), STRONG, p.path(size)));
+    if let LocationState::Present(bytes) = loc.state {
+        if matches!(route, Route::FileDetail(_))
+            && matches!(size, PathSize::Short(_) | PathSize::Oversized)
+        {
+            meta = meta
+                .flex_wrap()
+                .child(label(format!("{bytes} bytes on disk"), NUM, p.dim).selectable(true));
+        } else {
+            meta = meta.child(
+                clipped(
+                    format!("{} on disk", ByteSize::new(bytes as i64)),
+                    CAPTION,
+                    p.dim,
                 )
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(12.)
-                        .child(text(label).font(kit.ty.text_small_medium).color(color))
-                        .child(if let Some(i) = loc.path.rfind('/') {
-                            browse_link(kit, "Browse folder".into(), directory(&loc.path[..=i]))
-                        } else {
-                            el()
-                        }),
-                ),
-        );
-    }
-    body = body.child(section_heading(
-        format!("Swarms ({})", swarm_count(f)),
-        SECTION_STYLE,
-    ));
-    if f.torrents.is_empty() {
-        body = body.child(empty_card(
-            kit,
-            "No torrent references this file.",
-            "swarms-empty",
-        ));
-    }
-    let mut seen = std::collections::HashSet::new();
-    for tr in &f.torrents {
-        if seen.insert(&tr.info_hash) {
-            body = body.child(swarm(kit, f, tr));
+                .help(format!("{bytes} bytes on disk")),
+            );
         }
     }
-    body
+    if let Some(end) = loc.path.rfind('/')
+        && loc.path.starts_with('/')
+    {
+        let folder = &loc.path[..=end];
+        let link = action(row().items_center().gap(5.).h(22.).px(4.).radius(3.), p)
+            .key(format!("folder-{}", loc.path))
+            .label(format!("Browse folder {folder}"))
+            .child(icon(&FOLDER, 14.).color(p.accent))
+            .child(label("Folder", STRONG, p.accent));
+        let folder = if folder == "/" {
+            String::new()
+        } else {
+            folder.to_owned()
+        };
+        let link = if let Route::FileDetail(hash) = route {
+            let route = Route::browse(BrowseQuery {
+                folder,
+                view: BrowseView::Files,
+                file: hash.full().to_owned(),
+                ..Default::default()
+            });
+            link.href(route.canonical_path())
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                    s.navigate(route.clone(), true, tx);
+                })
+        } else {
+            link.on_press(move |s: &mut UiState, tx: &mut Tx| {
+                s.browse(BrowseAction::Location(folder.clone()), tx);
+            })
+        };
+        meta = meta.child(el().grow(1.)).child(link);
+    }
+    row()
+        .w_full()
+        .gap(8.)
+        .px(13.)
+        .py(8.)
+        .border_sides([0., 0., 1., 0.], p.line)
+        .child(icon(&DRIVE, 15.).color(p.dim))
+        .child(
+            flex()
+                .gap(5.)
+                .child(
+                    label(&loc.path, NUM, p.ink)
+                        .w_full()
+                        .wrap_anywhere()
+                        .selectable(true),
+                )
+                .child(meta),
+        )
 }
 
-fn swarm(kit: &Kit, f: &ManagedFileItem, tr: &TorrentRefItem) -> El {
-    let hash = tr.info_hash.clone();
-    let link = Link::new(tr.name.clone())
-        .color(ACCENT_BLUE)
-        .font(kit.ty.body_medium)
-        .truncate()
-        .href(hash.detail_path())
-        .on_press(move |s: &mut UiState, tx: &mut Tx| {
-            s.open_torrent(hash.clone(), tx);
-        })
-        .build(kit)
-        .key(format!("swarm-link-{}", tr.info_hash.full()));
-    let mut stats = row()
-        .w_full()
-        .flex_wrap()
-        .items_center()
-        .gap(12.0)
-        .child(state_badge(kit, tr.status, false));
-    if let Some(version) = version_badge(kit, tr.meta_version) {
-        stats = stats.child(version);
+pub struct FileDetailView;
+
+impl View for FileDetailView {
+    fn element(&self, state: &UiState, cx: &mut Cx<UiState>, kit: &Kit) -> El {
+        match state.file() {
+            LoadState::Idle | LoadState::Loading => {
+                loading(kit, "Loading file…").key("file-loading")
+            }
+            LoadState::NotFound(msg) => error("File not found", msg).key("file-not-found"),
+            LoadState::Unavailable(msg) | LoadState::Error(msg) => {
+                error("Cannot load file", msg).key("file-error")
+            }
+            LoadState::Ready(data) => detail(kit, state, data, width(cx)),
+        }
     }
-    if f.paused {
-        stats = stats.child(file_status_badge(kit, true));
+}
+
+fn detail(kit: &Kit, state: &UiState, data: &FileViewData, width: f32) -> El {
+    let p = Palette::browse();
+    let f = &data.file;
+    // Keep the original source order and every slot, including repeated content.
+    let mut positions = HashMap::new();
+    let mut groups = Vec::<Vec<&TorrentRefItem>>::new();
+    for source in &f.torrents {
+        let index = positions.entry(&source.info_hash).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[*index].push(source);
     }
-    stats = stats
-        .child(detail_pair(kit, "Peers", tr.peer_count.to_string()))
-        .child(detail_pair(
-            kit,
-            "Torrent uploaded",
-            tr.uploaded.to_string(),
+    let summary = line()
+        .child(label("FILE", SMALL, p.dim))
+        .child(file_status(f.paused, groups.len() as i64, p))
+        .child(label(
+            format!("{}  ·  {} bytes", f.size, data.size),
+            NUM,
+            p.ink,
         ));
-    let mut card = card_box(16.0)
-        .gap(10.0)
-        .child(link)
-        .child(
-            text(tr.info_hash.full().to_owned())
-                .font(kit.ty.text_small.mono())
-                .color(TEXT_MUTED)
-                .wrap_anywhere()
-                .selectable(true)
-                .w_full(),
+    let mut header = item().gap(10.).py(14.).child(summary).child(
+        label(
+            f.display_name(),
+            if width < 450. { TITLE } else { HEADING },
+            p.ink,
         )
-        .child(stats);
-    for member in f
-        .torrents
-        .iter()
-        .filter(|other| other.info_hash == tr.info_hash)
-    {
-        card = card
+        .w_full()
+        .wrap_anywhere(),
+    );
+    if let Some(hash) = &f.sha256 {
+        header = header.child(
+            row()
+                .w_full()
+                .gap(7.)
+                .items_center()
+                .child(label("SHA-256", SMALL, p.dim))
+                .child(
+                    flex().child(
+                        label(hash.full(), NUM, p.dim)
+                            .w_full()
+                            .wrap_anywhere()
+                            .selectable(true),
+                    ),
+                )
+                .child(copy_hash(kit, hash.full(), p).key("copy-sha256")),
+        );
+    }
+    let mut main = col()
+        .w_full()
+        .child(header.child(actions::file_actions(state, f.id, f.paused, None)))
+        .child(band(format!("Locations ({})", data.locations.len())));
+    if data.locations.is_empty() {
+        main = main.child(empty("No tracked paths").key("locations-empty"));
+    }
+    for loc in &data.locations {
+        main = main.child(location(loc, data.size, p, state.route()));
+    }
+    let mut sources = col()
+        .w_full()
+        .child(band(format!("Swarms ({})", groups.len())));
+    if groups.is_empty() {
+        sources = sources.child(empty("No torrent references this file.").key("swarms-empty"));
+    }
+    for members in groups {
+        sources = sources.child(swarm(&members, p));
+    }
+    columns(width, main.key("file-view"), sources)
+}
+
+fn swarm(members: &[&TorrentRefItem], p: Palette) -> El {
+    let source = members[0];
+    let hash = &source.info_hash;
+    let mut stats = line().child(status(source.status.label(), p.swarm(source.status)));
+    if source.meta_version.is_known() {
+        stats = stats.child(label(source.meta_version.label(), STRONG, p.dim));
+    }
+    let mut block = item()
+        .key(format!("swarm-{}", hash.full()))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.)
+                .child(icon(&RELATED, 15.).color(p.dim))
+                .child(
+                    flex().child(
+                        link(&source.name, Route::TorrentDetail(hash.clone()))
+                            .key(format!("swarm-link-{}", hash.full())),
+                    ),
+                ),
+        )
+        .child(
+            stats
+                .child(fact("Peers", source.peer_count))
+                .child(fact("Torrent uploaded", source.uploaded)),
+        )
+        .child(
+            label(hash.full(), NUM, p.dim)
+                .w_full()
+                .wrap_anywhere()
+                .selectable(true),
+        );
+    for member in members {
+        block = block
             .child(
-                text(member.path_in_torrent.clone())
-                    .font(kit.ty.body)
-                    .color(TEXT_BODY)
-                    .wrap_anywhere()
-                    .w_full(),
+                label(&member.path_in_torrent, BODY, p.ink)
+                    .w_full()
+                    .wrap_anywhere(),
             )
             .child(
-                text(format!(
-                    "File #{}  ·  {} pieces available for this file",
-                    member.file_index, member.pieces
-                ))
-                .font(kit.ty.text_small)
-                .color(if member.is_partial() {
-                    TEXT_WARN
-                } else {
-                    TEXT_MUTED
-                })
-                .wrap(),
+                line()
+                    .child(label(format!("File #{}", member.file_index), NUM, p.dim))
+                    .child(piece_meter(member.pieces, 60., p))
+                    .child(label(format!("{} pieces", member.pieces), NUM, p.dim)),
             );
     }
-    card
+    block
 }
