@@ -81,6 +81,7 @@ pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -
         state.on_url_change(url, tx);
     })
     .on_ready(move |_| {
+        finish_startup();
         let sink = reply_sink.clone();
         let file_sink = file_sink.clone();
         let events = event_sink.clone();
@@ -99,6 +100,17 @@ pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -
     .on_close(|_state: &mut UiState, _tx: &mut Tx| {
         clear_event_subscription();
     })
+}
+
+// WASM initialization starts Rune before its first frame is ready.
+fn finish_startup() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(panel) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id("startup"))
+    {
+        panel.remove();
+    }
 }
 
 fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {

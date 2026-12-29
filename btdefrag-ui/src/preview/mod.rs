@@ -66,11 +66,14 @@ fn app(url: String) -> App<Preview> {
         move || Preview::new(&url),
     );
     let ready = app.handle();
-    app.on_ready(move |_| ready.update(|s, tx| s.reveal(tx)))
-        .on_url_change(|s: &mut Preview, url, tx| {
-            s.restore(url);
-            s.reveal(tx);
-        })
+    app.on_ready(move |_| {
+        crate::finish_startup();
+        ready.update(|s, tx| s.reveal(tx));
+    })
+    .on_url_change(|s: &mut Preview, url, tx| {
+        s.restore(url);
+        s.reveal(tx);
+    })
 }
 
 fn view(s: &Preview, cx: &mut Cx<Preview>) -> El {

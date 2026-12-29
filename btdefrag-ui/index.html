@@ -16,12 +16,78 @@
         color: #162942;
         overflow: hidden;
       }
+      #startup {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-content: center;
+        justify-items: center;
+        gap: 14px;
+        padding: 16px;
+        background: #fff;
+        font: 500 13px/1.5 system-ui, sans-serif;
+        text-align: center;
+      }
+      #startup h1 {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        margin: 0;
+        font-size: 20px;
+      }
+      #startup svg {
+        fill: #174ed4;
+      }
+      #startup-message {
+        color: #536680;
+      }
+      #startup-message[role="alert"] {
+        color: #c03345;
+      }
+      #startup button {
+        padding: 5px 10px;
+        border: 1px solid #dce3ed;
+        border-radius: 5px;
+        background: #fff;
+        color: #174ed4;
+        font: 600 12px/1.4 system-ui, sans-serif;
+        cursor: pointer;
+      }
+      #startup button:hover {
+        background: #e0ecff;
+      }
+      #startup button:focus-visible {
+        outline: 2px solid #174ed4;
+      }
     </style>
   </head>
   <body>
+    <main id="startup">
+      <h1>
+        <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24">
+          <path d="M1 2h6v6H1zM9 2h14v6H9zM1 10h14v5H1zM17 10h6v5h-6zM1 17h6v5H1zM9 17h6v5H9z" />
+        </svg>
+        btdefrag
+      </h1>
+      <div id="startup-message" role="status">
+        <noscript>Enable JavaScript to open btdefrag.</noscript>
+      </div>
+      <button type="button" hidden>Retry</button>
+    </main>
     <script type="module">
-      import init from "/app.js";
-      init();
+      const message = document.getElementById("startup-message");
+      message.textContent = "Opening library…";
+      try {
+        const { default: init } = await import("/app.js");
+        await init();
+      } catch (error) {
+        console.error("Could not start btdefrag", error);
+        message.setAttribute("role", "alert");
+        message.textContent = "Couldn’t load btdefrag. Check your connection and try again.";
+        const retry = document.querySelector("#startup button");
+        retry.addEventListener("click", () => location.reload());
+        retry.hidden = false;
+      }
     </script>
   </body>
 </html>
