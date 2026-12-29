@@ -1189,6 +1189,114 @@ async fn failed_withdrawal_keeps_old_database_atomic_but_closes_the_live_alias()
 }
 
 #[tokio::test]
+async fn pause_and_stop_win_between_copy_proof_and_edit_publication() -> Result<()> {
+    for pause in [false, true] {
+        for remaining in [false, true] {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let mut catalog = test_catalog().await;
+            let original = root.join("original");
+            let alternate = root.join("alternate");
+            let data = b"old bytes";
+            let stopped = seed(&mut catalog, &original, data).await?;
+            let other = seed_view(&mut catalog, &original, data, b"other").await?;
+            let db = catalog.db.clone();
+            fs::write(&alternate, data)?;
+            catalog.register_file(&alternate).await?;
+            let paths = [original.display().to_string()];
+            let run = db.discovery(&paths, false).await?;
+            let id = db.interrupted_scans().await?.remove(0).run_id();
+            fs::write(&original, b"new bytes")?;
+            let proofs = if remaining {
+                db.verify_remaining(&paths, id).await?
+            } else {
+                db.verify_scan_alternates(&paths, id).await?
+            };
+            catalog.stop_torrent(&stopped).await?;
+            if pause {
+                catalog.stop_file(&paths[0]).await?;
+            }
+            let mut tx = db.begin_scan_batch().await?;
+            let topics = OwnDb::invalidate_edits_in(&mut tx, &paths, &proofs).await?;
+            tx.commit().await?;
+            catalog.sync_invalidated_swarms(&topics).await;
+            run.finish().await?;
+            if pause {
+                for topic in [stopped, other] {
+                    assert!(db.is_torrent_file_paused(&topic, 0).await?);
+                    assert_eq!(db.count_have_pieces(&topic).await?, (0, 1));
+                    assert!(!catalog.active_swarms.contains_key(&topic));
+                }
+                catalog.resume_file(&paths[0]).await?;
+            }
+            for topic in [stopped, other] {
+                assert_eq!(db.count_have_pieces(&topic).await?, (1, 1));
+                assert_eq!(
+                    db.get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+                        .await?
+                        .files[0]
+                        .disk_path,
+                    alternate
+                );
+            }
+            assert_eq!(
+                db.get_torrent_info(&stopped).await?.unwrap().state,
+                TorrentState::Stopped
+            );
+            assert!(!catalog.active_swarms.contains_key(&stopped));
+            assert!(catalog.active_swarms[&other].current_view().serves(0));
+            catalog.start_torrent(&stopped).await?;
+            assert!(catalog.active_swarms[&stopped].current_view().serves(0));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_rejects_same_size_overwrite_after_alternate_verification() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    let original = root.join("original");
+    let alternate = root.join("alternate");
+    let mut catalog = test_catalog().await;
+    let db = catalog.db.clone();
+    let topic = seed(&mut catalog, &original, b"old bytes").await?;
+    fs::write(&alternate, b"old bytes")?;
+    catalog.register_file(&alternate).await?;
+    let path = original.display().to_string();
+    catalog.stop_file(&path).await?;
+    fs::write(&original, b"bad bytes")?;
+    let plan = db.plan_resume_file(&path).await?;
+    assert_eq!(plan.verified_path, alternate.display().to_string());
+    let update = crate::db::own::ResumeTorrentUpdate {
+        info_hash: topic,
+        snapshot_paths: vec![(0, String::new())],
+        scoped_pieces: Some(vec![0]),
+        verified_pieces: vec![0],
+        merkle_leaves: None,
+    };
+    fs::write(&alternate, b"new bytes")?;
+    let failure = db
+        .commit_resume_file(&plan, &[update], |_, indices, _| Ok(indices))
+        .await
+        .expect_err("stale resume restored piece credit");
+    assert!(
+        failure
+            .to_string()
+            .contains("changed on disk during resume"),
+        "{failure:#}"
+    );
+    assert!(db.is_torrent_file_paused(&topic, 0).await?);
+    assert_eq!(db.count_have_pieces(&topic).await?, (0, 1));
+    assert!(catalog.resume_file(&path).await.is_err());
+    assert!(!catalog.active_swarms.contains_key(&topic));
+    fs::write(&alternate, b"old bytes")?;
+    catalog.resume_file(&path).await?;
+    assert!(catalog.active_swarms[&topic].current_view().serves(0));
+    Ok(())
+}
+
+#[tokio::test]
 async fn publication_rechecks_detach_per_topic_after_alternate_proof() -> Result<()> {
     for (global, shared) in [(false, false), (false, true), (true, true)] {
         for remaining in [false, true] {

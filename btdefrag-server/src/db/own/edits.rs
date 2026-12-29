@@ -50,7 +50,7 @@ pub(super) async fn linked(
 type Candidate = (String, i64, i64, i64, Vec<u8>);
 
 #[derive(PartialEq, Eq)]
-struct Evidence {
+pub(super) struct Evidence {
     stamp: Stamp,
     ctime: (i64, i64),
 }
@@ -64,7 +64,13 @@ impl Evidence {
         }))
     }
 
-    fn verify(candidate: &Candidate) -> Result<Option<Self>> {
+    pub(super) fn matches(&self, meta: &std::fs::Metadata) -> bool {
+        meta.is_file()
+            && Stamp::from(meta) == self.stamp
+            && (meta.ctime(), meta.ctime_nsec()) == self.ctime
+    }
+
+    pub(super) fn verify(candidate: &Candidate) -> Result<Option<Self>> {
         let (path, size, inode, device, digest) = candidate;
         let Some(before) = Self::read(path)? else {
             return Ok(None);
@@ -177,10 +183,7 @@ impl VerifiedAlternates {
                     }
                     Err(_) => continue,
                 };
-                if meta.is_file()
-                    && Stamp::from(&meta) == expected.stamp
-                    && (meta.ctime(), meta.ctime_nsec()) == expected.ctime
-                {
+                if expected.matches(&meta) {
                     return Ok(Some(path));
                 }
                 anyhow::ensure!(

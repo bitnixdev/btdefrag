@@ -1,6 +1,6 @@
 //! A location belongs to the catalog. Resolve all torrent references in
 //! one transaction before forgetting a location shared by several swarms.
-use super::{OwnDb, TorrentLayout, TorrentState, TorrentVersion};
+use super::{OwnDb, TorrentLayout, TorrentState, TorrentVersion, edits::Evidence};
 use anyhow::{Context, Result, ensure};
 use sqlx::types::Json;
 use std::{collections::BTreeMap, os::unix::fs::MetadataExt};
@@ -215,9 +215,7 @@ pub(crate) enum UnregisterTarget<'a> {
 pub(crate) struct ResumePlan {
     pub(crate) file_id: i64,
     pub(crate) verified_path: String,
-    pub(crate) size: i64,
-    pub(crate) inode: i64,
-    pub(crate) device: i64,
+    evidence: Evidence,
     pub(crate) torrents: BTreeMap<Topic, Vec<i32>>,
 }
 
@@ -489,18 +487,24 @@ impl OwnDb {
 
         let mut verified = None;
         for (path, inode, device) in candidates {
-            let location = RegisteredFile {
-                path: &path,
-                size,
-                inode,
-                device,
-            };
-            if location.matches(&digest).await? {
-                verified = Some((path, inode, device));
-                break;
+            // Keep the stamp from the digest read, not a later stat
+            // that could already describe a same-size overwrite.
+            let candidate = (path, size, inode, device, digest.clone());
+            let (path, proof) = tokio::task::spawn_blocking(move || {
+                let proof = Evidence::verify(&candidate);
+                (candidate.0, proof)
+            })
+            .await?;
+            match proof {
+                Ok(Some(evidence)) => {
+                    verified = Some((path, evidence));
+                    break;
+                }
+                Ok(None) => continue,
+                Err(error) => log::debug!("resume copy unavailable at {path}: {error:#}"),
             }
         }
-        let (verified_path, inode, device) = verified.ok_or_else(|| {
+        let (verified_path, evidence) = verified.ok_or_else(|| {
             crate::swarm::catalog::CatalogError::conflict(format!(
                 "managed file at {disk_path} is missing or modified on disk; rescan before resuming"
             ))
@@ -524,9 +528,7 @@ impl OwnDb {
         Ok(ResumePlan {
             file_id,
             verified_path,
-            size,
-            inode,
-            device,
+            evidence,
             torrents: by_torrent,
         })
     }
@@ -546,14 +548,16 @@ impl OwnDb {
     ) -> Result<BTreeMap<Topic, T>> {
         let mut writer = self.scan_writer().await?;
         let mut tx = writer.begin().await?;
-        let location = RegisteredFile {
-            path: &plan.verified_path,
-            size: plan.size,
-            inode: plan.inode,
-            device: plan.device,
-        };
+        let meta = tokio::fs::symlink_metadata(&plan.verified_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "managed file at {} changed on disk during resume; retry",
+                    plan.verified_path
+                )
+            })?;
         ensure!(
-            location.present().await,
+            plan.evidence.matches(&meta),
             "managed file at {} changed on disk during resume; retry",
             plan.verified_path
         );
