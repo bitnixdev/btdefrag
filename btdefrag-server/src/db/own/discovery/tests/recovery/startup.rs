@@ -454,6 +454,73 @@ async fn restart_resumes_unwalked_and_prepared_runs_without_a_command() -> Resul
 }
 
 #[tokio::test]
+async fn removed_roots_require_global_coverage_and_the_current_unpaused_lease() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let first = base.join("disc%_1");
+    let second = base.join("disc%_10");
+    for path in [&first, &second] {
+        fs::create_dir(path)?;
+    }
+    let db = OwnDb::connect_in_memory().await?;
+    let roots = [first.display().to_string(), second.display().to_string()];
+    let run = db.discovery(&roots, false).await?;
+    let stale = db.interrupted_scans().await?.remove(0);
+    assert!(run.pause(run.id, run.lease).await?);
+    db.detach_locations(None, &roots[..1]).await?;
+    fs::rename(&first, base.join("offline"))?;
+    fs::write(second.join("wanted"), b"still wanted")?;
+    let paused = db.unfinished_scans(None, None).await?.runs.remove(0);
+    let scan = DirectoryScan::new(FileStore::new(db.clone()));
+    let (progress, _) = mpsc::channel(1);
+    let resume = |pending| scan.resume(pending, &progress, mpsc::channel(1).0);
+    // A prefix neighbor and a topic-specific exclusion cannot stand in
+    // for global removal of the second root.
+    sqlx::query(
+        "INSERT INTO scan_topic_exclusions(run_id,info_hash,path) VALUES(?,zeroblob(20),?)",
+    )
+    .bind(run.id)
+    .bind(&roots[1])
+    .execute(&db.pool)
+    .await?;
+    let pending = db.saved_scan(paused.id, paused.lease).await?.unwrap();
+    assert!(resume(pending).await.is_err());
+    db.detach_locations(None, &roots[1..]).await?;
+    assert!(resume(stale).await.is_err());
+    assert!(db.interrupted_scans().await?.is_empty());
+    assert!(db.unfinished_scans(None, None).await?.runs[0].paused);
+    let pending = db.saved_scan(paused.id, paused.lease).await?.unwrap();
+    let result = resume(pending).await?;
+    assert_eq!(result.files_found, 0);
+    assert!(result.reconciled().await?.errors.is_empty());
+    assert!(db.unfinished_scans(None, None).await?.runs.is_empty());
+    assert_eq!(db.count_managed_files().await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn removed_file_root_does_not_authorize_the_replacement() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let path = base.join("single");
+    fs::write(&path, b"old")?;
+    let db = OwnDb::connect_in_memory().await?;
+    FileStore::new(db.clone()).register_file(&path).await?;
+    fs::write(&path, b"changed")?;
+    interrupt(&db, &path, false).await?;
+    assert!(db.unregister_file_by_path(path.to_str().unwrap()).await?);
+    fs::rename(&path, base.join("old"))?;
+    fs::create_dir(&path)?;
+    fs::write(path.join("different"), b"not requested")?;
+    let status = boot(&db).await?;
+    assert_eq!(status.phase, "done", "{status:?}");
+    assert_eq!(status.files_found, 0);
+    assert_eq!(db.count_managed_files().await?, 0);
+    assert!(db.interrupted_scans().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_or_replaced_mount_retains_work_until_original_returns() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("mount");

@@ -16,7 +16,7 @@ use log::info;
 use tokio::sync::{mpsc, oneshot};
 use walkdir::WalkDir;
 
-use crate::db::own::discovery::{Discovery, PendingScan};
+use crate::db::own::discovery::{Discovery, PendingScan, Resume};
 use crate::storage::file_store::{
     FileStore, PreparedFile, RegisterResult, Registration, ScanHashes,
 };
@@ -251,13 +251,19 @@ impl DirectoryScan {
         progress_tx: &mpsc::Sender<ScanProgress>,
         batches: mpsc::Sender<ScanBatch>,
     ) -> Result<ScanResult> {
-        self.process(
-            ScanInput::Durable(pending.reopen().await?),
-            progress_tx,
-            Some(batches),
-            false,
-        )
-        .await
+        match pending.resume().await? {
+            Resume::Walk(run) => {
+                self.process(ScanInput::Durable(run), progress_tx, Some(batches), false)
+                    .await
+            }
+            // No discovery, retry dispatch or speculative matches. The
+            // catalog must still settle withdrawals and durable refreshes
+            // before normal lease-guarded retirement.
+            Resume::Reconcile(run) => Ok(ScanResult {
+                pending: Some(run),
+                ..Default::default()
+            }),
+        }
     }
 
     async fn process(

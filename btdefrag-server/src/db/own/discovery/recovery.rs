@@ -129,6 +129,11 @@ impl OwnDb {
     }
 }
 
+pub(crate) enum Resume {
+    Walk(Discovery),
+    Reconcile(Discovery),
+}
+
 impl PendingScan {
     pub(crate) fn with_read_retry(self) -> Self {
         Self {
@@ -156,6 +161,33 @@ impl PendingScan {
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Global exclusions are append-only until retirement. If every
+    /// requested root was removed, claim only the remaining catalog work.
+    /// Never stat a replacement mount or feed it to the walker. An exact
+    /// location deletion covers a root only if we observed that root as a
+    /// file, not a directory that happens to share the deleted name.
+    pub(crate) async fn resume(self) -> Result<Resume> {
+        let removed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM scan_frontier f
+             WHERE f.run_id=?1 AND f.is_root=1
+               AND f.root_device IS NOT NULL AND f.root_inode IS NOT NULL
+               AND f.path IN (SELECT value FROM json_each(?2))
+               AND EXISTS (SELECT 1 FROM scan_exclusions e WHERE e.run_id=f.run_id AND (
+                 (e.subtree=1 AND (e.path=f.path OR instr(f.path,e.path||'/')=1))
+                 OR (e.subtree=0 AND e.path=f.path AND EXISTS (
+                    SELECT 1 FROM scan_observations o WHERE o.run_id=f.run_id
+                    AND o.path=f.path AND o.device=f.root_device AND o.inode=f.root_inode))))",
+        )
+        .bind(self.id)
+        .bind(sqlx::types::Json(&self.paths))
+        .fetch_one(&self.db.pool)
+        .await?;
+        if removed > 0 && removed as usize == self.paths.len() {
+            return Ok(Resume::Reconcile(self.claim().await?));
+        }
+        Ok(Resume::Walk(self.reopen().await?))
     }
 
     pub(crate) async fn reopen(self) -> Result<Discovery> {
@@ -192,6 +224,10 @@ impl PendingScan {
                 );
             }
         }
+        self.claim().await
+    }
+
+    async fn claim(self) -> Result<Discovery> {
         let lease = sqlx::query_scalar(
             "UPDATE scan_runs SET lease=lease+1,recovery_issue=NULL,paused=0,
              retry_reads=retry_reads OR ?3 WHERE id=?1 AND retired=0 AND lease=?2 RETURNING lease",

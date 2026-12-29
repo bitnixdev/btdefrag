@@ -29,6 +29,7 @@ mod recovery;
 pub(crate) use observation::{Claim, Digest, Observation};
 pub(crate) use ready::Receipt;
 pub use recovery::PendingScan;
+pub(crate) use recovery::Resume;
 
 #[cfg(test)]
 mod tests;

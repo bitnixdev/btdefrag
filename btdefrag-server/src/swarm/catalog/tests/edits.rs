@@ -397,6 +397,9 @@ async fn removed_only_replay_name_settles_siblings_after_restart() -> Result<()>
         catalog.detach_all(&[removed]).await?;
         if restored {
             fs::write(&original, b"old bytes")?;
+            // The original mount need not return to settle a fully
+            // removed root. Never traverse a replacement to do so.
+            fs::rename(&root, base.join("removed-root"))?;
         } else {
             let stale = register_roots(&mut catalog, &roots).await?;
             let current = register_roots(&mut catalog, &roots).await?;
