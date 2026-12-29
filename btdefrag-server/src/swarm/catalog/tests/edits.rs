@@ -390,6 +390,88 @@ async fn recover_registration(
 }
 
 #[tokio::test]
+async fn retained_edit_rejects_pause_takeover_and_duplicate_delivery() -> Result<()> {
+    use crate::db::own::discovery::Discovery;
+    use crate::storage::file_store::{FileStore, PreparedFile};
+    use futures::TryStreamExt;
+    async fn prepare(run: &Discovery, store: &FileStore) -> Result<PreparedFile> {
+        let mut rows = run.start().1.try_collect::<Vec<_>>().await?;
+        assert_eq!(rows.len(), 1);
+        let (path, _, row) = rows.pop().unwrap();
+        store.prepare_observed(&path, None, row).await
+    }
+    let tmp = TempDir::new()?;
+    let path = tmp.path().canonicalize()?.join("original");
+    let mut catalog = test_catalog().await;
+    let db = catalog.db.clone();
+    let store = catalog.file_store.clone();
+    let data = b"verified bytes";
+    let topic = seed(&mut catalog, &path, data).await?;
+    let live = catalog.active_swarms[&topic].subscribe();
+    let before = live.borrow().clone();
+    fs::write(&path, b"pending replacement")?;
+    let run = db.discovery(&[path.display().to_string()], false).await?;
+    let file = prepare(&run, &store).await?;
+    let range = store.stage(std::slice::from_ref(&file)).await?;
+    let delayed = prepare(&run, &store).await?;
+    let id = db.interrupted_scans().await?.remove(0).run_id();
+    assert!(run.pause(id, run.lease()).await?);
+    assert!(db.interrupted_scans().await?.is_empty());
+    let mut current = None;
+    for page in [file, delayed] {
+        // The receipt still matches the old claim. Only the lease
+        // distinguishes the stale delivery from authorized work.
+        assert_eq!(run.receipts(range.clone()).await?.len(), 1);
+        let error = catalog
+            .commit_scan_batch(vec![page])
+            .await
+            .err()
+            .expect("retired lease accepted");
+        assert!(error.to_string().contains("superseded"), "{error:#}");
+        assert_eq!(run.receipts(range.clone()).await?.len(), 1);
+        catalog.active_swarms[&topic].publish(before.clone()).await;
+        assert!(!live.borrow().serves(0));
+        assert_eq!(db.count_have_pieces(&topic).await?, (1, 1));
+        if current.is_none() {
+            let saved = db.unfinished_scans(None, None).await?.runs.remove(0);
+            current = Some(
+                db.saved_scan(id, saved.lease)
+                    .await?
+                    .unwrap()
+                    .reopen()
+                    .await?,
+            );
+        }
+    }
+    // Restore and publish once under the new lease. A duplicate page
+    // has a valid lease and generation but no remaining receipt.
+    let current = current.unwrap();
+    fs::write(&path, data)?;
+    let restored = prepare(&current, &store).await?;
+    let range = store.stage(std::slice::from_ref(&restored)).await?;
+    let duplicate = prepare(&current, &store).await?;
+    catalog
+        .commit_scan_batch(vec![restored])
+        .await?
+        .pop()
+        .unwrap()?;
+    assert!(current.receipts(range).await?.is_empty());
+    assert!(live.borrow().serves(0));
+    let error = catalog
+        .commit_scan_batch(vec![duplicate])
+        .await
+        .err()
+        .expect("duplicate edit accepted");
+    assert!(
+        error.to_string().contains("missing edit receipt"),
+        "{error:#}"
+    );
+    assert!(live.borrow().serves(0));
+    current.finish().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_edit_after_overlapping_recovery_cannot_withdraw_resumed_file() -> Result<()> {
     use futures::TryStreamExt;
     use sha2::{Digest, Sha256};
