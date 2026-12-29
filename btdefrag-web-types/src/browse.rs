@@ -168,9 +168,20 @@ pub struct BrowseMember {
     pub size: i64,
     pub disk_path: Option<String>,
     pub file: Option<BrowseFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<BrowseDownload>,
     pub have_pieces: u64,
     pub total_pieces: u64,
     pub also_in: Vec<SourceLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseDownload {
+    pub id: i64,
+    pub state: String,
+    pub target_path: String,
+    pub bytes_downloaded: i64,
+    pub bytes_verified: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

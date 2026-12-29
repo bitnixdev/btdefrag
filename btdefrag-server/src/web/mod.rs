@@ -86,6 +86,10 @@ pub fn routes_with_scans(state: AppState, scans: ScanTracker) -> Router {
             post(api::detach_file_from_torrent),
         )
         .route(
+            "/api/torrents/{hash}/files/download",
+            post(api::download_torrent_files),
+        )
+        .route(
             "/api/torrents/{hash}/files/{index}/download",
             post(api::download_torrent_file),
         )

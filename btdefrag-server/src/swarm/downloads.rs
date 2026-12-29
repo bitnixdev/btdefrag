@@ -409,28 +409,9 @@ impl MagnetDownload {
             }
             return Ok(Vec::new());
         }
-        let mut meta = Some(self.meta);
-        let inputs: Vec<_> = pending
-            .iter()
-            .map(|(index, _, source)| source.registration(*index, meta.take()))
-            .collect();
-        let files: Vec<_> = pending
-            .iter()
-            .zip(&inputs)
-            .map(|((_, path, source), input)| {
-                (
-                    path.as_str(),
-                    source.file_length(),
-                    std::slice::from_ref(input),
-                )
-            })
-            .collect();
-        let ids = coordinator.db.create_downloads(&files, admission).await?;
-        coordinator.reap();
-        for (&id, (_, path, source)) in ids.iter().zip(pending) {
-            coordinator.launch(id, &path, source.file_length(), vec![source], 0);
-        }
-        Ok(ids)
+        coordinator
+            .launch_selection(pending, Some(self.meta), admission)
+            .await
     }
 }
 
@@ -507,28 +488,72 @@ impl Downloads {
         }
     }
 
+    #[cfg(test)]
     async fn stored_source(&self, hash: [u8; 20], index: i32) -> Result<DownloadSource> {
         Resumption::default().source(&self.db, hash, index).await
     }
 
-    pub async fn start_download_from_db(
+    /// Resolve the layout and preferred topic once, even for a large selection.
+    pub(crate) async fn start_downloads_from_db(
         &mut self,
-        info_hash: &[u8; 20],
-        file_index: i32,
-        target_path: &str,
-    ) -> Result<i64> {
-        let mut source = self.stored_source(*info_hash, file_index).await?;
-        if let Some(topic) = self.db.get_torrent_preferred_topic(info_hash).await? {
-            source = source.with_direct(Some(Arc::new(PeerHints::from((topic, Vec::new())))));
-        }
-        let input = source.registration(file_index, None);
-        let id = self
+        hash: &[u8; 20],
+        targets: Vec<(i32, String)>,
+    ) -> Result<Vec<i64>> {
+        let direct = self
             .db
-            .create_download(target_path, source.file_length(), &[input])
-            .await?;
+            .get_torrent_preferred_topic(hash)
+            .await?
+            .map(|topic| Arc::new(PeerHints::from((topic, Vec::new()))));
+        let mut catalog = Resumption::default();
+        let mut pending = Vec::with_capacity(targets.len());
+        let mut indices = Vec::with_capacity(targets.len());
+        for (index, path) in targets {
+            let source = catalog
+                .source(&self.db, *hash, index)
+                .await?
+                .with_direct(direct.clone());
+            indices.push(index);
+            pending.push((index, path, source));
+        }
+        self.launch_selection(
+            pending,
+            None,
+            Admission::Unbound {
+                hash,
+                indices: &indices,
+            },
+        )
+        .await
+    }
+
+    /// Persist every source before starting the first transfer.
+    async fn launch_selection(
+        &mut self,
+        pending: Vec<(i32, String, DownloadSource)>,
+        mut meta: Option<Metainfo>,
+        admission: Admission<'_>,
+    ) -> Result<Vec<i64>> {
+        let inputs: Vec<_> = pending
+            .iter()
+            .map(|(index, _, source)| source.registration(*index, meta.take()))
+            .collect();
+        let files: Vec<_> = pending
+            .iter()
+            .zip(&inputs)
+            .map(|((_, path, source), input)| {
+                (
+                    path.as_str(),
+                    source.file_length(),
+                    std::slice::from_ref(input),
+                )
+            })
+            .collect();
+        let ids = self.db.create_downloads(&files, admission).await?;
         self.reap();
-        self.launch(id, target_path, source.file_length(), vec![source], 0);
-        Ok(id)
+        for (&id, (_, path, source)) in ids.iter().zip(pending) {
+            self.launch(id, &path, source.file_length(), vec![source], 0);
+        }
+        Ok(ids)
     }
 
     pub async fn resume_downloads(&mut self) -> Result<usize> {

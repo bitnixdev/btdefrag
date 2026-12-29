@@ -40,6 +40,19 @@ enum SlotSelection<'a> {
     Recheck,
 }
 
+#[derive(Debug)]
+pub(crate) struct SelectionChanged;
+
+impl std::fmt::Display for SelectionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "A selected file was linked or started elsewhere. Review the selection and retry.",
+        )
+    }
+}
+
+impl std::error::Error for SelectionChanged {}
+
 /// btdefrag's own SQLite database for tracking managed files,
 /// locations, and torrent memberships.
 #[derive(Clone)]
@@ -1698,6 +1711,24 @@ impl OwnDb {
         Ok(path)
     }
 
+    /// Resolve original, non-padding slots. Membership and live transfers must
+    /// still be checked under the writer lock when the selection is admitted.
+    pub(crate) async fn download_paths(
+        &self,
+        hash: &[u8; 20],
+        indices: &[i32],
+    ) -> Result<Vec<(i32, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT file_index, path FROM torrent_files
+             WHERE info_hash=? AND is_padding=0 AND file_index IN (SELECT value FROM json_each(?))
+             ORDER BY file_index",
+        )
+        .bind(hash.as_slice())
+        .bind(sqlx::types::Json(indices))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Find all torrents that contain a file at the given absolute disk path.
     pub async fn find_torrents_by_disk_path(&self, disk_path: &str) -> Result<Vec<Vec<u8>>> {
         let rows = sqlx::query_scalar::<_, Vec<u8>>(
@@ -2083,6 +2114,25 @@ impl OwnDb {
         admission: Admission<'_>,
     ) -> Result<Vec<i64>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Admission::Unbound { hash, indices } = &admission {
+            // The user may have left a selection open while another client
+            // linked or started a file, even at a different destination.
+            let busy = sqlx::query_scalar::<_, bool>(
+                "WITH picked AS (SELECT value AS file_index FROM json_each(?1))
+                 SELECT EXISTS(SELECT 1 FROM torrent_memberships
+                        WHERE info_hash=?2 AND file_index IN picked)
+                     OR EXISTS(SELECT 1 FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
+                        WHERE ds.info_hash=?2 AND ds.file_index IN picked
+                          AND d.state IN ('pending','downloading'))",
+            )
+            .bind(sqlx::types::Json(*indices))
+            .bind(hash.as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+            if busy {
+                return Err(SelectionChanged.into());
+            }
+        }
         let mut ids = Vec::with_capacity(files.len());
         for &(target_path, target_size, inputs) in files {
             anyhow::ensure!(

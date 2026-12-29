@@ -1,7 +1,7 @@
 use anyhow::Result;
 use btdefrag_web_types::{
-    BrowseInspector, BrowseMember, BrowsePieces, BrowseQuery, BrowseTorrent, BrowseWindow,
-    FileTorrentRef, LocationSnapshot, LocationState, MemberFilter, SourceLink,
+    BrowseDownload, BrowseInspector, BrowseMember, BrowsePieces, BrowseQuery, BrowseTorrent,
+    BrowseWindow, FileTorrentRef, LocationSnapshot, LocationState, MemberFilter, SourceLink,
 };
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, types::Json};
 
@@ -41,6 +41,11 @@ pub(super) async fn members(
         cursor=Cursor(&anchor);
     }
     let mut sql=QueryBuilder::<Sqlite>::new(format!("SELECT f.file_index,f.path,f.size,f.disk_path,
+        (SELECT json_object('id', d.id, 'state', d.state, 'target_path', d.target_path,
+              'bytes_downloaded', d.bytes_downloaded, 'bytes_verified', d.bytes_verified)
+         FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
+         WHERE ds.info_hash=f.info_hash AND ds.file_index=f.file_index
+           AND d.state IN ('pending','downloading') ORDER BY d.id DESC LIMIT 1) AS download,
         {},(SELECT l.path FROM file_locations l WHERE l.file_id=m.id ORDER BY l.id LIMIT 1) as location,
         (SELECT json_group_array(json_array(lower(hex(other.info_hash)),other.name))
          FROM (SELECT DISTINCT x.info_hash,u.name FROM torrent_memberships x JOIN torrents u ON u.info_hash=x.info_hash
@@ -95,6 +100,9 @@ pub(super) async fn members(
                 path: row.try_get("path")?,
                 size,
                 disk_path: row.try_get("disk_path")?,
+                download: row
+                    .try_get::<Option<Json<BrowseDownload>>, _>("download")?
+                    .map(|Json(d)| d),
                 file: row
                     .try_get::<Option<i64>, _>("id")?
                     .map(|_| results::file(&row))

@@ -67,6 +67,7 @@ fn shared(paused: bool) -> Arc<BrowsePage> {
                 size: file.size,
                 disk_path: Some(path.into()),
                 file: Some(file.clone()),
+                download: None,
                 have_pieces: 9,
                 total_pieces: 10,
                 also_in: vec![SourceLink {

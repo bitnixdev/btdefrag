@@ -1,4 +1,5 @@
 mod browse;
+mod downloads;
 mod ingest;
 
 use std::sync::Arc;
@@ -1274,7 +1275,7 @@ async fn download_dir_precedence_prefers_torrent_over_default() {
         .await
         .unwrap();
 
-    // start_download_from_db will fail because our synthetic row has no info_dict,
+    // start_downloads_from_db will fail because our synthetic row has no info_dict,
     // which happens AFTER resolving download_dir and creating the parent directory.
     let _ = server
         .client

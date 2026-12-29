@@ -6,18 +6,25 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-/// A signed feed ties file admission to the same SQLite transaction as
-/// its authority check or cursor retirement. No network operations here.
+/// Commit a selection with its eligibility check, feed authority or cursor retirement.
+/// No network operations here.
 pub(crate) enum Admission<'a> {
     Direct,
-    Retire { key: &'a str, cursor: String },
+    Unbound {
+        hash: &'a [u8; 20],
+        indices: &'a [i32],
+    },
+    Retire {
+        key: &'a str,
+        cursor: String,
+    },
     Current(&'a MutableItem),
 }
 
 impl Admission<'_> {
     pub(super) async fn authorize(self, connection: &mut sqlx::SqliteConnection) -> Result<()> {
         match self {
-            Self::Direct => Ok(()),
+            Self::Direct | Self::Unbound { .. } => Ok(()),
             Self::Retire { key, cursor } => OwnDb::write_setting(connection, key, &cursor).await,
             Self::Current(item) => {
                 // Match the entire authenticated record. Equal sequence

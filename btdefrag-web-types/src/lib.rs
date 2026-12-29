@@ -244,6 +244,12 @@ pub struct ActionOutcome {
     pub message: String,
 }
 
+/// Original indices in one registered torrent. The server chooses the paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadFilesRequest {
+    pub file_indices: Vec<i32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AddMagnetRequest {
     pub uri: String,

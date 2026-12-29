@@ -1,0 +1,139 @@
+use super::*;
+use btdefrag_web_types::{BrowsePage, DownloadFilesRequest};
+
+#[tokio::test]
+async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = OwnDb::connect_in_memory().await?;
+    db.set_setting("default_download_dir", &dir.path().to_string_lossy())
+        .await?;
+    let meta = crate::torrent::Metainfo::restore(
+        b"d5:filesld6:lengthi3e4:pathl1:aeed6:lengthi5e4:pathl1:bee\
+        d6:lengthi4e4:pathl1:ceed6:lengthi6e4:pathl1:deee\
+        4:name6:bundle12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrste",
+        vec![],
+        vec![],
+    )?;
+    let hash = meta.info_hash;
+    db.register_manifest(&meta, &[1; 20], None, None).await?;
+    let linked = db.upsert_managed_file(&[0xab; 32], 6).await?;
+    db.upsert_file_location(linked, dir.path().join("local").to_str().unwrap(), 1, 1)
+        .await?;
+    db.insert_torrent_membership(linked, &hash, 3, "d").await?;
+
+    let mut state = base_state(db.clone(), None).await;
+    state.downloads = Some(Arc::new(Mutex::new(Downloads::new(
+        db.clone(),
+        Arc::new(TrackerClient::new()),
+        Default::default(),
+        [1; 20],
+        None,
+    ))));
+    let mut events = state.events.subscribe();
+    let server = TestServer::start(state).await;
+    let url = format!("/api/torrents/{}/files/download", hex::encode(hash));
+    for (file_indices, expected) in [
+        (vec![], StatusCode::BAD_REQUEST),
+        (vec![0, -1], StatusCode::BAD_REQUEST),
+        (vec![0, 4], StatusCode::NOT_FOUND),
+        (vec![0, 3], StatusCode::CONFLICT),
+    ] {
+        let response = post_json(&server, &url, &DownloadFilesRequest { file_indices }).await;
+        assert_eq!(response.status(), expected);
+        assert!(!read_json::<ActionOutcome>(response).await.ok);
+        assert!(db.get_active_downloads().await?.is_empty());
+    }
+    assert!(events.is_empty());
+
+    // Two clients submit the same non-contiguous selection. One wins,
+    // the other must see a conflict, even though they race the same targets.
+    let selection = DownloadFilesRequest {
+        file_indices: vec![2, 0, 2],
+    };
+    let (first, second) = tokio::join!(
+        post_json(&server, &url, &selection),
+        post_json(&server, &url, &selection)
+    );
+    let (started, stale) = if first.status().is_success() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let outcome: ActionOutcome = read_json(started).await;
+    assert!(outcome.ok, "{}", outcome.message);
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert!(matches!(events.try_recv(), Ok(StateEvent::DataChanged)));
+    assert!(events.is_empty());
+
+    let mixed = post_json(
+        &server,
+        &url,
+        &DownloadFilesRequest {
+            file_indices: vec![0, 1],
+        },
+    )
+    .await;
+    assert_eq!(mixed.status(), StatusCode::CONFLICT);
+    let transfers = db.get_torrent_downloading_files(&hash).await?;
+    assert_eq!(
+        transfers.iter().map(|d| d.file_index).collect::<Vec<_>>(),
+        [0, 2]
+    );
+
+    let browse = server.url(&format!("/api/browse?torrent={}", hex::encode(hash)));
+    let page: BrowsePage =
+        read_json(server.client.get(browse).send().await?.error_for_status()?).await;
+    let rows = page.members.rows;
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        match row.index {
+            0 | 2 => {
+                let download = row.download.unwrap();
+                let transfer = transfers
+                    .iter()
+                    .find(|d| d.file_index == row.index)
+                    .unwrap();
+                assert_eq!(download.id, transfer.download_id);
+                assert_eq!(
+                    download.target_path,
+                    dir.path().join("bundle").join(row.path).to_string_lossy()
+                );
+            }
+            1 | 3 => {
+                assert!(row.download.is_none());
+                assert_eq!(row.file.is_some(), row.index == 3);
+            }
+            other => panic!("unexpected file index {other}"),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_or_overlapping_paths_do_not_create_a_partial_tree() -> anyhow::Result<()> {
+    use super::super::api::download_targets;
+
+    let dir = tempfile::tempdir()?;
+    for (a, b) in [
+        ("a/b", "../other"),
+        ("a", "/outside"),
+        ("a", "a"),
+        ("a", "a/b"),
+        ("a/b", "a"),
+    ] {
+        let result =
+            download_targets(dir.path(), "bundle", vec![(0, a.into()), (1, b.into())]).await;
+        assert!(result.is_err(), "{a}, {b}");
+        assert!(!dir.path().join("bundle").exists());
+    }
+
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("bundle"))?;
+        let result = download_targets(dir.path(), "bundle", vec![(0, "sub/child".into())]).await;
+        assert!(result.is_err());
+        assert!(!outside.path().join("sub").exists());
+    }
+    Ok(())
+}

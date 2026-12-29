@@ -1034,39 +1034,49 @@ pub(super) async fn download_torrent_file(
     State(state): State<AppState>,
     Path((hash, file_index)): Path<(String, i32)>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
-    let info_hash = InfoHash::try_from(hash.as_str())?;
-    let dl_coord = state
+    start_files(state, &hash, vec![file_index]).await
+}
+
+pub(super) async fn download_torrent_files(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Json(selection): Json<btdefrag_web_types::DownloadFilesRequest>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    start_files(state, &hash, selection.file_indices).await
+}
+
+async fn start_files(
+    state: AppState,
+    hash: &str,
+    mut indices: Vec<i32>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    let hash = InfoHash::try_from(hash)?;
+    indices.sort_unstable();
+    indices.dedup();
+    if indices.is_empty() || indices[0] < 0 {
+        return Err(ApiError::bad_request("Select one or more valid files."));
+    }
+    let downloads = state
         .downloads
-        .clone()
+        .as_ref()
         .ok_or_else(|| ApiError::unavailable("download coordinator not available"))?;
-
     let db = &state.db;
-
     let torrent = db
-        .get_torrent_info(info_hash.as_slice())
+        .get_torrent_info(hash.as_slice())
         .await
         .map_err(ApiError::db)?
         .ok_or_else(|| ApiError::not_found("torrent not found"))?;
-
-    let file_path = match db
-        .get_torrent_file_path(info_hash.as_slice(), file_index)
+    let paths = db
+        .download_paths(hash.as_bytes(), &indices)
         .await
-    {
-        Ok(p) => p,
-        Err(e)
-            if matches!(
-                e.downcast_ref::<sqlx::Error>(),
-                Some(sqlx::Error::RowNotFound)
-            ) =>
-        {
-            return Err(ApiError::not_found("file not found in torrent"));
-        }
-        Err(e) => return Err(ApiError::db(e)),
-    };
+        .map_err(ApiError::db)?;
+    if paths.len() != indices.len() {
+        return Err(ApiError::not_found("file not found in torrent"));
+    }
 
-    // Resolve download directory: torrent-specific, then default setting.
-    let download_dir = match db
-        .get_torrent_download_dir(info_hash.as_slice())
+    // Preserve the existing per-torrent directory override for single files and groups.
+    let directory = match db
+        .get_torrent_download_dir(hash.as_slice())
         .await
         .map_err(ApiError::db)?
     {
@@ -1081,34 +1091,92 @@ pub(super) async fn download_torrent_file(
                 )
             })?,
     };
-
-    let target_path = FsPath::new(&download_dir)
-        .join(&torrent.name)
-        .join(&file_path);
-
-    if let Some(parent) = target_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ApiError::internal(format!("failed to create directory: {e}")))?;
-    }
-
-    let target_str = target_path.to_string_lossy().to_string();
-    let filename = FsPath::new(&file_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| file_path.clone());
-
-    let mut coord = dl_coord.lock().await;
-    match coord
-        .start_download_from_db(info_hash.as_bytes(), file_index, &target_str)
+    let message = match paths.as_slice() {
+        [(_, path)] => format!(
+            "Download started: {}",
+            FsPath::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path)
+        ),
+        paths => format!("Started {} downloads", paths.len()),
+    };
+    let targets = download_targets(FsPath::new(&directory), &torrent.name, paths).await?;
+    downloads
+        .lock()
         .await
-    {
-        Ok(_download_id) => {
-            drop(coord);
-            let _ = state.events.send(StateEvent::DataChanged);
-            Ok(ok_outcome(format!("Download started: {filename}")))
-        }
-        Err(e) => Err(ApiError::internal(format!("download failed: {e:#}"))),
+        .start_downloads_from_db(hash.as_bytes(), targets)
+        .await
+        .map_err(|err| {
+            if err.is::<crate::db::own::SelectionChanged>() {
+                ApiError::conflict(err.to_string())
+            } else {
+                ApiError::internal(format!("download failed: {err:#}"))
+            }
+        })?;
+    let _ = state.events.send(StateEvent::DataChanged);
+    Ok(ok_outcome(message))
+}
+
+/// Only the configured base is trusted. Do not follow torrent-named parent
+/// symlinks or let two slots write the same file.
+pub(super) async fn download_targets(
+    base: &FsPath,
+    name: &str,
+    files: Vec<(i32, String)>,
+) -> Result<Vec<(i32, String)>, ApiError> {
+    use std::collections::{BTreeSet, HashSet};
+    use std::path::Component;
+    use tokio::fs;
+
+    if base.as_os_str().is_empty() {
+        return Err(ApiError::bad_request("empty download directory"));
     }
+    let mut targets = Vec::with_capacity(files.len());
+    let mut seen = HashSet::new();
+    let mut directories = BTreeSet::new();
+    for (index, path) in files {
+        let mut target = base.to_path_buf();
+        if path.is_empty() || name.is_empty() {
+            return Err(ApiError::bad_request("invalid torrent file path"));
+        }
+        let mut parts = FsPath::new(name)
+            .components()
+            .chain(FsPath::new(&path).components())
+            .peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(component) = part else {
+                return Err(ApiError::bad_request("invalid torrent file path"));
+            };
+            target.push(component);
+            if parts.peek().is_some() {
+                directories.insert(target.clone());
+            }
+        }
+        if !seen.insert(target.clone()) {
+            return Err(ApiError::conflict("conflicting download paths"));
+        }
+        targets.push((index, target.to_string_lossy().into_owned()));
+    }
+    if directories.iter().any(|path| seen.contains(path)) {
+        return Err(ApiError::conflict("conflicting download paths"));
+    }
+
+    let io_error = |e: std::io::Error| ApiError::internal(format!("download directory: {e}"));
+    fs::create_dir_all(base).await.map_err(io_error)?;
+    // BTreeSet visits each parent before its descendants.
+    for dir in directories {
+        match fs::create_dir(&dir).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&dir).await.map_err(io_error)?.is_dir() {
+                    return Err(ApiError::conflict("download path is not a directory"));
+                }
+            }
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    Ok(targets)
 }
 
 pub(super) async fn add_magnet(
