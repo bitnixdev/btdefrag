@@ -1,0 +1,537 @@
+use super::*;
+use btdefrag_web_types::MemberFilter;
+
+#[tokio::test]
+async fn facet_index_agrees_with_distinct_joins_after_every_binding_change() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    for n in 1..=4 {
+        db.upsert_managed_file(&[n; 32], 1).await?;
+        register(&db, n, "source", 1).await?;
+    }
+    let actual = "SELECT file_id,locations,sources FROM browse_links ORDER BY file_id";
+    let expected = "SELECT m.id,count(DISTINCT l.path),count(DISTINCT tm.info_hash)
+        FROM managed_files m LEFT JOIN file_locations l ON l.file_id=m.id
+        LEFT JOIN torrent_memberships tm ON tm.file_id=m.id GROUP BY m.id ORDER BY m.id";
+    for (step,mutation) in [
+        "INSERT INTO file_locations(file_id,path,inode,device) VALUES(1,'/a',1,1),(1,'/b',1,1),(2,'/c',2,1)",
+        "INSERT INTO torrent_memberships(file_id,info_hash,file_index,path_in_torrent) SELECT 1,info_hash,0,'a' FROM torrents",
+        "INSERT INTO torrent_memberships(file_id,info_hash,file_index,path_in_torrent) SELECT 1,info_hash,1,'b' FROM torrents",
+        "UPDATE file_locations SET file_id=2 WHERE path='/b'",
+        "UPDATE torrent_memberships SET file_id=3 WHERE file_index=1",
+        "DELETE FROM torrent_memberships WHERE file_id=1 AND id>1",
+        "UPDATE torrent_memberships SET file_id=1 WHERE file_index=1",
+        "DELETE FROM torrent_memberships WHERE file_index=1",
+        "UPDATE torrent_memberships SET info_hash=zeroblob(20)",
+        "DELETE FROM file_locations WHERE path='/b'",
+        "DELETE FROM managed_files WHERE id=1",
+        "DELETE FROM managed_files",
+    ].into_iter().enumerate() {
+        sqlx::query(mutation).execute(&db.pool).await?;
+        let rows=sqlx::query_as::<_,(i64,i64,i64)>(expected).fetch_all(&db.pool).await?;
+        assert_eq!(sqlx::query_as::<_,(i64,i64,i64)>(actual).fetch_all(&db.pool).await?,rows,"step {step}");
+        let page=db.browse(&Default::default()).await?;
+        assert_eq!(page.shared,rows.iter().filter(|x|x.2>1).count() as i64);
+        assert_eq!(page.unmatched,rows.iter().filter(|x|x.2==0).count() as i64);
+        assert_eq!(page.copies,rows.iter().filter(|x|x.1>1).count() as i64);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn literal_search_tracks_renames_deletes_and_rolled_back_edits() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let id = db.upsert_managed_file(&[1; 32], 4).await?;
+    db.upsert_file_location(id, "/audio/音色_and_50% \"quoted\".flac", 1, 1)
+        .await?;
+    register(&db, 1, "Tape A", 1).await?;
+    slot(&db, 1, 0, 4, Some(id)).await?;
+    let hits = async |term: &str| -> Result<usize> {
+        let q = BrowseQuery {
+            q: term.into(),
+            ..Default::default()
+        };
+        Ok(db.browse(&q).await?.torrents.rows.len())
+    };
+    for term in [
+        "音",
+        "音色",
+        "音色_",
+        "50%",
+        "_and_",
+        "\"quoted\"",
+        "d_50%",
+        "tape A",
+        "ORIGINAL",
+        "entry#0",
+        "FlAc",
+    ] {
+        assert_eq!(hits(term).await?, 1, "{term}");
+    }
+    for term in [
+        "50_",
+        "\" OR *",
+        "audio AND tape",
+        "_an%_",
+        "ab\"cd",
+        "flac.flac",
+    ] {
+        assert_eq!(hits(term).await?, 0, "{term}");
+    }
+    let files = BrowseQuery {
+        view: BrowseView::Files,
+        q: "quoted".into(),
+        ..Default::default()
+    };
+    assert_eq!(db.browse(&files).await?.files.rows.len(), 1);
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("UPDATE file_locations SET path='/temp/rollback'")
+        .execute(&mut *tx)
+        .await?;
+    tx.rollback().await?;
+    assert_eq!(hits("rollback").await?, 0);
+    assert_eq!(hits("quoted").await?, 1);
+    sqlx::query(
+        "UPDATE file_locations SET path='/new/disk';
+        UPDATE torrents SET name='collection';
+        UPDATE torrent_files SET path='manifest.ext'",
+    )
+    .execute(&db.pool)
+    .await?;
+    for term in ["quoted", "entry#0", "tape A"] {
+        assert_eq!(hits(term).await?, 0);
+    }
+    for term in ["disk", "MANIFEST", "collection"] {
+        assert_eq!(hits(term).await?, 1);
+    }
+    assert!(db.browse(&files).await?.files.rows.is_empty());
+    sqlx::query("DELETE FROM file_locations; DELETE FROM torrents;")
+        .execute(&db.pool)
+        .await?;
+    for table in [
+        "browse_entry_text",
+        "browse_location_text",
+        "browse_name_text",
+    ] {
+        sqlx::query(&format!(
+            "INSERT INTO {table}({table},rank) VALUES('integrity-check',1)"
+        ))
+        .execute(&db.pool)
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_page_counts_pieces_in_original_layout_including_hidden_padding() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let file = db.upsert_managed_file(&[7; 32], 9).await?;
+    for version in [1, 2, 3] {
+        register(&db, version, "layout", version.into()).await?;
+        let mut expected = Vec::new();
+        let mut offset = 0;
+        for index in 0..139 {
+            let padding = version == 3 && index % 2 == 1;
+            let size = if padding {
+                (16 - offset % 16) % 16
+            } else if index % 7 == 0 {
+                0
+            } else {
+                9
+            };
+            slot(
+                &db,
+                version,
+                index,
+                size,
+                (size == 9 && !padding).then_some(file),
+            )
+            .await?;
+            if version == 2 && size > 0 {
+                offset = (offset + 15) / 16 * 16;
+            }
+            if padding {
+                sqlx::query(
+                    "UPDATE torrent_files SET is_padding=1 WHERE info_hash=? AND file_index=?",
+                )
+                .bind([version; 20].as_slice())
+                .bind(index)
+                .execute(&db.pool)
+                .await?;
+            } else {
+                let touching: Vec<_> = (0..180)
+                    .filter(|p| size > 0 && p * 16 < offset + size && (p + 1) * 16 > offset)
+                    .collect();
+                expected.push((
+                    index,
+                    touching.iter().filter(|p| *p % 3 != 0).count() as u64,
+                    touching.len() as u64,
+                ));
+            }
+            offset += size;
+        }
+        db.insert_torrent_pieces(&[version; 20], &vec![[1; 20]; 180])
+            .await?;
+        db.mark_pieces_have(
+            &[version; 20],
+            &(0..180).filter(|n| n % 3 != 0).collect::<Vec<_>>(),
+        )
+        .await?;
+        let mut query = BrowseQuery {
+            torrent: hex::encode([version; 20]),
+            ..Default::default()
+        };
+        let mut pages = Vec::new();
+        loop {
+            let page = db.browse(&query).await?.members;
+            pages.push(
+                page.rows
+                    .iter()
+                    .map(|m| (m.index, m.have_pieces, m.total_pieces))
+                    .collect::<Vec<_>>(),
+            );
+            let Some(next) = page.next else {
+                break;
+            };
+            query.members = next;
+        }
+        assert_eq!(
+            pages.iter().flatten().copied().collect::<Vec<_>>(),
+            expected,
+            "layout {version}"
+        );
+        for expected in pages.iter().rev() {
+            let page = db.browse(&query).await?.members;
+            assert_eq!(
+                page.rows
+                    .iter()
+                    .map(|m| (m.index, m.have_pieces, m.total_pieces))
+                    .collect::<Vec<_>>(),
+                *expected
+            );
+            query.members = page.previous.unwrap_or_default();
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn deep_source_link_retains_content_and_every_original_entry_and_copy() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let id = db.upsert_managed_file(&[9; 32], 42).await?;
+    for n in 0..35 {
+        register(&db, n, "identical", 1).await?;
+        db.upsert_file_location(id, &format!("/cache/{n}"), n.into(), 1)
+            .await?;
+        if n == 34 {
+            for index in 0..132 {
+                slot(&db, n, index, 10, None).await?;
+            }
+        }
+        for i in 0..2 {
+            slot(&db, n, if n == 34 { 132 + i } else { i }, 42, Some(id)).await?;
+        }
+    }
+    let mut q = BrowseQuery {
+        file: hex::encode([9; 32]),
+        torrent: hex::encode([34; 20]),
+        subset: MemberFilter::All,
+        ..Default::default()
+    };
+    let page = db.browse(&q).await?;
+    assert_eq!(page.members.rows[0].index, 132);
+    assert_eq!(page.members.rows[0].also_in.len(), 2);
+    let first = page.inspector.unwrap();
+    assert_eq!(first.file.sources, 35);
+    assert_eq!(first.file.locations, 35);
+    let mut paths = vec![];
+    loop {
+        let p = db.browse(&q).await?.inspector.unwrap();
+        assert_eq!(p.sources, first.sources);
+        assert!(p.paths.rows.len() <= DETAIL);
+        paths.extend(p.paths.rows.into_iter().map(|p| p.path));
+        let Some(next) = p.paths.next else {
+            break;
+        };
+        q.paths = next;
+    }
+    assert_eq!(
+        paths,
+        (0..35).map(|i| format!("/cache/{i}")).collect::<Vec<_>>()
+    );
+    let mut sources = vec![];
+    loop {
+        let p = db.browse(&q).await?.inspector.unwrap();
+        assert_eq!(p.paths.rows.last().unwrap().path, "/cache/34");
+        assert!(p.sources.rows.len() <= DETAIL);
+        sources.extend(p.sources.rows.into_iter().map(|s| s.path_in_torrent));
+        let Some(next) = p.sources.next else {
+            break;
+        };
+        q.sources = next;
+    }
+    assert_eq!(
+        sources,
+        (0..35)
+            .flat_map(|n| (0..2).map(move |i| format!(
+                "Original {n}/entry#{}.bin",
+                if n == 34 { 132 + i } else { i }
+            )))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+async fn register(db: &OwnDb, n: u8, name: &str, version: i32) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO torrents(info_hash,name,piece_length,total_size,state,meta_version)
+        VALUES(?,?,16,0,?,?)",
+    )
+    .bind([n; 20].as_slice())
+    .bind(name)
+    .bind(if n % 2 == 0 { "registered" } else { "stopped" })
+    .bind(version)
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+async fn slot(db: &OwnDb, torrent: u8, index: i32, size: i64, file: Option<i64>) -> Result<()> {
+    let path = format!("Original {torrent}/entry#{index}.bin");
+    sqlx::query("INSERT INTO torrent_files(info_hash,file_index,path,size) VALUES(?,?,?,?)")
+        .bind([torrent; 20].as_slice())
+        .bind(index)
+        .bind(&path)
+        .bind(size)
+        .execute(&db.pool)
+        .await?;
+    if let Some(id) = file {
+        db.insert_torrent_membership(id, &[torrent; 20], index, &path)
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn folders_titles_and_files_round_trip_across_duplicates_and_aliases() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let root = "/音%_/".to_owned();
+    let mut expected = vec![];
+    let mut folders = vec![];
+    let mut ids = vec![];
+    for n in 0..145u8 {
+        let title = if n % 3 == 0 { "Mix: Tape" } else { "mix: tape" };
+        register(&db, n, title, 1).await?;
+        let id = db.upsert_managed_file(&[n; 32], 1).await?;
+        ids.push(id);
+        let child = format!("{root}{n:03}/");
+        folders.push(child.clone());
+        for path in [format!("{child}inner/renamed"), format!("{child}copy")] {
+            db.upsert_file_location(id, &path, n.into(), 1).await?;
+        }
+        for index in 0..2 {
+            slot(&db, n, index, 1, Some(id)).await?;
+        }
+        expected.push(hex::encode([n; 20]));
+    }
+    // Lexically adjacent paths and SQL wildcard characters are literal.
+    let extra = db.upsert_managed_file(&[253; 32], 2).await?;
+    db.upsert_file_location(extra, "/音XY/other", 200, 1)
+        .await?;
+    register(&db, 253, "mix: tape", 1).await?;
+    slot(&db, 253, 0, 2, Some(extra)).await?;
+    let mut q = BrowseQuery {
+        folder: root,
+        ..Default::default()
+    };
+    let mut forward = vec![];
+    let mut dirs = vec![];
+    loop {
+        let page = db.browse(&q).await?;
+        assert!(page.torrents.rows.len() <= PAGE);
+        assert_eq!(page.members.rows.len(), 2);
+        assert_eq!(page.inspector.as_ref().unwrap().file.sources, 1);
+        forward.extend(page.torrents.rows.iter().map(|t| t.info_hash.clone()));
+        for folder in &page.folders.rows {
+            assert_eq!((folder.files, folder.torrents), (Some(1), Some(1)));
+            dirs.push(folder.path.clone());
+        }
+        if let (Some(next), Some(more)) = (page.torrents.next, page.folders.next) {
+            q.results = next;
+            q.dirs = more;
+        } else {
+            break;
+        }
+    }
+    assert_eq!(forward, expected);
+    assert_eq!(dirs, folders);
+    for start in [128, 64, 0] {
+        let page = db.browse(&q).await?;
+        let end = (start + PAGE).min(expected.len());
+        assert_eq!(
+            page.torrents
+                .rows
+                .iter()
+                .map(|t| t.info_hash.clone())
+                .collect::<Vec<_>>(),
+            expected[start..end]
+        );
+        assert_eq!(
+            page.folders
+                .rows
+                .iter()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>(),
+            folders[start..end]
+        );
+        q.results = page.torrents.previous.unwrap_or_default();
+        q.dirs = page.folders.previous.unwrap_or_default();
+    }
+    q.view = BrowseView::Files;
+    let mut actual = vec![];
+    loop {
+        let files = db.browse(&q).await?.files;
+        actual.extend(files.rows.iter().map(|f| f.id));
+        let Some(next) = files.next else {
+            break;
+        };
+        q.results = next;
+    }
+    assert_eq!(actual, ids);
+    q.results.clear();
+    q.has = FileFilter::Shared;
+    assert!(
+        db.browse(&q).await?.files.rows.is_empty(),
+        "two entries of a single torrent are not shared"
+    );
+    q.view = BrowseView::Torrents;
+    assert!(db.browse(&q).await?.torrents.rows.is_empty());
+    q.has = FileFilter::Copies;
+    q.state = "stopped".into();
+    q.name = "TAPE".into();
+    q.q = "sHa".into();
+    assert!(db.browse(&q).await?.torrents.rows.is_empty());
+    q.q = "sha256:0".into();
+    let matches = db.browse(&q).await?.torrents.rows;
+    assert_eq!(
+        matches.iter().map(|t| &t.info_hash).collect::<Vec<_>>(),
+        expected[..16].iter().skip(1).step_by(2).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn predicates_intersect_on_one_file_and_one_location() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let a = db.upsert_managed_file(&[0xaa; 32], 1).await?;
+    let b = db.upsert_managed_file(&[0xbb; 32], 1).await?;
+    let c = db.upsert_managed_file(&[0xcc; 32], 1).await?;
+    for (id, path) in [
+        (a, "/one/a"),
+        (a, "/two/renamed"),
+        (b, "/two/b"),
+        (c, "/one/unmatched"),
+    ] {
+        db.upsert_file_location(id, path, id, 1).await?;
+    }
+    sqlx::query("UPDATE managed_files SET paused=1 WHERE id=?")
+        .bind(b)
+        .execute(&db.pool)
+        .await?;
+    for n in 0..3 {
+        register(&db, n, &format!("source {n}"), 1).await?;
+    }
+    slot(&db, 0, 0, 1, Some(a)).await?;
+    slot(&db, 0, 1, 1, Some(b)).await?;
+    slot(&db, 0, 2, 0, None).await?;
+    slot(&db, 1, 0, 1, Some(b)).await?;
+    for folder in ["/one/", "/two/", ""] {
+        for condition in [
+            FileFilter::Any,
+            FileFilter::Paused,
+            FileFilter::Shared,
+            FileFilter::Copies,
+        ] {
+            for term in ["", "renamed", "entry#1", "source 0", "sha256:aa", "/one/"] {
+                let q = BrowseQuery {
+                    folder: folder.into(),
+                    has: condition,
+                    q: term.into(),
+                    ..Default::default()
+                };
+                let page = db.browse(&q).await?;
+                let mut oracle = vec![];
+                for (n, index, file, paths) in [
+                    (0, 0, a, &["/one/a", "/two/renamed"][..]),
+                    (0, 1, b, &["/two/b"]),
+                    (1, 0, b, &["/two/b"]),
+                ] {
+                    if !paths.iter().any(|p| p.starts_with(folder)) {
+                        continue;
+                    }
+                    if !match condition {
+                        FileFilter::Paused | FileFilter::Shared => file == b,
+                        FileFilter::Copies => file == a,
+                        _ => true,
+                    } {
+                        continue;
+                    }
+                    if match term {
+                        "sha256:aa" => file == a,
+                        "entry#1" => index == 1,
+                        "source 0" => n == 0,
+                        _ => paths
+                            .iter()
+                            .any(|p| p.starts_with(folder) && p.contains(term)),
+                    } && !oracle.contains(&n)
+                    {
+                        oracle.push(n);
+                    }
+                }
+                if folder.is_empty() && condition == FileFilter::Any && term.is_empty() {
+                    oracle.push(2);
+                }
+                assert_eq!(
+                    page.torrents
+                        .rows
+                        .iter()
+                        .map(|t| t.info_hash.clone())
+                        .collect::<Vec<_>>(),
+                    oracle
+                        .iter()
+                        .map(|&n| hex::encode([n; 20]))
+                        .collect::<Vec<_>>(),
+                    "{q:?}"
+                );
+            }
+        }
+    }
+    let q = BrowseQuery {
+        folder: "/one/".into(),
+        view: BrowseView::Files,
+        has: FileFilter::Unmatched,
+        ..Default::default()
+    };
+    let page = db.browse(&q).await?;
+    assert_eq!(
+        page.files.rows.iter().map(|f| f.id).collect::<Vec<_>>(),
+        [c]
+    );
+    assert!(page.inspector.unwrap().sources.rows.is_empty());
+    let mut q = BrowseQuery {
+        torrent: hex::encode([0; 20]),
+        subset: MemberFilter::Unbound,
+        ..Default::default()
+    };
+    let unbound = db.browse(&q).await?;
+    assert_eq!(unbound.members.rows.len(), 1);
+    assert_eq!(unbound.members.rows[0].size, 0);
+    assert!(unbound.inspector.is_none());
+    q.subset = MemberFilter::Shared;
+    let page = db.browse(&q).await?;
+    assert_eq!(
+        page.members.rows[0].also_in[0].info_hash,
+        hex::encode([1; 20])
+    );
+    assert_eq!(page.inspector.unwrap().sources.rows.len(), 2);
+    Ok(())
+}

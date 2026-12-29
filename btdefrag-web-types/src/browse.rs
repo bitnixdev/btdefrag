@@ -1,0 +1,171 @@
+//! Bounded, separately pageable parts of one library selection.
+use serde::{Deserialize, Serialize};
+
+use crate::{FileTorrentRef, LocationSnapshot};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowseView {
+    #[default]
+    Torrents,
+    Files,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileFilter {
+    #[default]
+    Any,
+    Shared,
+    Paused,
+    Copies,
+    Unmatched,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberFilter {
+    #[default]
+    Matched,
+    All,
+    Shared,
+    Unbound,
+}
+
+/// Opaque page tokens belong to their own list and filter set. An explicit
+/// torrent/file can also be reached via a source link outside the result page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowseQuery {
+    #[serde(skip_serializing_if = "is_default")]
+    pub folder: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub q: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub name: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub state: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub has: FileFilter,
+    #[serde(skip_serializing_if = "is_default")]
+    pub view: BrowseView,
+    #[serde(skip_serializing_if = "is_default")]
+    pub torrent: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub file: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub subset: MemberFilter,
+    #[serde(skip_serializing_if = "is_default")]
+    pub dirs: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub results: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub members: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub sources: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub paths: String,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    value == &T::default()
+}
+
+impl BrowseQuery {
+    pub fn hash_prefix(&self) -> Option<&str> {
+        super::hash_prefix(&self.q).filter(|s| s.len() <= 64)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowseWindow<T> {
+    pub rows: Vec<T>,
+    pub previous: Option<String>,
+    pub next: Option<String>,
+}
+
+impl<T> Default for BrowseWindow<T> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            previous: None,
+            next: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BrowsePage {
+    pub scan: Option<crate::ScanStatusSummary>,
+    pub unfinished_scans: crate::ScanRunPage,
+    pub folders: BrowseWindow<BrowseFolder>,
+    pub torrents: BrowseWindow<BrowseTorrent>,
+    pub files: BrowseWindow<BrowseFile>,
+    pub active: Option<BrowseTorrent>,
+    pub members: BrowseWindow<BrowseMember>,
+    pub inspector: Option<BrowseInspector>,
+    /// Whole-library totals. Filtered lists can be paged without recounting them.
+    pub states: Vec<(String, i64)>,
+    pub total_files: i64,
+    pub shared: i64,
+    pub copies: i64,
+    pub paused: i64,
+    pub unmatched: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowseFolder {
+    pub path: String,
+    /// Only exact counts are shown. Large branches are not recursively counted.
+    pub torrents: Option<i64>,
+    pub files: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowseTorrent {
+    pub info_hash: String,
+    pub name: String,
+    pub state: String,
+    pub meta_version: String,
+    pub files: i64,
+    pub size: i64,
+    pub uploaded: i64,
+    pub peer_count: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowseFile {
+    pub id: i64,
+    pub sha256: String,
+    pub size: i64,
+    pub paused: bool,
+    pub locations: i64,
+    pub sources: i64,
+    /// One matching location, independent of the torrent's original path.
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowseMember {
+    pub index: i32,
+    pub path: String,
+    pub size: i64,
+    pub disk_path: Option<String>,
+    pub file: Option<BrowseFile>,
+    pub have_pieces: u64,
+    pub total_pieces: u64,
+    pub also_in: Vec<SourceLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceLink {
+    pub info_hash: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowseInspector {
+    pub file: BrowseFile,
+    pub sources: BrowseWindow<FileTorrentRef>,
+    pub paths: BrowseWindow<LocationSnapshot>,
+}

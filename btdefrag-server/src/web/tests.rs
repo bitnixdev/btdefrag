@@ -1,3 +1,4 @@
+mod browse;
 mod ingest;
 
 use std::sync::Arc;

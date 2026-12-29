@@ -1,3 +1,4 @@
+mod browse;
 pub(crate) mod candidates;
 mod coverage;
 mod detach;

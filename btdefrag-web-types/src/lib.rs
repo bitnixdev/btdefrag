@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+mod browse;
+pub use browse::*;
+
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LibraryQuery {
@@ -12,10 +15,13 @@ pub struct LibraryQuery {
 impl LibraryQuery {
     /// A short hexadecimal filename is still searchable without a qualifier.
     pub fn hash_prefix(&self) -> Option<&str> {
-        let q = self.q.as_str();
-        q.strip_prefix("sha256:")
-            .or_else(|| (q.len() >= 8 && q.bytes().all(|b| b.is_ascii_hexdigit())).then_some(q))
+        hash_prefix(&self.q)
     }
+}
+
+fn hash_prefix(q: &str) -> Option<&str> {
+    q.strip_prefix("sha256:")
+        .or_else(|| (q.len() >= 8 && q.bytes().all(|b| b.is_ascii_hexdigit())).then_some(q))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,6 +48,14 @@ pub enum LibraryEntry {
         locations: i64,
         swarms: i64,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActivitySnapshot {
+    pub unfinished_scans: ScanRunPage,
+    pub pending: Vec<TorrentSummary>,
+    pub downloads: Vec<DownloadSummary>,
+    pub scan: Option<ScanStatusSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -342,11 +342,44 @@ async fn memberships(
     Ok(refs)
 }
 
+async fn location_state(path: &str) -> btdefrag_web_types::LocationState {
+    use btdefrag_web_types::LocationState;
+    match tokio::fs::metadata(path).await {
+        Ok(meta) if meta.is_file() => LocationState::Present(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocationState::Missing,
+        _ => LocationState::Unavailable,
+    }
+}
+
+pub(super) async fn browse(
+    Query(query): Query<btdefrag_web_types::BrowseQuery>,
+    Query(window): Query<ScanWindow>,
+    Extension(scans): Extension<ScanTracker>,
+    State(state): State<AppState>,
+) -> Result<Json<btdefrag_web_types::BrowsePage>, ApiError> {
+    crate::db::own::OwnDb::validate_browse(&query)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let mut page = state.db.browse(&query).await.map_err(ApiError::db)?;
+    page.scan = scans.report(&state.db).await.map_err(ApiError::db)?;
+    page.unfinished_scans = state
+        .db
+        .unfinished_scans(window.scan_after, active_id(&page.scan))
+        .await
+        .map_err(ApiError::db)?;
+    if let Some(inspector) = &mut page.inspector {
+        futures::future::join_all(inspector.paths.rows.iter_mut().map(|path| async {
+            path.state = location_state(&path.path).await;
+        }))
+        .await;
+    }
+    Ok(Json(page))
+}
+
 pub(super) async fn file_detail(
     State(state): State<AppState>,
     Path(raw): Path<String>,
 ) -> Result<Json<btdefrag_web_types::FileDetailSnapshot>, ApiError> {
-    use btdefrag_web_types::{FileDetailSnapshot, LocationSnapshot, LocationState};
+    use btdefrag_web_types::{FileDetailSnapshot, LocationSnapshot};
     let mut digest = [0u8; 32];
     hex::decode_to_slice(&raw, &mut digest)
         .map_err(|_| ApiError::bad_request("invalid SHA-256"))?;
@@ -362,11 +395,7 @@ pub(super) async fn file_detail(
         .map_err(ApiError::db)?;
     let mut locations = Vec::with_capacity(paths.len());
     for path in &paths {
-        let state = match tokio::fs::metadata(path).await {
-            Ok(meta) if meta.is_file() => LocationState::Present(meta.len()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocationState::Missing,
-            _ => LocationState::Unavailable,
-        };
+        let state = location_state(path).await;
         locations.push(LocationSnapshot {
             path: path.clone(),
             state,
@@ -395,27 +424,31 @@ pub(super) struct DashboardQuery {
     compact: bool,
 }
 
-pub(super) async fn dashboard(
-    Query(query): Query<DashboardQuery>,
+struct Activity {
+    snapshot: btdefrag_web_types::ActivitySnapshot,
+    pending_hashes: std::collections::HashSet<Vec<u8>>,
+    resolving_magnets: u64,
+    active_downloads: u64,
+}
 
+pub(super) async fn activity(
+    Query(query): Query<ScanWindow>,
     State(state): State<AppState>,
-    Extension(scan_tracker): Extension<ScanTracker>,
-) -> Result<Json<DashboardSnapshot>, ApiError> {
+    Extension(scans): Extension<ScanTracker>,
+) -> Result<Json<btdefrag_web_types::ActivitySnapshot>, ApiError> {
+    Ok(Json(
+        read_activity(&state, &scans, query.scan_after)
+            .await?
+            .snapshot,
+    ))
+}
+
+async fn read_activity(
+    state: &AppState,
+    scan_tracker: &ScanTracker,
+    scan_after: Option<i64>,
+) -> Result<Activity, ApiError> {
     let db = &state.db;
-
-    let managed_file_count = db.count_managed_files().await.map_err(ApiError::db)?;
-    let matched_file_count = db
-        .count_matched_managed_files()
-        .await
-        .map_err(ApiError::db)?;
-    let paused_files = db
-        .count_paused_managed_files()
-        .await
-        .map_err(ApiError::db)?;
-    let tracked_torrent_count = db.count_tracked_torrents().await.map_err(ApiError::db)?;
-    let seeding_torrent_count = db.get_seeding_torrents().await.map_err(ApiError::db)?.len() as u64;
-
-    let all_torrents = db.get_all_torrents().await.map_err(ApiError::db)?;
     let pending_rows = db.list_pending_magnets().await.map_err(ApiError::db)?;
     let live_magnets = state
         .pending_magnets
@@ -423,26 +456,17 @@ pub(super) async fn dashboard(
         .map(|pm| pm.live_all())
         .unwrap_or_default();
 
-    let mut torrents = Vec::with_capacity(pending_rows.len() + all_torrents.len());
+    let mut torrents = Vec::with_capacity(pending_rows.len());
     let mut resolving_magnets = 0u64;
     let mut shown_pending_wire_hashes: std::collections::HashSet<Vec<u8>> =
         std::collections::HashSet::new();
     for pending in pending_rows {
         // Hide the pending row only once a matching torrent (by primary v1 hash OR
         // truncated v2 wire hash for btmh-only hybrids) has finished registering durably.
-        let completed = all_torrents.iter().any(|t| {
-            let matches_hash = t.info_hash == pending.info_hash
-                || t.info_hash_v2.as_deref().and_then(|v2| v2.get(..20))
-                    == Some(pending.info_hash.as_slice());
-            matches_hash
-                && matches!(
-                    t.state,
-                    TorrentState::Registered
-                        | TorrentState::Verifying
-                        | TorrentState::Seeding
-                        | TorrentState::Stopped
-                )
-        });
+        let completed = db
+            .registration_complete(&pending.info_hash)
+            .await
+            .map_err(ApiError::db)?;
         if completed {
             continue;
         }
@@ -498,6 +522,76 @@ pub(super) async fn dashboard(
         });
     }
 
+    let (downloads, active_downloads) =
+        match state.downloads.as_ref() {
+            Some(dl) => {
+                let list =
+                    dl.lock().await.list_downloads().await.map_err(|e| {
+                        ApiError::internal(format!("failed to list downloads: {e:#}"))
+                    })?;
+                let active = list
+                    .iter()
+                    .filter(|d| d.is_pending() || d.is_downloading())
+                    .count() as u64;
+                (
+                    list.into_iter().map(DownloadSummary::from).collect(),
+                    active,
+                )
+            }
+            None => (Vec::new(), 0),
+        };
+
+    let scan = scan_tracker.report(db).await.map_err(ApiError::db)?;
+    let unfinished_scans = db
+        .unfinished_scans(scan_after, active_id(&scan))
+        .await
+        .map_err(ApiError::db)?;
+    Ok(Activity {
+        snapshot: btdefrag_web_types::ActivitySnapshot {
+            pending: torrents,
+            downloads,
+            scan,
+            unfinished_scans,
+        },
+        pending_hashes: shown_pending_wire_hashes,
+        resolving_magnets,
+        active_downloads,
+    })
+}
+
+pub(super) async fn dashboard(
+    Query(query): Query<DashboardQuery>,
+
+    State(state): State<AppState>,
+    Extension(scan_tracker): Extension<ScanTracker>,
+) -> Result<Json<DashboardSnapshot>, ApiError> {
+    let db = &state.db;
+
+    let managed_file_count = db.count_managed_files().await.map_err(ApiError::db)?;
+    let matched_file_count = db
+        .count_matched_managed_files()
+        .await
+        .map_err(ApiError::db)?;
+    let paused_files = db
+        .count_paused_managed_files()
+        .await
+        .map_err(ApiError::db)?;
+    let tracked_torrent_count = db.count_tracked_torrents().await.map_err(ApiError::db)?;
+    let seeding_torrent_count = db.get_seeding_torrents().await.map_err(ApiError::db)?.len() as u64;
+
+    let all_torrents = db.get_all_torrents().await.map_err(ApiError::db)?;
+    let Activity {
+        snapshot:
+            btdefrag_web_types::ActivitySnapshot {
+                pending: mut torrents,
+                downloads,
+                scan,
+                unfinished_scans,
+            },
+        pending_hashes: shown_pending_wire_hashes,
+        resolving_magnets,
+        active_downloads,
+    } = read_activity(&state, &scan_tracker, query.scan_after).await?;
     for torrent in all_torrents {
         // Avoid emitting a duplicate row while a pending magnet is mid-registration
         // before the manifest commits, matching either primary hash or truncated v2 hash.
@@ -570,30 +664,6 @@ pub(super) async fn dashboard(
         });
     }
 
-    let (downloads, active_downloads) =
-        match state.downloads.as_ref() {
-            Some(dl) => {
-                let list =
-                    dl.lock().await.list_downloads().await.map_err(|e| {
-                        ApiError::internal(format!("failed to list downloads: {e:#}"))
-                    })?;
-                let active = list
-                    .iter()
-                    .filter(|d| d.is_pending() || d.is_downloading())
-                    .count() as u64;
-                (
-                    list.into_iter().map(DownloadSummary::from).collect(),
-                    active,
-                )
-            }
-            None => (Vec::new(), 0),
-        };
-
-    let scan = scan_tracker.report(db).await.map_err(ApiError::db)?;
-    let unfinished_scans = db
-        .unfinished_scans(query.scan_after, active_id(&scan))
-        .await
-        .map_err(ApiError::db)?;
     Ok(Json(DashboardSnapshot {
         unfinished_scans,
         stats: DashboardStats {

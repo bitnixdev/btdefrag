@@ -1,0 +1,274 @@
+//! A snapshot of the visible library panes. No tracker lists, metainfo blobs,
+//! recursive directory walks or filesystem probes in the read transaction.
+mod contents;
+mod results;
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Result, ensure};
+use btdefrag_web_types::{BrowsePage, BrowseQuery, BrowseView, BrowseWindow, FileFilter};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
+
+use super::OwnDb;
+
+const PAGE: usize = 64;
+const DETAIL: usize = 16;
+
+impl OwnDb {
+    pub(crate) fn validate_browse(query: &BrowseQuery) -> Result<()> {
+        let q = query;
+        ensure!(
+            !q.q.contains('\0') && !q.folder.contains('\0'),
+            "Invalid library search"
+        );
+        ensure!(
+            q.folder.is_empty() || (q.folder.starts_with('/') && q.folder.ends_with('/')),
+            "Expected an absolute folder ending in /"
+        );
+        ensure!(
+            matches!(
+                q.state.as_str(),
+                "" | "discovered" | "registered" | "verifying" | "seeding" | "stopped"
+            ),
+            "Invalid torrent state"
+        );
+        for (field, len) in [(&q.torrent, 40), (&q.file, 64)] {
+            ensure!(
+                field.is_empty()
+                    || (field.len() == len && field.bytes().all(|b| b.is_ascii_hexdigit())),
+                "Invalid selection hash"
+            );
+        }
+        if let Some(prefix) = q.q.strip_prefix("sha256:") {
+            ensure!(
+                !prefix.is_empty()
+                    && prefix.len() <= 64
+                    && prefix.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Invalid SHA-256 prefix"
+            );
+        }
+        for token in [&q.dirs, &q.results, &q.members, &q.sources, &q.paths] {
+            ensure!(
+                token.is_empty() || (token.starts_with(['<', '>']) && token.len() > 1),
+                "Invalid page cursor"
+            );
+        }
+        let folders = Cursor(&q.dirs);
+        if let Some(path) = folders.key() {
+            ensure!(
+                path.starts_with(&q.folder) && path.ends_with('/'),
+                "Invalid folder cursor"
+            );
+        }
+        if let Some(key) = Cursor(&q.results).key() {
+            match q.view {
+                BrowseView::Torrents => {
+                    title_key(key)?;
+                }
+                BrowseView::Files => {
+                    ensure!(key.starts_with('/'), "Invalid file cursor");
+                }
+            }
+        }
+        for token in [&q.members, &q.sources, &q.paths] {
+            if let Some(key) = Cursor(token).key() {
+                key.parse::<i64>()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn browse(&self, q: &BrowseQuery) -> Result<BrowsePage> {
+        let mut tx = self.pool.begin().await?;
+        let (shared, copies, paused, unmatched) = sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM browse_links WHERE sources>1),
+                    (SELECT count(*) FROM browse_links WHERE locations>1),
+                    (SELECT count(*) FROM managed_files WHERE paused=1),
+                    (SELECT count(*) FROM browse_links WHERE sources=0)",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut page = BrowsePage {
+            shared,
+            copies,
+            paused,
+            unmatched,
+            folders: children(&mut tx, q).await?,
+            states: sqlx::query_as("SELECT state,count(*) FROM torrents GROUP BY state")
+                .fetch_all(&mut *tx)
+                .await?,
+            total_files: sqlx::query_scalar("SELECT count(*) FROM managed_files")
+                .fetch_one(&mut *tx)
+                .await?,
+            ..Default::default()
+        };
+        let hits = match q.has {
+            FileFilter::Any => page.total_files,
+            FileFilter::Paused => paused,
+            FileFilter::Copies => copies,
+            FileFilter::Shared => shared,
+            FileFilter::Unmatched => unmatched,
+        };
+        let scope = results::Scope::read(&mut tx, q, hits).await?;
+        let mut selected = None;
+        match q.view {
+            BrowseView::Torrents => {
+                page.torrents = scope.torrents(&mut tx).await?;
+                page.active = if q.torrent.is_empty() {
+                    page.torrents.rows.first().cloned()
+                } else if let Some(t) = page
+                    .torrents
+                    .rows
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(&q.torrent))
+                {
+                    Some(t.clone())
+                } else {
+                    results::source(&mut tx, &q.torrent).await?
+                };
+                if let Some(active) = &page.active {
+                    page.members = contents::members(&mut tx, q, active, &scope).await?;
+                    selected = page.members.rows.iter().find_map(|m| m.file.as_ref());
+                }
+            }
+            BrowseView::Files => {
+                page.files = scope.files(&mut tx).await?;
+                selected = page.files.rows.first();
+            }
+        }
+        let digest = if q.file.is_empty() {
+            selected.map(|f| f.sha256.as_str())
+        } else {
+            Some(q.file.as_str())
+        };
+        if let Some(sha) = digest {
+            page.inspector = contents::inspect(&mut tx, q, sha).await?;
+        }
+        tx.commit().await?;
+        Ok(page)
+    }
+}
+
+fn title_key(key: &str) -> Result<(&str, Vec<u8>)> {
+    let (hash, name) = key
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("Invalid title cursor"))?;
+    ensure!(hash.len() == 40, "Invalid title hash");
+    Ok((name, hex::decode(hash)?))
+}
+
+#[derive(Clone, Copy)]
+struct Cursor<'a>(&'a str);
+
+impl<'a> Cursor<'a> {
+    fn key(self) -> Option<&'a str> {
+        self.0.get(1..)
+    }
+    fn reverse(self) -> bool {
+        self.0.starts_with('<')
+    }
+    fn comparison(self) -> &'static str {
+        if self.reverse() { " < " } else { " > " }
+    }
+    fn order(self) -> &'static str {
+        if self.reverse() { " DESC" } else { " ASC" }
+    }
+    fn seek_id(self, sql: &mut QueryBuilder<'_, Sqlite>, field: &str) -> Result<()> {
+        if let Some(k) = self.key() {
+            sql.push(" AND ")
+                .push(field)
+                .push(self.comparison())
+                .push_bind(k.parse::<i64>()?);
+        }
+        Ok(())
+    }
+    fn window<T>(self, mut rows: Vec<(String, T)>, limit: usize) -> BrowseWindow<T> {
+        let extra = rows.len() > limit;
+        rows.truncate(limit);
+        if self.reverse() {
+            rows.reverse();
+        }
+        let (prev, next) = if self.reverse() {
+            (extra, true)
+        } else {
+            (self.key().is_some(), extra)
+        };
+        BrowseWindow {
+            previous: rows.first().filter(|_| prev).map(|(k, _)| format!("<{k}")),
+            next: rows.last().filter(|_| next).map(|(k, _)| format!(">{k}")),
+            rows: rows.into_iter().map(|(_, item)| item).collect(),
+        }
+    }
+}
+
+fn path_range(sql: &mut QueryBuilder<'_, Sqlite>, prefix: &str) {
+    sql.push("l.path >= ")
+        .push_bind(prefix.to_owned())
+        .push(" AND l.path < CAST(")
+        .push_bind(prefix.to_owned())
+        .push(" || X'FF' AS TEXT)");
+}
+
+// Seek to the next immediate child. '/' + 1 is '0' in SQLite BINARY order,
+// so even a branch with millions of descendants takes a single seek to skip.
+async fn children(
+    db: &mut SqliteConnection,
+    q: &BrowseQuery,
+) -> Result<BrowseWindow<btdefrag_web_types::BrowseFolder>> {
+    let folder = if q.folder.is_empty() { "/" } else { &q.folder };
+    let cursor = Cursor(&q.dirs);
+    let mut rows = Vec::new();
+    let mut bound = cursor.key().map(str::to_owned);
+    while rows.len() <= PAGE {
+        // Bind exactly one lower and upper bound. Multiple >= terms let
+        // SQLite seek from the parent on every iteration, rescanning siblings.
+        let mut low = folder.to_owned();
+        let mut high = format!("{}0", folder.strip_suffix('/').expect("validated folder"));
+        if let Some(path) = bound {
+            if cursor.reverse() {
+                high = path;
+            } else if let Some(stem) = path.strip_suffix('/') {
+                low = format!("{stem}0");
+            }
+        }
+        let mut sql = QueryBuilder::new("SELECT l.path FROM file_locations l WHERE l.path >= ");
+        sql.push_bind(low).push(" AND l.path < ").push_bind(high);
+        sql.push(" AND instr(substr(l.path,")
+            .push_bind(folder.chars().count() as i64 + 1)
+            .push("),'/')>0 ORDER BY l.path")
+            .push(cursor.order())
+            .push(" LIMIT 1");
+        let Some(path) = sql
+            .build_query_scalar::<String>()
+            .fetch_optional(&mut *db)
+            .await?
+        else {
+            break;
+        };
+        let child = path[folder.len()..]
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("Invalid folder path"))?
+            .0;
+        let directory = format!("{folder}{child}/");
+        bound = Some(directory.clone());
+        // Do not expand a large branch just to decorate its label. The
+        // extra row bounds each probe even for a single file in many torrents.
+        let mut counts=QueryBuilder::new("SELECT count(*),count(DISTINCT info_hash),count(DISTINCT file_id)
+            FROM (SELECT x.info_hash,l.file_id FROM file_locations l LEFT JOIN torrent_memberships x ON x.file_id=l.file_id WHERE ");
+        path_range(&mut counts, &directory);
+        counts.push(" LIMIT 257)");
+        let (n, torrents, files) = counts
+            .build_query_as::<(i64, i64, i64)>()
+            .fetch_one(&mut *db)
+            .await?;
+        rows.push((
+            directory.clone(),
+            btdefrag_web_types::BrowseFolder {
+                path: directory,
+                torrents: (n <= 256).then_some(torrents),
+                files: (n <= 256).then_some(files),
+            },
+        ));
+    }
+    Ok(cursor.window(rows, PAGE))
+}

@@ -1,0 +1,394 @@
+use super::{Cursor, FileFilter, PAGE, path_range, title_key};
+use anyhow::Result;
+use btdefrag_web_types::{BrowseFile, BrowseQuery, BrowseTorrent, BrowseWindow};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, sqlite::SqliteRow};
+
+use crate::bep::bep_0052::metainfo::TorrentVersion;
+
+const TORRENT: &str =
+    "SELECT t.info_hash,t.name,t.state,t.meta_version,t.total_size,t.uploaded,t.peer_count,
+    (SELECT count(*) FROM torrent_files f WHERE f.info_hash=t.info_hash AND f.is_padding=0) as files
+    FROM torrents t WHERE 1";
+
+fn torrent(row: &SqliteRow) -> Result<BrowseTorrent> {
+    Ok(BrowseTorrent {
+        info_hash: hex::encode(row.try_get::<Vec<u8>, _>("info_hash")?),
+        name: row.try_get("name")?,
+        state: row.try_get("state")?,
+        meta_version: TorrentVersion::from_db_int(row.try_get("meta_version")?)
+            .as_str()
+            .into(),
+        size: row.try_get("total_size")?,
+        files: row.try_get("files")?,
+        uploaded: row.try_get("uploaded")?,
+        peer_count: row.try_get("peer_count")?,
+    })
+}
+
+pub(super) async fn source(db: &mut SqliteConnection, hash: &str) -> Result<Option<BrowseTorrent>> {
+    sqlx::query(&format!("{TORRENT} AND t.info_hash=?"))
+        .bind(hex::decode(hash)?)
+        .fetch_optional(db)
+        .await?
+        .as_ref()
+        .map(torrent)
+        .transpose()
+}
+
+pub(super) const FACTS: &str = "m.id,m.content_sha256,m.size AS file_size,m.paused,
+    (SELECT locations FROM browse_links WHERE file_id=m.id) AS locations,
+    (SELECT sources FROM browse_links WHERE file_id=m.id) AS sources";
+
+pub(super) fn file(row: &SqliteRow) -> Result<BrowseFile> {
+    Ok(BrowseFile {
+        id: row.try_get("id")?,
+        sha256: hex::encode(row.try_get::<Vec<u8>, _>("content_sha256")?),
+        size: row.try_get("file_size")?,
+        paused: row.try_get("paused")?,
+        locations: row.try_get("locations")?,
+        sources: row.try_get("sources")?,
+        path: row.try_get("location")?,
+    })
+}
+
+type Sql = QueryBuilder<'static, Sqlite>;
+
+// FTS5 with detail=none keeps row ids only. Intersect quoted literal
+// trigrams, then verify the full substring on the original row. This also
+// handles '%' and '_' literally. Short queries use the same exact check.
+fn trigrams(term: &str) -> Option<String> {
+    let chars = term.chars().take(96).collect::<Vec<_>>();
+    let grams = chars
+        .windows(3)
+        .map(|tri| {
+            format!(
+                "\"{}\"",
+                tri.iter().collect::<String>().replace('"', "\"\"")
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    (!grams.is_empty()).then(|| grams.into_iter().collect::<Vec<_>>().join(" AND "))
+}
+
+fn search_index(sql: &mut Sql, column: &str, table: &str, grams: &str) {
+    sql.push(" AND ")
+        .push(column)
+        .push(" IN (SELECT rowid FROM ")
+        .push(table)
+        .push(" WHERE ")
+        .push(table)
+        .push(" MATCH ")
+        .push_bind(grams.to_owned())
+        .push(")");
+}
+
+/// Drive narrow scopes from the path, text or digest index. For broad matches,
+/// seek in title order and stop once a page has matched.
+pub(super) struct Scope<'a> {
+    q: &'a BrowseQuery,
+    narrow: bool,
+    common: bool,
+    rare: bool,
+    digest: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl<'a> Scope<'a> {
+    pub(super) async fn read(
+        db: &mut SqliteConnection,
+        q: &'a BrowseQuery,
+        hits: i64,
+    ) -> Result<Self> {
+        let digest = q
+            .hash_prefix()
+            .map(|prefix| -> Result<_> {
+                Ok((
+                    hex::decode(format!("{prefix:0<64}"))?,
+                    hex::decode(format!("{prefix:f<64}"))?,
+                ))
+            })
+            .transpose()?;
+        let mut scope = Self {
+            q,
+            narrow: false,
+            common: false,
+            rare: q.has != FileFilter::Any && hits <= 32768,
+            digest,
+        };
+        if scope.by_location() {
+            let mut sql = Sql::new("SELECT 1 FROM file_locations l WHERE 1");
+            scope.location(&mut sql);
+            sql.push(" LIMIT 1 OFFSET 327680");
+            scope.narrow = sql.build().fetch_optional(&mut *db).await?.is_none();
+        }
+        if !scope.narrow
+            && let Some(term) = scope.term()
+            && let Some(grams) = trigrams(term)
+        {
+            // Common suffixes such as ".flac" can occur in millions of rows.
+            // Avoid materializing a list of every hit just to fetch a page.
+            let tables = match q.view {
+                btdefrag_web_types::BrowseView::Files => &["browse_location_text"][..],
+                btdefrag_web_types::BrowseView::Torrents => &[
+                    "browse_location_text",
+                    "browse_entry_text",
+                    "browse_name_text",
+                ][..],
+            };
+            for table in tables {
+                let hit = sqlx::query(&format!(
+                    "SELECT rowid FROM {table} WHERE {table} MATCH ? LIMIT 1 OFFSET 32768"
+                ))
+                .bind(&grams)
+                .fetch_optional(&mut *db)
+                .await?
+                .is_some();
+                if hit {
+                    scope.common = true;
+                    break;
+                }
+            }
+        }
+        Ok(scope)
+    }
+
+    fn by_location(&self) -> bool {
+        !self.q.folder.is_empty() || self.q.q.starts_with('/')
+    }
+
+    fn location(&self, sql: &mut Sql) {
+        let folder = self.q.folder.as_str();
+        let prefix = self.q.q.as_str();
+        if prefix.starts_with('/') && !folder.starts_with(prefix) && !prefix.starts_with(folder) {
+            sql.push(" AND 0");
+            return;
+        }
+        let path = if prefix.starts_with('/') && prefix.len() > folder.len() {
+            prefix
+        } else {
+            folder
+        };
+        if !path.is_empty() {
+            sql.push(" AND ");
+            path_range(sql, path);
+        }
+    }
+
+    fn term(&self) -> Option<&str> {
+        let q = &self.q.q;
+        (!q.is_empty() && !q.starts_with('/') && self.digest.is_none()).then_some(q)
+    }
+
+    fn path_text(&self, sql: &mut Sql) {
+        if let Some(term) = self.term() {
+            sql.push(" AND instr(lower(l.path),lower(")
+                .push_bind(term.to_owned())
+                .push("))>0");
+        }
+    }
+
+    fn digest_range(&self, sql: &mut Sql) {
+        if let Some((lo, hi)) = &self.digest {
+            sql.push(" AND m.content_sha256 BETWEEN ")
+                .push_bind(lo.clone())
+                .push(" AND ")
+                .push_bind(hi.clone());
+        }
+    }
+
+    fn titles(&self, sql: &mut Sql) {
+        if !self.q.name.is_empty() {
+            sql.push(" AND instr(lower(t.name),lower(")
+                .push_bind(self.q.name.clone())
+                .push("))>0");
+        }
+        if !self.q.state.is_empty() {
+            sql.push(" AND t.state=").push_bind(self.q.state.clone());
+        }
+    }
+
+    fn condition(&self, sql: &mut Sql) {
+        let test = match self.q.has {
+            FileFilter::Any => return,
+            FileFilter::Paused => {
+                sql.push(" AND m.paused=1");
+                return;
+            }
+            FileFilter::Shared => "sources>1",
+            FileFilter::Copies => "locations>1",
+            FileFilter::Unmatched => "sources=0",
+        };
+        if self.rare {
+            sql.push(" AND m.id IN (SELECT file_id FROM browse_links WHERE ")
+                .push(test)
+                .push(")");
+        } else {
+            sql.push(" AND EXISTS(SELECT 1 FROM browse_links WHERE file_id=m.id AND ")
+                .push(test)
+                .push(")");
+        }
+    }
+
+    // This predicate is shared by both the title list and the Matched tab.
+    // A location from one file must never satisfy a filter on a different file.
+    pub(super) fn member(&self, sql: &mut Sql) {
+        self.condition(sql);
+        self.digest_range(sql);
+        if self.by_location() {
+            sql.push(" AND EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id");
+            self.location(sql);
+            sql.push(")");
+        }
+        if let Some(term) = self.term() {
+            sql.push(" AND (instr(lower(t.name),lower(")
+                .push_bind(term.to_owned())
+                .push("))>0 OR instr(lower(f.path),lower(")
+                .push_bind(term.to_owned())
+                .push("))>0 OR EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id");
+            self.location(sql);
+            self.path_text(sql);
+            sql.push("))");
+        }
+    }
+
+    fn candidates(&self, sql: &mut Sql) {
+        let scoped = self.by_location() || self.q.has != FileFilter::Any || self.digest.is_some();
+        if self.digest.is_some() || self.rare {
+            sql.push(" AND t.info_hash IN (SELECT x.info_hash FROM managed_files m CROSS JOIN torrent_memberships x WHERE x.file_id=m.id");
+            self.digest_range(sql);
+            self.condition(sql);
+            sql.push(")");
+            if !self.by_location() && self.term().is_none() {
+                return;
+            }
+        } else if self.narrow {
+            sql.push(" AND t.info_hash IN (SELECT x.info_hash FROM file_locations l CROSS JOIN torrent_memberships x WHERE x.file_id=l.file_id");
+            self.location(sql);
+            sql.push(")");
+            if self.q.has == FileFilter::Any && self.term().is_none() {
+                return;
+            }
+        } else if let Some(term) = self.term()
+            && !self.common
+        {
+            let grams = trigrams(term);
+            sql.push(" AND t.info_hash IN (SELECT info_hash FROM torrents WHERE instr(lower(name),lower(")
+                .push_bind(term.to_owned()).push("))>0");
+            if let Some(grams) = &grams {
+                search_index(sql, "rowid", "browse_name_text", grams);
+            }
+            sql.push(" UNION ALL SELECT info_hash FROM torrent_files WHERE is_padding=0 AND instr(lower(path),lower(")
+                .push_bind(term.to_owned()).push("))>0");
+            if let Some(grams) = &grams {
+                search_index(sql, "rowid", "browse_entry_text", grams);
+            }
+            sql.push(" UNION ALL SELECT x.info_hash FROM file_locations l CROSS JOIN torrent_memberships x WHERE l.file_id=x.file_id");
+            if let Some(grams) = &grams {
+                search_index(sql, "l.id", "browse_location_text", grams);
+            }
+            self.location(sql);
+            self.path_text(sql);
+            sql.push(")");
+            if !scoped {
+                return;
+            }
+        }
+        if scoped || self.common {
+            sql.push(" AND (");
+            if !scoped && let Some(term) = self.term() {
+                sql.push("instr(lower(t.name),lower(")
+                    .push_bind(term.to_owned())
+                    .push("))>0 OR ");
+            }
+            sql.push("EXISTS(SELECT 1 FROM torrent_files f
+                LEFT JOIN torrent_memberships tm ON tm.info_hash=f.info_hash AND tm.file_index=f.file_index
+                LEFT JOIN managed_files m ON m.id=tm.file_id
+                WHERE f.info_hash=t.info_hash AND f.is_padding=0");
+            self.member(sql);
+            sql.push("))");
+        }
+    }
+
+    pub(super) async fn torrents(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> Result<BrowseWindow<BrowseTorrent>> {
+        let cursor = Cursor(&self.q.results);
+        let mut sql = Sql::new(TORRENT);
+        self.titles(&mut sql);
+        if let Some(key) = cursor.key() {
+            let (name, hash) = title_key(key)?;
+            sql.push(" AND (t.name COLLATE NOCASE,t.info_hash)")
+                .push(cursor.comparison())
+                .push("(")
+                .push_bind(name.to_owned())
+                .push(",")
+                .push_bind(hash)
+                .push(")");
+        }
+        self.candidates(&mut sql);
+        sql.push(" ORDER BY t.name COLLATE NOCASE")
+            .push(cursor.order())
+            .push(",t.info_hash")
+            .push(cursor.order())
+            .push(" LIMIT ")
+            .push_bind((PAGE + 1) as i64);
+        let mut rows = Vec::new();
+        for row in sql.build().fetch_all(db).await? {
+            let t = torrent(&row)?;
+            rows.push((format!("{}:{}", t.info_hash, t.name), t));
+        }
+        Ok(cursor.window(rows, PAGE))
+    }
+
+    pub(super) async fn files(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> Result<BrowseWindow<BrowseFile>> {
+        let cursor = Cursor(&self.q.results);
+        // Seek by the first matching location, not ingestion order. Filter
+        // aliases before choosing a representative so an off-scope copy never
+        // hides an in-scope file, including on reverse pages.
+        let mut sql = Sql::new(format!("SELECT {FACTS},l.path AS location FROM "));
+        let by_file = self.digest.is_some() || self.rare;
+        if by_file {
+            sql.push("managed_files m CROSS JOIN file_locations l");
+        } else {
+            sql.push("file_locations l CROSS JOIN managed_files m");
+        }
+        sql.push(" WHERE m.id=l.file_id");
+        if let Some(key) = cursor.key() {
+            sql.push(" AND l.path")
+                .push(cursor.comparison())
+                .push_bind(key.to_owned());
+        }
+        self.location(&mut sql);
+        self.path_text(&mut sql);
+        self.digest_range(&mut sql);
+        self.condition(&mut sql);
+        if !self.narrow
+            && !self.common
+            && let Some(grams) = self.term().and_then(trigrams)
+        {
+            search_index(&mut sql, "l.id", "browse_location_text", &grams);
+        }
+        sql.push(" AND l.path=(SELECT min(l.path) FROM file_locations l WHERE l.file_id=m.id");
+        self.location(&mut sql);
+        self.path_text(&mut sql);
+        sql.push(")");
+        if !self.q.state.is_empty() || !self.q.name.is_empty() {
+            sql.push(" AND EXISTS(SELECT 1 FROM torrent_memberships tm JOIN torrents t ON t.info_hash=tm.info_hash WHERE tm.file_id=m.id");
+            self.titles(&mut sql);
+            sql.push(")");
+        }
+        sql.push(" ORDER BY l.path")
+            .push(cursor.order())
+            .push(" LIMIT ")
+            .push_bind((PAGE + 1) as i64);
+        let mut rows = Vec::new();
+        for row in sql.build().fetch_all(db).await? {
+            let f = file(&row)?;
+            rows.push((row.try_get("location")?, f));
+        }
+        Ok(cursor.window(rows, PAGE))
+    }
+}

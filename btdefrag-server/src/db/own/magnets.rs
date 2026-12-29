@@ -75,6 +75,17 @@ impl From<DbRow> for PendingMagnetRow {
 }
 
 impl OwnDb {
+    pub(crate) async fn registration_complete(&self, hash: &[u8]) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM torrents
+                WHERE (info_hash=?1 OR substr(info_hash_v2,1,20)=?1)
+                AND state IN ('registered','verifying','seeding','stopped'))",
+        )
+        .bind(hash)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn upsert_pending_magnet(
         &self,
         info_hash: &[u8; 20],
