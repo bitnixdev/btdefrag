@@ -39,11 +39,13 @@ A local HTTP run used 100,000 torrents and 3,000,000 managed files, separate fro
 
 | Request | Elapsed |
 | --- | ---: |
-| First 64 torrents with selected manifest and file | 32–36 ms |
-| Deep torrent page | 50–90 ms |
-| Global original path `Tape 99999/Track 02` | 44–52 ms |
-| Folder containing 1,000 torrents | 80–102 ms |
-| Folder containing 10,000 torrents | 385–436 ms |
+| First 64 torrents with selected manifest and file | 31–34 ms |
+| Deep torrent page | 48–51 ms |
+| Global original path `Tape 99999/Track 02` | 44 ms |
+| Folder containing 1,000 torrents | 76–78 ms |
+| Folder containing 10,000 torrents | 379–382 ms |
+
+Filters start with a selective text, title, digest, folder or file lookup when possible. Common terms use an ordered seek so a request can stop at a page of hits. In three further runs a torrent name with no matches in file results took 27–28 ms. The original-path search within a 10,000-torrent folder took 44–55 ms.
 
 The global original-path lookup took about 3 seconds before indexing. Building the text indexes on the populated fixture took 50 seconds and added about 262 MiB. Relationship counts added about 30 MiB in 10 seconds. Those figures exclude ordinary ordering indexes and temporary migration space. Existing libraries pay the initial build cost on upgrade. Subsequent writes maintain the indexes incrementally.
 

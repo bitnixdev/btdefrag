@@ -1,6 +1,6 @@
 use super::{Cursor, FileFilter, PAGE, path_range, title_key};
 use anyhow::Result;
-use btdefrag_web_types::{BrowseFile, BrowseQuery, BrowseTorrent, BrowseWindow};
+use btdefrag_web_types::{BrowseFile, BrowseQuery, BrowseTorrent, BrowseView, BrowseWindow};
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, sqlite::SqliteRow};
 
 use crate::bep::bep_0052::metainfo::TorrentVersion;
@@ -82,14 +82,39 @@ fn search_index(sql: &mut Sql, column: &str, table: &str, grams: &str) {
         .push(")");
 }
 
-/// Drive narrow scopes from the path, text or digest index. For broad matches,
-/// seek in title order and stop once a page has matched.
+// Select one bounded starting set before intersecting filters. Walking by path
+// and checking each file's torrent name can otherwise visit millions of files
+// even when no torrent has that name.
+enum Seek {
+    Ordered,
+    Title(Option<String>),
+    File,
+    Folder,
+    Text(Option<String>),
+}
+
+const MAX_HITS: i64 = 32_768;
+
 pub(super) struct Scope<'a> {
     q: &'a BrowseQuery,
-    narrow: bool,
-    common: bool,
-    rare: bool,
+    seek: Seek,
     digest: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+async fn selective(db: &mut SqliteConnection, tables: &[&str], grams: &str) -> Result<bool> {
+    for table in tables {
+        let hit = sqlx::query(&format!(
+            "SELECT rowid FROM {table} WHERE {table} MATCH ? LIMIT 1 OFFSET ?"
+        ))
+        .bind(grams)
+        .bind(MAX_HITS)
+        .fetch_optional(&mut *db)
+        .await?;
+        if hit.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl<'a> Scope<'a> {
@@ -109,46 +134,74 @@ impl<'a> Scope<'a> {
             .transpose()?;
         let mut scope = Self {
             q,
-            narrow: false,
-            common: false,
-            rare: q.has != FileFilter::Any && hits <= 32768,
+            seek: Seek::Ordered,
             digest,
         };
-        if scope.by_location() {
-            let mut sql = Sql::new("SELECT 1 FROM file_locations l WHERE 1");
-            scope.location(&mut sql);
-            sql.push(" LIMIT 1 OFFSET 327680");
-            scope.narrow = sql.build().fetch_optional(&mut *db).await?.is_none();
+        scope.seek = scope.start(db, hits).await?;
+        Ok(scope)
+    }
+
+    async fn start(&self, db: &mut SqliteConnection, hits: i64) -> Result<Seek> {
+        if self.digest.is_some() || (self.q.has != FileFilter::Any && hits == 0) {
+            return Ok(Seek::File);
         }
-        if !scope.narrow
-            && let Some(term) = scope.term()
-            && let Some(grams) = trigrams(term)
-        {
-            // Common suffixes such as ".flac" can occur in millions of rows.
-            // Avoid materializing a list of every hit just to fetch a page.
-            let tables = match q.view {
-                btdefrag_web_types::BrowseView::Files => &["browse_location_text"][..],
-                btdefrag_web_types::BrowseView::Torrents => &[
+        if let Some(grams) = self.term().and_then(trigrams) {
+            // A broad match such as ".flac" can span millions of entries.
+            // Don't materialize every matching row id just to fetch a page.
+            let tables = match self.q.view {
+                BrowseView::Files => &["browse_location_text"][..],
+                BrowseView::Torrents => &[
                     "browse_location_text",
                     "browse_entry_text",
                     "browse_name_text",
                 ][..],
             };
-            for table in tables {
-                let hit = sqlx::query(&format!(
-                    "SELECT rowid FROM {table} WHERE {table} MATCH ? LIMIT 1 OFFSET 32768"
-                ))
-                .bind(&grams)
-                .fetch_optional(&mut *db)
-                .await?
-                .is_some();
-                if hit {
-                    scope.common = true;
-                    break;
-                }
+            if selective(db, tables, &grams).await? {
+                return Ok(Seek::Text(Some(grams)));
             }
         }
-        Ok(scope)
+        if !self.q.name.is_empty() || !self.q.state.is_empty() {
+            let mut probe = Sql::new("SELECT 1 FROM torrents t");
+            // For file results, bound the number of original entries as well.
+            // One matching torrent may itself have a very large manifest.
+            let files = self.q.view == BrowseView::Files;
+            if files {
+                probe.push(" CROSS JOIN torrent_memberships tm ON tm.info_hash=t.info_hash");
+            }
+            probe.push(" WHERE 1");
+            let mut name = trigrams(&self.q.name);
+            if let Some(grams) = &name {
+                if selective(db, &["browse_name_text"], grams).await? {
+                    search_index(&mut probe, "t.rowid", "browse_name_text", grams);
+                } else {
+                    name = None;
+                }
+            }
+            self.titles(&mut probe);
+            probe
+                .push(" LIMIT 1 OFFSET ")
+                .push_bind(if files { MAX_HITS } else { 256 });
+            if probe.build().fetch_optional(&mut *db).await?.is_none() {
+                return Ok(Seek::Title(name));
+            }
+        }
+        if self.q.has != FileFilter::Any && hits <= MAX_HITS {
+            return Ok(Seek::File);
+        }
+        if self.by_location() && self.q.view == BrowseView::Torrents {
+            let mut sql = Sql::new("SELECT 1 FROM file_locations l WHERE 1");
+            self.location(&mut sql);
+            sql.push(" LIMIT 1 OFFSET 327680");
+            if sql.build().fetch_optional(&mut *db).await?.is_none() {
+                return Ok(Seek::Folder);
+            }
+        }
+        // Explicit short literal searches have no trigrams. A single scan of
+        // each text column is cheaper than joining every manifest entry.
+        if self.term().is_some_and(|s| s.chars().count() < 3) && !self.by_location() {
+            return Ok(Seek::Text(None));
+        }
+        Ok(Seek::Ordered)
     }
 
     fn by_location(&self) -> bool {
@@ -196,6 +249,9 @@ impl<'a> Scope<'a> {
     }
 
     fn titles(&self, sql: &mut Sql) {
+        if let Seek::Title(Some(grams)) = &self.seek {
+            search_index(sql, "t.rowid", "browse_name_text", grams);
+        }
         if !self.q.name.is_empty() {
             sql.push(" AND instr(lower(t.name),lower(")
                 .push_bind(self.q.name.clone())
@@ -217,7 +273,7 @@ impl<'a> Scope<'a> {
             FileFilter::Copies => "locations>1",
             FileFilter::Unmatched => "sources=0",
         };
-        if self.rare {
+        if matches!(self.seek, Seek::File) && self.digest.is_none() {
             sql.push(" AND m.id IN (SELECT file_id FROM browse_links WHERE ")
                 .push(test)
                 .push(")");
@@ -252,7 +308,7 @@ impl<'a> Scope<'a> {
 
     fn candidates(&self, sql: &mut Sql) {
         let scoped = self.by_location() || self.q.has != FileFilter::Any || self.digest.is_some();
-        if self.digest.is_some() || self.rare {
+        if matches!(self.seek, Seek::File) {
             sql.push(" AND t.info_hash IN (SELECT x.info_hash FROM managed_files m CROSS JOIN torrent_memberships x WHERE x.file_id=m.id");
             self.digest_range(sql);
             self.condition(sql);
@@ -260,29 +316,26 @@ impl<'a> Scope<'a> {
             if !self.by_location() && self.term().is_none() {
                 return;
             }
-        } else if self.narrow {
+        } else if matches!(self.seek, Seek::Folder) {
             sql.push(" AND t.info_hash IN (SELECT x.info_hash FROM file_locations l CROSS JOIN torrent_memberships x WHERE x.file_id=l.file_id");
             self.location(sql);
             sql.push(")");
             if self.q.has == FileFilter::Any && self.term().is_none() {
                 return;
             }
-        } else if let Some(term) = self.term()
-            && !self.common
-        {
-            let grams = trigrams(term);
+        } else if let (Some(term), Seek::Text(grams)) = (self.term(), &self.seek) {
             sql.push(" AND t.info_hash IN (SELECT info_hash FROM torrents WHERE instr(lower(name),lower(")
                 .push_bind(term.to_owned()).push("))>0");
-            if let Some(grams) = &grams {
+            if let Some(grams) = grams {
                 search_index(sql, "rowid", "browse_name_text", grams);
             }
             sql.push(" UNION ALL SELECT info_hash FROM torrent_files WHERE is_padding=0 AND instr(lower(path),lower(")
                 .push_bind(term.to_owned()).push("))>0");
-            if let Some(grams) = &grams {
+            if let Some(grams) = grams {
                 search_index(sql, "rowid", "browse_entry_text", grams);
             }
             sql.push(" UNION ALL SELECT x.info_hash FROM file_locations l CROSS JOIN torrent_memberships x WHERE l.file_id=x.file_id");
-            if let Some(grams) = &grams {
+            if let Some(grams) = grams {
                 search_index(sql, "l.id", "browse_location_text", grams);
             }
             self.location(sql);
@@ -292,7 +345,7 @@ impl<'a> Scope<'a> {
                 return;
             }
         }
-        if scoped || self.common {
+        if scoped || (self.term().is_some() && !matches!(self.seek, Seek::Text(_))) {
             sql.push(" AND (");
             if !scoped && let Some(term) = self.term() {
                 sql.push("instr(lower(t.name),lower(")
@@ -349,7 +402,7 @@ impl<'a> Scope<'a> {
         // aliases before choosing a representative so an off-scope copy never
         // hides an in-scope file, including on reverse pages.
         let mut sql = Sql::new(format!("SELECT {FACTS},l.path AS location FROM "));
-        let by_file = self.digest.is_some() || self.rare;
+        let by_file = matches!(self.seek, Seek::File | Seek::Title(_));
         if by_file {
             sql.push("managed_files m CROSS JOIN file_locations l");
         } else {
@@ -365,17 +418,18 @@ impl<'a> Scope<'a> {
         self.path_text(&mut sql);
         self.digest_range(&mut sql);
         self.condition(&mut sql);
-        if !self.narrow
-            && !self.common
-            && let Some(grams) = self.term().and_then(trigrams)
-        {
-            search_index(&mut sql, "l.id", "browse_location_text", &grams);
+        if let Seek::Text(Some(grams)) = &self.seek {
+            search_index(&mut sql, "l.id", "browse_location_text", grams);
         }
         sql.push(" AND l.path=(SELECT min(l.path) FROM file_locations l WHERE l.file_id=m.id");
         self.location(&mut sql);
         self.path_text(&mut sql);
         sql.push(")");
-        if !self.q.state.is_empty() || !self.q.name.is_empty() {
+        if matches!(self.seek, Seek::Title(_)) {
+            sql.push(" AND m.id IN (SELECT tm.file_id FROM torrents t CROSS JOIN torrent_memberships tm WHERE tm.info_hash=t.info_hash");
+            self.titles(&mut sql);
+            sql.push(")");
+        } else if !self.q.state.is_empty() || !self.q.name.is_empty() {
             sql.push(" AND EXISTS(SELECT 1 FROM torrent_memberships tm JOIN torrents t ON t.info_hash=tm.info_hash WHERE tm.file_id=m.id");
             self.titles(&mut sql);
             sql.push(")");

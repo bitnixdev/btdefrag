@@ -2,6 +2,89 @@ use super::*;
 use btdefrag_web_types::MemberFilter;
 
 #[tokio::test]
+async fn unbound_and_empty_sources_are_browsable_before_the_first_disk_scan() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    register(&db, 0, "Empty release", 1).await?;
+    register(&db, 1, "Future release", 1).await?;
+    slot(&db, 1, 0, 123, None).await?;
+    for (text, name, expected) in [
+        ("", "", vec!["Empty release", "Future release"]),
+        ("entry#0", "", vec!["Future release"]),
+        ("", "empty", vec!["Empty release"]),
+        ("re", "future", vec!["Future release"]),
+    ] {
+        let query = BrowseQuery {
+            q: text.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let page = db.browse(&query).await?;
+        assert_eq!(
+            page.torrents
+                .rows
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{query:?}"
+        );
+        assert!(page.inspector.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn combining_a_title_with_path_or_state_still_selects_one_matching_copy() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    register(&db, 0, "Disc 01 • Au%dio", 1).await?;
+    register(&db, 1, "Disc 02 • Audio", 1).await?;
+    let a = db.upsert_managed_file(&[1; 32], 128).await?;
+    let b = db.upsert_managed_file(&[2; 32], 128).await?;
+    for (id, path) in [
+        (a, "/else/alt.flac"),
+        (a, "/archive/renamed.flac"),
+        (b, "/archive/short.flac"),
+    ] {
+        db.upsert_file_location(id, path, id, 1).await?;
+    }
+    slot(&db, 0, 0, 128, Some(a)).await?;
+    slot(&db, 0, 1, 128, Some(a)).await?;
+    slot(&db, 1, 0, 128, Some(a)).await?;
+    slot(&db, 1, 1, 128, Some(b)).await?;
+    let cases = [
+        ("au%d", "", "", vec![a]),
+        ("audio", "", "", vec![a, b]),
+        ("au%d", "stopped", "", vec![]),
+        ("DI", "registered", "", vec![a]),
+        ("", "stopped", "named", vec![a]),
+        ("audio", "stopped", "short", vec![b]),
+        ("audio", "", "alt", vec![]),
+        ("au%d", "", "short", vec![]),
+        ("unknown", "", "", vec![]),
+    ];
+    for (name, state, text, expected) in cases {
+        let query = BrowseQuery {
+            name: name.into(),
+            state: state.into(),
+            q: text.into(),
+            folder: "/archive/".into(),
+            view: BrowseView::Files,
+            ..Default::default()
+        };
+        let page = db.browse(&query).await?;
+        assert_eq!(
+            page.files.rows.iter().map(|f| f.id).collect::<Vec<_>>(),
+            expected,
+            "{query:?}"
+        );
+        for f in page.files.rows {
+            assert!(f.path.unwrap().starts_with("/archive/"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn facet_index_agrees_with_distinct_joins_after_every_binding_change() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     for n in 1..=4 {
