@@ -16,8 +16,8 @@ use crate::style;
 #[cfg(test)]
 mod tests;
 
-use rune::{App, AppSpec, Cx, El, Tx, col, el, icon, row};
-use rune_kit_core::{Kit, TextInput};
+use rune::{App, AppSpec, Cx, El, Tx, col, icon, row};
+use rune_kit_core::Kit;
 
 use crate::domain::{FileViewData, TorrentRefItem};
 use file::SeedFile;
@@ -74,9 +74,8 @@ fn app(url: String) -> App<Preview> {
 }
 
 fn view(s: &Preview, cx: &mut Cx<Preview>) -> El {
-    let p = Palette::for_design(s.focus.design);
-    let mut kit = Kit::neutral(s.focus.design == Design::Related);
-    kit.c.bg_base = p.base;
+    let p = Palette::browse();
+    let kit = &BROWSE_KIT;
     let [t, r, b, l] = cx.safe_area();
     let (width, height) = cx.window_size();
     let w = width - l - r;
@@ -89,11 +88,11 @@ fn view(s: &Preview, cx: &mut Cx<Preview>) -> El {
             .pb(b)
             .pl(l)
             .fill(p.stripe)
-            .child(relocate::view(draft, s, file, p, &kit, w));
+            .child(relocate::view(draft, s, file, p, kit, w));
     }
-    let h = height - t - b - if w < 740.0 { 85.0 } else { 50.0 };
+    let h = height - t - b - header_height(w);
     let body = if s.choosing || !s.query.text.trim().is_empty() {
-        navigation::results(s, p, &kit, w).key("library-results")
+        navigation::results(s, p, kit, w).key("library-results")
     } else if s.inspecting
         && let Some(f) = s.selected()
         && (w < 900.0 || f.file.torrents.is_empty())
@@ -118,14 +117,14 @@ fn view(s: &Preview, cx: &mut Cx<Preview>) -> El {
                         },
                     )),
             )
-            .child(detail::pane(s, f, p, &kit, w))
+            .child(detail::pane(s, f, p, kit, w))
     } else {
         match s.focus.design {
             Design::Browse | Design::Related => {
-                browse::view(s, p, &kit, w).key(s.focus.design.slug())
+                browse::view(s, p, kit, w).key(s.focus.design.slug())
             }
             Design::Compare => {
-                compare::view(s, p, &kit, w, h).key(if s.picking_other && w < 900.0 {
+                compare::view(s, p, kit, w, h).key(if s.picking_other && w < 900.0 {
                     "choose-comparison"
                 } else {
                     "compare"
@@ -141,64 +140,29 @@ fn view(s: &Preview, cx: &mut Cx<Preview>) -> El {
         .pb(b)
         .pl(l)
         .fill(p.base)
-        .child(header(s, &kit, p, w))
+        .child(header(s, kit, p, w))
         .child(body.grow(1.0).min_h(0.0))
 }
 
 fn header(s: &Preview, kit: &Kit, p: Palette, w: f32) -> El {
-    let narrow = w < 560.0;
-    let mut bar = row()
-        .w_full()
-        .h(49.0)
-        .items_center()
-        .px(if narrow { 10.0 } else { 17.0 })
-        .gap(if narrow { 6.0 } else { 13.0 })
-        .child(icon(&MARK, 24.0).color(p.accent));
-    if !narrow {
-        bar = bar
-            .child(label("btdefrag", WORDMARK, p.ink).ml(-6.0).mr(10.0))
-            .child(el().w(1.0).h(22.0).fill(p.line));
-    }
-    let tabs = row().h_full().items_center().children(Design::ALL.map(|d| {
-        let active = s.focus.design == d;
-        let ink = if active { p.accent } else { p.dim };
+    let tabs = Design::ALL.map(|d| {
         let glyph = match d {
             Design::Browse => &BROWSE,
             Design::Related => &RELATED,
             Design::Compare => &COMPARE,
         };
-        let mut tab = action(
-            row()
-                .items_center()
-                .gap(6.0)
-                .h_full()
-                .px(if narrow { 8.0 } else { 15.0 }),
-            p,
-        )
-        .key(format!("design-{}", d.slug()))
-        .label(d.title())
-        .on_press(move |s: &mut Preview, tx: &mut Tx| s.switch(d, tx));
-        if active {
-            tab = tab.pt(2.0).border_sides([0.0, 0.0, 2.0, 0.0], ink);
-        }
-        if w >= 370.0 {
-            tab = tab.child(icon(glyph, 17.0).color(ink));
-        }
-        tab.child(label(d.title(), NAME, ink))
-    }));
-    bar = bar.child(tabs).child(el().grow(1.0));
-    let mut search = TextInput::new(&s.query)
-        .width(None)
-        .height(30.0)
-        .text_style(BODY)
+        nav_tab(d.title(), glyph, s.focus.design == d, w, p)
+            .key(format!("design-{}", d.slug()))
+            .on_press(move |s: &mut Preview, tx: &mut Tx| s.switch(d, tx))
+    });
+    let bar = nav_bar(tabs, w, p);
+    let mut search = search_field(&s.query, kit)
         .label("Search library")
-        .placeholder(if w < 370.0 || (740.0..900.0).contains(&w) {
+        .placeholder(if w < 370.0 || (INLINE_SEARCH..900.0).contains(&w) {
             "Search library"
         } else {
             "Find a torrent, file, path or SHA-256"
         })
-        .leading_icon(kit.glyph.search)
-        .leading_icon_size(15.0)
         .on_edit(|s: &mut Preview| &mut s.query)
         .on_change(Preview::search);
     if !s.query.text.is_empty() {
@@ -212,33 +176,11 @@ fn header(s: &Preview, kit: &Kit, p: Palette, w: f32) -> El {
     }
     let search = search.build(kit).key("search");
     let badge = label("SAMPLE DATA", SMALL, p.dim);
-    let mut top = col()
-        .w_full()
-        .fill(p.chrome)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line);
-    if w >= 740.0 {
-        top = top.child(
-            bar.child(badge).child(
-                col()
-                    .w((w * 0.27).clamp(210.0, 415.0))
-                    .shrink()
-                    .child(search),
-            ),
-        );
+    if w >= INLINE_SEARCH {
+        nav_header(bar.child(badge).child(search_slot(search, w)), p)
     } else {
-        top = top.child(bar).child(
-            row()
-                .w_full()
-                .h(35.0)
-                .items_center()
-                .px(10.0)
-                .pb(5.0)
-                .gap(8.0)
-                .child(flex().child(search))
-                .child(badge),
-        );
+        nav_header(bar, p).child(search_row().child(flex().child(search)).child(badge))
     }
-    top
 }
 
 fn chooser(p: Palette) -> El {

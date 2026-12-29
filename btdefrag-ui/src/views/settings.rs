@@ -1,6 +1,5 @@
 use super::*;
 use crate::domain::{ActionKey, TrackerListSettingsViewData, TrackerListSourceItem};
-use rune_kit_core::TextInput;
 
 #[derive(Default)]
 pub struct SettingsView;
@@ -44,12 +43,9 @@ fn sources(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData) -> El
     )
     .key("refresh-tracker-lists");
 
-    let field = TextInput::new(state.tracker_url_edit())
+    let field = text_field(state.tracker_url_edit())
         .label("Tracker list URL")
         .placeholder("https://example.org/trackers.txt")
-        .width(None)
-        .height(30.)
-        .text_style(BODY)
         .on_edit(UiState::tracker_url_edit_mut)
         .on_submit(|s: &mut UiState, _| {
             s.add_tracker_list_url();

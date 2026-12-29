@@ -1,5 +1,5 @@
 use rune::{El, GrowthSpec, Tx, col, el, icon, row};
-use rune_kit_core::{Kit, TextInput};
+use rune_kit_core::Kit;
 
 use super::{
     Design,
@@ -340,14 +340,9 @@ pub(super) fn rail(s: &Preview, p: Palette, kit: &Kit, filters: bool, browse: bo
     } else {
         top = top.child(label("PEERS", SMALL, p.dim));
     }
-    let mut input = TextInput::new(&nav.filters.name)
-        .height(28.)
-        .width(None)
-        .text_style(BODY)
+    let mut input = search_field(&nav.filters.name, kit)
         .label("Filter torrent names")
         .placeholder("Filter torrent names")
-        .leading_icon(kit.glyph.search)
-        .leading_icon_size(14.)
         .on_edit(|s: &mut Preview| &mut s.nav.filters.name)
         .on_change(Preview::refine);
     if !nav.filters.name.text.is_empty() {

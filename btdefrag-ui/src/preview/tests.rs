@@ -18,6 +18,31 @@ fn screen(name: &str, size: (f32, f32)) -> Runtime<Preview> {
     rt
 }
 
+#[test]
+fn library_navigation_exposes_the_current_view_after_every_switch() {
+    for width in [320., 390., 740., 1440.] {
+        let mut rt = screen("browse", (width, 760.));
+        for design in [Design::Related, Design::Compare, Design::Browse] {
+            rt.click(&format!("design-{}", design.slug()));
+            let _ = rt.frame(0.032);
+            let tree = rt.accessibility_tree();
+            for tab in Design::ALL {
+                let node = tree
+                    .nodes
+                    .iter()
+                    .map(|(_, node)| node)
+                    .find(|node| node.label() == Some(tab.title()))
+                    .expect("every library view should remain reachable");
+                assert_eq!(
+                    node.is_selected(),
+                    Some(tab == design),
+                    "{width} {design:?} {tab:?}"
+                );
+            }
+        }
+    }
+}
+
 fn ids<'a>(files: &[&'a FileViewData]) -> HashSet<&'a str> {
     files.iter().map(|f| f.digest()).collect()
 }

@@ -1,7 +1,7 @@
 //! Rehearse a single path change. The sample has no filesystem or daemon
 //! access. Its source memberships and piece observations are immutable.
 use rune::{El, TextEdit, Tx, col, el, icon, row};
-use rune_kit_core::{Kit, TextInput};
+use rune_kit_core::Kit;
 
 use super::{
     Design,
@@ -192,10 +192,7 @@ fn editor(
     kit: &Kit,
     check: Result<(), &'static str>,
 ) -> El {
-    let input = TextInput::new(&draft.destination)
-        .width(None)
-        .height(36.)
-        .text_style(BODY)
+    let input = text_field(&draft.destination)
         .label("New disk path")
         .on_edit(|s: &mut Preview| &mut s.movement.as_mut().expect("active move").destination)
         .build(kit)

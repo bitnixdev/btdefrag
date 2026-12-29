@@ -1,7 +1,12 @@
-use rune::{Color, Cursor, El, Icon, TextStyle, col, el, row, text};
+mod toolbar;
+pub(crate) use toolbar::*;
+
+use rune::{Color, Cursor, El, Icon, TextEdit, TextStyle, col, el, row, text};
+use rune_kit_core::{Kit, PaletteFocus, PaletteSeed, TextInput};
+use std::sync::LazyLock;
 
 #[cfg(feature = "design-preview")]
-use crate::preview::{Design, file::FileState};
+use crate::preview::file::FileState;
 use btdefrag_web_types::{LocationSnapshot, LocationState};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PathSize {
@@ -85,41 +90,6 @@ impl Palette {
         }
     }
 
-    #[cfg(feature = "design-preview")]
-    pub fn for_design(d: Design) -> Self {
-        match d {
-            Design::Browse => Self::browse(),
-            Design::Related => Self {
-                base: Color::srgb(0x0f161f),
-                chrome: Color::srgb(0x161f2b),
-                stripe: Color::srgb(0x131c27),
-                line: Color::srgb(0x2b394a),
-                ink: Color::srgb(0xe9eff7),
-                dim: Color::srgb(0xa1b1c6),
-                accent: Color::srgb(0x8ee4fa),
-                selected: Color::srgb(0x203c50),
-                good: Color::srgb(0x63e2bb),
-                warn: Color::srgb(0xffc372),
-                bad: Color::srgb(0xff8991),
-                idle: Color::srgb(0xb7aaff),
-            },
-            Design::Compare => Self {
-                base: Color::srgb(0xfffefb),
-                chrome: Color::srgb(0xf4f2ec),
-                stripe: Color::srgb(0xfaf9f6),
-                line: Color::srgb(0xe2dfd7),
-                ink: Color::srgb(0x272725),
-                dim: Color::srgb(0x66645f),
-                accent: Color::srgb(0xb23c0e),
-                selected: Color::srgb(0xffe5d1),
-                good: Color::srgb(0x117569),
-                warn: Color::srgb(0xa25c04),
-                bad: Color::srgb(0xbf3732),
-                idle: Color::srgb(0x625994),
-            },
-        }
-    }
-
     pub fn path(self, size: PathSize) -> Color {
         match size {
             PathSize::Full => self.good,
@@ -150,6 +120,36 @@ impl Palette {
             _ => self.dim,
         }
     }
+}
+
+/// Let Rune derive controls and interaction states from the same Browse colors as the panes.
+pub(crate) static BROWSE_KIT: LazyLock<Kit> = LazyLock::new(|| {
+    let p = Palette::browse();
+    let mut kit = Kit::from_palette_focus(
+        PaletteSeed {
+            bg: p.base,
+            fg: p.ink,
+            accent: p.accent,
+        },
+        PaletteFocus::Accent,
+    );
+    kit.c.border_base = p.line;
+    kit.c.text_faint = p.dim;
+    kit.c.icon_muted = p.dim;
+    kit
+});
+
+pub(crate) fn text_field(edit: &TextEdit) -> TextInput {
+    TextInput::new(edit)
+        .width(None)
+        .height(30.)
+        .text_style(BODY)
+}
+
+pub(crate) fn search_field(edit: &TextEdit, kit: &Kit) -> TextInput {
+    text_field(edit)
+        .leading_icon(kit.glyph.search)
+        .leading_icon_size(15.)
 }
 
 pub(crate) fn label(value: impl Into<String>, font: TextStyle, color: Color) -> El {
@@ -235,6 +235,18 @@ pub(crate) static BROWSE: Icon = Icon {
     name: "browse",
     view: 20.0,
     body: r#"<path d="M2 3.5h16v13H2zM7 3.5v13M10 7h5M10 10h5M10 13h3" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/>"#,
+};
+
+pub(crate) static ACTIVITY: Icon = Icon {
+    name: "activity",
+    view: 20.,
+    body: r#"<path d="M1.5 10h4L8 3l4 14 2.5-7h4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7"/>"#,
+};
+
+pub(crate) static SETTINGS: Icon = Icon {
+    name: "settings",
+    view: 20.,
+    body: r#"<g stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"><path d="M2 6h3m4 0h9M2 14h9m4 0h3"/><circle cx="7" cy="6" r="2"/><circle cx="13" cy="14" r="2"/></g>"#,
 };
 
 pub(crate) static RELATED: Icon = Icon {

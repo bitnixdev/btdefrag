@@ -75,9 +75,9 @@ For the web UI at `http://[::1]:3000/`, run a Nix build (`nix build .#btdefrag-s
 
 Run `btdefrag-server --help` and `btdefrag --help` for all flags and subcommands.
 
-### Try the three Rune UI designs
+### Explore the sample library
 
-Run `nix run .#btdefrag-ui-preview` and open [Browse](http://127.0.0.1:8080/?preview=browse). Set `PORT` to choose another port. This separate build uses a sample library. It never contacts the daemon. Pause and Resume affect one sample file across torrents until reload.
+Run `nix run .#btdefrag-ui-preview` and open [Browse](http://127.0.0.1:8080/?preview=browse). Set `PORT` to choose another port. The preview uses the Browse toolbar across all three views and runs entirely on sample data. Pause and Resume affect one sample file across torrents until reload.
 
 - **Browse** starts with disk roots and folders. Filter matching torrents by name, state and file condition. Follow **Also in** to see the same content under another torrent's filename. Try **Move** on a full-size copy to rehearse a rename across all its sources. No disk writes.
 - **Related** groups shared files by torrent. Expand **Ubuntu LTS** to see the renamed desktop ISO. A file can appear in several groups and counts once in the total.

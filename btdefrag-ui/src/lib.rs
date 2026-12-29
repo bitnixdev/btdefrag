@@ -14,7 +14,6 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use rune::{App, AppSpec, Cx, El, Tx};
-use rune_kit_core::Kit;
 
 use crate::backend::{Backend, BackendSink, EventSink, EventSubscription, FilePickSink};
 use crate::domain::Route;
@@ -103,7 +102,7 @@ pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -
 }
 
 fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
-    WithToast::new(PageShell).element(state, cx, &Kit::neutral(false))
+    WithToast::new(PageShell).element(state, cx, &style::BROWSE_KIT)
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]

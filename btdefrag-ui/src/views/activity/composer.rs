@@ -2,7 +2,6 @@ use super::*;
 use crate::domain::{ActionKey, ByteSize};
 use crate::state::AddComposer;
 use rune::TextEdit;
-use rune_kit_core::TextInput;
 
 fn field(
     kit: &Kit,
@@ -18,12 +17,9 @@ fn field(
         .gap(4.)
         .child(label(title, STRONG, Palette::browse().dim))
         .child(
-            TextInput::new(edit)
+            text_field(edit)
                 .label(title)
                 .placeholder(hint)
-                .width(None)
-                .height(30.)
-                .text_style(BODY)
                 .on_edit_opt(update)
                 .on_submit(move |s: &mut UiState, _| {
                     submit(s);

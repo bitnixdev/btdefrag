@@ -1,24 +1,6 @@
 //! Persistent navigation. Search stays scoped to the active collection.
 use super::*;
 use crate::state::BrowseAction;
-use rune_kit_core::TextInput;
-
-fn tab(title: &str, glyph: Option<&'static rune::Icon>, selected: bool, p: Palette) -> El {
-    let ink = if selected { p.accent } else { p.dim };
-    let mut item = row().items_center().gap(6.).px(9.);
-    item = if selected {
-        item.h_full().border_sides([0., 0., 2., 0.], p.accent)
-    } else {
-        item.h(30.).radius(5.)
-    };
-    if let Some(glyph) = glyph {
-        item = item.child(icon(glyph, 17.).color(ink));
-    }
-    action(item, p)
-        .a11y_selected(selected)
-        .label(title)
-        .child(label(title, NAME, ink))
-}
 
 fn add(title: &str, key: &str, open: fn(&mut UiState), p: Palette) -> El {
     button(title, p)
@@ -56,14 +38,9 @@ pub(super) fn tools(p: Palette) -> El {
 }
 
 fn activity_filter(s: &UiState, kit: &Kit) -> El {
-    let mut input = TextInput::new(s.search_edit())
+    let mut input = search_field(s.search_edit(), kit)
         .label("Filter downloads and magnets")
         .placeholder("Filter downloads & magnets…")
-        .width(None)
-        .height(30.)
-        .text_style(BODY)
-        .leading_icon(kit.glyph.search)
-        .leading_icon_size(15.)
         .on_edit(UiState::search_edit_mut);
     if !s.search_query().is_empty() {
         input = input
@@ -77,22 +54,11 @@ fn activity_filter(s: &UiState, kit: &Kit) -> El {
 pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
     let library = matches!(s.route(), Route::Browse(_));
     let activity = matches!(s.route(), Route::Activity);
-    let mut bar = row()
-        .w_full()
-        .h(49.)
-        .px(if w < 600. { 8. } else { 16. })
-        .gap(if w < 600. { 1. } else { 8. })
-        .items_center()
-        .child(icon(&MARK, 24.).color(p.accent));
-    if w >= 510. {
-        bar = bar
-            .child(label("btdefrag", WORDMARK, p.ink).mr(9.))
-            .child(el().w(1.).h(22.).fill(p.line));
-    }
-    let browse = tab(
+    let browse = nav_tab(
         "Browse",
-        Some(&BROWSE),
+        &BROWSE,
         library || matches!(s.route(), Route::FileDetail(_) | Route::TorrentDetail(_)),
+        w,
         p,
     )
     .key("nav-browse");
@@ -107,26 +73,25 @@ pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
                 s.navigate(s.browse_route(), true, tx);
             })
     };
-    bar = bar
-        .child(browse)
-        .child(
-            tab("Activity", None, activity, p)
-                .key("nav-activity")
-                .href(Route::Activity.canonical_path())
-                .on_press(|s: &mut UiState, tx: &mut Tx| {
-                    s.open_activity(tx);
-                }),
-        )
-        .child(
-            tab("Settings", None, matches!(s.route(), Route::Settings), p)
-                .key("open-settings")
-                .href(Route::Settings.canonical_path())
-                .on_press(|s: &mut UiState, tx: &mut Tx| {
-                    s.open_settings(tx);
-                }),
-        )
-        .child(el().grow(1.));
-
+    let activity_tab = nav_tab("Activity", &ACTIVITY, activity, w, p)
+        .key("nav-activity")
+        .href(Route::Activity.canonical_path())
+        .on_press(|s: &mut UiState, tx: &mut Tx| {
+            s.open_activity(tx);
+        });
+    let settings_tab = nav_tab(
+        "Settings",
+        &SETTINGS,
+        matches!(s.route(), Route::Settings),
+        w,
+        p,
+    )
+    .key("open-settings")
+    .href(Route::Settings.canonical_path())
+    .on_press(|s: &mut UiState, tx: &mut Tx| {
+        s.open_settings(tx);
+    });
+    let mut bar = nav_bar([browse, activity_tab, settings_tab], w, p);
     let search = match s.route() {
         Route::Browse(_) => Some(browse::input(s, kit, false, w)),
         Route::Activity => Some(activity_filter(s, kit)),
@@ -136,30 +101,25 @@ pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
         && s.library()
             .ready()
             .is_some_and(|page| page.states.is_empty() && page.total_files == 0);
-    let inline_tools = w >= if search.is_some() { 1040. } else { 760. };
+    let inline_tools = w
+        >= if search.is_some() {
+            1040.
+        } else {
+            INLINE_SEARCH
+        };
     if inline_tools && !welcome {
         bar = bar.child(tools(p)).child(el().w(5.));
     }
-    let top = col()
-        .key("navigation")
-        .w_full()
-        .fill(p.chrome)
-        .border_sides([0., 0., 1., 0.], p.line);
     if let Some(search) = search {
-        if w >= 760. && (!activity || inline_tools) {
-            bar = bar.child(
-                col()
-                    .w((w * 0.275).clamp(245., 450.))
-                    .shrink()
-                    .child(search),
-            );
+        if w >= INLINE_SEARCH && (!activity || inline_tools) {
+            bar = bar.child(search_slot(search, w));
         } else {
-            let mut line = row().px(10.).pb(7.).gap(10.).items_center().w_full();
+            let mut line = search_row();
             if activity && w >= 560. {
                 line = line.child(tools(p));
             }
-            return top.child(bar).child(line.child(flex().child(search)));
+            return nav_header(bar, p).child(line.child(flex().child(search)));
         }
     }
-    top.child(bar)
+    nav_header(bar, p)
 }

@@ -19,12 +19,7 @@ pub(in crate::views) fn input(s: &UiState, kit: &Kit, name: bool, w: f32) -> El 
     } else {
         "Find a torrent, file, path or SHA-256"
     };
-    let mut input = TextInput::new(edit)
-        .width(None)
-        .height(30.)
-        .text_style(BODY)
-        .leading_icon(kit.glyph.search)
-        .leading_icon_size(15.)
+    let mut input = search_field(edit, kit)
         .label(if name {
             "Filter torrent names"
         } else {

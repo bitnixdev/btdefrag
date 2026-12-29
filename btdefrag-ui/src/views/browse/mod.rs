@@ -18,7 +18,7 @@ use btdefrag_web_types::{
     BrowsePage, BrowseQuery, BrowseView, BrowseWindow, FileFilter, MemberFilter,
 };
 use rune::{Cx, El, Tx, col, el, icon, row};
-use rune_kit_core::{Kit, TextInput};
+use rune_kit_core::Kit;
 
 pub struct Browse;
 
