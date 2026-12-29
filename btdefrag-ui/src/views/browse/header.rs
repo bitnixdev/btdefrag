@@ -119,7 +119,7 @@ pub(super) fn scope(
         "Press Enter to open folder".into()
     } else if short {
         "Press Enter to search".into()
-    } else if s.browse_loading() {
+    } else if s.browse_update().is_some() {
         "Updating…".into()
     } else {
         parts.join("   ›   ")

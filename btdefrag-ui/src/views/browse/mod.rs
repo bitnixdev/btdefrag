@@ -57,6 +57,8 @@ impl View for Browse {
 
 fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette, w: f32) -> El {
     let files = q.view == BrowseView::Files;
+    let loading_folders = s.browse_update().is_some_and(|update| update.folders);
+    let loading_members = s.browse_update().is_some_and(|update| update.members);
     let tree = if w >= if files { 860. } else { 1190. } {
         (w * 0.143).clamp(194., 260.)
     } else {
@@ -82,7 +84,11 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
         body = body.child(strip.key("browse-scope"));
     }
     if tree == 0. && s.pane() == Pane::Folders {
-        return body.child(filters::tree(q, page, p, true).grow(1.).shrink());
+        return body.child(
+            filters::tree(q, page, p, true, loading_folders)
+                .grow(1.)
+                .shrink(),
+        );
     }
     if page.total_files == 0 && page.states.is_empty() && q == &BrowseQuery::default() {
         return body.child(header::welcome(p));
@@ -101,7 +107,7 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
         .shrink()
         .min_h(0.);
     if tree > 0. {
-        panes = panes.child(filters::tree(q, page, p, false).w(tree));
+        panes = panes.child(filters::tree(q, page, p, false, loading_folders).w(tree));
     }
     if page.inspector.is_none() && q.file.is_empty() {
         if files && page.files.rows.is_empty() {
@@ -126,7 +132,9 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
         if show_list {
             return body.child(panes);
         }
-        panes = panes.child(contents::pane(q, page, p, width, rail == 0.));
+        panes = panes.child(
+            contents::pane(q, page, p, width, rail == 0., loading_members).key("contents-pane"),
+        );
     }
     if side > 0. {
         panes = panes.child(inspector::pane(s, q, page, kit, p, side, false));

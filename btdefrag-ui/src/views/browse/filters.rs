@@ -73,7 +73,13 @@ fn folder(
     go(item, Go::Folder(path.to_owned()))
 }
 
-pub(super) fn tree(q: &BrowseQuery, page: &BrowsePage, p: Palette, full: bool) -> El {
+pub(super) fn tree(
+    q: &BrowseQuery,
+    page: &BrowsePage,
+    p: Palette,
+    full: bool,
+    updating: bool,
+) -> El {
     let files = q.view == BrowseView::Files;
     let roots = heading("DISK ROOTS", p)
         .h(36.)
@@ -109,12 +115,21 @@ pub(super) fn tree(q: &BrowseQuery, page: &BrowsePage, p: Palette, full: bool) -
         folders = folders.child(folder(path, depth, path == q.folder, true, None, p));
         depth += 1;
     }
-    for child in &page.folders.rows {
-        let total = if files { child.files } else { child.torrents };
-        folders = folders.child(folder(&child.path, depth, false, false, total, p));
-    }
-    if page.root.is_none() && page.folders.rows.is_empty() && q.folder.is_empty() {
-        folders = folders.child(label("No tracked folders", CAPTION, p.dim).ml(12.).mt(12.));
+    if updating {
+        folders = folders.child(
+            label("Loading folders…", CAPTION, p.dim)
+                .ml(12.)
+                .mt(12.)
+                .role("status"),
+        );
+    } else {
+        for child in &page.folders.rows {
+            let total = if files { child.files } else { child.torrents };
+            folders = folders.child(folder(&child.path, depth, false, false, total, p));
+        }
+        if page.root.is_none() && page.folders.rows.is_empty() && q.folder.is_empty() {
+            folders = folders.child(label("No tracked folders", CAPTION, p.dim).ml(12.).mt(12.));
+        }
     }
     let mut facets = col()
         .w_full()
@@ -183,22 +198,25 @@ pub(super) fn tree(q: &BrowseQuery, page: &BrowsePage, p: Palette, full: bool) -
         ));
     }
     let mut tree = col()
+        .key("folders-pane")
         .h_full()
         .min_h(0.)
         .fill(p.chrome)
         .border_sides([0., 1., 0., 0.], p.line)
         .child(roots)
-        .child(folders)
-        .child(pager(&page.folders, Window::Folders, "folders", p))
-        .child(
-            col()
-                .w_full()
-                .min_h(0.)
-                .shrink()
-                .key("browse-facets")
-                .scroll(Default::default())
-                .child(facets),
-        );
+        .child(folders);
+    if !updating {
+        tree = tree.child(pager(&page.folders, Window::Folders, "folders", p).key("folders-pager"));
+    }
+    tree = tree.child(
+        col()
+            .w_full()
+            .min_h(0.)
+            .shrink()
+            .key("browse-facets")
+            .scroll(Default::default())
+            .child(facets),
+    );
     if full {
         tree = tree.w_full();
     }

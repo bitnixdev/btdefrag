@@ -186,11 +186,19 @@ impl BrowseAction {
     }
 }
 
+/// The previous page stays mounted during navigation. Hide only the windows
+/// whose contents no longer belong to the new folder or manifest.
+#[derive(Default)]
+pub(crate) struct BrowseUpdate {
+    pub folders: bool,
+    pub members: bool,
+}
+
 #[derive(Default)]
 pub(super) struct BrowseControls {
     last: BrowseQuery,
     pane: Pane,
-    loading: bool,
+    updating: Option<BrowseUpdate>,
     query: TextEdit,
     name: TextEdit,
     debounce: Option<f64>,
@@ -225,7 +233,12 @@ impl BrowseControls {
         if reset_list {
             tx.scroll_to_instant("browse-results", 0., 0.);
         }
-        if prev.is_none_or(|q| q.dirs != next.dirs || q.folder != next.folder) {
+        let reset_folders = prev.is_none_or(|q| q.dirs != next.dirs || q.folder != next.folder);
+        // Rapid edits can advance the route more than once before a reply.
+        let updating = self.updating.get_or_insert_default();
+        updating.folders |= reset_folders;
+        updating.members |= reset_members;
+        if reset_folders {
             tx.scroll_to_instant("browse-folders", 0., 0.);
         }
         if reset_members {
@@ -253,7 +266,7 @@ impl BrowseControls {
             self.reveal_result = true;
             self.reveal_member = !q.file.is_empty();
         }
-        self.loading = true;
+        self.updating.get_or_insert_default();
         self.last.clone_from(q);
         for (edit, value) in [(&mut self.query, &q.q), (&mut self.name, &q.name)] {
             if edit.text != *value {
@@ -264,7 +277,7 @@ impl BrowseControls {
     }
 
     pub(super) fn loaded(&mut self, page: &BrowsePage, tx: &mut Tx) {
-        self.loading = false;
+        self.updating = None;
         if std::mem::take(&mut self.reveal_result) {
             let (position, height) = match self.last.view {
                 BrowseView::Torrents => (
@@ -320,8 +333,8 @@ impl UiState {
     pub(crate) fn show_pane(&mut self, pane: Pane) {
         self.view.controls.browse.pane = pane;
     }
-    pub(crate) fn browse_loading(&self) -> bool {
-        self.view.controls.browse.loading
+    pub(crate) fn browse_update(&self) -> Option<&BrowseUpdate> {
+        self.view.controls.browse.updating.as_ref()
     }
 
     pub(crate) fn browse(&mut self, action: BrowseAction, tx: &mut Tx) {
@@ -330,7 +343,7 @@ impl UiState {
             return;
         };
         // A late click on a stale page key must never paginate a new scope.
-        if self.browse_loading()
+        if self.browse_update().is_some()
             && matches!(
                 action,
                 Page(..) | File(_) | Torrent(_) | Source { .. } | Location(_) | Subset(_)
@@ -346,7 +359,7 @@ impl UiState {
             _ => Pane::Results,
         };
         let q = action.apply(query.clone(), self.library().ready().map(AsRef::as_ref));
-        if !self.navigate(Route::browse(q), true, tx) && !self.browse_loading() {
+        if !self.navigate(Route::browse(q), true, tx) && self.browse_update().is_none() {
             let controls = &mut self.view.controls.browse;
             if matches!(self.view.library, super::LoadState::Ready(_)) {
                 controls.query.text.clone_from(&controls.last.q);

@@ -162,7 +162,7 @@ pub(super) fn torrents(
 ) -> El {
     let total = page.states.iter().map(|(_, n)| n).sum();
     let list = if page.torrents.rows.is_empty() {
-        empty(q, page, p)
+        empty(q, page, p).key("empty-results")
     } else {
         flex()
             .w_full()
@@ -191,6 +191,7 @@ pub(super) fn torrents(
             )
     };
     col()
+        .key("torrents-pane")
         .h_full()
         .min_h(0.)
         .fill(p.stripe)
@@ -275,7 +276,7 @@ pub(super) fn files(
     w: f32,
 ) -> El {
     let list = if page.files.rows.is_empty() {
-        empty(q, page, p)
+        empty(q, page, p).key("empty-results")
     } else {
         flex()
             .w_full()
@@ -319,6 +320,7 @@ pub(super) fn files(
         );
     }
     flex()
+        .key("files-pane")
         .h_full()
         .child(top)
         .child(separator(p))

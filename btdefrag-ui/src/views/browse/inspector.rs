@@ -11,9 +11,9 @@ fn pause(s: &UiState, f: &BrowseFile, p: Palette) -> El {
         ("Pause", ActionKind::PauseFile(id))
     };
     if s.is_action_pending(&action.key()) {
-        return label("Saving…", STRONG, p.dim);
+        return label("Saving…", STRONG, p.dim).key("toggle-pause");
     }
-    if s.browse_loading() {
+    if s.browse_update().is_some() {
         return label(title, STRONG, p.dim).key("toggle-pause");
     }
     button(title, p)
@@ -21,7 +21,7 @@ fn pause(s: &UiState, f: &BrowseFile, p: Palette) -> El {
         .label(format!("{title} file"))
         .help("Applies to this file across all torrents")
         .on_press(move |s: &mut UiState| {
-            if !s.browse_loading() {
+            if s.browse_update().is_none() {
                 s.trigger_action(action.clone());
             }
         })
@@ -85,6 +85,7 @@ pub(super) fn pane(
     compact: bool,
 ) -> El {
     let mut panel = col()
+        .key("inspector-pane")
         .w(w)
         .h_full()
         .min_h(0.)
@@ -190,7 +191,9 @@ pub(super) fn pane(
         list = list.child(location(loc, f.size, p, s.route()));
     }
     list = list.child(pager(&i.paths, Window::Paths, "paths", p));
-    panel.child(identity(s, f, path, p, kit)).child(list)
+    panel
+        .child(identity(s, f, path, p, kit).key("file-identity"))
+        .child(list)
 }
 
 fn entry(source: &FileTorrentRef, sha: &str, current: bool, p: Palette) -> El {

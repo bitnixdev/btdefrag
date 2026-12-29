@@ -298,6 +298,9 @@ fn piece_filters_pin_the_active_torrent_and_only_reset_the_inner_pages() {
             let mut rt = boot(&fake, Route::browse(q.clone()), width);
             assert!(rt.accessibility_json().to_string().contains("9/10 pieces"));
             rt.click(&format!("subset-{tab}"));
+            let _ = rt.frame(0.048);
+            assert!(rt.find("member-0").is_none(), "previous page under {tab}");
+            assert!(rt.find("torrent-details").is_some());
             let expected = BrowseQuery {
                 subset,
                 file: String::new(),
@@ -400,6 +403,12 @@ fn shared_root_opens_without_filtering_until_a_directory_is_selected() {
         files: Some(1),
         torrents: Some(2),
     });
+    tree.folders.rows.push(btdefrag_web_types::BrowseFolder {
+        path: format!("{root}mirror/"),
+        files: Some(1),
+        torrents: Some(1),
+    });
+    tree.folders.next = Some(format!(">{root}mirror/"));
     assert!(fake.reply_next_library(Ok(page.clone())));
     let _ = rt.frame(0.032);
     assert_eq!(latest(&fake).folder, "");
@@ -408,7 +417,19 @@ fn shared_root_opens_without_filtering_until_a_directory_is_selected() {
     assert!(rt.find("dir-/Volumes/Media/").is_none());
     rt.click(&format!("dir-{child}"));
     assert_eq!(latest(&fake).folder, child);
-    Arc::make_mut(&mut page).folders.rows.clear();
+    let _ = rt.frame(0.040);
+    let label = format!("Browse {child}");
+    let pending = a11y_value(&rt);
+    assert_eq!(
+        find_nodes_by_role(&pending, "button")
+            .into_iter()
+            .filter(|n| node_text(n) == label)
+            .count(),
+        1
+    );
+    assert!(rt.find(&format!("dir-{root}mirror/")).is_none());
+    assert!(rt.find("Next-folders").is_none());
+    Arc::make_mut(&mut page).folders = BrowseWindow::default();
     assert!(fake.reply_next_library(Ok(page)));
     let _ = rt.frame(0.048);
     rt.click(&format!("dir-{root}"));

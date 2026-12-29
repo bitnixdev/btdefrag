@@ -206,7 +206,14 @@ fn tabs(
     tabs
 }
 
-pub(super) fn pane(q: &BrowseQuery, page: &BrowsePage, p: Palette, w: f32, compact: bool) -> El {
+pub(super) fn pane(
+    q: &BrowseQuery,
+    page: &BrowsePage,
+    p: Palette,
+    w: f32,
+    compact: bool,
+    updating: bool,
+) -> El {
     let Some(t) = page.active.as_ref() else {
         return if q.torrent.is_empty() {
             message("No torrent selected", p)
@@ -234,7 +241,14 @@ pub(super) fn pane(q: &BrowseQuery, page: &BrowsePage, p: Palette, w: f32, compa
             .wrap(),
         );
     }
-    body = body.child(tabs(q, t, pieces, p, w));
+    body = body.child(tabs(q, t, pieces, p, w).key("member-filters"));
+    if updating {
+        return body.child(
+            message("Loading files…", p)
+                .role("status")
+                .key("members-loading"),
+        );
+    }
     if page.members.rows.is_empty() {
         let text = match q.subset {
             MemberFilter::Shared => "No files shared with another torrent",
@@ -254,7 +268,7 @@ pub(super) fn pane(q: &BrowseQuery, page: &BrowsePage, p: Palette, w: f32, compa
                 Go::Subset(MemberFilter::All),
             ));
         }
-        body = body.child(notice);
+        body = body.child(notice.key("members-empty"));
     } else {
         let mut list = flex()
             .w_full()
@@ -269,7 +283,7 @@ pub(super) fn pane(q: &BrowseQuery, page: &BrowsePage, p: Palette, w: f32, compa
         }
         body = body.child(list);
     }
-    body.child(pager(&page.members, Window::Members, "entries", p))
+    body.child(pager(&page.members, Window::Members, "entries", p).key("members-pager"))
 }
 
 fn member(
@@ -310,8 +324,8 @@ fn member(
     let pieces = PieceRatio::new(m.have_pieces, m.total_pieces);
     let details = |line: El| {
         if filters_by_piece(subset) {
-            line.child(el().grow(1.))
-                .child(label(format!("{pieces} pieces"), NUM, p.dim))
+            line.child(el().grow(1.).key("pieces-spacer"))
+                .child(label(format!("{pieces} pieces"), NUM, p.dim).key("piece-count"))
         } else {
             line
         }
@@ -351,10 +365,11 @@ fn member(
         inspect.clone(),
     ));
     if f.paused {
-        line = line.child(label("Paused", STRONG, p.idle));
+        line = line.child(label("Paused", STRONG, p.idle).key("paused"));
     }
     line = line.child(go(
         action(row().h(20.).items_center(), p)
+            .key("show-paths")
             .label(format!("Show paths for {}", m.path))
             .child(label(count(f.locations, "path"), CAPTION, p.dim)),
         inspect,
@@ -370,6 +385,7 @@ fn member(
                 .min_w(0.)
                 .shrink()
                 .max_w(w * 0.28)
+                .key("disk-name")
                 .child(icon(&DRIVE, 14.).color(p.dim))
                 .child(
                     clipped(filename(path), NUM, p.dim)
