@@ -4,6 +4,8 @@ pub mod backend;
 pub mod domain;
 #[cfg(target_arch = "wasm32")]
 mod http_backend;
+#[cfg(feature = "design-preview")]
+mod preview;
 pub mod state;
 pub mod views;
 
@@ -124,6 +126,9 @@ fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
+    #[cfg(feature = "design-preview")]
+    preview::run();
+    #[cfg(not(feature = "design-preview"))]
     build_app().run();
 }
 

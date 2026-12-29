@@ -3,6 +3,7 @@
   rustPlatform,
   wasm-bindgen-cli,
   lld,
+  designPreview ? false,
 }:
 rustPlatform.buildRustPackage {
   pname = "btdefrag-ui";
@@ -30,7 +31,7 @@ rustPlatform.buildRustPackage {
 
   buildPhase = ''
     runHook preBuild
-    cargo build --release --locked --offline --target wasm32-unknown-unknown -p btdefrag-ui
+    cargo build --release --locked --offline --target wasm32-unknown-unknown -p btdefrag-ui ${lib.optionalString designPreview "--features design-preview"}
     runHook postBuild
   '';
 

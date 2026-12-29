@@ -7,6 +7,9 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+design-preview = []
+
 [dependencies]
 url.workspace = true
 btdefrag-web-types = { path = "../btdefrag-web-types" }
