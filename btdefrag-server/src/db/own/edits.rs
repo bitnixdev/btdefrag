@@ -98,12 +98,33 @@ async fn affected<'a>(
     .context("find torrent entries referencing edited paths failed")
 }
 
+// Scan exclusions apply to both kinds of proof. Only a displaced or
+// removed name leaves the incumbent eligible to prove its bytes again.
+#[derive(Clone, Copy)]
+enum Copies {
+    Alternates(Option<i64>),
+    Remaining(i64),
+}
+
+impl Copies {
+    fn run(self) -> Option<i64> {
+        match self {
+            Self::Alternates(run) => run,
+            Self::Remaining(run) => Some(run),
+        }
+    }
+
+    fn includes_incumbent(self) -> bool {
+        matches!(self, Self::Remaining(_))
+    }
+}
+
 async fn candidates<'a>(
     db: impl SqliteExecutor<'a>,
     hash: &[u8],
     file_index: i32,
     edited_paths: &[String],
-    recovery: Option<i64>,
+    copies: Copies,
 ) -> Result<Vec<Candidate>> {
     Ok(sqlx::query_as::<_, (String, i64, i64, i64, Vec<u8>)>(
         "SELECT fl.path, mf.size, fl.inode, fl.device, mf.content_sha256
@@ -114,7 +135,7 @@ async fn candidates<'a>(
                      WHERE info_hash = ?1 AND file_index = ?2 HAVING COUNT(*) = 1
                  )
                  AND mf.paused = 0
-                 AND (?4 IS NOT NULL OR fl.path NOT IN (SELECT value FROM json_each(?3)))
+                 AND (?5 OR fl.path NOT IN (SELECT value FROM json_each(?3)))
                  AND NOT EXISTS (SELECT 1 FROM scan_exclusions e WHERE e.run_id=?4
                    AND (fl.path=e.path OR (e.subtree=1 AND instr(fl.path,e.path||'/')=1)))
                  AND NOT EXISTS (SELECT 1 FROM scan_topic_exclusions e WHERE e.run_id=?4
@@ -124,18 +145,15 @@ async fn candidates<'a>(
     .bind(hash)
     .bind(file_index)
     .bind(sqlx::types::Json(edited_paths))
-    .bind(recovery)
+    .bind(copies.run())
+    .bind(copies.includes_incumbent())
     .fetch_all(db)
     .await?)
 }
 
-#[derive(Default)]
 pub(crate) struct VerifiedAlternates {
     verified: HashMap<Candidate, Evidence>,
-    // An excluded receipt has no replacement digest to publish. Allow
-    // even the original binding to prove its old bytes again, but only
-    // among copies still permitted for this run and topic.
-    recovery: Option<i64>,
+    copies: Copies,
 }
 
 impl VerifiedAlternates {
@@ -149,12 +167,12 @@ impl VerifiedAlternates {
         if self.verified.is_empty() {
             return Ok(None);
         }
-        for candidate in candidates(tx, hash, index, paths, self.recovery).await? {
+        for candidate in candidates(tx, hash, index, paths, self.copies).await? {
             if let Some(expected) = self.verified.get(&candidate) {
                 let path = candidate.0;
                 let meta = match tokio::fs::symlink_metadata(&path).await {
                     Ok(meta) => meta,
-                    Err(error) if self.recovery.is_some() => {
+                    Err(error) if self.copies.includes_incumbent() => {
                         return Err(error).context("recheck remaining copy");
                     }
                     Err(_) => continue,
@@ -166,7 +184,7 @@ impl VerifiedAlternates {
                     return Ok(Some(path));
                 }
                 anyhow::ensure!(
-                    self.recovery.is_none(),
+                    !self.copies.includes_incumbent(),
                     "remaining copy changed before recovery: {path}"
                 );
             }
@@ -272,7 +290,16 @@ impl OwnDb {
     }
 
     pub(crate) async fn verify_alternates(&self, paths: &[String]) -> Result<VerifiedAlternates> {
-        self.verify_copies(paths, None).await
+        self.verify_copies(paths, Copies::Alternates(None)).await
+    }
+
+    pub(crate) async fn verify_scan_alternates(
+        &self,
+        paths: &[String],
+        run: i64,
+    ) -> Result<VerifiedAlternates> {
+        self.verify_copies(paths, Copies::Alternates(Some(run)))
+            .await
     }
 
     pub(crate) async fn verify_remaining(
@@ -280,24 +307,20 @@ impl OwnDb {
         paths: &[String],
         run: i64,
     ) -> Result<VerifiedAlternates> {
-        self.verify_copies(paths, Some(run)).await
+        self.verify_copies(paths, Copies::Remaining(run)).await
     }
 
-    async fn verify_copies(
-        &self,
-        paths: &[String],
-        recovery: Option<i64>,
-    ) -> Result<VerifiedAlternates> {
+    async fn verify_copies(&self, paths: &[String], copies: Copies) -> Result<VerifiedAlternates> {
         let mut proofs = VerifiedAlternates {
-            recovery,
-            ..Default::default()
+            copies,
+            verified: HashMap::new(),
         };
         if paths.is_empty() {
             return Ok(proofs);
         }
         for (hash, index) in affected(&self.pool, paths).await? {
             let mut unreadable = None;
-            for candidate in candidates(&self.pool, &hash, index, paths, recovery).await? {
+            for candidate in candidates(&self.pool, &hash, index, paths, copies).await? {
                 if proofs.verified.contains_key(&candidate) {
                     unreadable = None;
                     break;
@@ -314,9 +337,9 @@ impl OwnDb {
                         break;
                     }
                     // An ordinary edit already disproved the binding.
-                    // For an excluded edit the remaining copy may itself
+                    // For a displaced or removed name the copy may itself
                     // be the incumbent. Do not discard it on an I/O error.
-                    Err(error) if recovery.is_some() => unreadable = Some(error),
+                    Err(error) if copies.includes_incumbent() => unreadable = Some(error),
                     _ => {}
                 }
             }

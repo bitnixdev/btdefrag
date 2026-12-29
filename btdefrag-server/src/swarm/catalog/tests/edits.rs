@@ -802,6 +802,126 @@ async fn removed_only_replay_name_settles_siblings_after_restart() -> Result<()>
 }
 
 #[tokio::test]
+async fn direct_edit_overlapping_displaced_link_respects_detach_after_rollback() -> Result<()> {
+    use futures::TryStreamExt;
+    async fn page(
+        catalog: &SeedCatalog,
+        roots: &[String],
+        reverse: bool,
+    ) -> Result<(
+        crate::db::own::discovery::Discovery,
+        Vec<crate::storage::file_store::PreparedFile>,
+    )> {
+        let run = catalog.db.discovery(roots, false).await?;
+        let mut rows = run.start().1.try_collect::<Vec<_>>().await?;
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        if reverse {
+            rows.reverse();
+        }
+        assert_eq!(rows.len(), 2);
+        let mut files = Vec::new();
+        for (path, _, observation) in rows {
+            files.push(
+                catalog
+                    .file_store
+                    .prepare_observed(&path, None, observation)
+                    .await?,
+            );
+        }
+        catalog.file_store.stage(&files).await?;
+        Ok((run, files))
+    }
+    for detached in [false, true] {
+        let tmp = TempDir::new()?;
+        let base = tmp.path().canonicalize()?;
+        let root = base.join("scan");
+        fs::create_dir(&root)?;
+        let roots = [root.display().to_string()];
+        let mut catalog = test_catalog().await;
+        let original = root.join("original");
+        let alias = root.join("alias");
+        let alternate = base.join("alternate");
+        let topic = seed(&mut catalog, &original, b"old bytes").await?;
+        fs::rename(
+            original.with_extension("torrent"),
+            base.join("seed.torrent"),
+        )?;
+        fs::hard_link(&original, &alias)?;
+        fs::write(&alias, b"first interrupted edit")?;
+        let live = catalog.active_swarms[&topic].subscribe();
+        drop(page(&catalog, &roots, false).await?);
+        assert!(!live.borrow().serves(0));
+        fs::remove_file(&alias)?;
+        fs::write(&alias, b"unrelated replacement")?;
+        fs::write(&alternate, b"old bytes")?;
+        catalog.register_file(&alternate).await?;
+        if detached {
+            fs::write(&original, b"old bytes")?;
+            catalog
+                .db
+                .update_torrent_file_disk_path(&topic, 0, &alternate.display().to_string())
+                .await?;
+            catalog
+                .detach_paths(&topic, &[alternate.display().to_string()])
+                .await?;
+            catalog.register_file(&alternate).await?;
+        }
+        // Alias first: even its successful upsert must roll back when
+        // the directly observed sibling changes after staging.
+        fs::write(&original, b"second edit")?;
+        let (run, files) = page(&catalog, &roots, false).await?;
+        fs::write(&original, b"third longer edit")?;
+        let error = catalog
+            .commit_scan_batch(files)
+            .await
+            .err()
+            .expect("stale direct edit");
+        assert!(
+            format!("{error:#}").contains("changed before registration"),
+            "{error:#}"
+        );
+        assert_eq!(run.receipts(i64::MIN..=i64::MAX).await?.len(), 2);
+        assert!(
+            catalog
+                .db
+                .find_file_paths_matching(&[alias.display().to_string()])
+                .await?
+                .is_empty()
+        );
+        assert!(!live.borrow().serves(0));
+        assert_eq!(catalog.db.count_have_pieces(&topic).await?, (1, 1));
+        let (run, files) = page(&catalog, &roots, true).await?;
+        let rows = catalog.commit_scan_batch(files).await?;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            row?;
+        }
+        assert!(run.receipts(i64::MIN..=i64::MAX).await?.is_empty());
+        assert_eq!(
+            catalog.db.count_have_pieces(&topic).await?,
+            (if detached { 0 } else { 1 }, 1),
+            "detached={detached}"
+        );
+        assert_eq!(live.borrow().serves(0), !detached);
+        assert_eq!(
+            catalog
+                .db
+                .get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+                .await?
+                .files[0]
+                .disk_path,
+            if detached {
+                std::path::PathBuf::new()
+            } else {
+                alternate
+            }
+        );
+        run.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn displaced_copy_requires_fresh_proof_and_survives_outage() -> Result<()> {
     #[derive(Debug, Clone, Copy)]
     enum Replay {

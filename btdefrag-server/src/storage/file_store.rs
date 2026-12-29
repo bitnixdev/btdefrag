@@ -484,18 +484,32 @@ impl FileStore {
         // A different inode at the scanned name says nothing about
         // the old siblings. Give those bindings a chance to prove their
         // original content, without allowing ordinary edits to self-certify.
-        let remaining = match source {
-            EditSource::Receipt(displaced) if !displaced.is_empty() => {
-                let claim = files
+        let (proofs, remaining) = match source {
+            EditSource::Receipt(displaced) => {
+                let run = files
                     .first()
                     .and_then(|f| f.claim.as_ref())
-                    .context("missing displaced claim")?;
-                let siblings = displaced.iter().cloned().collect::<Vec<_>>();
-                Some(self.db.verify_remaining(&siblings, claim.run_id).await?)
+                    .context("missing edit claim")?
+                    .run_id;
+                anyhow::ensure!(
+                    files
+                        .iter()
+                        .all(|file| file.claim.as_ref().is_some_and(|claim| claim.run_id == run)),
+                    "mixed scan runs"
+                );
+                let remaining = if displaced.is_empty() {
+                    None
+                } else {
+                    let siblings = displaced.iter().cloned().collect::<Vec<_>>();
+                    Some(self.db.verify_remaining(&siblings, run).await?)
+                };
+                (
+                    self.db.verify_scan_alternates(&paths, run).await?,
+                    remaining,
+                )
             }
-            _ => None,
+            EditSource::Attachment => (self.db.verify_alternates(&paths).await?, None),
         };
-        let proofs = self.db.verify_alternates(&paths).await?;
         let mut conn = self.db.scan_writer().await?;
         let (mut tx, write) = timing_page.begin(&mut conn).await?;
         let mut edited = Vec::new();
@@ -503,10 +517,6 @@ impl FileStore {
         for file in &files {
             match (source, &file.claim) {
                 (EditSource::Receipt(_), Some(claim)) => {
-                    anyhow::ensure!(
-                        Some(claim.run_id) == files[0].claim.as_ref().map(|c| c.run_id),
-                        "mixed scan runs"
-                    );
                     displaced.extend(claim.consume_edit(&mut tx).await?)
                 }
                 (EditSource::Attachment, None) => {}
