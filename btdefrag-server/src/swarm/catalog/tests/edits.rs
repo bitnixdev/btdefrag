@@ -390,6 +390,94 @@ async fn recover_registration(
 }
 
 #[tokio::test]
+async fn stale_edit_after_overlapping_recovery_cannot_withdraw_resumed_file() -> Result<()> {
+    use futures::TryStreamExt;
+    use sha2::{Digest, Sha256};
+    for subtree in [false, true] {
+        let tmp = TempDir::new()?;
+        let base = tmp.path().canonicalize()?;
+        let database = base.join("catalog.db");
+        let open = |db| {
+            SeedCatalog::new(
+                db,
+                SwarmRoutes::default(),
+                [5; 20],
+                None,
+                Arc::new(TrackerClient::new()),
+            )
+        };
+        let mut catalog = open(OwnDb::connect(&database).await?);
+        let original = base.join("original");
+        let topic = seed(&mut catalog, &original, b"original bytes").await?;
+        let root = base.join("scan");
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested)?;
+        let roots = [root.display().to_string(), nested.display().to_string()];
+        let alias = nested.join("alias");
+        fs::hard_link(&original, &alias)?;
+        let changed = b"interrupted edit";
+        fs::write(&alias, changed)?;
+        let healthy = root.join("healthy");
+        fs::write(&healthy, b"unrelated addition")?;
+        let run = catalog.db.discovery(&roots, false).await?;
+        let rows = run.start().1.try_collect::<Vec<_>>().await?;
+        assert_eq!(rows.len(), 2);
+        let mut late = Vec::new();
+        for (path, _, observation) in rows {
+            if path == alias {
+                late.push(
+                    catalog
+                        .file_store
+                        .prepare_observed(&path, None, observation)
+                        .await?,
+                );
+            }
+        }
+        assert_eq!(late.len(), 1);
+        catalog.file_store.stage(&late).await?;
+        assert!(!catalog.active_swarms[&topic].current_view().serves(0));
+        let selected = original.display().to_string();
+        catalog.stop_file(&selected).await?;
+        let removed = if subtree { &nested } else { &alias };
+        catalog.detach_all(&[removed.display().to_string()]).await?;
+        fs::write(&original, b"original bytes")?;
+        drop(run);
+        drop(catalog);
+        let db = OwnDb::connect(&database).await?;
+        let status = recover_registration(open(db.clone()), &db).await?;
+        assert_eq!(status.phase, "done", "{status:?}");
+        assert!(db.interrupted_scans().await?.is_empty());
+        assert!(db.is_torrent_file_paused(&topic, 0).await?);
+        assert_eq!(db.count_have_pieces(&topic).await?, (0, 1));
+        assert_eq!(
+            db.find_file_paths_matching(&[healthy.display().to_string()])
+                .await?
+                .len(),
+            1
+        );
+        let mut catalog = open(db.clone());
+        catalog.resume_file(&selected).await?;
+        let live = catalog.active_swarms[&topic].subscribe();
+        assert!(live.borrow().serves(0));
+        // Deliver the saved page to the new owner after the old lease
+        // and its receipt are gone. No stale side effects, even in memory.
+        assert!(catalog.commit_scan_batch(late).await.is_err());
+        assert!(
+            live.borrow().serves(0),
+            "stale batch masked resumed sharing"
+        );
+        assert_eq!(db.count_have_pieces(&topic).await?, (1, 1));
+        assert!(
+            db.find_file_paths_matching(&[alias.display().to_string()])
+                .await?
+                .is_empty()
+        );
+        assert!(db.find_by_sha256(&Sha256::digest(changed)).await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn pending_stamp_belongs_to_receipt_not_replayed_input() -> Result<()> {
     use futures::TryStreamExt;
     let tmp = TempDir::new()?;

@@ -52,7 +52,7 @@ impl From<&std::fs::Metadata> for Stamp {
 
 #[derive(Default)]
 pub(crate) struct EditPaths {
-    pub(crate) guarded: std::collections::HashSet<String>,
+    guarded: std::collections::HashSet<String>,
     displaced: std::collections::HashSet<String>,
 }
 
@@ -532,7 +532,11 @@ impl FileStore {
         // A rejected edit must not consume its receipt or leave old piece
         // credit behind an apparently successful registration.
         let mut rows = Vec::with_capacity(files.len());
-        let (registered, _) = self.register(&mut tx, files).await?;
+        let guard = match source {
+            EditSource::Receipt(_) => Some(guarded),
+            EditSource::Attachment => None,
+        };
+        let (registered, _) = self.register_guarded(&mut tx, files, guard).await?;
         for result in registered {
             match result {
                 Ok(mut row) => {
@@ -622,6 +626,15 @@ impl FileStore {
         tx: &mut sqlx::SqliteConnection,
         files: Vec<PreparedFile>,
     ) -> Result<(Vec<Result<Registration>>, bool)> {
+        self.register_guarded(tx, files, None).await
+    }
+
+    async fn register_guarded(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        files: Vec<PreparedFile>,
+        guard: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(Vec<Result<Registration>>, bool)> {
         let mut rows = Vec::with_capacity(files.len());
         let mut matching = Vec::new();
         let started = std::time::Instant::now();
@@ -634,6 +647,19 @@ impl FileStore {
             .filter_map(|(slot, file)| Some((slot, file.claim.as_ref()?, file.path.as_str())))
             .collect::<Vec<_>>();
         let revoked = Claim::revoked(tx, &claims).await?;
+        // Staging already masked the durable withdrawals. Only extend
+        // that gate to the preflight aliases after consuming every receipt
+        // and validating the whole page under this writer. A stale page
+        // must not revoke a newer, independently verified live view.
+        if let Some(paths) = guard {
+            anyhow::ensure!(
+                revoked.is_empty(),
+                "scan observation superseded or detached"
+            );
+            if let Some(live) = &self.withdrawals {
+                live.withdraw(paths);
+            }
+        }
         for (slot, file) in files.into_iter().enumerate() {
             let PreparedFile {
                 path,
