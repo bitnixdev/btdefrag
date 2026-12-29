@@ -1,6 +1,6 @@
 //! A route owns the filters, selections and opaque page keys. Only short-lived
 //! interaction state (draft text, small-screen panes and timers) stays here.
-use super::{Route, TextEdit, Tx, UiState};
+use super::{InfoHashHex, Route, TextEdit, Tx, UiState};
 use btdefrag_web_types::{BrowsePage, BrowseQuery, BrowseView, FileFilter, MemberFilter};
 use std::time::Duration;
 
@@ -302,6 +302,16 @@ impl BrowseControls {
 impl UiState {
     pub(crate) fn browse_route(&self) -> Route {
         Route::browse(self.view.controls.browse.last.clone())
+    }
+
+    pub(crate) fn verified_files_route(&self, torrent: &InfoHashHex) -> Route {
+        let mut q = self.view.controls.browse.last.clone();
+        if q.view != BrowseView::Torrents {
+            q = BrowseAction::View(BrowseView::Torrents).apply(q, None);
+        }
+        let mut q = BrowseAction::Torrent(torrent.full().to_owned()).apply(q, None);
+        q.subset = MemberFilter::HasPieces;
+        Route::browse(q)
     }
 
     pub(crate) fn pane(&self) -> Pane {

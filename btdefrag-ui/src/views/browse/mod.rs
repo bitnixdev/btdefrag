@@ -79,7 +79,7 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
     let width = w - tree - side - rail;
     let mut body = col().w_full().min_h(0.);
     if let Some(strip) = header::scope(s, q, page, p, tree == 0., w) {
-        body = body.child(strip);
+        body = body.child(strip.key("browse-scope"));
     }
     if tree == 0. && s.pane() == Pane::Folders {
         return body.child(filters::tree(q, page, p, true).grow(1.).shrink());
@@ -94,7 +94,12 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
                 .shrink(),
         );
     }
-    let mut panes = row().w_full().grow(1.).shrink().min_h(0.);
+    let mut panes = row()
+        .key("browse-panes")
+        .w_full()
+        .grow(1.)
+        .shrink()
+        .min_h(0.);
     if tree > 0. {
         panes = panes.child(filters::tree(q, page, p, false).w(tree));
     }

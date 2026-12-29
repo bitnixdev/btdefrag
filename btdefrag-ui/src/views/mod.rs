@@ -65,10 +65,12 @@ fn scroll() -> El {
         .scroll(Default::default())
 }
 
+const TWO_PANES: f32 = 840.;
+
 /// On phones a single scroll surface keeps both sets of controls reachable.
 fn columns(width: f32, main: El, aside: El) -> El {
     let p = Palette::browse();
-    if width < 840. {
+    if width < TWO_PANES {
         return scroll().child(main).child(aside);
     }
     row().w_full().min_h(0.).child(scroll().child(main)).child(

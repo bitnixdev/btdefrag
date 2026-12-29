@@ -495,6 +495,88 @@ fn shared_navigation_restores_the_selected_file_after_detail_and_settings_errors
 }
 
 #[test]
+fn torrent_details_reach_piece_matches_and_trackers_across_a_long_manifest() {
+    for width in [320., 390., 820., 1280.] {
+        let fake = FakeBackend::new();
+        let q = BrowseQuery {
+            folder: "/atlas/".into(),
+            q: "linux".into(),
+            torrent: sample_hash().into(),
+            file: "ab".repeat(32),
+            results: ">Set A".into(),
+            members: ">64".into(),
+            subset: MemberFilter::All,
+            ..Default::default()
+        };
+        let mut rt = boot(&fake, Route::browse(q.clone()), width);
+        rt.click("torrent-details");
+        let mut data = sample_torrent(false);
+        let list = &mut Arc::make_mut(&mut data).inactive_files;
+        let first = list[0].clone();
+        list.extend((3..512).map(|i| crate::domain::InactiveFileItem {
+            file_index: FileIndex::new(i),
+            path_in_torrent: format!("folder/file-{i}.bin"),
+            ..first.clone()
+        }));
+        assert!(fake.reply_next_torrent(Ok(data)));
+        let _ = rt.frame(0.064);
+        assert!(
+            !rt.accessibility_json()
+                .to_string()
+                .contains("folder/file-256.bin")
+        );
+        if width < 840. {
+            rt.click("torrent-info-jump");
+            rt.click("download-file-511");
+            assert!(matches!(
+                fake.history().last(),
+                Some(FakeRequest::Action {
+                    action: ActionKind::DownloadFile { hash, file_index },
+                    ..
+                }) if hash.full() == sample_hash() && *file_index == FileIndex::new(511)
+            ));
+            rt.click("torrent-back-to-files");
+        }
+        rt.click("torrent-has-pieces");
+        assert_eq!(
+            latest(&fake),
+            BrowseQuery {
+                subset: MemberFilter::HasPieces,
+                file: String::new(),
+                members: String::new(),
+                ..q
+            }
+        );
+    }
+}
+
+#[test]
+fn piece_links_drop_file_only_filters_and_cursors_when_switching_views() {
+    let fake = FakeBackend::new();
+    let files = BrowseQuery {
+        view: BrowseView::Files,
+        has: FileFilter::Unmatched,
+        results: ">disk".into(),
+        file: "ab".repeat(32),
+        paths: ">path".into(),
+        sources: ">source".into(),
+        folder: "/atlas/".into(),
+        ..Default::default()
+    };
+    let rt = boot(&fake, Route::browse(files), 390.);
+    assert_eq!(
+        rt.state
+            .verified_files_route(&sample_torrent(false).info_hash),
+        Route::browse(BrowseQuery {
+            folder: "/atlas/".into(),
+            torrent: sample_hash().into(),
+            subset: MemberFilter::HasPieces,
+            ..Default::default()
+        })
+    );
+}
+
+#[test]
 fn narrow_screen_deep_links_open_the_file_or_the_target_manifest() {
     for (subset, inspector) in [(MemberFilter::Matched, true), (MemberFilter::All, false)] {
         let fake = FakeBackend::new();

@@ -3,6 +3,8 @@ use crate::domain::{
     ActionKind, ContributingFileItem, DownloadingFileItem, FileHash, FileIndex, InactiveFileItem,
     TorrentDetailViewData, TorrentStatus,
 };
+use rune::GrowthSpec;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct TorrentDetailView;
@@ -29,7 +31,7 @@ impl View for TorrentDetailView {
     }
 }
 
-fn detail(kit: &Kit, state: &UiState, data: &TorrentDetailViewData, width: f32) -> El {
+fn detail(kit: &Kit, state: &UiState, data: &Arc<TorrentDetailViewData>, width: f32) -> El {
     let p = Palette::browse();
     let mut main = col().w_full().child(header(state, data, width));
     if data.is_resolving_magnet() {
@@ -68,19 +70,31 @@ fn detail(kit: &Kit, state: &UiState, data: &TorrentDetailViewData, width: f32) 
         )));
         if data.tracked_files.is_empty() {
             main = main.child(empty("No tracked files"));
+        } else {
+            main = main.child(file_rows(
+                data,
+                "tracked-file",
+                116.,
+                |t| &t.tracked_files,
+                |f| f.file_index,
+                tracked,
+            ));
         }
-        main = main.children(data.tracked_files.iter().map(|f| tracked(state, data, f)));
         if !data.downloading_files.is_empty() {
+            let kit = kit.clone();
             main = main
                 .child(band(format!(
                     "Downloading ({})",
                     data.downloading_files.len()
                 )))
-                .children(
-                    data.downloading_files
-                        .iter()
-                        .map(|d| downloading(kit, state, d)),
-                );
+                .child(file_rows(
+                    data,
+                    "downloading-file",
+                    110.,
+                    |t| &t.downloading_files,
+                    |f| f.file_index,
+                    move |state, _, f| downloading(&kit, state, f),
+                ));
         }
         if !data.inactive_files.is_empty() {
             main = main
@@ -88,14 +102,54 @@ fn detail(kit: &Kit, state: &UiState, data: &TorrentDetailViewData, width: f32) 
                     "Available Files ({})",
                     data.inactive_files.len()
                 )))
-                .children(
-                    data.inactive_files
-                        .iter()
-                        .map(|f| available(state, data, f)),
-                );
+                .child(file_rows(
+                    data,
+                    "inactive-file",
+                    74.,
+                    |t| &t.inactive_files,
+                    |f| f.file_index,
+                    available,
+                ));
         }
     }
-    columns(width, main.key("torrent-detail-view"), inspector(data))
+    columns(
+        width,
+        main.key("torrent-detail-view"),
+        inspector(data, width),
+    )
+}
+
+// The row key and its actions refer to the same snapshot and original file index.
+// Rune measures wrapped names and multiple paths as they enter the viewport.
+fn file_rows<T: 'static>(
+    data: &Arc<TorrentDetailViewData>,
+    section: &'static str,
+    height: f32,
+    files: fn(&TorrentDetailViewData) -> &[T],
+    index: fn(&T) -> FileIndex,
+    render: impl Fn(&UiState, &TorrentDetailViewData, &T) -> El + 'static,
+) -> El {
+    let keys = Arc::clone(data);
+    let rows = Arc::clone(data);
+    col()
+        .w_full()
+        .key(section)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            files(data).len(),
+            height,
+            move |_: &UiState, i| format!("{section}-{}", index(&files(&keys)[i])).into(),
+            move |state, i| render(state, &rows, &files(&rows)[i]),
+        )
+}
+
+fn jump(title: &str, key: &'static str, target: &'static str, focus: &'static str) -> El {
+    button(title, Palette::browse())
+        .key(key)
+        .on_press(move |_: &mut UiState, tx: &mut Tx| {
+            tx.scroll_key_to(target, 0.);
+            tx.focus(focus, tx.focus_visible());
+        })
 }
 
 fn header(state: &UiState, data: &TorrentDetailViewData, width: f32) -> El {
@@ -155,31 +209,61 @@ fn header(state: &UiState, data: &TorrentDetailViewData, width: f32) -> El {
     } else {
         None
     };
-    if let Some(control) = transfer {
-        if width >= 540. {
-            block = block.child(
-                row()
-                    .w_full()
-                    .gap(12.)
-                    .items_center()
-                    .child(flex().child(title))
-                    .child(control),
-            );
-        } else {
-            block = block.child(title);
+    if width < 540. {
+        block = block.child(title).child(summary);
+        summary = line().gap(6.);
+        if let Some(control) = transfer {
             summary = summary.child(control);
         }
+    } else if let Some(control) = transfer {
+        block = block.child(
+            row()
+                .w_full()
+                .gap(12.)
+                .items_center()
+                .child(flex().child(title))
+                .child(control),
+        );
     } else {
         block = block.child(title);
+    }
+    if !data.can_cancel_magnet() {
+        let route = state.verified_files_route(hash);
+        summary = summary.child(
+            button("Has pieces", p)
+                .key("torrent-has-pieces")
+                .help("Browse files with at least one verified piece in this torrent")
+                .href(route.canonical_path())
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                    s.navigate(route.clone(), true, tx);
+                }),
+        );
+    }
+    if width < TWO_PANES {
+        summary = summary.child(jump(
+            "Info & trackers",
+            "torrent-info-jump",
+            "torrent-info",
+            "torrent-back-to-files",
+        ));
     }
     block.child(summary)
 }
 
-fn inspector(data: &TorrentDetailViewData) -> El {
+fn inspector(data: &TorrentDetailViewData, width: f32) -> El {
     let p = Palette::browse();
+    let mut heading = band("Torrent details").key("torrent-info");
+    if width < TWO_PANES {
+        heading = heading.child(el().grow(1.)).child(jump(
+            "Back to top",
+            "torrent-back-to-files",
+            "torrent-header",
+            "torrent-info-jump",
+        ));
+    }
     let mut panel = col()
         .w_full()
-        .child(band("Torrent details"))
+        .child(heading)
         .child(
             item().child(label("INFO HASH", SMALL, p.dim)).child(
                 label(data.info_hash.full(), NUM, p.ink)
@@ -234,7 +318,6 @@ fn tracked(state: &UiState, torrent: &TorrentDetailViewData, file: &Contributing
         stats = stats.child(status("Complete", p.good));
     }
     let mut entry = item()
-        .key(format!("tracked-file-{}", file.file_index))
         .child(file_header(
             &file.path_in_torrent,
             file.sha256.as_ref(),
@@ -277,7 +360,6 @@ fn downloading(kit: &Kit, state: &UiState, file: &DownloadingFileItem) -> El {
     let p = Palette::browse();
     let summary = file.progress.summary();
     item()
-        .key(format!("downloading-file-{}", file.file_index))
         .child(file_header(&file.path_in_torrent, None, file.file_index))
         .child(
             line()
@@ -315,7 +397,6 @@ fn available(state: &UiState, torrent: &TorrentDetailViewData, file: &InactiveFi
         file_index: file.file_index,
     };
     item()
-        .key(format!("inactive-file-{}", file.file_index))
         .child(file_header(&file.path_in_torrent, None, file.file_index))
         .child(
             line()
