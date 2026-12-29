@@ -96,10 +96,16 @@ impl Identity {
                 Some(scan) => Some(scan.admission().await?),
                 None => None,
             };
+            // Dropping a JoinSet does not cancel a running blocking task.
+            // Stop at a buffer boundary; keep its permit until the reader exits.
+            let stop = tokio_util::sync::CancellationToken::new();
+            let _cancel = stop.clone().drop_guard();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let (sha, root, size, inode, device, mtime) = FileDigest::new(&canonical)
-                    .hash_counted(scan.as_ref().map(|scan| &scan.bytes))?;
+                    .hash_until(scan.as_ref().map(|scan| &scan.bytes), || {
+                        stop.is_cancelled()
+                    })?;
                 ensure!(
                     stamp
                         == Stamp {

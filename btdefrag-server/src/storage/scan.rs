@@ -146,14 +146,28 @@ impl ScanBatch {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct PausedScan;
-impl std::fmt::Display for PausedScan {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("scan paused; progress saved")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanStop {
+    Pause,
+    Cancel,
+}
+impl ScanStop {
+    pub(crate) fn phase(self) -> &'static str {
+        match self {
+            Self::Pause => "paused",
+            Self::Cancel => "cancelled",
+        }
     }
 }
-impl std::error::Error for PausedScan {}
+impl std::fmt::Display for ScanStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pause => "scan paused; progress saved",
+            Self::Cancel => "scan cancelled; completed registrations kept",
+        })
+    }
+}
+impl std::error::Error for ScanStop {}
 
 /// Result of a directory scan.
 #[derive(Default)]

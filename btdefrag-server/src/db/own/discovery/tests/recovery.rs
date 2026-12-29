@@ -4,6 +4,38 @@ use super::*;
 use crate::storage::file_store::PreparedFile;
 use std::path::Path;
 
+#[tokio::test]
+async fn cancelled_scan_survives_interrupted_cleanup_and_allows_fresh_request() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db_path = temp.path().join("catalog.db");
+    let file = temp.path().join("input");
+    std::fs::write(&file, b"not registered")?;
+    let roots = [file.display().to_string()];
+    let db = OwnDb::connect(&db_path).await?;
+    let run = db.discovery(&roots, false).await?;
+    let mut rows = run.start().1.try_collect::<Vec<_>>().await?;
+    let (path, _, observation) = rows.pop().unwrap();
+    let store = crate::storage::file_store::FileStore::new(db.clone());
+    let prepared = store.prepare_observed(&path, None, observation).await?;
+    db.execute_raw("CREATE TRIGGER hold_cleanup BEFORE DELETE ON scan_observations BEGIN SELECT RAISE(ABORT,'interrupted cleanup'); END").await?;
+    assert!(run.cancel(run.id, run.lease()).await?);
+    assert!(store.stage(&[prepared]).await.is_err());
+    let id = run.id;
+    assert!(run.finish().await.is_err());
+    db.pool.close().await;
+    let db = OwnDb::connect(&db_path).await?;
+    assert!(db.interrupted_scans().await?.is_empty());
+    assert!(db.unfinished_scans(None, None).await?.runs.is_empty());
+    assert_eq!(db.count_managed_files().await?, 0);
+    assert_eq!(std::fs::read(&file)?, b"not registered");
+    db.execute_raw("DROP TRIGGER hold_cleanup").await?;
+    let fresh = db.discovery(&roots, false).await?;
+    assert_ne!(fresh.id, id);
+    assert_eq!(fresh.start().1.try_collect::<Vec<_>>().await?.len(), 1);
+    fresh.finish().await?;
+    Ok(())
+}
+
 /// Exercise the full-size SQLite queue without allocating half a million files.
 #[tokio::test]
 #[ignore = "manual library scale check; temporary SQLite database"]

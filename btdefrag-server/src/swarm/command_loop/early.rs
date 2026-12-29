@@ -21,7 +21,7 @@ pub(super) struct Early {
     work: JoinSet<Result<Completed>>,
     invalidated: bool,
     deferred: bool,
-    paused: bool,
+    stopped: Option<crate::storage::scan::ScanStop>,
 }
 
 impl Early {
@@ -32,7 +32,7 @@ impl Early {
         !self.work.is_empty()
     }
     pub(super) fn ready(&self) -> bool {
-        !self.deferred && !self.paused && self.run.is_some() && !self.busy()
+        !self.deferred && self.stopped.is_none() && self.run.is_some() && !self.busy()
     }
     pub(super) fn first_match(&self) -> impl Future<Output = ()> + use<> {
         let run = self.run.clone();
@@ -50,11 +50,19 @@ impl Early {
         self.deferred = true;
     }
 
-    pub(super) async fn pause(&mut self, id: i64, lease: i64) -> Result<()> {
+    pub(super) async fn stop(
+        &mut self,
+        id: i64,
+        lease: i64,
+        action: crate::storage::scan::ScanStop,
+    ) -> Result<()> {
         if let Some(run) = &self.run
-            && run.pause(id, lease).await?
+            && match action {
+                crate::storage::scan::ScanStop::Pause => run.pause(id, lease).await?,
+                crate::storage::scan::ScanStop::Cancel => run.cancel(id, lease).await?,
+            }
         {
-            self.paused = true;
+            self.stopped = Some(action);
             return Ok(());
         }
         Err(crate::swarm::catalog::CatalogError::conflict(
@@ -63,8 +71,8 @@ impl Early {
         .into())
     }
 
-    pub(super) fn paused(&self) -> bool {
-        self.paused
+    pub(super) fn stopped(&self) -> Option<crate::storage::scan::ScanStop> {
+        self.stopped
     }
 
     pub(super) fn schedule(&mut self, catalog: &SeedCatalog) {

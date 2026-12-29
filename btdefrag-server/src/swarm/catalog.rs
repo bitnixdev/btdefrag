@@ -250,6 +250,15 @@ impl SeedCatalog {
         Ok((existed, label))
     }
 
+    pub(super) async fn cancel_saved_scan(&self, id: i64, lease: i64) -> Result<()> {
+        if !self.db.cancel_scan(id, lease).await? {
+            return Err(
+                CatalogError::conflict("Scan is no longer current. Refresh the list.").into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn directory_scan(&self) -> DirectoryScan {
         DirectoryScan::using(self.file_store.clone(), self.capacity.clone())
     }

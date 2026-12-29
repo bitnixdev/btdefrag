@@ -34,6 +34,15 @@ pub(crate) use recovery::Resume;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug)]
+pub(crate) struct CancellationBlocked;
+impl std::fmt::Display for CancellationBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This scan still protects files awaiting verification. Finish or resume it before discarding the checkpoint.")
+    }
+}
+impl std::error::Error for CancellationBlocked {}
+
 const PAGE: usize = 128;
 
 #[derive(Clone)]
@@ -132,6 +141,46 @@ impl OwnDb {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    // Retirement, not physical deletion, fences every producer. Never
+    // discard the only evidence protecting a live binding, including
+    // frozen additive stamps left by a rolled-back late withdrawal.
+    pub(crate) async fn cancel_scan(&self, id: i64, lease: i64) -> Result<bool> {
+        let mut writer = self.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        let retired=sqlx::query("UPDATE scan_runs SET retired=1,lease=lease+1
+            WHERE id=?1 AND lease=?2 AND retired=0
+            AND NOT EXISTS(SELECT 1 FROM scan_refreshes WHERE run_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM scan_ready r WHERE r.run_id=?1 AND (
+                EXISTS(SELECT 1 FROM torrent_files WHERE disk_path=r.canonical)
+                OR EXISTS(SELECT 1 FROM file_locations fl JOIN torrent_files tf ON tf.disk_path=fl.path
+                    WHERE fl.device=r.staged_device AND fl.inode=r.staged_inode)
+                OR EXISTS(SELECT 1 FROM scan_guard_paths g JOIN torrent_files tf ON tf.disk_path=g.path
+                    WHERE g.receipt=r.id)))")
+            .bind(id).bind(lease).execute(&mut *tx).await?;
+        if retired.rows_affected() == 0 {
+            let current: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM scan_runs WHERE id=? AND lease=? AND retired=0)",
+            )
+            .bind(id)
+            .bind(lease)
+            .fetch_one(&mut *tx)
+            .await?;
+            if current {
+                return Err(CancellationBlocked.into());
+            }
+            return Ok(false);
+        }
+        tx.commit().await?;
+        drop(writer);
+        let db = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = db.reclaim_scan(id).await {
+                log::warn!("cancelled scan cleanup deferred to next scan: {error:#}");
+            }
+        });
+        Ok(true)
     }
 
     /// Only the catalog's single active Scan may resume a matching request.
@@ -239,6 +288,13 @@ impl Batch {
 }
 
 impl Discovery {
+    pub(crate) async fn cancel(&self, id: i64, lease: i64) -> Result<bool> {
+        if self.id != id || self.lease != lease {
+            return Ok(false);
+        }
+        self.db.cancel_scan(id, lease).await
+    }
+
     pub(crate) fn lease(&self) -> i64 {
         self.lease
     }

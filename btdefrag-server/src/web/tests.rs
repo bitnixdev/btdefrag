@@ -295,7 +295,10 @@ async fn pause_scan_during_progress_backpressure_keeps_verified_sharing_live() -
         .await??
         .err()
         .unwrap();
-    assert!(err.is::<crate::storage::scan::PausedScan>());
+    assert_eq!(
+        err.downcast_ref::<crate::storage::scan::ScanStop>(),
+        Some(&crate::storage::scan::ScanStop::Pause)
+    );
     assert!(db.unfinished_scans(None, None).await?.runs[0].paused);
     assert!(db.interrupted_scans().await?.is_empty());
     assert!(routes.http_seed(&topic).await.is_some());
@@ -309,6 +312,27 @@ async fn pause_scan_during_progress_backpressure_keeps_verified_sharing_live() -
             .status(),
         StatusCode::CONFLICT
     );
+    let paused = db.unfinished_scans(None, None).await?.runs.remove(0);
+    let cancel = |lease| server.url(&format!("/api/scans/{}/cancel?lease={lease}", paused.id));
+    assert_eq!(
+        server
+            .client
+            .post(cancel(active.lease))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    server
+        .client
+        .post(cancel(paused.lease))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(db.unfinished_scans(None, None).await?.runs.is_empty());
+    assert!(db.saved_scan(paused.id, paused.lease).await?.is_none());
+    assert_eq!(db.count_managed_files().await?, 2);
+    assert!(routes.http_seed(&topic).await.is_some());
     drop((progress, server, tx));
     tokio::time::timeout(Duration::from_secs(5), task).await??;
     Ok(())

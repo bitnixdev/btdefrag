@@ -626,6 +626,51 @@ fn composer_section(kit: &Kit, state: &UiState) -> Option<El> {
     }
 }
 
+fn cancel_scan(kit: &Kit, state: &UiState, id: i64, lease: i64, disabled: bool) -> El {
+    let action = ActionKind::CancelScan { id, lease };
+    let pending = state.is_action_pending(&action.key());
+    let confirm = state.confirming_scan(id, lease);
+    let label = if pending {
+        "Cancelling…"
+    } else if confirm {
+        "Discard checkpoint"
+    } else {
+        "Cancel scan"
+    };
+    let button = Button::new(label)
+        .control_size(ControlSize::Small)
+        .skin(ButtonSkin::for_variant(kit, ButtonVariant::Danger))
+        .disabled(disabled || pending)
+        .on_press(move |s: &mut UiState| {
+            if confirm {
+                s.trigger_action(action.clone());
+            } else {
+                s.confirm_scan_cancel(Some((id, lease)));
+            }
+        })
+        .build(kit)
+        .key(format!("cancel-scan-{id}"));
+    if !confirm {
+        return button;
+    }
+    let keep = Button::new("Keep scan")
+        .control_size(ControlSize::Small)
+        .skin(ButtonSkin::for_variant(kit, ButtonVariant::Neutral))
+        .on_press(|s: &mut UiState| s.confirm_scan_cancel(None))
+        .build(kit)
+        .key(format!("keep-scan-{id}"));
+    col()
+        .gap(6.)
+        .child(
+            text("You won’t be able to resume this scan. Registered files stay in your library.")
+                .font(kit.ty.text_small)
+                .color(TEXT_WARN)
+                .wrap()
+                .w_full(),
+        )
+        .child(row().gap(8.).flex_wrap().child(keep).child(button))
+}
+
 fn unfinished_scans(
     kit: &Kit,
     state: &UiState,
@@ -703,7 +748,15 @@ fn unfinished_scans(
                 id: run.id,
                 lease: run.lease,
             };
-            let busy = active || state.is_action_pending(&action.key());
+            let busy = active
+                || state.is_action_pending(&action.key())
+                || state.is_action_pending(
+                    &ActionKind::CancelScan {
+                        id: run.id,
+                        lease: run.lease,
+                    }
+                    .key(),
+                );
             let button = Button::new("Resume scan")
                 .control_size(ControlSize::Small)
                 .skin(ButtonSkin::for_variant(kit, ButtonVariant::Neutral))
@@ -738,7 +791,20 @@ fn unfinished_scans(
             }
             item = item.child(controls);
         }
-        list = list.child(item);
+        let resuming = state.is_action_pending(
+            &ActionKind::ResumeScan {
+                id: run.id,
+                lease: run.lease,
+            }
+            .key(),
+        );
+        list = list.child(item.child(cancel_scan(
+            kit,
+            state,
+            run.id,
+            run.lease,
+            active || resuming,
+        )));
     }
     if page.runs.is_empty() {
         list = list.child(
@@ -779,7 +845,7 @@ fn scan_status_card(kit: &Kit, state: &UiState, scan: &ScanStatusItem) -> El {
         BadgeVariant::Danger
     } else if scan.active {
         BadgeVariant::Accent
-    } else if scan.phase == "paused" || !scan.errors.is_empty() {
+    } else if matches!(scan.phase.as_str(), "paused" | "cancelled") || !scan.errors.is_empty() {
         BadgeVariant::Warning
     } else {
         BadgeVariant::Success
@@ -855,13 +921,21 @@ fn scan_status_card(kit: &Kit, state: &UiState, scan: &ScanStatusItem) -> El {
         let pause = Button::new(if pending { "Pausing…" } else { "Pause scan" })
             .control_size(ControlSize::Small)
             .skin(ButtonSkin::for_variant(kit, ButtonVariant::Neutral))
-            .disabled(pending)
+            .disabled(
+                pending || state.is_action_pending(&ActionKind::CancelScan { id, lease }.key()),
+            )
             .on_press(move |s: &mut UiState| {
                 s.trigger_action(action.clone());
             })
             .build(kit)
             .key(format!("pause-scan-{id}"));
-        card = card.child(row().child(pause));
+        card = card.child(
+            row()
+                .gap(8.)
+                .flex_wrap()
+                .child(pause)
+                .child(cancel_scan(kit, state, id, lease, pending)),
+        );
     }
     if let Some(line) = scan.throughput() {
         card = card.child(text(line).font(kit.ty.text_small));

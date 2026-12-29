@@ -417,6 +417,9 @@ async fn retained_edit_rejects_pause_takeover_and_duplicate_delivery() -> Result
     let id = db.interrupted_scans().await?.remove(0).run_id();
     assert!(run.pause(id, run.lease()).await?);
     assert!(db.interrupted_scans().await?.is_empty());
+    let paused = db.unfinished_scans(None, None).await?.runs.remove(0);
+    let blocked = db.cancel_scan(id, paused.lease).await.unwrap_err();
+    assert!(blocked.is::<crate::db::own::discovery::CancellationBlocked>());
     let mut current = None;
     for page in [file, delayed] {
         // The receipt still matches the old claim. Only the lease

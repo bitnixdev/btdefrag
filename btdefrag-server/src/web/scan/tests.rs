@@ -143,7 +143,7 @@ fn paused_is_not_failure_or_success() {
     let tracker = ScanTracker::new();
     tracker.try_start("root".into()).unwrap();
     tracker.record_progress(sample(12, 3, 1));
-    tracker.interrupted(&crate::storage::scan::PausedScan.into());
+    tracker.interrupted(&crate::storage::scan::ScanStop::Pause.into());
     let status = tracker.snapshot().unwrap();
     assert!(!status.active && status.error.is_none());
     assert_eq!(status.phase, "paused");

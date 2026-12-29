@@ -258,10 +258,9 @@ impl ScanTracker {
 
     pub(super) fn record_progress(&self, progress: ScanProgress) {
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
-        let Some(tracked) = guard
-            .as_mut()
-            .filter(|t| t.status.active && t.status.phase != "paused")
-        else {
+        let Some(tracked) = guard.as_mut().filter(|t| {
+            t.status.active && !matches!(t.status.phase.as_str(), "paused" | "cancelled")
+        }) else {
             return;
         };
         let status = &mut tracked.status;
@@ -404,30 +403,23 @@ impl ScanTracker {
 
     // Keep admission reserved until the catalog finishes restoring its
     // swarms. Ignore buffered progress from the aborted producer.
-    pub(crate) fn paused_during_startup(&self) {
+    pub(crate) fn stopped_during_startup(&self, stop: crate::storage::scan::ScanStop) {
         if let Some(t) = self.inner.lock().expect("scan tracker poisoned").as_mut() {
-            t.status.phase = "paused".into();
+            t.status.phase = stop.phase().into();
             t.status.current_path.clear();
         }
     }
 
     pub(crate) fn interrupted(&self, error: &anyhow::Error) {
-        if error.is::<crate::storage::scan::PausedScan>() {
-            self.finish_interrupted(None);
-        } else {
-            self.finish_interrupted(Some(format!("{error:#}")));
-        }
-    }
-
-    fn finish_interrupted(&self, message: Option<String>) {
+        let stop = error.downcast_ref::<crate::storage::scan::ScanStop>();
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
         if let Some(tracked) = guard.as_mut() {
             tracked.status = tracked.snapshot();
             let status = &mut tracked.status;
             status.active = false;
-            status.phase = if message.is_none() { "paused" } else { "error" }.to_owned();
+            status.phase = stop.map_or("error", |s| s.phase()).to_owned();
             status.current_path.clear();
-            status.error = message;
+            status.error = stop.is_none().then(|| format!("{error:#}"));
         }
     }
 }

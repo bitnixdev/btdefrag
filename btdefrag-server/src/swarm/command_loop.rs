@@ -109,7 +109,7 @@ impl SeedingLoop {
         let startup = self.recovery.is_some().then_some(startup_rx);
         let intake = async move {
             while let Some(cmd) = incoming.recv().await {
-                let cmd = if matches!(cmd, Command::PauseScan { .. }) && !startup_tx.is_closed() {
+                let cmd = if matches!(cmd, Command::StopScan { .. }) && !startup_tx.is_closed() {
                     match startup_tx.send(cmd).await {
                         Ok(()) => continue,
                         Err(e) => e.0,
@@ -232,6 +232,15 @@ impl SeedingLoop {
                 else => break,
             };
             let (request, progress_tx, reply) = match cmd {
+                Command::StopScan {
+                    action: crate::storage::scan::ScanStop::Cancel,
+                    id,
+                    lease,
+                    reply,
+                } => {
+                    let _ = reply.send(self.catalog.cancel_saved_scan(id, lease).await);
+                    continue;
+                }
                 Command::Scan {
                     paths,
                     include_dotfiles,
@@ -307,15 +316,15 @@ impl SeedingLoop {
                     }
                     Some(run) = lease.recv() => early.start(run),
                     command = controls.recv() => {
-                        let Some(Command::PauseScan {id,lease: expected,reply})=command else {
+                        let Some(Command::StopScan {id,lease: expected,reply,action})=command else {
                             if !restored {restore.await;}
                             break;
                         };
                         if let Ok(run)=lease.try_recv(){early.start(run);}
-                        let result=early.pause(id,expected).await;
+                        let result=early.stop(id,expected,action).await;
                         if result.is_ok(){
                             work.abort_all();
-                            tracker.paused_during_startup();
+                            tracker.stopped_during_startup(action);
                         }
                         let _=reply.send(result);
                     }
@@ -327,10 +336,10 @@ impl SeedingLoop {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
-            if early.paused() {
+            if let Some(stop) = early.stopped() {
                 // Dropping both JoinSets aborts registration and speculative
                 // matching. The new lease already fences any detached work.
-                return Err(crate::storage::scan::PausedScan.into());
+                return Err(stop.into());
             }
             if !early.busy()
                 && let Some(done) = registration.take()
@@ -438,8 +447,14 @@ impl SeedingLoop {
         early: &mut early::Early,
         detached: &mut Vec<([u8; 20], Vec<String>)>,
     ) {
-        if let Command::PauseScan { id, lease, reply } = other {
-            let result = early.pause(id, lease).await;
+        if let Command::StopScan {
+            id,
+            lease,
+            reply,
+            action,
+        } = other
+        {
+            let result = early.stop(id, lease, action).await;
             let _ = reply.send(result);
             return;
         }
@@ -815,7 +830,7 @@ impl SeedingLoop {
                 let _ = reply.send(result);
             }
 
-            Command::PauseScan { reply, .. } => {
+            Command::StopScan { reply, .. } => {
                 let _ = reply.send(Err(crate::swarm::catalog::CatalogError::conflict(
                     "Scan is no longer registering files.",
                 )
@@ -869,62 +884,71 @@ mod tests {
 
     #[tokio::test]
     async fn pause_recovery_while_seed_restoration_owns_catalog() -> anyhow::Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
-        std::fs::write(root.join("new"), b"registered during restore")?;
-        let db = OwnDb::connect_in_memory().await?;
-        let run = db.discovery(&[root.display().to_string()], false).await?;
-        let catalog = SeedCatalog::new(
-            db.clone(),
-            SwarmRoutes::default(),
-            [1; 20],
-            None,
-            Arc::new(TrackerClient::new()),
-        );
-        let (tx, rx) = CommandQueue::channel(4);
-        let (events, _) = tokio::sync::broadcast::channel(8);
-        let tracker = ScanTracker::default();
-        let mut actor = SeedingLoop::new(catalog, rx, events)
-            .with_scan_recovery(&db, tracker.clone())
-            .await?;
-        let (release, gate) = oneshot::channel();
-        actor.restore_gate = Some(gate);
-        let task = tokio::spawn(actor.run());
-        let limit = std::time::Duration::from_secs(5);
-        let (id, lease) = tokio::time::timeout(limit, async {
-            loop {
-                if let Some(status) = tracker.snapshot()
-                    && status.files_registered == 1
-                {
-                    let pipeline = status.pipeline.unwrap();
-                    break (pipeline.run_id.unwrap(), pipeline.lease.unwrap());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await?;
-        for expected in [run.lease(), lease] {
-            let (reply, result) = oneshot::channel();
-            tx.send(Command::PauseScan {
-                id,
-                lease: expected,
-                reply,
-            })
-            .await
-            .unwrap();
-            assert_eq!(
-                tokio::time::timeout(limit, result).await??.is_ok(),
-                expected == lease
+        use crate::storage::scan::ScanStop;
+        for action in [ScanStop::Pause, ScanStop::Cancel] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path().canonicalize()?;
+            std::fs::write(root.join("new"), b"registered during restore")?;
+            let db = OwnDb::connect_in_memory().await?;
+            let run = db.discovery(&[root.display().to_string()], false).await?;
+            let catalog = SeedCatalog::new(
+                db.clone(),
+                SwarmRoutes::default(),
+                [1; 20],
+                None,
+                Arc::new(TrackerClient::new()),
             );
+            let (tx, rx) = CommandQueue::channel(4);
+            let (events, _) = tokio::sync::broadcast::channel(8);
+            let tracker = ScanTracker::default();
+            let mut actor = SeedingLoop::new(catalog, rx, events)
+                .with_scan_recovery(&db, tracker.clone())
+                .await?;
+            let (release, gate) = oneshot::channel();
+            actor.restore_gate = Some(gate);
+            let task = tokio::spawn(actor.run());
+            let limit = std::time::Duration::from_secs(5);
+            let (id, lease) = tokio::time::timeout(limit, async {
+                loop {
+                    if let Some(status) = tracker.snapshot()
+                        && status.files_registered == 1
+                    {
+                        let pipeline = status.pipeline.unwrap();
+                        break (pipeline.run_id.unwrap(), pipeline.lease.unwrap());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            for expected in [run.lease(), lease] {
+                let (reply, result) = oneshot::channel();
+                tx.send(Command::StopScan {
+                    action,
+                    id,
+                    lease: expected,
+                    reply,
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    tokio::time::timeout(limit, result).await??.is_ok(),
+                    expected == lease
+                );
+            }
+            assert_eq!(tracker.snapshot().unwrap().phase, action.phase());
+            assert!(db.interrupted_scans().await?.is_empty());
+            let saved = db.unfinished_scans(None, None).await?.runs;
+            match action {
+                ScanStop::Pause => assert!(saved[0].paused),
+                ScanStop::Cancel => assert!(saved.is_empty()),
+            }
+            release.send(()).unwrap();
+            drop(tx);
+            tokio::time::timeout(limit, task).await??;
+            assert!(!tracker.snapshot().unwrap().active);
+            assert_eq!(db.count_managed_files().await?, 1);
+            assert_eq!(tracker.snapshot().unwrap().phase, action.phase());
         }
-        assert_eq!(tracker.snapshot().unwrap().phase, "paused");
-        assert!(db.interrupted_scans().await?.is_empty());
-        assert!(db.unfinished_scans(None, None).await?.runs[0].paused);
-        release.send(()).unwrap();
-        drop(tx);
-        tokio::time::timeout(limit, task).await??;
-        assert!(!tracker.snapshot().unwrap().active);
-        assert_eq!(db.count_managed_files().await?, 1);
         Ok(())
     }
 

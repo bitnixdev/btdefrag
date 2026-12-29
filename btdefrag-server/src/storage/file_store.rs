@@ -829,6 +829,14 @@ impl FileDigest<'_> {
         &self,
         bytes: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<([u8; 32], Option<[u8; 32]>, i64, i64, i64, i64)> {
+        self.hash_until(bytes, || false)
+    }
+
+    fn hash_until(
+        &self,
+        bytes: Option<&std::sync::atomic::AtomicU64>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<([u8; 32], Option<[u8; 32]>, i64, i64, i64, i64)> {
         let mut file = std::fs::File::open(self.0)
             .with_context(|| format!("open failed: {}", self.0.display()))?;
         let before = file
@@ -838,13 +846,15 @@ impl FileDigest<'_> {
         let mut hasher = Sha256::new();
         let mut merkle = StreamingMerkleRoot::new();
         let mut total = 0u64;
-        let mut consume = |chunk: &[u8]| {
+        let mut consume = |chunk: &[u8]| -> Result<()> {
+            anyhow::ensure!(!cancelled(), "hash no longer requested");
             hasher.update(chunk);
             merkle.update(chunk);
             total += chunk.len() as u64;
             if let Some(count) = bytes {
                 count.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
+            Ok(())
         };
         if bytes.is_some() && before.len() >= 8 * 1024 * 1024 {
             // Double buffer large scan reads without spawning a thread per small file.
@@ -868,7 +878,7 @@ impl FileDigest<'_> {
                     },
                 )?;
                 for (buf, n) in ready {
-                    consume(&buf[..n]);
+                    consume(&buf[..n])?;
                     let _ = free.send(buf);
                 }
                 reader
@@ -886,7 +896,7 @@ impl FileDigest<'_> {
                 if n == 0 {
                     break;
                 }
-                consume(&buf[..n]);
+                consume(&buf[..n])?;
             }
         }
         let after = file
@@ -943,6 +953,22 @@ mod tests {
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::ResourceBusy
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_hash_stops_before_consuming_the_next_buffer() -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let f = tempfile::NamedTempFile::new()?;
+        for (size, first) in [(512 * 1024, 64 * 1024), (16 * 1024 * 1024, 256 * 1024)] {
+            f.as_file().set_len(size)?;
+            let count = AtomicU64::new(0);
+            let error = FileDigest::new(f.path())
+                .hash_until(Some(&count), || count.load(Ordering::Relaxed) > 0)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("hash no longer requested"));
+            assert_eq!(count.load(Ordering::Relaxed), first);
+        }
         Ok(())
     }
 

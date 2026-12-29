@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 use crate::db::own::{PendingMagnetState, TorrentState};
+use crate::storage::scan::ScanStop;
 use crate::swarm::catalog::CatalogError;
 use crate::swarm::commands::{Command, CommandQueue, FileRef};
 use crate::swarm::pending_magnets::{
@@ -123,6 +124,9 @@ impl IntoResponse for ApiError {
 }
 
 fn catalog_api_error(err: anyhow::Error) -> ApiError {
+    if err.is::<crate::db::own::discovery::CancellationBlocked>() {
+        return ApiError::conflict(err.to_string());
+    }
     match err.downcast_ref::<CatalogError>() {
         Some(CatalogError::NotFound(message)) => ApiError::not_found(message.clone()),
         Some(CatalogError::Conflict(message)) => ApiError::conflict(message.clone()),
@@ -1483,9 +1487,27 @@ pub(super) async fn pause_scan(
     Query(query): Query<ScanLease>,
     State(state): State<AppState>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
+    stop_scan(state, id, query, ScanStop::Pause).await
+}
+
+pub(super) async fn cancel_scan(
+    Path(id): Path<i64>,
+    Query(query): Query<ScanLease>,
+    State(state): State<AppState>,
+) -> Result<Json<ActionOutcome>, ApiError> {
+    stop_scan(state, id, query, ScanStop::Cancel).await
+}
+
+async fn stop_scan(
+    state: AppState,
+    id: i64,
+    query: ScanLease,
+    action: ScanStop,
+) -> Result<Json<ActionOutcome>, ApiError> {
     let (reply, rx) = oneshot::channel();
     require_command_tx(&state)?
-        .send(Command::PauseScan {
+        .send(Command::StopScan {
+            action,
             id,
             lease: query.lease,
             reply,
@@ -1497,7 +1519,11 @@ pub(super) async fn pause_scan(
         .map_err(catalog_api_error)?;
     let _ = state.events.send(StateEvent::DataChanged);
     Ok(ok_outcome(
-        "Scan paused. File sharing is unchanged.".to_owned(),
+        match action {
+            ScanStop::Pause => "Scan paused. File sharing is unchanged.",
+            ScanStop::Cancel => "Scan cancelled. Registered files were kept.",
+        }
+        .to_owned(),
     ))
 }
 

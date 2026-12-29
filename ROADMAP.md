@@ -12,5 +12,6 @@
 
 - **On-demand Bitmagnet discovery (`btdefrag discover <file-id>`)** — Extract `find-alternatives` into a reusable `DiscoveryEngine`, persist candidate state (`discovery_candidates`), and auto-register verified alternatives.
 - **Background discovery polling** — Periodic `DiscoveryPoller` (`--discovery-interval`) to discover new swarms for managed and incomplete files automatically.
+- **Approximate upload totals per file** — Count uploaded payload bytes across all torrents sharing the same managed file, including repeat uploads. Split blocks crossing file boundaries by overlap, exclude padding, and count hardlinked paths only once. Show when counting began rather than attributing historical torrent totals to every file.
 - **Hide torrents in UX** — Continue shifting UI and CLI flows from torrent management to file-level sharing and retrieval.
 - **Live interop & scale testing** — Real-world client interoperability, NAT/uTP behavior, and multi-swarm benchmarking beyond the LAN lab.

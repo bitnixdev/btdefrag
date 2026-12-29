@@ -767,6 +767,10 @@ pub enum ActionKind {
         bytes: Vec<u8>,
         data_directory: Option<String>,
     },
+    CancelScan {
+        id: i64,
+        lease: i64,
+    },
     PauseScan {
         id: i64,
         lease: i64,
@@ -802,6 +806,7 @@ impl ActionKind {
             Self::AddMagnet { .. } => ActionKey::new("add-magnet"),
             Self::CancelMagnet(hash) => hash.cancel_magnet_key(),
             Self::UploadTorrent { .. } => ActionKey::new("upload-torrent"),
+            Self::CancelScan { id, .. } => ActionKey::new(format!("cancel-scan-{id}")),
             Self::PauseScan { id, .. } => ActionKey::new(format!("pause-scan-{id}")),
             Self::RetryScanReads { .. } | Self::ResumeScan { .. } | Self::ScanDirectory { .. } => {
                 ActionKey::new("scan-directory")
@@ -829,6 +834,9 @@ impl ActionKind {
             Self::CancelMagnet(hash) => ("DELETE", hash.cancel_magnet_path()),
             Self::UploadTorrent { data_directory, .. } => {
                 ("POST", upload_torrent_path(data_directory.as_deref()))
+            }
+            Self::CancelScan { id, lease } => {
+                ("POST", format!("/api/scans/{id}/cancel?lease={lease}"))
             }
             Self::PauseScan { id, lease } => {
                 ("POST", format!("/api/scans/{id}/pause?lease={lease}"))
@@ -1225,6 +1233,7 @@ impl ScanStatusItem {
             "registering" if self.pipeline.is_some() => "Scanning",
             "registering" => "Hashing files\u{2026}",
             "reconciling" => "Matching against v1/v2 torrents\u{2026}",
+            "cancelled" => "Scan cancelled",
             "paused" => "Scan paused",
             "done" => "Scan complete",
             "error" => "Scan failed",
@@ -1238,6 +1247,7 @@ impl ScanStatusItem {
         }
         let processed = self.files_registered + self.files_skipped;
         match self.phase.as_str() {
+            "cancelled" => "Checkpoint discarded. Registered files were kept.".into(),
             "paused" => "Progress saved. File sharing is unchanged.".into(),
             "walking" => format!("Scanning {}", self.path),
             "registering" => format!(

@@ -211,7 +211,8 @@ pub enum Command {
         file: FileRef,
         reply: oneshot::Sender<Result<(bool, String)>>,
     },
-    PauseScan {
+    StopScan {
+        action: crate::storage::scan::ScanStop,
         id: i64,
         lease: i64,
         reply: oneshot::Sender<Result<()>>,

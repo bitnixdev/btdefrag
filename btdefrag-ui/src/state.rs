@@ -284,6 +284,7 @@ pub struct ViewStore {
     file: LoadState<Arc<crate::domain::FileViewData>>,
     torrent: LoadState<Arc<TorrentDetailViewData>>,
     tracker_settings: LoadState<Arc<TrackerListSettingsViewData>>,
+    cancel_scan: Option<(i64, i64)>,
     actions: ActionTracker,
     toast: Option<ToastNotice>,
     controls: WorkspaceControls,
@@ -297,6 +298,7 @@ impl Default for ViewStore {
             file: LoadState::Idle,
             torrent: LoadState::Idle,
             tracker_settings: LoadState::Idle,
+            cancel_scan: None,
             actions: ActionTracker::default(),
             toast: None,
             controls: WorkspaceControls::default(),
@@ -505,6 +507,13 @@ impl UiState {
 
     pub fn composer(&self) -> &AddComposer {
         &self.view.controls.composer
+    }
+
+    pub(crate) fn confirming_scan(&self, id: i64, lease: i64) -> bool {
+        self.view.cancel_scan == Some((id, lease))
+    }
+    pub(crate) fn confirm_scan_cancel(&mut self, scan: Option<(i64, i64)>) {
+        self.view.cancel_scan = scan;
     }
 
     pub fn is_action_pending(&self, key: &ActionKey) -> bool {
@@ -868,6 +877,7 @@ impl UiState {
         if push_history {
             let _ = tx.push_url(&route.canonical_path());
         }
+        self.view.cancel_scan = None;
         self.route = route;
         tx.scroll_to_instant("page-scroll", 0.0, 0.0);
         self.refresh.reset_for_route();
@@ -894,6 +904,7 @@ impl UiState {
     }
 
     pub fn trigger_action(&mut self, action: ActionKind) -> bool {
+        self.view.cancel_scan = None;
         let key = action.key();
         let Some(action_id) = self.view.actions.begin(key) else {
             return false;

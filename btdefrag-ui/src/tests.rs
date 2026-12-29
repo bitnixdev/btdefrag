@@ -2523,6 +2523,23 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
         }
         assert!(!tree.contains("ETA "));
         assert!(tree.contains("Resume scan"));
+        assert!(tree.contains("Cancel scan"));
+        rt.click("cancel-scan-72");
+        let _ = rt.frame(0.052);
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Discard checkpoint")
+        );
+        rt.click("keep-scan-72");
+        let _ = rt.frame(0.056);
+        assert!(!fake.history().iter().any(|entry| matches!(
+            entry,
+            FakeRequest::Action {
+                action: ActionKind::CancelScan { .. },
+                ..
+            }
+        )));
         rt.click("pause-scan-72");
         let _ = rt.frame(0.064);
         assert!(matches!(
@@ -2635,6 +2652,17 @@ fn checkpoint_pages_keep_library_search_and_reject_late_reads() {
         reply(Some(14), None);
         let _ = rt.frame(0.16);
         assert!(rt.accessibility_json().to_string().contains("/root-14"));
+        rt.click("cancel-scan-14");
+        let _ = rt.frame(0.176);
+        rt.click("cancel-scan-14");
+        let _ = rt.frame(0.192);
+        let Some(FakeRequest::Action { action, .. }) = fake.history().last().cloned() else {
+            panic!("missing cancellation")
+        };
+        assert_eq!(
+            action.method_and_path(),
+            ("POST", "/api/scans/14/cancel?lease=7".into())
+        );
         clear_event_subscription();
     }
 }
