@@ -7,6 +7,7 @@ mod http_backend;
 #[cfg(feature = "design-preview")]
 mod preview;
 pub mod state;
+mod style;
 pub mod views;
 
 use std::cell::RefCell;
@@ -19,7 +20,7 @@ use crate::backend::{Backend, BackendSink, EventSink, EventSubscription, FilePic
 use crate::domain::Route;
 use crate::state::UiState;
 use crate::views::{
-    DashboardView, NotFoundView, PageShell, SettingsView, TorrentDetailView, View, WithToast,
+    ActivityView, NotFoundView, PageShell, SettingsView, TorrentDetailView, View, WithToast,
 };
 
 thread_local! {
@@ -55,7 +56,7 @@ fn initial_route() -> Route {
     if let Some(url) = rune::web::current_url() {
         return Route::parse(&url);
     }
-    Route::Files
+    Route::home()
 }
 
 pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -> App<UiState> {
@@ -109,8 +110,9 @@ fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
         Route::FileDetail(_) => {
             WithToast::new(PageShell::new(views::FileDetailView)).element(state, cx, &kit)
         }
-        Route::Files | Route::Browse(_) | Route::Dashboard => {
-            WithToast::new(PageShell::new(DashboardView::new())).element(state, cx, &kit)
+        Route::Browse(_) => WithToast::new(views::Browse).element(state, cx, &Kit::neutral(false)),
+        Route::Activity => {
+            WithToast::new(PageShell::new(ActivityView::new())).element(state, cx, &kit)
         }
         Route::TorrentDetail(_) => {
             WithToast::new(PageShell::new(TorrentDetailView::new())).element(state, cx, &kit)

@@ -1,6 +1,14 @@
 # Browse by disk location
 
-Organize files on disk however you like. Each torrent keeps its original names, directory layout and file indices. One SHA-256 can have several disk paths and occupy several entries in several torrents.
+A file has one SHA-256 identity, any number of paths on disk and possibly several entries in several source torrents. Each source keeps its original filenames, layout and file indices. Browse shows those separately so you can see which sources use a renamed file. The live UI does not move files.
+
+## Live Browse
+
+Open `/` and choose a folder. Each torrent appears once when any of its files has a location in that subtree. Filter by state and by the file condition. A file must satisfy the folder and condition together. **Matches** shows the qualifying entries, **Files** the entire original manifest, **Shared** entries with other sources and **Unbound** entries without a managed file. Padding entries count toward piece offsets but stay out of the list.
+
+Choose a file to see its SHA-256, recorded paths and original entries. **Also in** opens another torrent and follows the same content. The results stay in their original scope, even when the source is outside it. **Folder** on a disk path takes you to that folder, clears previous filters and keeps the digest selected. Use the browser's Back button to retrace your steps. On narrow screens **Filters** opens the hierarchy.
+
+The numbers next to states and file conditions are whole-library totals. Folder counts include descendants and count distinct torrents or files, independent of the filters. Large branches omit counts. Adding sibling counts can double-count a source. File rows group copies by digest and show the first matching location. The inspector shows the recorded paths separately and checks their current lengths. Size and availability of verified pieces can differ.
 
 ## Try the Rune preview
 
@@ -17,14 +25,27 @@ Folder counts include descendants. A torrent counts once per branch even when se
 
 The sample represents 100,000 torrents and 2,999,568 distinct files. Eight series each contain 6,249 pairs of 32-file releases sharing four files per pair. A hand-authored set adds 16 torrents and 48 files. The initial catalog compresses repeated layouts into 41 batches. Editing a generated file splits out that release.
 
-Rune virtualizes folder and result rows. Torrent and file results have separate 64-row pages. The preview materializes a small working set for details and comparisons. The repeated data keeps each directory tree, torrent and source list small. This exercises navigation and counting semantics. Production latency and memory at this scale remain unmeasured.
+Rune virtualizes folder and result rows. Torrent and file results have separate 64-row pages. The preview materializes a small working set for details and comparisons. The repeated data keeps each directory tree, torrent and source list small. This exercises navigation and counting semantics.
 
 ## Production read path
 
-- Reuse the indexed path and digest seeks in [the library query](btdefrag-server/src/db/own/library.rs). The current [dashboard](btdefrag-server/src/web/api.rs) loads all torrents. Give Browse a separate paged read contract in `btdefrag-web-types`.
-- Fetch immediate children only on expansion. Bound the path range at a directory separator. Join locations to memberships by file ID, deduplicate by info hash and count distinct content per torrent. Keep every file index available for inspection.
-- Page children, matching torrents, torrent contents, locations and source lists independently with stable cursors. Break title ties by info hash. Provide indexed text search. Return results before expensive counts and cache counts by filters and catalog generation. Discard stale responses and refresh visible pages after SSE invalidations.
-- Measure first and deep page latency, p95 filter latency, response bytes and peak browser memory on an actual populated database. Check query plans with wide folders, huge torrents and one file shared by thousands of sources. Compare counts against a direct distinct join during concurrent scans.
+The [Browse query](btdefrag-server/src/db/own/browse.rs) reads a consistent SQLite snapshot. It fetches immediate subfolders by path range, seeks torrents by case-insensitive title and info hash, and follows memberships by file ID. Each list has an independent opaque cursor. Pages hold up to 64 folders, torrents, distinct files or original entries and up to 16 source entries or disk locations. Only the visible page of inspector paths is probed on disk, after the read transaction. Rune discards stale responses and refreshes the active page after a data change.
+
+Search uses [SQLite FTS5 trigram indexes](btdefrag-server/migrations/20261229000002_browse_search.sql) for torrent names, original paths and tracked locations. SQL checks the literal text against candidates. One- and two-character terms can require a scan. Press Enter to submit them. Absolute path and digest prefixes use ordered indexes. The [relationship index](btdefrag-server/migrations/20261229000003_browse_links.sql) counts distinct source torrents and locations per file. Catalog edits maintain these indexes in the writing transaction, including scans and moves between file identities.
+
+### Measured on a populated SQLite fixture
+
+A local HTTP run used 100,000 torrents and 3,000,000 managed files, separate from the preview above. Five warm requests per case included server reads and JSON decoding using a debug build and synthetic data. Timings vary by library, filesystem and machine.
+
+| Request | Elapsed |
+| --- | ---: |
+| First 64 torrents with selected manifest and file | 32–36 ms |
+| Deep torrent page | 50–90 ms |
+| Global original path `Tape 99999/Track 02` | 44–52 ms |
+| Folder containing 1,000 torrents | 80–102 ms |
+| Folder containing 10,000 torrents | 385–436 ms |
+
+The global original-path lookup took about 3 seconds before indexing. Building the text indexes on the populated fixture took 50 seconds and added about 262 MiB. Relationship counts added about 30 MiB in 10 seconds. Those figures exclude ordinary ordering indexes and temporary migration space. Existing libraries pay the initial build cost on upgrade. Subsequent writes maintain the indexes incrementally.
 
 ## Production move contract
 

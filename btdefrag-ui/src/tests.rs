@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use btdefrag_web_types::{
-    ActionOutcome, ContributingFileDetail, DashboardSnapshot, DashboardStats, DownloadSummary,
+    ActionOutcome, ActivitySnapshot, ContributingFileDetail, DownloadSummary,
     DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
     ScanStatusSummary, TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot,
     TrackerListSourceStatus,
@@ -12,11 +12,13 @@ use serde_json::Value;
 use super::*;
 use crate::backend::{BackendError, FakeBackend, FakeRequest};
 use crate::domain::{
-    ActionKey, ActionKind, ByteSize, DashboardViewData, DownloadId, DownloadStatus, FileId,
-    FileIndex, InfoHashHex, ProgressRatio, TorrentDetailViewData, TorrentStatus, TransferFilter,
+    ActionKey, ActionKind, ActivityViewData, ByteSize, DownloadId, DownloadStatus, FileId,
+    FileIndex, InfoHashHex, ProgressRatio, TorrentDetailViewData, TorrentStatus,
     parse_http_error_message, upload_torrent_path,
 };
 use crate::state::AddComposer;
+
+mod browse;
 
 fn sample_hash() -> &'static str {
     "0123456789abcdef0123456789abcdef01234567"
@@ -26,90 +28,20 @@ fn other_hash() -> &'static str {
     "fedcba9876543210fedcba9876543210fedcba98"
 }
 
-fn sample_dashboard() -> Arc<DashboardViewData> {
-    sample_dashboard_with_downloads(Vec::new())
+fn sample_activity() -> Arc<ActivityViewData> {
+    sample_activity_with_downloads(Vec::new())
 }
 
-fn sample_dashboard_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<DashboardViewData> {
-    let active_downloads = downloads
-        .iter()
-        .filter(|d| DownloadStatus::parse(&d.state).is_active())
-        .count() as u64;
-    DashboardViewData::from_wire(DashboardSnapshot {
+fn sample_activity_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<ActivityViewData> {
+    ActivityViewData::from_wire(ActivitySnapshot {
         unfinished_scans: Default::default(),
-        stats: DashboardStats {
-            managed_files: 2,
-            matched_files: 1,
-            tracked_torrents: 2,
-            seeding_torrents: 1,
-            active_downloads,
-            paused_files: 1,
-            resolving_magnets: 0,
-        },
-        torrents: vec![
-            TorrentSummary {
-                info_hash: sample_hash().to_owned(),
-                name: "linux-iso".to_owned(),
-                state: "seeding".to_owned(),
-                meta_version: "v1".to_owned(),
-                have_pieces: 100,
-                staged_pieces: 0,
-                total_pieces: 100,
-                uploaded: 5 * 1024 * 1024,
-                peer_count: 3,
-                contributing_files: 1,
-                downloading_files: 1,
-                download_progress: Some(btdefrag_web_types::DownloadProgress {
-                    bytes_verified: 1024,
-                    total_bytes: 4096,
-                }),
-                status_detail: None,
-            },
-            TorrentSummary {
-                info_hash: other_hash().to_owned(),
-                name: "docs-pack".to_owned(),
-                state: "registered".to_owned(),
-                meta_version: "v2".to_owned(),
-                have_pieces: 2,
-                staged_pieces: 0,
-                total_pieces: 4,
-                uploaded: 0,
-                peer_count: 0,
-                contributing_files: 0,
-                downloading_files: 0,
-                download_progress: None,
-                status_detail: None,
-            },
-        ],
-        files: vec![
-            ManagedFileSummary {
-                sha256: "ab".repeat(32),
-                id: 7,
-                size: 2048,
-                paused: false,
-                paths: vec!["/srv/media/linux.iso".to_owned()],
-                torrents: vec![FileTorrentRef {
-                    peer_count: 2,
-                    uploaded: 256,
-                    info_hash: sample_hash().to_owned(),
-                    name: "linux-iso".to_owned(),
-                    state: "seeding".to_owned(),
-                    meta_version: "v1".to_owned(),
-                    file_index: 0,
-                    path_in_torrent: "linux.iso".to_owned(),
-                    torrent_file_size: 2048,
-                    have_pieces: 100,
-                    total_pieces: 100,
-                }],
-            },
-            ManagedFileSummary {
-                sha256: "cd".repeat(32),
-                id: 8,
-                size: 512,
-                paused: true,
-                paths: Vec::new(),
-                torrents: Vec::new(),
-            },
+        pending: vec![
+            serde_json::from_value(serde_json::json!({
+                "info_hash":sample_hash(), "name":"docs-pack", "state":"failed",
+                "have_pieces":0, "total_pieces":0, "uploaded":0, "peer_count":0,
+                "contributing_files":0, "downloading_files":0
+            }))
+            .unwrap(),
         ],
         downloads,
         scan: None,
@@ -131,20 +63,10 @@ fn sample_download(id: i64, state: &str) -> DownloadSummary {
     }
 }
 
-fn empty_dashboard() -> Arc<DashboardViewData> {
-    DashboardViewData::from_wire(DashboardSnapshot {
+fn empty_activity() -> Arc<ActivityViewData> {
+    ActivityViewData::from_wire(ActivitySnapshot {
         unfinished_scans: Default::default(),
-        stats: DashboardStats {
-            managed_files: 0,
-            matched_files: 0,
-            tracked_torrents: 0,
-            seeding_torrents: 0,
-            active_downloads: 0,
-            paused_files: 0,
-            resolving_magnets: 0,
-        },
-        torrents: Vec::new(),
-        files: Vec::new(),
+        pending: Vec::new(),
         downloads: Vec::new(),
         scan: None,
     })
@@ -293,8 +215,8 @@ fn domain_formatting_and_route_parsing() {
     assert!(!DownloadStatus::parse("cancelled").is_active());
     assert_eq!(DownloadStatus::parse("weird"), DownloadStatus::Unknown);
 
-    assert_eq!(Route::parse("http://localhost:3000/"), Route::Files);
-    assert_eq!(Route::parse("/?tab=files#top"), Route::Files);
+    assert_eq!(Route::parse("http://localhost:3000/"), Route::home());
+    assert_eq!(Route::parse("/?tab=files#top"), Route::home());
     assert_eq!(
         Route::parse(&format!(
             "http://localhost:3000/torrents/{}?x=1",
@@ -354,40 +276,53 @@ fn library_page(
     path: &str,
     hash: String,
     next: Option<String>,
-) -> Arc<btdefrag_web_types::LibraryPage> {
-    Arc::new(btdefrag_web_types::LibraryPage {
-        unfinished_scans: Default::default(),
-        entries: vec![btdefrag_web_types::LibraryEntry::File {
-            path: path.to_owned(),
-            sha256: hash,
-            size: 2048,
-            paused: false,
-            locations: 1,
-            swarms: 0,
-        }],
-        previous: None,
-        next,
-        scan: None,
+) -> Arc<btdefrag_web_types::BrowsePage> {
+    use btdefrag_web_types::{BrowseFile, BrowseInspector, BrowsePage, BrowseWindow};
+    let file = BrowseFile {
+        id: 7,
+        sha256: hash,
+        path: Some(path.to_owned()),
+        size: 2048,
+        paused: false,
+        locations: 1,
+        sources: 0,
+    };
+    Arc::new(BrowsePage {
+        total_files: 1,
+        files: BrowseWindow {
+            rows: vec![file.clone()],
+            previous: None,
+            next,
+        },
+        inspector: Some(BrowseInspector {
+            file,
+            sources: Default::default(),
+            paths: Default::default(),
+        }),
+        ..Default::default()
     })
 }
 
 #[test]
 fn folder_and_cursor_navigation_drop_stale_pages_and_roundtrip_literal_paths() {
     let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Files, (1100., 1200.), None);
+    let mut rt = boot_runtime(&fake, Route::parse("/files"), (1100., 1200.), None);
     let folder = "/a+b/#1 & 50%/音/".to_string();
-    let page = btdefrag_web_types::LibraryPage {
+    let page = btdefrag_web_types::BrowsePage {
         unfinished_scans: Default::default(),
-        entries: vec![btdefrag_web_types::LibraryEntry::Folder {
-            path: folder.clone(),
-        }],
-        previous: None,
-        next: None,
-        scan: None,
+        folders: btdefrag_web_types::BrowseWindow {
+            rows: vec![btdefrag_web_types::BrowseFolder {
+                path: folder.clone(),
+                torrents: None,
+                files: Some(65),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
     };
     assert!(fake.reply_next_library(Ok(Arc::new(page))));
     let _ = rt.frame(0.032);
-    rt.click("folder-0");
+    rt.click(&format!("dir-{folder}"));
     let _ = rt.frame(0.048);
     let cursor = format!("{folder}first.flac");
     assert!(fake.reply_next_library(Ok(library_page(
@@ -396,19 +331,19 @@ fn folder_and_cursor_navigation_drop_stale_pages_and_roundtrip_literal_paths() {
         Some(cursor.clone())
     ))));
     let _ = rt.frame(0.064);
-    rt.click("files-next");
+    rt.click("Next-files");
     let _ = rt.frame(0.080);
     let route = rt.state.route().clone();
     assert_eq!(route, Route::parse(&route.canonical_path()));
     assert!(
-        matches!(fake.history().last(),Some(FakeRequest::Library{query,..}) if query.folder==folder && query.after==cursor)
+        matches!(fake.history().last(),Some(FakeRequest::Library{query,..}) if query.folder==folder && query.results==cursor)
     );
     rt.update(|s, tx| {
         s.library_edit_mut().text = "name+".into();
         s.search_library(tx);
     });
     assert!(
-        matches!(fake.history().last(),Some(FakeRequest::Library{query,..}) if query.folder==folder && query.q=="name+" && query.after.is_empty())
+        matches!(fake.history().last(),Some(FakeRequest::Library{query,..}) if query.folder==folder && query.q=="name+" && query.results.is_empty())
     );
     for path in ["old.flac", "name+.flac"] {
         assert!(fake.reply_next_library(Ok(library_page(path, "ab".repeat(32), None))));
@@ -421,10 +356,10 @@ fn folder_and_cursor_navigation_drop_stale_pages_and_roundtrip_literal_paths() {
 #[test]
 fn published_downloads_link_by_hash() {
     let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Dashboard, (1100., 1200.), None);
+    let mut rt = boot_runtime(&fake, Route::Activity, (1100., 1200.), None);
     let mut download = sample_download(55, "complete");
     download.sha256 = Some("ab".repeat(32));
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![download]))));
+    assert!(fake.reply_next_activity(Ok(sample_activity_with_downloads(vec![download]))));
     let _ = rt.frame(0.032);
     rt.click("download-file-55");
     let _ = rt.frame(0.048);
@@ -438,7 +373,8 @@ fn published_downloads_link_by_hash() {
 fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage() {
     use btdefrag_web_types::{FileDetailSnapshot, LocationSnapshot, LocationState};
     let hash = "ab".repeat(32);
-    assert_eq!(Route::parse("/files"), Route::Files);
+    assert_eq!(Route::parse("/files"), Route::parse("/?view=files"));
+    assert_eq!(Route::parse("/torrents"), Route::home());
     assert!(matches!(
         Route::parse(&format!("/files/{}", sample_hash())),
         Route::NotFound(_)
@@ -452,15 +388,19 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
         let fake = FakeBackend::new();
         let mut rt = boot_runtime(
             &fake,
-            Route::Files,
+            Route::parse("/files"),
             (width, 1600.0),
-            Some("http://localhost:3000/"),
+            Some("http://localhost:3000/files"),
         );
         assert!(fake.reply_next_library(Ok(library_page("/linux.iso", hash.clone(), None))));
         let _ = rt.frame(0.048);
         let dump = rt.accessibility_json().to_string();
         assert!(dump.contains("linux.iso") && !dump.contains("File #8"));
-        rt.click("file-link-0");
+        rt.click_by_role("button", "Inspect /linux.iso");
+        let _ = rt.frame(0.052);
+        assert!(fake.reply_next_library(Ok(library_page("/linux.iso", hash.clone(), None))));
+        let _ = rt.frame(0.056);
+        rt.click("file-details");
         let _ = rt.frame(0.064);
         assert_eq!(rt.state.route().canonical_path(), path);
         let membership = FileTorrentRef {
@@ -527,182 +467,29 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
 }
 
 #[test]
-fn dashboard_desktop_narrow_and_empty_states() {
-    // Desktop layout with populated rows + active download.
-    let fake = FakeBackend::new();
-    let mut rt = boot_runtime(
-        &fake,
-        Route::Dashboard,
-        (1280.0, 1200.0),
-        Some("http://localhost:3000/torrents"),
-    );
-    assert_eq!(
-        fake.history(),
-        vec![FakeRequest::Dashboard {
-            scan_after: None,
-            epoch: 1,
-            initial: true,
-        }]
-    );
-
-    assert!(
-        fake.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![sample_download(
-            9,
-            "downloading"
-        ),])))
-    );
-    let _ = rt.frame(0.032);
-    let tree = a11y_value(&rt);
-    let dump = tree.to_string();
-    for expected in [
-        "btdefrag",
-        "+ Add Magnet",
-        "+ Upload .torrent",
-        "Scan Directory",
-        "All (5)",
-        "Seeding (2)",
-        "Downloading (2)",
-        "Paused (1)",
-        "Stopped (1)",
-        "scanned files",
-        "1 matched",
-        "1 paused",
-        "tracked torrents",
-        "seeding",
-        "active downloads",
-        "Downloads (1)",
-        "ubuntu.iso",
-        "25.0% — 1.0 KiB / 4.0 KiB",
-        "linux-iso",
-        "100/100",
-        "Download 25.0%",
-        "5.0 MiB",
-        "1 file + 1 downloading",
-        "docs-pack",
-        "registered",
-        "2/4",
-        "/srv/media/linux.iso",
-        "2.0 KiB",
-        "512 B",
-        "Active",
-        "Paused",
-        "Pause",
-        "Resume",
-        "Stop seeding",
-        "Start seeding",
-        "Cancel",
-        "Detach",
-        "Unregister",
-    ] {
+fn activity_limits_search_to_downloads_and_pending_magnets() {
+    for width in [390., 1280.] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, Route::Activity, (width, 1200.), None);
         assert!(
-            dump.contains(expected),
-            "missing dashboard text: {expected}"
+            fake.reply_next_activity(Ok(sample_activity_with_downloads(vec![sample_download(
+                9,
+                "downloading"
+            )])))
         );
+        let _ = rt.frame(0.032);
+        let dump = rt.accessibility_json().to_string();
+        assert!(dump.contains("ubuntu.iso") && dump.contains("docs-pack"));
+        assert!(!dump.contains("Matched Files"));
+        for (i, term) in ["docs", "ubuntu", "absent"].iter().enumerate() {
+            rt.update(|s, _| s.search_edit_mut().text = term.to_string());
+            let _ = rt.frame(0.048 + 0.016 * i as f64);
+            let dump = rt.accessibility_json().to_string();
+            assert_eq!(dump.contains("docs-pack"), i == 0);
+            assert_eq!(dump.contains("ubuntu.iso"), i == 1);
+        }
+        clear_event_subscription();
     }
-
-    let links = find_nodes_by_role(&tree, "link");
-    assert!(
-        links.iter().any(|n| node_text(n).contains("linux-iso")),
-        "expected torrent link in a11y tree: {links:?}"
-    );
-    assert!(
-        links
-            .iter()
-            .any(|n| node_text(n).contains(&format!("linux-iso ({})", sample_hash()))),
-        "expected accessible torrent pill link label in a11y tree: {links:?}"
-    );
-
-    let buttons = find_nodes_by_role(&tree, "button");
-    assert!(buttons.iter().any(|n| node_text(n) == "Detach"));
-    assert!(buttons.iter().any(|n| node_text(n) == "Unregister"));
-    clear_event_subscription();
-
-    // Narrow layout (<760px) renders compact card lists.
-    let fake_narrow = FakeBackend::new();
-    let mut rt_narrow = boot_runtime(&fake_narrow, Route::Dashboard, (640.0, 1200.0), None);
-    assert!(fake_narrow.reply_next_dashboard(Ok(sample_dashboard())));
-    let _ = rt_narrow.frame(0.032);
-    let narrow_dump = rt_narrow.accessibility_json().to_string();
-    assert!(narrow_dump.contains("Pieces 100/100"));
-    assert!(narrow_dump.contains("Uploaded 5.0 MiB"));
-    assert!(narrow_dump.contains("#7"));
-    clear_event_subscription();
-
-    // Empty dashboard state.
-    let fake_empty = FakeBackend::new();
-    let mut rt_empty = boot_runtime(&fake_empty, Route::Dashboard, (1280.0, 800.0), None);
-    assert!(fake_empty.reply_next_dashboard(Ok(empty_dashboard())));
-    let _ = rt_empty.frame(0.032);
-    let empty_dump = rt_empty.accessibility_json().to_string();
-    assert!(empty_dump.contains("No torrents tracked"));
-    assert!(empty_dump.contains("No files matched to a v1 or v2 torrent yet"));
-    clear_event_subscription();
-}
-
-#[test]
-fn dashboard_filters_and_search_narrow_visible_items() {
-    let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 1200.0), None);
-    assert!(
-        fake.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![sample_download(
-            9,
-            "downloading"
-        ),])))
-    );
-    let _ = rt.frame(0.032);
-
-    rt.click(TransferFilter::Paused.key());
-    let _ = rt.frame(0.048);
-    let paused_dump = rt.accessibility_json().to_string();
-    assert!(paused_dump.contains("No torrents match current filter"));
-    assert!(paused_dump.contains("Resume"));
-    assert!(!paused_dump.contains("/srv/media/linux.iso"));
-
-    rt.click(TransferFilter::Downloading.key());
-    let _ = rt.frame(0.056);
-    let downloading_dump = rt.accessibility_json().to_string();
-    assert!(downloading_dump.contains("ubuntu.iso"));
-    assert!(downloading_dump.contains("linux-iso"));
-    assert!(!downloading_dump.contains("docs-pack"));
-    assert!(!downloading_dump.contains("/srv/media/linux.iso"));
-
-    rt.click(TransferFilter::Stopped.key());
-    let _ = rt.frame(0.060);
-    let stopped_dump = rt.accessibility_json().to_string();
-    assert!(stopped_dump.contains("docs-pack"));
-    assert!(!stopped_dump.contains("linux-iso"));
-    assert!(!stopped_dump.contains("ubuntu.iso"));
-
-    rt.click(TransferFilter::Seeding.key());
-    let _ = rt.frame(0.064);
-    let seeding_dump = rt.accessibility_json().to_string();
-    assert!(seeding_dump.contains("linux-iso"));
-    assert!(!seeding_dump.contains("docs-pack"));
-
-    rt.click(TransferFilter::All.key());
-    let _ = rt.frame(0.080);
-    assert!(rt.accessibility_json().to_string().contains("docs-pack"));
-
-    // Search query narrows torrents, downloads, and managed files case-insensitively.
-    rt.update(|s, _tx| {
-        s.search_edit_mut().text = "DOCS".to_owned();
-    });
-    let _ = rt.frame(0.096);
-    let search_dump = rt.accessibility_json().to_string();
-    assert!(search_dump.contains("docs-pack"));
-    assert!(!search_dump.contains("linux-iso"));
-    assert!(!search_dump.contains("ubuntu.iso"));
-    assert!(!search_dump.contains("/srv/media/linux.iso"));
-
-    rt.update(|s, _tx| {
-        s.search_edit_mut().text = "ubuntu".to_owned();
-    });
-    let _ = rt.frame(0.112);
-    let dl_search_dump = rt.accessibility_json().to_string();
-    assert!(dl_search_dump.contains("ubuntu.iso"));
-    assert!(!dl_search_dump.contains("docs-pack"));
-    assert!(!dl_search_dump.contains("linux-iso"));
-    clear_event_subscription();
 }
 
 #[test]
@@ -710,11 +497,11 @@ fn magnet_and_upload_composers_submit_and_navigate() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(
         &fake,
-        Route::Dashboard,
+        Route::Activity,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/torrents"),
+        Some("http://localhost:3000/activity"),
     );
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.032);
 
     // Open magnet composer; submit is disabled until URI entered.
@@ -753,7 +540,7 @@ fn magnet_and_upload_composers_submit_and_navigate() {
     let _ = rt.frame(0.096);
     assert!(matches!(rt.state.composer(), AddComposer::Closed));
     assert!(rt.accessibility_json().to_string().contains("Magnet added"));
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.112);
 
     // Open upload composer; drop rejected file then valid .torrent file.
@@ -1071,7 +858,7 @@ fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
 
     let links = find_nodes_by_role(&tree, "link");
     assert!(
-        links.iter().any(|n| node_text(n).contains("Files")),
+        links.iter().any(|n| node_text(n) == "Browse"),
         "expected file navigation link: {links:?}"
     );
     clear_event_subscription();
@@ -1082,11 +869,11 @@ fn url_navigation_and_back_forward_history() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(
         &fake,
-        Route::Dashboard,
+        Route::Activity,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/torrents"),
+        Some("http://localhost:3000/activity"),
     );
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.032);
 
     // Clicking torrent link pushes history and loads torrent detail.
@@ -1104,17 +891,17 @@ fn url_navigation_and_back_forward_history() {
     let _ = rt.frame(0.064);
     assert!(rt.accessibility_json().to_string().contains("Trackers"));
 
-    // Clicking back link pushes "/torrents" and loads dashboard.
-    rt.click("nav-torrents");
+    // Clicking back link pushes "/activity" and loads activity.
+    rt.click("nav-activity");
     let _ = rt.frame(0.080);
     assert_eq!(
         rt.take_history_requests(),
         vec![HistoryRequest {
-            url: "http://localhost:3000/torrents".to_owned(),
+            url: "http://localhost:3000/activity".to_owned(),
             action: HistoryAction::Push,
         }]
     );
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.096);
 
     // Browser Forward via popstate -> no history push emitted.
@@ -1127,16 +914,12 @@ fn url_navigation_and_back_forward_history() {
     assert!(rt.accessibility_json().to_string().contains("Trackers"));
 
     // Browser Back via notify_url_change -> no history push emitted.
-    assert!(rt.notify_url_change("http://localhost:3000/torrents"));
+    assert!(rt.notify_url_change("http://localhost:3000/activity"));
     let _ = rt.frame(0.144);
     assert!(rt.take_history_requests().is_empty());
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.160);
-    assert!(
-        rt.accessibility_json()
-            .to_string()
-            .contains("Matched Files")
-    );
+    assert!(rt.accessibility_json().to_string().contains("Magnets (1)"));
 
     // Unrecognized route renders alert callout.
     assert!(rt.notify_url_change("http://localhost:3000/no/such/page"));
@@ -1155,11 +938,31 @@ fn url_navigation_and_back_forward_history() {
 #[test]
 fn all_four_mutations_disable_pending_buttons_and_show_status_or_alert_toasts() {
     let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 1200.0), None);
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let hash = "ab".repeat(32);
+    let detail: Arc<crate::domain::FileViewData> = Arc::new(
+        btdefrag_web_types::FileDetailSnapshot {
+            file: ManagedFileSummary {
+                id: 7,
+                sha256: hash.clone(),
+                size: 2048,
+                paused: false,
+                paths: vec!["/data/test".into()],
+                torrents: Vec::new(),
+            },
+            locations: Vec::new(),
+        }
+        .into(),
+    );
+    let mut rt = boot_runtime(
+        &fake,
+        Route::parse(&format!("/files/{hash}")),
+        (1280.0, 1200.0),
+        None,
+    );
+    assert!(fake.reply_next_file(Ok(detail.clone())));
     let _ = rt.frame(0.032);
 
-    // 1. Detach file from dashboard -> pending disabled button -> success status toast + refresh.
+    // 1. Detach file from details -> pending disabled button -> success status toast + refresh.
     rt.click("detach-file-7");
     let _ = rt.frame(0.048);
     assert_eq!(fake.pending_count(), 1);
@@ -1200,10 +1003,10 @@ fn all_four_mutations_disable_pending_buttons_and_show_status_or_alert_toasts() 
     );
     assert!(tree.to_string().contains("detached 1 file(s)"));
     assert_eq!(fake.pending_count(), 1, "ok action should trigger refresh");
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_file(Ok(detail.clone())));
     let _ = rt.frame(0.080);
 
-    // 2. Unregister file from dashboard -> pending disabled -> error alert toast.
+    // 2. Unregister file from details -> pending disabled -> error alert toast.
     rt.click("unregister-file-7");
     let _ = rt.frame(0.096);
     assert!(matches!(
@@ -1300,7 +1103,7 @@ fn all_four_mutations_disable_pending_buttons_and_show_status_or_alert_toasts() 
 #[test]
 fn refresh_coalescer_drops_stale_epoch_and_coalesces_events() {
     let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 800.0), None);
+    let mut rt = boot_runtime(&fake, Route::Activity, (1280.0, 800.0), None);
 
     // Emit three bursts while first fetch is in flight -> only 1 pending retry allowed.
     fake.emit_data_changed();
@@ -1310,12 +1113,12 @@ fn refresh_coalescer_drops_stale_epoch_and_coalesces_events() {
     assert_eq!(fake.pending_count(), 1);
 
     // Finish first request -> triggers exactly 1 coalesced follow-up fetch.
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.048);
     assert_eq!(fake.pending_count(), 1);
 
     // Finish follow-up -> settles idle.
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.064);
     assert_eq!(fake.pending_count(), 0);
 
@@ -1325,8 +1128,8 @@ fn refresh_coalescer_drops_stale_epoch_and_coalesces_events() {
     assert_eq!(fake.pending_count(), 1);
     assert!(rt.notify_url_change(&format!("http://localhost:3000/torrents/{}", sample_hash())));
     let _ = rt.frame(0.096);
-    // Reply the stale dashboard fetch -> must be dropped cleanly.
-    assert!(fake.reply_next_dashboard(Err(BackendError::Http {
+    // Reply the stale activity fetch -> must be dropped cleanly.
+    assert!(fake.reply_next_activity(Err(BackendError::Http {
         status: 500,
         message: "stale".to_owned(),
     })));
@@ -1339,7 +1142,7 @@ fn refresh_coalescer_drops_stale_epoch_and_coalesces_events() {
 }
 
 #[test]
-fn bounded_download_poll_runs_only_while_downloading_on_detail_and_dashboard() {
+fn bounded_download_poll_runs_only_while_downloading_on_detail_and_activity() {
     let fake = FakeBackend::new();
     let detail_route = Route::TorrentDetail(InfoHashHex::new(sample_hash()));
     let mut rt = boot_runtime(&fake, detail_route, (1280.0, 800.0), None);
@@ -1359,11 +1162,11 @@ fn bounded_download_poll_runs_only_while_downloading_on_detail_and_dashboard() {
     assert_eq!(fake.pending_count(), 1);
     clear_event_subscription();
 
-    // Dashboard polls strictly while at least one download is active.
+    // Activity polls strictly while at least one download is active.
     let fake_dash = FakeBackend::new();
-    let mut rt_dash = boot_runtime(&fake_dash, Route::Dashboard, (1280.0, 800.0), None);
+    let mut rt_dash = boot_runtime(&fake_dash, Route::Activity, (1280.0, 800.0), None);
     assert!(
-        fake_dash.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![sample_download(
+        fake_dash.reply_next_activity(Ok(sample_activity_with_downloads(vec![sample_download(
             9, "complete"
         ),])))
     );
@@ -1374,7 +1177,7 @@ fn bounded_download_poll_runs_only_while_downloading_on_detail_and_dashboard() {
     fake_dash.emit_data_changed();
     let _ = rt_dash.frame(5.016);
     assert!(
-        fake_dash.reply_next_dashboard(Ok(sample_dashboard_with_downloads(vec![sample_download(
+        fake_dash.reply_next_activity(Ok(sample_activity_with_downloads(vec![sample_download(
             9, "pending"
         ),])))
     );
@@ -1402,7 +1205,7 @@ fn error_and_not_found_states_render_explicitly() {
 #[test]
 fn action_deduplication_rejects_concurrent_duplicate() {
     let fake = FakeBackend::new();
-    let mut state = UiState::new(Route::Dashboard, Arc::new(fake.clone()));
+    let mut state = UiState::new(Route::Activity, Arc::new(fake.clone()));
     state.attach_sink(Arc::new(|_| {}));
 
     assert!(state.trigger_action(ActionKind::DetachFile(FileId::new(7))));
@@ -1410,261 +1213,16 @@ fn action_deduplication_rejects_concurrent_duplicate() {
     assert_eq!(fake.pending_count(), 1);
 }
 
-fn hex_hash(ch: char) -> String {
-    std::iter::repeat_n(ch, 40).collect()
-}
-
-fn mixed_filter_dashboard() -> Arc<DashboardViewData> {
-    let h_seed = hex_hash('1');
-    let h_dl = hex_hash('2');
-    let h_stop = hex_hash('3');
-    let h_reg = hex_hash('4');
-    let h_verify = hex_hash('5');
-
-    let mk_torrent = |hash: &str, name: &str, state: &str, downloading_files: u64| TorrentSummary {
-        info_hash: hash.to_owned(),
-        name: name.to_owned(),
-        state: state.to_owned(),
-        meta_version: "v1".to_owned(),
-        have_pieces: 5,
-        staged_pieces: 0,
-        total_pieces: 10,
-        uploaded: 0,
-        peer_count: 1,
-        contributing_files: 1,
-        downloading_files,
-        download_progress: None,
-        status_detail: None,
-    };
-    let mk_ref = |hash: &str, name: &str, state: &str| FileTorrentRef {
-        peer_count: 2,
-        uploaded: 256,
-        info_hash: hash.to_owned(),
-        name: name.to_owned(),
-        state: state.to_owned(),
-        meta_version: "v1".to_owned(),
-        file_index: 0,
-        path_in_torrent: format!("{name}.bin"),
-        torrent_file_size: 512,
-        have_pieces: 10,
-        total_pieces: 10,
-    };
-    let mk_dl = |id: i64, name: &str, state: &str| DownloadSummary {
-        sha256: None,
-        download_id: id,
-        target_path: format!("/srv/downloads/{name}"),
-        target_size: 1000,
-        state: state.to_owned(),
-        bytes_downloaded: 500,
-        bytes_verified: 250,
-        progress_pct: 25.0,
-        source_count: 1,
-        peers_connected: 1,
-    };
-    let mk_file =
-        |id: i64, name: &str, paused: bool, torrents: Vec<FileTorrentRef>| ManagedFileSummary {
-            sha256: "ab".repeat(32),
-            id,
-            size: 512,
-            paused,
-            paths: vec![format!("/srv/files/{name}")],
-            torrents,
-        };
-
-    DashboardViewData::from_wire(DashboardSnapshot {
-        unfinished_scans: Default::default(),
-        stats: DashboardStats {
-            managed_files: 6,
-            matched_files: 6,
-            tracked_torrents: 5,
-            seeding_torrents: 2,
-            active_downloads: 2,
-            paused_files: 1,
-            resolving_magnets: 0,
-        },
-        torrents: vec![
-            mk_torrent(&h_seed, "tor-seed", "seeding", 0),
-            mk_torrent(&h_dl, "tor-dl", "seeding", 1),
-            mk_torrent(&h_stop, "tor-stop", "stopped", 0),
-            mk_torrent(&h_reg, "tor-reg", "registered", 0),
-            mk_torrent(&h_verify, "tor-verify", "verifying", 0),
-        ],
-        downloads: vec![
-            mk_dl(1, "dl-pend.iso", "pending"),
-            mk_dl(2, "dl-run.iso", "downloading"),
-            mk_dl(3, "dl-done.iso", "complete"),
-            mk_dl(4, "dl-fail.iso", "failed"),
-            mk_dl(5, "dl-cncl.iso", "cancelled"),
-        ],
-        files: vec![
-            mk_file(
-                10,
-                "f-seed.bin",
-                false,
-                vec![mk_ref(&h_seed, "tor-seed", "seeding")],
-            ),
-            mk_file(
-                11,
-                "f-stop.bin",
-                false,
-                vec![mk_ref(&h_stop, "tor-stop", "stopped")],
-            ),
-            mk_file(
-                12,
-                "f-mix.bin",
-                false,
-                vec![
-                    mk_ref(&h_stop, "tor-stop", "stopped"),
-                    mk_ref(&h_seed, "tor-seed", "seeding"),
-                ],
-            ),
-            mk_file(
-                13,
-                "f-verify.bin",
-                false,
-                vec![mk_ref(&h_verify, "tor-verify", "verifying")],
-            ),
-            mk_file(14, "f-none.bin", false, Vec::new()),
-            mk_file(
-                15,
-                "f-pause.bin",
-                true,
-                vec![mk_ref(&h_seed, "tor-seed", "seeding")],
-            ),
-        ],
-        scan: None,
-    })
-}
-
-#[test]
-fn filter_chip_counts_match_rendered_rows_across_mixed_states() {
-    let data = mixed_filter_dashboard();
-    let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 2400.0), None);
-    assert!(fake.reply_next_dashboard(Ok(data.clone())));
-    let _ = rt.frame(0.032);
-
-    let torrent_names = ["tor-seed", "tor-dl", "tor-stop", "tor-reg", "tor-verify"];
-    let download_names = [
-        "dl-pend.iso",
-        "dl-run.iso",
-        "dl-done.iso",
-        "dl-fail.iso",
-        "dl-cncl.iso",
-    ];
-    let file_paths = [
-        "/srv/files/f-seed.bin",
-        "/srv/files/f-stop.bin",
-        "/srv/files/f-mix.bin",
-        "/srv/files/f-verify.bin",
-        "/srv/files/f-none.bin",
-        "/srv/files/f-pause.bin",
-    ];
-
-    let expectations = [
-        (TransferFilter::All, 16, 5, 5, 6),
-        (TransferFilter::Seeding, 4, 2, 0, 2),
-        (TransferFilter::Downloading, 3, 1, 2, 0),
-        (TransferFilter::Paused, 1, 0, 0, 1),
-        (TransferFilter::Stopped, 6, 2, 2, 2),
-    ];
-
-    for (filter, total, exp_torrents, exp_downloads, exp_files) in expectations {
-        assert_eq!(data.filter_count(filter), total, "filter_count {filter:?}");
-        rt.click(filter.key());
-        let _ = rt.frame(0.05);
-        let tree = a11y_value(&rt);
-        let dump = tree.to_string();
-
-        // Chip label matches expected total.
-        let chip_label = format!("{} ({total})", filter.label());
-        assert!(
-            find_nodes_by_role(&tree, "button")
-                .iter()
-                .any(|n| node_text(n) == chip_label),
-            "missing chip label {chip_label:?} in {dump}"
-        );
-
-        // Downloads section heading matches rendered download rows.
-        let dl_heading = format!("Downloads ({exp_downloads})");
-        assert!(
-            dump.contains(&dl_heading),
-            "missing heading {dl_heading:?} for {filter:?}"
-        );
-
-        let rendered_torrents: Vec<&str> = {
-            let links = find_nodes_by_role(&tree, "link");
-            torrent_names
-                .into_iter()
-                .filter(|name| links.iter().any(|n| node_text(n) == *name))
-                .collect()
-        };
-        let rendered_downloads: Vec<&str> = {
-            let bars = find_nodes_by_role(&tree, "progress-indicator");
-            download_names
-                .into_iter()
-                .filter(|name| bars.iter().any(|n| node_text(n).contains(name)))
-                .collect()
-        };
-        let rendered_files: Vec<&str> = file_paths
-            .into_iter()
-            .filter(|path| dump.contains(path))
-            .collect();
-
-        assert_eq!(
-            rendered_torrents.len(),
-            exp_torrents,
-            "torrents for {filter:?}: {rendered_torrents:?}"
-        );
-        assert_eq!(
-            rendered_downloads.len(),
-            exp_downloads,
-            "downloads for {filter:?}: {rendered_downloads:?}"
-        );
-        assert_eq!(
-            rendered_files.len(),
-            exp_files,
-            "files for {filter:?}: {rendered_files:?}"
-        );
-        assert_eq!(
-            rendered_torrents.len() + rendered_downloads.len() + rendered_files.len(),
-            data.filter_count(filter),
-            "rendered total != filter_count for {filter:?}"
-        );
-
-        if filter == TransferFilter::Seeding {
-            assert!(rendered_files.contains(&"/srv/files/f-seed.bin"));
-            assert!(rendered_files.contains(&"/srv/files/f-mix.bin"));
-            assert!(!rendered_files.contains(&"/srv/files/f-stop.bin"));
-            assert!(!rendered_files.contains(&"/srv/files/f-verify.bin"));
-            assert!(!rendered_files.contains(&"/srv/files/f-pause.bin"));
-        }
-        if filter == TransferFilter::Downloading {
-            assert_eq!(rendered_downloads, vec!["dl-pend.iso", "dl-run.iso"]);
-            assert!(!rendered_downloads.contains(&"dl-done.iso"));
-        }
-        if filter == TransferFilter::Stopped {
-            assert_eq!(rendered_torrents, vec!["tor-stop", "tor-reg"]);
-            assert_eq!(rendered_downloads, vec!["dl-fail.iso", "dl-cncl.iso"]);
-            assert_eq!(
-                rendered_files,
-                vec!["/srv/files/f-stop.bin", "/srv/files/f-none.bin"]
-            );
-        }
-    }
-    clear_event_subscription();
-}
-
 #[test]
 fn late_magnet_reply_does_not_close_switched_upload_composer() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(
         &fake,
-        Route::Dashboard,
+        Route::Activity,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/torrents"),
+        Some("http://localhost:3000/activity"),
     );
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.032);
 
     rt.click("open-magnet-composer");
@@ -1712,22 +1270,22 @@ fn late_magnet_reply_does_not_close_switched_upload_composer() {
     assert_eq!(
         fake.pending_count(),
         1,
-        "magnet success should refresh dashboard"
+        "magnet success should refresh activity"
     );
     clear_event_subscription();
 }
 
 #[test]
 fn late_upload_reply_after_close_or_navigation_does_not_force_navigate() {
-    // Subcase A: closed composer on Dashboard.
+    // Subcase A: closed composer on Activity.
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(
         &fake,
-        Route::Dashboard,
+        Route::Activity,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/torrents"),
+        Some("http://localhost:3000/activity"),
     );
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.032);
 
     rt.click("open-upload-composer");
@@ -1753,7 +1311,7 @@ fn late_upload_reply_after_close_or_navigation_does_not_force_navigate() {
     ));
     let _ = rt.frame(0.072);
 
-    assert_eq!(rt.state.route(), &Route::Dashboard);
+    assert_eq!(rt.state.route(), &Route::Activity);
     assert!(rt.take_history_requests().is_empty());
     assert!(
         rt.accessibility_json()
@@ -1767,7 +1325,7 @@ fn late_upload_reply_after_close_or_navigation_does_not_force_navigate() {
     assert_eq!(
         fake.pending_count(),
         1,
-        "late upload success should refresh dashboard"
+        "late upload success should refresh activity"
     );
     clear_event_subscription();
 
@@ -1775,11 +1333,11 @@ fn late_upload_reply_after_close_or_navigation_does_not_force_navigate() {
     let fake2 = FakeBackend::new();
     let mut rt2 = boot_runtime(
         &fake2,
-        Route::Dashboard,
+        Route::Activity,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/torrents"),
+        Some("http://localhost:3000/activity"),
     );
-    assert!(fake2.reply_next_dashboard(Ok(sample_dashboard())));
+    assert!(fake2.reply_next_activity(Ok(sample_activity())));
     let _ = rt2.frame(0.032);
 
     rt2.click("open-upload-composer");
@@ -1826,8 +1384,8 @@ fn late_upload_reply_after_close_or_navigation_does_not_force_navigate() {
 #[test]
 fn late_file_pick_does_not_reopen_or_overwrite_composer() {
     let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 1200.0), None);
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let mut rt = boot_runtime(&fake, Route::Activity, (1280.0, 1200.0), None);
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.032);
 
     // 1. Start file pick -> close composer -> late Ok reply must NOT reopen Upload.
@@ -1902,8 +1460,8 @@ fn late_file_pick_does_not_reopen_or_overwrite_composer() {
 #[test]
 fn late_submission_reply_does_not_discard_edits_in_same_composer() {
     let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 1200.0), None);
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let mut rt = boot_runtime(&fake, Route::Activity, (1280.0, 1200.0), None);
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.016);
 
     // 1. Submit magnet A, edit URI to magnet B in the same composer, then deliver A's success.
@@ -1969,7 +1527,7 @@ fn late_submission_reply_does_not_discard_edits_in_same_composer() {
         matches!(rt.state.composer(), AddComposer::Upload { data_dir, .. } if data_dir.text == "/data/b"),
         "late upload A reply must not close edited upload B composer"
     );
-    assert_eq!(rt.state.route(), &Route::Dashboard);
+    assert_eq!(rt.state.route(), &Route::Activity);
     assert!(rt.take_history_requests().is_empty());
     clear_event_subscription();
 }
@@ -1980,11 +1538,11 @@ fn settings_route_renders_and_manages_tracker_list_urls() {
     assert_eq!(Route::Settings.canonical_path(), "/settings");
 
     let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 800.0), None);
-    assert!(fake.reply_next_dashboard(Ok(sample_dashboard())));
+    let mut rt = boot_runtime(&fake, Route::Activity, (1280.0, 800.0), None);
+    assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.032);
 
-    // Navigate from Dashboard header button to /settings.
+    // Navigate from Activity header button to /settings.
     rt.click("open-settings");
     let _ = rt.frame(0.032);
     assert_eq!(rt.state.route(), &Route::Settings);
@@ -2149,10 +1707,10 @@ fn settings_route_renders_and_manages_tracker_list_urls() {
 }
 
 #[test]
-fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_files() {
+fn scan_composer_dispatches_scan_and_renders_progress() {
     let fake = FakeBackend::new();
-    let mut rt = boot_runtime(&fake, Route::Dashboard, (1280.0, 1400.0), None);
-    assert!(fake.reply_next_dashboard(Ok(empty_dashboard())));
+    let mut rt = boot_runtime(&fake, Route::Activity, (1280.0, 1400.0), None);
+    assert!(fake.reply_next_activity(Ok(empty_activity())));
     let _ = rt.frame(0.032);
 
     // Open Scan Directory composer, toggle dotfiles, enter directory path, submit.
@@ -2183,7 +1741,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
         }) if path == "/srv/incomplete"
     ));
 
-    // Action succeeds -> composer closes and dashboard refreshes with active scan + matched v1/v2 files.
+    // Action succeeds -> composer closes and activity refreshes with active scan + matched v1/v2 files.
     assert!(fake.reply_next_action(Ok(ActionOutcome {
         ok: true,
         message: "Scanning /srv/incomplete".to_owned(),
@@ -2193,91 +1751,9 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
         assert!(matches!(s.composer(), AddComposer::Closed));
     });
 
-    let matched_dash = DashboardViewData::from_wire(DashboardSnapshot {
+    let matched_dash = ActivityViewData::from_wire(ActivitySnapshot {
         unfinished_scans: Default::default(),
-        stats: DashboardStats {
-            managed_files: 120,
-            matched_files: 2,
-            tracked_torrents: 2,
-            seeding_torrents: 2,
-            active_downloads: 0,
-            paused_files: 0,
-            resolving_magnets: 0,
-        },
-        torrents: vec![
-            TorrentSummary {
-                info_hash: sample_hash().to_owned(),
-                name: "v1-archive".to_owned(),
-                state: "seeding".to_owned(),
-                meta_version: "v1".to_owned(),
-                have_pieces: 4,
-                staged_pieces: 0,
-                total_pieces: 10,
-                uploaded: 0,
-                peer_count: 1,
-                contributing_files: 1,
-                downloading_files: 0,
-                download_progress: None,
-                status_detail: None,
-            },
-            TorrentSummary {
-                info_hash: other_hash().to_owned(),
-                name: "v2-release".to_owned(),
-                state: "seeding".to_owned(),
-                meta_version: "v2".to_owned(),
-                have_pieces: 8,
-                staged_pieces: 0,
-                total_pieces: 8,
-                uploaded: 0,
-                peer_count: 2,
-                contributing_files: 1,
-                downloading_files: 0,
-                download_progress: None,
-                status_detail: None,
-            },
-        ],
-        files: vec![
-            ManagedFileSummary {
-                sha256: "ab".repeat(32),
-                id: 101,
-                size: 163_840,
-                paused: false,
-                paths: vec!["/srv/incomplete/swiss_cheese.dat".to_owned()],
-                torrents: vec![FileTorrentRef {
-                    peer_count: 2,
-                    uploaded: 256,
-                    info_hash: sample_hash().to_owned(),
-                    name: "v1-archive".to_owned(),
-                    state: "seeding".to_owned(),
-                    meta_version: "v1".to_owned(),
-                    file_index: 0,
-                    path_in_torrent: "archive.tar".to_owned(),
-                    torrent_file_size: 163_840,
-                    have_pieces: 4,
-                    total_pieces: 10,
-                }],
-            },
-            ManagedFileSummary {
-                sha256: "ab".repeat(32),
-                id: 102,
-                size: 131_072,
-                paused: false,
-                paths: vec!["/srv/incomplete/renamed_v2.iso".to_owned()],
-                torrents: vec![FileTorrentRef {
-                    peer_count: 2,
-                    uploaded: 256,
-                    info_hash: other_hash().to_owned(),
-                    name: "v2-release".to_owned(),
-                    state: "seeding".to_owned(),
-                    meta_version: "v2".to_owned(),
-                    file_index: 0,
-                    path_in_torrent: "release.iso".to_owned(),
-                    torrent_file_size: 131_072,
-                    have_pieces: 8,
-                    total_pieces: 8,
-                }],
-            },
-        ],
+        pending: Vec::new(),
         downloads: Vec::new(),
         scan: Some(ScanStatusSummary {
             pipeline: Some(btdefrag_web_types::ScanPipeline {
@@ -2309,7 +1785,7 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
             error: None,
         }),
     });
-    assert!(fake.reply_next_dashboard(Ok(matched_dash)));
+    assert!(fake.reply_next_activity(Ok(matched_dash)));
     let _ = rt.frame(0.112);
 
     let json = rt.accessibility_json().to_string();
@@ -2324,25 +1800,12 @@ fn scan_composer_dispatches_scan_and_renders_progress_and_matched_v1_v2_partial_
     }
     assert!(json.contains("50.0 MiB/s · 35.0 files/s"));
     assert!(json.contains("ETA 0h 01m"));
-    assert!(json.contains("Matched Files (2)"));
-    assert!(json.contains("v1-archive"));
-    assert!(json.contains("v2-release"));
-    assert!(json.contains("Partial 4/10 (40%)"));
-    assert!(json.contains("Complete"));
-
-    // Filter to Partial shows only the swiss-cheese v1 file.
-    rt.click(TransferFilter::Partial.key());
-    let _ = rt.frame(0.128);
-    let partial_json = rt.accessibility_json().to_string();
-    assert!(partial_json.contains("swiss_cheese.dat"));
-    assert!(!partial_json.contains("renamed_v2.iso"));
-
     clear_event_subscription();
 }
 
 #[test]
 fn scan_invalidations_and_timers_do_not_reload_collections_or_lose_mutations() {
-    for route in [Route::Files, Route::Dashboard] {
+    for route in [Route::home(), Route::Activity] {
         let fake = FakeBackend::new();
         let mut rt = boot_runtime(&fake, route.clone(), (1280., 800.), None);
         let mut scan: ScanStatusSummary = serde_json::from_value(serde_json::json!({
@@ -2356,18 +1819,22 @@ fn scan_invalidations_and_timers_do_not_reload_collections_or_lose_mutations() {
             ..Default::default()
         });
         let load = || {
-            if route == Route::Files {
+            if route == Route::home() {
                 let mut page = library_page("/linux.iso", sample_hash().into(), None);
                 Arc::make_mut(&mut page).scan = Some(scan.clone());
                 assert!(fake.reply_next_library(Ok(page)));
             } else {
-                let mut page = empty_dashboard();
+                let mut page = empty_activity();
                 Arc::make_mut(&mut page).scan = Some(scan.clone().into());
-                assert!(fake.reply_next_dashboard(Ok(page)));
+                assert!(fake.reply_next_activity(Ok(page)));
             }
         };
         load();
         let _ = rt.frame(0.032);
+        if route.library_query().is_some() {
+            rt.click("show-scans");
+            let _ = rt.frame(0.04);
+        }
         fake.emit_scan_progress();
         fake.emit_scan_progress();
         let _ = rt.frame(0.064);
@@ -2447,7 +1914,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
         let fake = FakeBackend::new();
         let mut rt = boot_runtime(
             &fake,
-            Route::Files,
+            Route::home(),
             (width, 1200.),
             Some("http://localhost:3000/"),
         );
@@ -2501,6 +1968,8 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
             ..legacy.clone()
         });
         assert!(fake.reply_next_library(Ok(page)));
+        let _ = rt.frame(0.041);
+        rt.click("show-scans");
         let _ = rt.frame(0.048);
         let tree = rt.accessibility_json().to_string();
         for output in [
@@ -2564,14 +2033,14 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
 fn checkpoint_pages_keep_library_search_and_reject_late_reads() {
     use btdefrag_web_types::{ScanRun, ScanRunPage};
     assert_eq!(
-        Route::scan_window("/api/library".into(), Some(14)),
-        "/api/library?scan_after=14"
+        Route::scan_window("/api/browse".into(), Some(14)),
+        "/api/browse?scan_after=14"
     );
     assert_eq!(
-        Route::scan_window("/api/library?q=x&after=abc".into(), Some(14)),
-        "/api/library?q=x&after=abc&scan_after=14"
+        Route::scan_window("/api/browse?q=x&after=abc".into(), Some(14)),
+        "/api/browse?q=x&after=abc&scan_after=14"
     );
-    for route in [Route::parse("/files?q=albums"), Route::Dashboard] {
+    for route in [Route::parse("/files?q=albums"), Route::Activity] {
         let fake = FakeBackend::new();
         let mut rt = boot_runtime(&fake, route.clone(), (390., 1400.), None);
         let reply = |id: Option<i64>, next| {
@@ -2592,10 +2061,10 @@ fn checkpoint_pages_keep_library_search_and_reject_late_reads() {
                 })
                 .collect();
             let scans = ScanRunPage { runs, next };
-            if route == Route::Dashboard {
-                let mut page = empty_dashboard();
+            if route == Route::Activity {
+                let mut page = empty_activity();
                 Arc::make_mut(&mut page).unfinished_scans = scans;
-                assert!(fake.reply_next_dashboard(Ok(page)));
+                assert!(fake.reply_next_activity(Ok(page)));
             } else {
                 let mut page = library_page("/linux.iso", sample_hash().into(), None);
                 Arc::make_mut(&mut page).unfinished_scans = scans;
@@ -2604,6 +2073,10 @@ fn checkpoint_pages_keep_library_search_and_reject_late_reads() {
         };
         reply(Some(14), Some(14));
         let _ = rt.frame(0.032);
+        if route.library_query().is_some() {
+            rt.click("show-scans");
+            let _ = rt.frame(0.04);
+        }
         fake.emit_data_changed();
         let _ = rt.frame(0.048);
         rt.click("next-scans");
@@ -2614,10 +2087,10 @@ fn checkpoint_pages_keep_library_search_and_reject_late_reads() {
                 scan_after: Some(14),
                 ..
             } => assert_eq!(query.q, "albums"),
-            FakeRequest::Dashboard {
+            FakeRequest::Activity {
                 scan_after: Some(14),
                 ..
-            } => assert_eq!(route, Route::Dashboard),
+            } => assert_eq!(route, Route::Activity),
             other => panic!("wrong page: {other:?}"),
         }
         reply(Some(13), Some(13));
@@ -2643,7 +2116,7 @@ fn checkpoint_pages_keep_library_search_and_reject_late_reads() {
                 FakeRequest::Library {
                     scan_after: None,
                     ..
-                } | FakeRequest::Dashboard {
+                } | FakeRequest::Activity {
                     scan_after: None,
                     ..
                 }
@@ -2673,7 +2146,7 @@ fn resume_checkpoint_sends_only_the_displayed_id_and_lease() {
         let fake = FakeBackend::new();
         let mut rt = boot_runtime(
             &fake,
-            Route::Files,
+            Route::home(),
             (390., 1200.),
             Some("http://localhost:3000/"),
         );
@@ -2695,6 +2168,8 @@ fn resume_checkpoint_sends_only_the_displayed_id_and_lease() {
                 recovery_issue: Some(btdefrag_web_types::ScanRootIssue::Unavailable),
             });
         assert!(fake.reply_next_library(Ok(page)));
+        let _ = rt.frame(0.041);
+        rt.click("show-scans");
         let _ = rt.frame(0.048);
         assert!(
             rt.accessibility_json()
@@ -2732,23 +2207,14 @@ fn pending_magnet_displays_fetching_state_polls_and_cancels() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(
         &fake,
-        Route::Dashboard,
+        Route::Activity,
         (1280.0, 1200.0),
-        Some("http://localhost:3000/torrents"),
+        Some("http://localhost:3000/activity"),
     );
     let magnet_hash = "0123456789abcdef0123456789abcdef01234567";
-    let dash = DashboardViewData::from_wire(DashboardSnapshot {
+    let dash = ActivityViewData::from_wire(ActivitySnapshot {
         unfinished_scans: Default::default(),
-        stats: DashboardStats {
-            managed_files: 0,
-            matched_files: 0,
-            tracked_torrents: 0,
-            seeding_torrents: 0,
-            active_downloads: 0,
-            paused_files: 0,
-            resolving_magnets: 1,
-        },
-        torrents: vec![TorrentSummary {
+        pending: vec![TorrentSummary {
             info_hash: magnet_hash.to_owned(),
             name: "Ubuntu ISO".to_owned(),
             state: "fetching_metadata".to_owned(),
@@ -2763,17 +2229,16 @@ fn pending_magnet_displays_fetching_state_polls_and_cancels() {
             download_progress: None,
             status_detail: Some("Fetching metadata (1/4 pieces, 2 peers)".to_owned()),
         }],
-        files: Vec::new(),
         downloads: Vec::new(),
         scan: None,
     });
-    assert!(fake.reply_next_dashboard(Ok(dash)));
+    assert!(fake.reply_next_activity(Ok(dash)));
     let _ = rt.frame(0.032);
 
     let dump = rt.accessibility_json().to_string();
     assert!(dump.contains("Ubuntu ISO"));
     assert!(dump.contains("fetching metadata"));
-    assert!(dump.contains("1 resolving"));
+    assert!(dump.contains("Magnets (1)"));
     assert!(dump.contains("Fetching metadata (1/4 pieces, 2 peers)"));
 
     // Clicking Cancel dispatches DELETE /api/magnets/{hash}.

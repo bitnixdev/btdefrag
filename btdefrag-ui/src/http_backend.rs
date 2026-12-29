@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use btdefrag_web_types::{
-    ActionOutcome, AddMagnetOutcome, AddMagnetRequest, DashboardSnapshot, ScanDirectoryRequest,
+    ActionOutcome, ActivitySnapshot, AddMagnetOutcome, AddMagnetRequest, ScanDirectoryRequest,
     TorrentDetailSnapshot, TrackerListSettingsOutcome, TrackerListSettingsSnapshot,
     UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
 };
@@ -19,7 +19,7 @@ use crate::backend::{
     Invalidation,
 };
 use crate::domain::{
-    ActionKind, DashboardViewData, InfoHashHex, TorrentDetailViewData, TrackerListSettingsViewData,
+    ActionKind, ActivityViewData, InfoHashHex, TorrentDetailViewData, TrackerListSettingsViewData,
     parse_http_error_message,
 };
 
@@ -203,7 +203,7 @@ impl Backend for HttpBackend {
     }
     fn fetch_library(
         &self,
-        query: btdefrag_web_types::LibraryQuery,
+        query: btdefrag_web_types::BrowseQuery,
         scan_after: Option<i64>,
         epoch: u64,
         initial: bool,
@@ -211,10 +211,10 @@ impl Backend for HttpBackend {
     ) {
         spawn_local(async move {
             let path = crate::domain::Route::scan_window(
-                crate::domain::Route::library_path("/api/library", &query),
+                crate::domain::Route::library_path("/api/browse", &query),
                 scan_after,
             );
-            let result = request_json::<btdefrag_web_types::LibraryPage>("GET", &path)
+            let result = request_json::<btdefrag_web_types::BrowsePage>("GET", &path)
                 .await
                 .map(std::sync::Arc::new);
             reply(BackendReply::Library {
@@ -224,7 +224,7 @@ impl Backend for HttpBackend {
             });
         });
     }
-    fn fetch_dashboard(
+    fn fetch_activity(
         &self,
         scan_after: Option<i64>,
         epoch: u64,
@@ -232,12 +232,11 @@ impl Backend for HttpBackend {
         reply: BackendSink,
     ) {
         spawn_local(async move {
-            let path =
-                crate::domain::Route::scan_window("/api/dashboard?compact=true".into(), scan_after);
-            let result = request_json::<DashboardSnapshot>("GET", &path)
+            let path = crate::domain::Route::scan_window("/api/activity".into(), scan_after);
+            let result = request_json::<ActivitySnapshot>("GET", &path)
                 .await
-                .map(DashboardViewData::from_wire);
-            reply(BackendReply::Dashboard {
+                .map(ActivityViewData::from_wire);
+            reply(BackendReply::Activity {
                 epoch,
                 initial,
                 result,

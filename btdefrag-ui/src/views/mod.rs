@@ -1,4 +1,6 @@
-mod dashboard;
+mod activity;
+mod browse;
+pub use browse::Browse;
 mod files;
 pub use files::FileDetailView;
 mod settings;
@@ -16,7 +18,7 @@ use crate::domain::{
 };
 use crate::state::UiState;
 
-pub use dashboard::DashboardView;
+pub use activity::ActivityView;
 pub use settings::SettingsView;
 pub use torrent_detail::TorrentDetailView;
 
@@ -53,7 +55,6 @@ pub(crate) const TEXT_ERR_TOAST: Color = rgb(0xfe, 0xca, 0xca); // red-200
 
 pub(crate) const TITLE_STYLE: TextStyle = TextStyle::new(28.0, 700.0);
 pub(crate) const DETAIL_TITLE_STYLE: TextStyle = TextStyle::new(24.0, 700.0);
-pub(crate) const STAT_VALUE_STYLE: TextStyle = TextStyle::new(24.0, 700.0);
 pub(crate) const SECTION_STYLE: TextStyle = TextStyle::new(18.0, 600.0);
 
 pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -105,11 +106,7 @@ impl<V: View> View for PageShell<V> {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .pt(if state.route().library_query().is_some() {
-                14.0 + top
-            } else {
-                32.0 + top
-            })
+            .pt(32.0 + top)
             .pb(40.0 + bottom)
             .pl(pad_x + left)
             .pr(pad_x + right)

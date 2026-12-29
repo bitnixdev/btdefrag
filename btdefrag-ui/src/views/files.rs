@@ -1,8 +1,8 @@
 //! File identity is independent of each swarm's piece boundaries.
 use super::*;
-use crate::domain::{ByteSize, FileHash, FileViewData, ManagedFileItem, Route, TorrentRefItem};
+use crate::domain::{FileHash, FileViewData, ManagedFileItem, Route, TorrentRefItem};
 use crate::state::LoadState;
-use btdefrag_web_types::{LibraryEntry, LibraryQuery, LocationState};
+use btdefrag_web_types::{BrowseQuery, LocationState};
 use rune_kit_core::LinkUnderline;
 
 pub(super) fn file_link(kit: &Kit, name: String, hash: Option<&FileHash>) -> El {
@@ -28,18 +28,12 @@ pub(super) fn file_link(kit: &Kit, name: String, hash: Option<&FileHash>) -> El 
 pub(super) fn tabs(kit: &Kit, state: &UiState) -> El {
     row().gap(20.0).items_center().children(
         [
-            ("Files", Route::Files, "nav-files"),
-            ("Torrents", Route::Dashboard, "nav-torrents"),
+            ("Browse", state.browse_route(), "nav-browse"),
+            ("Activity", Route::Activity, "nav-activity"),
         ]
         .into_iter()
         .map(|(title, route, key)| {
-            let active = *state.route() == route
-                || matches!(
-                    (state.route(), &route),
-                    (Route::FileDetail(_), Route::Files)
-                        | (Route::Browse(_), Route::Files)
-                        | (Route::TorrentDetail(_), Route::Dashboard)
-                );
+            let active = *state.route() == route;
             Link::new(title)
                 .font(kit.ty.body_medium)
                 .color(if active { TEXT_PRIMARY } else { ACCENT_BLUE })
@@ -76,215 +70,10 @@ fn browse_link(kit: &Kit, label: String, route: Route) -> El {
 }
 
 fn directory(path: &str) -> Route {
-    Route::browse(LibraryQuery {
+    Route::browse(BrowseQuery {
         folder: path.to_owned(),
         ..Default::default()
     })
-}
-
-pub(super) fn library(kit: &Kit, state: &UiState, query: LibraryQuery, narrow: bool) -> El {
-    let mut crumbs = row()
-        .items_center()
-        .gap(8.0)
-        .flex_wrap()
-        .min_w(0.0)
-        .shrink()
-        .child(browse_link(kit, "Root".into(), Route::Files).key("files-root"));
-    let mut path = String::from("/");
-    for part in query.folder.split('/').filter(|p| !p.is_empty()) {
-        path.push_str(part);
-        path.push('/');
-        crumbs = crumbs
-            .child(text("/").font(kit.ty.text_small).color(TEXT_FAINT))
-            .child(
-                browse_link(kit, part.to_owned(), directory(&path)).max_w(if narrow {
-                    195.0
-                } else {
-                    400.0
-                }),
-            );
-    }
-    if !query.q.is_empty() {
-        crumbs = crumbs.child(
-            browse_link(kit, "Clear search".into(), directory(&query.folder)).key("library-clear"),
-        );
-    }
-    let mut list = col().w_full().gap(6.0).key("library");
-    let page = match state.library() {
-        LoadState::Ready(p) => p,
-        LoadState::Idle | LoadState::Loading => {
-            return list.child(crumbs).child(loading_card(
-                kit,
-                "Loading files…",
-                "library-loading",
-            ));
-        }
-        LoadState::Unavailable(msg) | LoadState::Error(msg) | LoadState::NotFound(msg) => {
-            return list.child(crumbs).child(status_callout(
-                kit,
-                CalloutVariant::Danger,
-                "Failed to load files",
-                msg,
-                "library-error",
-            ));
-        }
-    };
-    let pager = |suffix: &str| {
-        let mut pager = row().items_center().gap(12.0);
-        for (label, cursor, prev, key) in [
-            ("Previous", &page.previous, true, "files-prev"),
-            ("Next", &page.next, false, "files-next"),
-        ] {
-            if let Some(cursor) = cursor {
-                let mut q = query.clone();
-                q.before.clear();
-                q.after.clear();
-                if prev {
-                    q.before = cursor.clone()
-                } else {
-                    q.after = cursor.clone()
-                }
-                pager = pager.child(
-                    browse_link(kit, label.into(), Route::browse(q)).key(format!("{key}{suffix}")),
-                );
-            }
-        }
-        pager
-    };
-    list = list.child(
-        row()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap(8.0)
-            .flex_wrap()
-            .child(crumbs)
-            .child(pager("")),
-    );
-    if page.entries.is_empty() {
-        let message = if !query.q.is_empty() {
-            "No matching files."
-        } else if query.folder.is_empty() {
-            "No files indexed. Scan a directory to get started."
-        } else {
-            "No indexed files in this folder."
-        };
-        return list.child(text(message).font(kit.ty.body).color(TEXT_MUTED).wrap());
-    }
-    let heading = |label: &str| {
-        text(label.to_owned())
-            .font(kit.ty.text_small_medium)
-            .color(TEXT_MUTED)
-    };
-    let line = || {
-        row()
-            .w_full()
-            .px(10.0)
-            .gap(12.0)
-            .items_center()
-            .border_sides([0.0, 0.0, 1.0, 0.0], BORDER_ROW)
-    };
-    let mut head = line()
-        .py(5.0)
-        .fill(BG_SUBTLE)
-        .child(
-            heading(if query.q.is_empty() {
-                "Name"
-            } else {
-                "Matching path"
-            })
-            .grow(1.0)
-            .min_w(0.0),
-        )
-        .child(heading("Size").w(82.0));
-    if !narrow {
-        head = head
-            .child(heading("Paths").w(50.0))
-            .child(heading("Swarms").w(65.0))
-            .child(heading("SHA-256").w(110.0));
-    }
-    let rows = page.entries.iter().enumerate().map(|(i, entry)| {
-        let mut row = line()
-            .py(if narrow { 8.0 } else { 3.0 })
-            .key(format!("library-row-{i}"));
-        let name = col().min_w(0.0).shrink().grow(1.0);
-        let cell = |s: String| text(s).font(kit.ty.text_small).color(TEXT_BODY);
-        match entry {
-            LibraryEntry::Folder { path } => {
-                let label = path
-                    .strip_prefix(if query.folder.is_empty() {
-                        "/"
-                    } else {
-                        &query.folder
-                    })
-                    .unwrap_or(path);
-                row.child(name.child(
-                    browse_link(kit, label.to_owned(), directory(path)).key(format!("folder-{i}")),
-                ))
-                .child(
-                    cell("Folder".into())
-                        .w(if narrow { 82.0 } else { 343.0 })
-                        .color(TEXT_MUTED),
-                )
-            }
-            LibraryEntry::File {
-                path,
-                sha256,
-                size,
-                paused,
-                locations,
-                swarms,
-            } => {
-                let label = if query.q.is_empty() {
-                    path.rsplit('/').next().unwrap_or(path)
-                } else {
-                    path
-                };
-                let hash = FileHash::parse(sha256);
-                let title = match hash {
-                    Some(hash) => browse_link(kit, label.into(), Route::FileDetail(hash))
-                        .key(format!("file-link-{i}")),
-                    None => cell(label.into()).truncate(),
-                };
-                row = row.child(name.child(title));
-                if *paused {
-                    row = row.child(cell("Paused".into()).color(TEXT_WARN));
-                }
-                row = row.child(cell(ByteSize::new(*size).to_string()).w(82.0));
-                if !narrow {
-                    row = row
-                        .child(cell(locations.to_string()).w(50.0))
-                        .child(cell(swarms.to_string()).w(65.0))
-                        .child(
-                            text(sha256.chars().take(12).collect::<String>())
-                                .font(kit.ty.text_small.mono())
-                                .color(TEXT_MUTED)
-                                .w(110.0),
-                        );
-                }
-                row
-            }
-        }
-    });
-    list = list.child(
-        col()
-            .w_full()
-            .fill(BG_CARD)
-            .radius(6.0)
-            .child(head)
-            .children(rows),
-    );
-    if page.entries.len() > 12 && (page.previous.is_some() || page.next.is_some()) {
-        list = list.child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(heading(&format!("{} entries", page.entries.len())))
-                .child(pager("-bottom")),
-        );
-    }
-    list
 }
 
 pub struct FileDetailView;
@@ -369,7 +158,7 @@ fn detail(kit: &Kit, state: &UiState, data: &FileViewData) -> El {
                     .w_full(),
             );
     }
-    header = header.child(dashboard::file_action_buttons(kit, state, f));
+    header = header.child(activity::file_action_buttons(kit, state, f));
     let mut body = col()
         .w_full()
         .gap(14.0)
@@ -407,7 +196,18 @@ fn detail(kit: &Kit, state: &UiState, data: &FileViewData) -> El {
                         .selectable(true)
                         .w_full(),
                 )
-                .child(text(label).font(kit.ty.text_small_medium).color(color)),
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(12.)
+                        .child(text(label).font(kit.ty.text_small_medium).color(color))
+                        .child(if let Some(i) = loc.path.rfind('/') {
+                            browse_link(kit, "Browse folder".into(), directory(&loc.path[..=i]))
+                        } else {
+                            el()
+                        }),
+                ),
         );
     }
     body = body.child(section_heading(

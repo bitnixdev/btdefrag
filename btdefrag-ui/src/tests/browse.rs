@@ -1,0 +1,425 @@
+use super::*;
+use crate::state::{BrowseAction as Go, Pane, Window};
+use btdefrag_web_types::{
+    BrowseFile, BrowseInspector, BrowseMember, BrowsePage, BrowseQuery, BrowseTorrent, BrowseView,
+    BrowseWindow, FileFilter, LocationSnapshot, LocationState, MemberFilter, SourceLink,
+};
+
+fn shared(paused: bool) -> Arc<BrowsePage> {
+    let path = "/atlas/renamed.iso";
+    let file = BrowseFile {
+        id: 7,
+        sha256: "ab".repeat(32),
+        size: 2048,
+        paused,
+        locations: 2,
+        sources: 2,
+        path: Some(path.into()),
+    };
+    let torrent = BrowseTorrent {
+        info_hash: sample_hash().into(),
+        name: "Set A".into(),
+        state: "seeding".into(),
+        meta_version: "v1".into(),
+        files: 1,
+        size: file.size,
+        uploaded: 420,
+        peer_count: 1,
+    };
+    let first = FileTorrentRef {
+        info_hash: torrent.info_hash.clone(),
+        name: torrent.name.clone(),
+        state: torrent.state.clone(),
+        meta_version: torrent.meta_version.clone(),
+        file_index: 0,
+        path_in_torrent: "disc/original.iso".into(),
+        torrent_file_size: file.size,
+        have_pieces: 9,
+        total_pieces: 10,
+        peer_count: 1,
+        uploaded: 420,
+    };
+    let second = FileTorrentRef {
+        info_hash: other_hash().into(),
+        name: "Set B".into(),
+        file_index: 80,
+        path_in_torrent: "image.iso".into(),
+        have_pieces: 10,
+        ..first.clone()
+    };
+    Arc::new(BrowsePage {
+        states: vec![("seeding".into(), 2)],
+        total_files: 1,
+        shared: 1,
+        copies: 1,
+        paused: i64::from(paused),
+        torrents: BrowseWindow {
+            rows: vec![torrent.clone()],
+            next: Some(">B".into()),
+            ..Default::default()
+        },
+        active: Some(torrent),
+        members: BrowseWindow {
+            rows: vec![BrowseMember {
+                index: 0,
+                path: first.path_in_torrent.clone(),
+                size: file.size,
+                disk_path: Some(path.into()),
+                file: Some(file.clone()),
+                have_pieces: 9,
+                total_pieces: 10,
+                also_in: vec![SourceLink {
+                    info_hash: second.info_hash.clone(),
+                    name: second.name.clone(),
+                }],
+            }],
+            ..Default::default()
+        },
+        inspector: Some(BrowseInspector {
+            file,
+            sources: BrowseWindow {
+                rows: vec![first, second],
+                ..Default::default()
+            },
+            paths: BrowseWindow {
+                rows: vec![
+                    LocationSnapshot {
+                        path: path.into(),
+                        state: LocationState::Present(2048),
+                    },
+                    LocationSnapshot {
+                        path: "/mirror/copy.iso".into(),
+                        state: LocationState::Missing,
+                    },
+                ],
+                ..Default::default()
+            },
+        }),
+        ..Default::default()
+    })
+}
+
+fn boot(fake: &FakeBackend, route: Route, width: f32) -> Runtime<UiState> {
+    let url = format!("http://localhost:3000{}", route.canonical_path());
+    let mut rt = boot_runtime(fake, route, (width, 900.), Some(&url));
+    assert!(fake.reply_next_library(Ok(shared(false))));
+    let _ = rt.frame(0.032);
+    rt
+}
+
+fn latest(fake: &FakeBackend) -> BrowseQuery {
+    let Some(FakeRequest::Library { query, .. }) = fake.history().pop() else {
+        panic!("expected Browse")
+    };
+    *query
+}
+
+#[test]
+fn deep_links_and_each_window_round_trip_without_losing_filter_boundaries() {
+    for token in ["<+& %=#音?.iso", ">a\n.b", ">/[id]:#@$", ">🚲"] {
+        let q = BrowseQuery {
+            folder: format!("/media/{token}/"),
+            q: token.into(),
+            name: token.into(),
+            state: "seeding".into(),
+            has: FileFilter::Copies,
+            view: BrowseView::Torrents,
+            torrent: sample_hash().into(),
+            file: "ab".repeat(32),
+            subset: MemberFilter::Shared,
+            dirs: token.into(),
+            results: token.into(),
+            members: token.into(),
+            sources: token.into(),
+            paths: token.into(),
+        };
+        let route = Route::browse(q.clone());
+        assert_eq!(Route::parse(&route.canonical_path()), route);
+        let page = shared(false);
+        for window in [
+            Window::Folders,
+            Window::Results,
+            Window::Members,
+            Window::Sources,
+            Window::Paths,
+        ] {
+            let next = Go::Page(window, "<new".into()).apply(q.clone(), Some(&page));
+            assert_eq!(next.folder, q.folder);
+            assert_eq!(next.q, q.q);
+            assert_eq!(next.name, q.name);
+            assert_eq!(
+                next.dirs,
+                if window == Window::Folders {
+                    "<new"
+                } else {
+                    token
+                }
+            );
+            assert_eq!(
+                next.results,
+                if window == Window::Results {
+                    "<new"
+                } else {
+                    token
+                }
+            );
+            assert_eq!(
+                next.members,
+                match window {
+                    Window::Results => "",
+                    Window::Members => "<new",
+                    _ => token,
+                }
+            );
+            assert_eq!(next.torrent.is_empty(), window == Window::Results);
+            assert_eq!(
+                next.file.is_empty(),
+                matches!(window, Window::Members | Window::Results)
+            );
+            assert_eq!(
+                next.sources,
+                match window {
+                    Window::Results | Window::Members => "",
+                    Window::Sources => "<new",
+                    _ => token,
+                }
+            );
+            assert_eq!(
+                next.paths,
+                match window {
+                    Window::Results | Window::Members => "",
+                    Window::Paths => "<new",
+                    _ => token,
+                }
+            );
+        }
+        for change in [
+            Go::Condition(FileFilter::Unmatched),
+            Go::View(BrowseView::Files),
+            Go::State("stopped".into()),
+            Go::Folder("/other/".into()),
+            Go::Search("other".into(), "".into()),
+        ] {
+            let next = change.apply(q.clone(), Some(&page));
+            assert!(
+                [
+                    next.torrent,
+                    next.file,
+                    next.results,
+                    next.members,
+                    next.sources,
+                    next.paths
+                ]
+                .iter()
+                .all(String::is_empty)
+            );
+            assert_eq!(next.subset, MemberFilter::Matched);
+            if next.has == FileFilter::Unmatched {
+                assert_eq!(next.view, BrowseView::Files);
+                assert!(next.name.is_empty() && next.state.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn both_source_links_pin_the_digest_and_preserve_the_result_page() {
+    let q = BrowseQuery {
+        folder: "/atlas/".into(),
+        results: ">A".into(),
+        ..Default::default()
+    };
+    for link in [
+        format!("also-0-{}", other_hash()),
+        format!("source-{}-80", other_hash()),
+    ] {
+        let fake = FakeBackend::new();
+        let mut rt = boot(&fake, Route::browse(q.clone()), 1440.);
+        rt.click(&link);
+        let _ = rt.frame(0.048);
+        let next = BrowseQuery {
+            file: "ab".repeat(32),
+            torrent: other_hash().into(),
+            subset: MemberFilter::All,
+            ..q.clone()
+        };
+        assert_eq!(latest(&fake), next);
+        let history = rt.take_history_requests();
+        assert_eq!(history.len(), 1);
+        assert_eq!(Route::parse(&history[0].url), Route::browse(next));
+        rt.update(|s, tx| {
+            s.on_url_change(&Route::browse(q.clone()).canonical_path(), tx);
+        });
+        assert_eq!(latest(&fake), q);
+    }
+}
+
+#[test]
+fn following_a_copy_changes_disk_scope_but_keeps_the_source_and_file() {
+    let fake = FakeBackend::new();
+    let mut rt = boot(
+        &fake,
+        Route::parse("/?folder=/atlas/&q=original&has=shared"),
+        1440.,
+    );
+    rt.click("folder-/mirror/copy.iso");
+    assert_eq!(
+        latest(&fake),
+        BrowseQuery {
+            folder: "/mirror/".into(),
+            torrent: sample_hash().into(),
+            file: "ab".repeat(32),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn pause_and_resume_target_one_file_across_all_sources() {
+    let fake = FakeBackend::new();
+    let mut rt = boot(&fake, Route::home(), 1440.);
+    rt.click("toggle-pause");
+    let _ = rt.frame(0.048);
+    assert!(
+        matches!(fake.history().last(),Some(FakeRequest::Action{action:ActionKind::PauseFile(id),..}) if *id==FileId::new(7))
+    );
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "paused".into()
+    })));
+    let _ = rt.frame(0.064);
+    assert!(fake.reply_next_library(Ok(shared(true))));
+    let _ = rt.frame(0.080);
+    rt.click("toggle-pause");
+    assert!(
+        matches!(fake.history().last(),Some(FakeRequest::Action{action:ActionKind::ResumeFile(id),..}) if *id==FileId::new(7))
+    );
+}
+
+#[test]
+fn a_changing_scope_rejects_page_keys_and_pause_from_the_old_results() {
+    let fake = FakeBackend::new();
+    let mut rt = boot(&fake, Route::home(), 1440.);
+    rt.update(|s, tx| s.browse(Go::Folder("/new/".into()), tx));
+    let before = fake.history();
+    rt.click("Next-torrents");
+    rt.click("toggle-pause");
+    assert_eq!(fake.history(), before);
+}
+
+#[test]
+fn scanned_files_are_reachable_without_any_torrent_and_retain_the_folder() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(
+        &fake,
+        Route::parse("/?folder=/atlas/&q=renamed"),
+        (1280., 900.),
+        None,
+    );
+    let page = BrowsePage {
+        total_files: 1,
+        unmatched: 1,
+        ..Default::default()
+    };
+    assert!(fake.reply_next_library(Ok(Arc::new(page))));
+    let _ = rt.frame(0.032);
+    rt.click("search-files");
+    assert_eq!(
+        latest(&fake),
+        BrowseQuery {
+            view: BrowseView::Files,
+            folder: "/atlas/".into(),
+            q: "renamed".into(),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn scan_composer_round_trip_preserves_the_browse_selection() {
+    let fake = FakeBackend::new();
+    let q = BrowseQuery {
+        folder: "/atlas/".into(),
+        torrent: sample_hash().into(),
+        file: "ab".repeat(32),
+        ..Default::default()
+    };
+    let mut rt = boot(&fake, Route::browse(q.clone()), 1440.);
+    rt.click("open-scan-composer");
+    assert!(fake.reply_next_activity(Ok(empty_activity())));
+    let _ = rt.frame(0.048);
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("Scan Directory")
+    );
+    rt.click("nav-browse");
+    assert_eq!(latest(&fake), q);
+}
+
+#[test]
+fn narrow_screen_deep_links_open_the_file_or_the_target_manifest() {
+    for (subset, inspector) in [(MemberFilter::Matched, true), (MemberFilter::All, false)] {
+        let fake = FakeBackend::new();
+        let q = BrowseQuery {
+            torrent: sample_hash().into(),
+            file: "ab".repeat(32),
+            subset,
+            ..Default::default()
+        };
+        let mut rt = boot(&fake, Route::browse(q), 390.);
+        assert_eq!(rt.state.pane() == Pane::Inspector, inspector);
+        if inspector {
+            rt.click("back-to-files");
+            let _ = rt.frame(0.048);
+        }
+        assert!(rt.state.pane() == Pane::Contents);
+        rt.click("show-results");
+        let _ = rt.frame(0.064);
+        assert!(rt.state.pane() == Pane::Results);
+        rt.click("open-filters");
+        let _ = rt.frame(0.080);
+        assert!(rt.state.pane() == Pane::Folders);
+    }
+}
+
+#[test]
+fn short_search_waits_for_enter_and_editing_after_enter_starts_new_history() {
+    let fake = FakeBackend::new();
+    let mut rt = boot(&fake, Route::home(), 1440.);
+    let edit = |rt: &mut Runtime<UiState>, text: &str, now: f64| {
+        rt.update(|s, tx| {
+            s.library_edit_mut().text = text.into();
+            s.edited_search(tx);
+        });
+        let _ = rt.frame(now);
+        let _ = rt.frame(now + 0.4);
+    };
+    let before = fake.history();
+    edit(&mut rt, "音a", 0.05);
+    assert_eq!(before, fake.history());
+    rt.update(|s, tx| s.search_library(tx));
+    assert_eq!(latest(&fake).q, "音a");
+    for (i, word) in ["test", "tests", "second"].iter().enumerate() {
+        assert!(fake.reply_next_library(Ok(shared(false))));
+        edit(&mut rt, word, 1. + i as f64);
+        assert_eq!(latest(&fake).q, *word);
+        if *word == "tests" {
+            rt.update(|s, tx| s.search_library(tx));
+        }
+    }
+    let actions: Vec<_> = rt
+        .take_history_requests()
+        .into_iter()
+        .map(|r| r.action)
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            HistoryAction::Push,
+            HistoryAction::Push,
+            HistoryAction::Replace,
+            HistoryAction::Push
+        ]
+    );
+}

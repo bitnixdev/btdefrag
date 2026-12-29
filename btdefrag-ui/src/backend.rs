@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use btdefrag_web_types::ActionOutcome;
 
 use crate::domain::{
-    ActionKey, ActionKind, DashboardViewData, InfoHashHex, TorrentDetailViewData,
+    ActionKey, ActionKind, ActivityViewData, InfoHashHex, TorrentDetailViewData,
     TrackerListSettingsViewData,
 };
 
@@ -50,15 +50,15 @@ pub enum BackendReply {
         epoch: u64,
         result: Result<Option<btdefrag_web_types::ScanStatusSummary>, BackendError>,
     },
-    Dashboard {
+    Activity {
         epoch: u64,
         initial: bool,
-        result: Result<Arc<DashboardViewData>, BackendError>,
+        result: Result<Arc<ActivityViewData>, BackendError>,
     },
     Library {
         epoch: u64,
         initial: bool,
-        result: Result<Arc<btdefrag_web_types::LibraryPage>, BackendError>,
+        result: Result<Arc<btdefrag_web_types::BrowsePage>, BackendError>,
     },
     File {
         epoch: u64,
@@ -117,7 +117,7 @@ pub trait Backend: Send + Sync + 'static {
     fn fetch_scan(&self, epoch: u64, reply: BackendSink);
     fn fetch_library(
         &self,
-        query: btdefrag_web_types::LibraryQuery,
+        query: btdefrag_web_types::BrowseQuery,
         scan_after: Option<i64>,
         epoch: u64,
         initial: bool,
@@ -130,7 +130,7 @@ pub trait Backend: Send + Sync + 'static {
         initial: bool,
         reply: BackendSink,
     );
-    fn fetch_dashboard(
+    fn fetch_activity(
         &self,
         scan_after: Option<i64>,
         epoch: u64,
@@ -152,7 +152,7 @@ pub struct IdleBackend;
 
 impl Backend for IdleBackend {
     fn fetch_scan(&self, _epoch: u64, _reply: BackendSink) {}
-    fn fetch_dashboard(
+    fn fetch_activity(
         &self,
         _scan_after: Option<i64>,
         _epoch: u64,
@@ -162,7 +162,7 @@ impl Backend for IdleBackend {
     }
     fn fetch_library(
         &self,
-        _query: btdefrag_web_types::LibraryQuery,
+        _query: btdefrag_web_types::BrowseQuery,
         _scan_after: Option<i64>,
         _epoch: u64,
         _initial: bool,
@@ -188,14 +188,14 @@ pub enum FakeRequest {
     Scan {
         epoch: u64,
     },
-    Dashboard {
+    Activity {
         scan_after: Option<i64>,
         epoch: u64,
         initial: bool,
     },
     Library {
         scan_after: Option<i64>,
-        query: btdefrag_web_types::LibraryQuery,
+        query: Box<btdefrag_web_types::BrowseQuery>,
         epoch: u64,
         initial: bool,
     },
@@ -306,23 +306,20 @@ impl FakeBackend {
         true
     }
 
-    pub fn reply_next_dashboard(
-        &self,
-        result: Result<Arc<DashboardViewData>, BackendError>,
-    ) -> bool {
+    pub fn reply_next_activity(&self, result: Result<Arc<ActivityViewData>, BackendError>) -> bool {
         let found = {
             let mut inner = self.inner.lock().unwrap();
             let pos = inner
                 .pending
                 .iter()
-                .position(|p| matches!(p.request, FakeRequest::Dashboard { .. }));
+                .position(|p| matches!(p.request, FakeRequest::Activity { .. }));
             pos.map(|idx| inner.pending.remove(idx))
         };
         let Some(PendingRequest { request, reply }) = found else {
             return false;
         };
-        if let FakeRequest::Dashboard { epoch, initial, .. } = request {
-            reply(BackendReply::Dashboard {
+        if let FakeRequest::Activity { epoch, initial, .. } = request {
+            reply(BackendReply::Activity {
                 epoch,
                 initial,
                 result,
@@ -335,7 +332,7 @@ impl FakeBackend {
 
     pub fn reply_next_library(
         &self,
-        result: Result<Arc<btdefrag_web_types::LibraryPage>, BackendError>,
+        result: Result<Arc<btdefrag_web_types::BrowsePage>, BackendError>,
     ) -> bool {
         let found = {
             let mut inner = self.inner.lock().unwrap();
@@ -576,14 +573,14 @@ impl Backend for FakeBackend {
         inner.history.push(request.clone());
         inner.pending.push(PendingRequest { request, reply });
     }
-    fn fetch_dashboard(
+    fn fetch_activity(
         &self,
         scan_after: Option<i64>,
         epoch: u64,
         initial: bool,
         reply: BackendSink,
     ) {
-        let req = FakeRequest::Dashboard {
+        let req = FakeRequest::Activity {
             scan_after,
             epoch,
             initial,
@@ -598,7 +595,7 @@ impl Backend for FakeBackend {
 
     fn fetch_library(
         &self,
-        query: btdefrag_web_types::LibraryQuery,
+        query: btdefrag_web_types::BrowseQuery,
         scan_after: Option<i64>,
         epoch: u64,
         initial: bool,
@@ -606,7 +603,7 @@ impl Backend for FakeBackend {
     ) {
         let req = FakeRequest::Library {
             scan_after,
-            query,
+            query: Box::new(query),
             epoch,
             initial,
         };

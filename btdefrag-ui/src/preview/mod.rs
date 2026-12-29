@@ -5,14 +5,14 @@ mod catalog;
 mod compare;
 mod detail;
 mod editions;
-mod file;
+pub(crate) mod file;
 mod model;
 mod navigation;
 mod navigator;
 mod related;
 mod relocate;
 mod sample;
-mod style;
+use crate::style;
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +26,7 @@ use navigator::Panel;
 use style::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Design {
+pub(crate) enum Design {
     Browse,
     Related,
     Compare,

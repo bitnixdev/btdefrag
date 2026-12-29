@@ -1,45 +1,9 @@
 use crate::domain::{FileViewData, InfoHashHex, PieceRatio, TorrentRefItem, TorrentStatus};
-use btdefrag_web_types::{LocationSnapshot, LocationState};
+pub(super) use crate::style::PathSize;
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum PathSize {
-    Missing,
-    Unavailable,
-    Oversized,
-    Empty,
-    Short(u64),
-    Full,
-}
-
-impl PathSize {
-    pub fn at(loc: &LocationSnapshot, expected: i64) -> Self {
-        match loc.state {
-            LocationState::Missing => Self::Missing,
-            LocationState::Unavailable => Self::Unavailable,
-            LocationState::Present(n) if i64::try_from(n) == Ok(expected) => Self::Full,
-            LocationState::Present(0) => Self::Empty,
-            LocationState::Present(n) if n < expected as u64 => {
-                Self::Short(((n as u128 * 100) / expected as u128) as u64)
-            }
-            LocationState::Present(_) => Self::Oversized,
-        }
-    }
-
-    pub fn label(self) -> String {
-        match self {
-            Self::Missing => "Missing".into(),
-            Self::Unavailable => "Unavailable".into(),
-            Self::Oversized => "Oversize".into(),
-            Self::Empty => "Empty".into(),
-            Self::Short(n) => format!("{n}%"),
-            Self::Full => "Full size".into(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FileState {
+pub(crate) enum FileState {
     Paused,
     Unmatched,
     Partial,

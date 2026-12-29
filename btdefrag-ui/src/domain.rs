@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use btdefrag_web_types::{
-    ActionOutcome, ContributingFileDetail, DashboardSnapshot, DownloadSummary,
+    ActionOutcome, ActivitySnapshot, ContributingFileDetail, DownloadSummary,
     DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
     ScanStatusSummary, TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot,
     TrackerListSourceStatus,
@@ -198,7 +198,7 @@ impl fmt::Display for InfoHashHex {
     }
 }
 
-/// Byte count formatted identically to the legacy dashboard (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+/// Byte count formatted identically to the legacy activity (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ByteSize(i64);
 
@@ -463,104 +463,12 @@ impl DownloadStatus {
     }
 }
 
-/// qBittorrent-style transfer filter chips on the dashboard.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TransferFilter {
-    #[default]
-    All,
-    Seeding,
-    Downloading,
-    Partial,
-    Paused,
-    Stopped,
-}
-
-impl TransferFilter {
-    pub const ALL: [Self; 6] = [
-        Self::All,
-        Self::Seeding,
-        Self::Downloading,
-        Self::Partial,
-        Self::Paused,
-        Self::Stopped,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Seeding => "Seeding",
-            Self::Downloading => "Downloading",
-            Self::Partial => "Partial",
-            Self::Paused => "Paused",
-            Self::Stopped => "Stopped",
-        }
-    }
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::All => "filter-all",
-            Self::Seeding => "filter-seeding",
-            Self::Downloading => "filter-downloading",
-            Self::Partial => "filter-partial",
-            Self::Paused => "filter-paused",
-            Self::Stopped => "filter-stopped",
-        }
-    }
-
-    pub fn matches_torrent(self, t: &TorrentSummaryItem) -> bool {
-        match self {
-            Self::All => true,
-            Self::Seeding => t.status == TorrentStatus::Seeding,
-            Self::Downloading => t.has_active_downloads() || t.status.is_resolving(),
-            Self::Partial => {
-                !t.status.is_pending_magnet() && t.pieces.has_any() && t.pieces.is_partial()
-            }
-            Self::Paused => false,
-            Self::Stopped => matches!(
-                t.status,
-                TorrentStatus::Stopped | TorrentStatus::Registered | TorrentStatus::Failed
-            ),
-        }
-    }
-
-    pub fn matches_download(self, d: &DownloadItem) -> bool {
-        match self {
-            Self::All => true,
-            Self::Downloading => d.status.is_active(),
-            Self::Seeding | Self::Partial | Self::Paused => false,
-            Self::Stopped => matches!(d.status, DownloadStatus::Cancelled | DownloadStatus::Failed),
-        }
-    }
-
-    pub fn matches_file(self, f: &ManagedFileItem) -> bool {
-        match self {
-            Self::All => true,
-            Self::Paused => f.paused,
-            Self::Partial => f.is_partial(),
-            Self::Seeding => {
-                !f.paused
-                    && f.torrents
-                        .iter()
-                        .any(|t| t.status == TorrentStatus::Seeding)
-            }
-            Self::Downloading => false,
-            Self::Stopped => {
-                !f.paused
-                    && f.torrents.iter().all(|t| {
-                        matches!(t.status, TorrentStatus::Stopped | TorrentStatus::Registered)
-                    })
-            }
-        }
-    }
-}
-
 /// Client-side SPA route derived from `Cx::current_url()` or navigation actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
-    Files,
-    Browse(btdefrag_web_types::LibraryQuery),
+    Browse(Box<btdefrag_web_types::BrowseQuery>),
     FileDetail(FileHash),
-    Dashboard,
+    Activity,
     TorrentDetail(InfoHashHex),
     Settings,
     NotFound(String),
@@ -570,39 +478,38 @@ impl Route {
     pub fn parse(raw_url: &str) -> Self {
         let path = extract_path(raw_url);
         let normalized = path.trim_end_matches('/');
-        if normalized.is_empty() || normalized == "/files" {
-            let mut query = btdefrag_web_types::LibraryQuery::default();
-            if let Some((_, params)) = raw_url
+        if matches!(normalized, "" | "/files" | "/torrents") {
+            let params = raw_url
                 .split('#')
                 .next()
                 .unwrap_or_default()
                 .split_once('?')
-            {
-                for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
-                    match &*key {
-                        "folder" => query.folder = value.into_owned(),
-                        "q" => query.q = value.into_owned(),
-                        "after" => query.after = value.into_owned(),
-                        "before" => query.before = value.into_owned(),
-                        _ => {}
-                    }
-                }
+                .map(|(_, query)| query)
+                .unwrap_or_default();
+            let Ok(mut query) =
+                serde_urlencoded::from_str::<btdefrag_web_types::BrowseQuery>(params)
+            else {
+                return Self::NotFound(path.to_owned());
+            };
+            if normalized == "/files" {
+                query.view = btdefrag_web_types::BrowseView::Files;
             }
             return Self::browse(query);
         }
         if let Some(hash) = normalized.strip_prefix("/files/").and_then(FileHash::parse) {
             return Self::FileDetail(hash);
         }
-        if normalized == "/torrents" {
-            return Self::Dashboard;
+        if normalized == "/activity" {
+            return Self::Activity;
         }
         if normalized == "/settings" {
             return Self::Settings;
         }
-        if let Some(rest) = normalized.strip_prefix("/torrents/") {
-            if !rest.is_empty() && !rest.contains('/') {
-                return Self::TorrentDetail(InfoHashHex::new(rest));
-            }
+        if let Some(rest) = normalized.strip_prefix("/torrents/")
+            && !rest.is_empty()
+            && !rest.contains('/')
+        {
+            return Self::TorrentDetail(InfoHashHex::new(rest));
         }
         Self::NotFound(if path.is_empty() {
             "/".to_owned()
@@ -611,20 +518,21 @@ impl Route {
         })
     }
 
-    pub fn browse(query: btdefrag_web_types::LibraryQuery) -> Self {
-        if query == Default::default() {
-            Self::Files
-        } else {
-            Self::Browse(query)
-        }
+    pub fn home() -> Self {
+        Self::browse(Default::default())
     }
-    pub fn library_query(&self) -> Option<btdefrag_web_types::LibraryQuery> {
+
+    pub fn browse(query: btdefrag_web_types::BrowseQuery) -> Self {
+        Self::Browse(Box::new(query))
+    }
+
+    pub fn library_query(&self) -> Option<&btdefrag_web_types::BrowseQuery> {
         match self {
-            Self::Files => Some(Default::default()),
-            Self::Browse(q) => Some(q.clone()),
+            Self::Browse(q) => Some(q),
             _ => None,
         }
     }
+
     pub fn scan_window(mut path: String, after: Option<i64>) -> String {
         if let Some(id) = after {
             path.push(if path.contains('?') { '&' } else { '?' });
@@ -633,19 +541,8 @@ impl Route {
         path
     }
 
-    pub fn library_path(base: &str, q: &btdefrag_web_types::LibraryQuery) -> String {
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        for (key, value) in [
-            ("folder", &q.folder),
-            ("q", &q.q),
-            ("after", &q.after),
-            ("before", &q.before),
-        ] {
-            if !value.is_empty() {
-                form.append_pair(key, value);
-            }
-        }
-        let params = form.finish();
+    pub fn library_path(base: &str, q: &btdefrag_web_types::BrowseQuery) -> String {
+        let params = serde_urlencoded::to_string(q).expect("Browse query has only scalar fields");
         if params.is_empty() {
             base.to_owned()
         } else {
@@ -654,10 +551,9 @@ impl Route {
     }
     pub fn canonical_path(&self) -> String {
         match self {
-            Self::Files => "/files".into(),
-            Self::Browse(q) => Self::library_path("/files", q),
+            Self::Browse(q) => Self::library_path("/", q),
             Self::FileDetail(hash) => hash.detail_path(),
-            Self::Dashboard => "/torrents".to_owned(),
+            Self::Activity => "/activity".to_owned(),
             Self::TorrentDetail(hash) => hash.detail_path(),
             Self::Settings => "/settings".to_owned(),
             Self::NotFound(path) => path.clone(),
@@ -891,10 +787,10 @@ impl ToastNotice {
 /// Parses an error body as `ActionOutcome` JSON when possible, falling back to plain text or `HTTP {status}`.
 pub fn parse_http_error_message(status: u16, body: &str) -> String {
     let trimmed = body.trim();
-    if let Ok(outcome) = serde_json::from_str::<ActionOutcome>(trimmed) {
-        if !outcome.message.trim().is_empty() {
-            return outcome.message;
-        }
+    if let Ok(outcome) = serde_json::from_str::<ActionOutcome>(trimmed)
+        && !outcome.message.trim().is_empty()
+    {
+        return outcome.message;
     }
     if !trimmed.is_empty() && !trimmed.starts_with('<') {
         trimmed.to_owned()
@@ -904,74 +800,6 @@ pub fn parse_http_error_message(status: u16, body: &str) -> String {
 }
 
 // --- Immutable view data converted from `btdefrag-web-types` at the HTTP edge ---
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DashboardStatsData {
-    managed_files: u64,
-    matched_files: u64,
-    tracked_torrents: u64,
-    seeding_torrents: u64,
-    active_downloads: u64,
-    paused_files: u64,
-    resolving_magnets: u64,
-}
-
-impl DashboardStatsData {
-    pub fn new(
-        managed_files: u64,
-        matched_files: u64,
-        tracked_torrents: u64,
-        seeding_torrents: u64,
-        active_downloads: u64,
-        paused_files: u64,
-        resolving_magnets: u64,
-    ) -> Self {
-        Self {
-            managed_files,
-            matched_files,
-            tracked_torrents,
-            seeding_torrents,
-            active_downloads,
-            paused_files,
-            resolving_magnets,
-        }
-    }
-
-    pub fn matched_files(&self) -> u64 {
-        self.matched_files
-    }
-    pub fn files_note(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if self.matched_files > 0 {
-            parts.push(format!("{} matched", self.matched_files));
-        }
-        if self.paused_files > 0 {
-            parts.push(format!("{} paused", self.paused_files));
-        }
-        (!parts.is_empty()).then(|| parts.join(" \u{00b7} "))
-    }
-
-    pub fn torrents_note(&self) -> Option<String> {
-        (self.resolving_magnets > 0).then(|| format!("{} resolving", self.resolving_magnets))
-    }
-
-    pub fn cards(&self) -> [(String, &'static str, Option<String>); 4] {
-        [
-            (
-                self.managed_files.to_string(),
-                "scanned files",
-                self.files_note(),
-            ),
-            (
-                self.tracked_torrents.to_string(),
-                "tracked torrents",
-                self.torrents_note(),
-            ),
-            (self.seeding_torrents.to_string(), "seeding", None),
-            (self.active_downloads.to_string(), "active downloads", None),
-        ]
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanStatusItem {
@@ -1586,33 +1414,21 @@ impl From<ManagedFileSummary> for ManagedFileItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DashboardViewData {
+pub struct ActivityViewData {
     pub unfinished_scans: btdefrag_web_types::ScanRunPage,
-    pub stats: DashboardStatsData,
-    pub torrents: Vec<TorrentSummaryItem>,
-    pub files: Vec<ManagedFileItem>,
+    pub pending: Vec<TorrentSummaryItem>,
     pub downloads: Vec<DownloadItem>,
     pub scan: Option<ScanStatusItem>,
 }
 
-impl DashboardViewData {
-    pub fn from_wire(wire: DashboardSnapshot) -> Arc<Self> {
+impl ActivityViewData {
+    pub fn from_wire(wire: ActivitySnapshot) -> Arc<Self> {
         Arc::new(Self {
-            stats: DashboardStatsData::new(
-                wire.stats.managed_files,
-                wire.stats.matched_files,
-                wire.stats.tracked_torrents,
-                wire.stats.seeding_torrents,
-                wire.stats.active_downloads,
-                wire.stats.paused_files,
-                wire.stats.resolving_magnets,
-            ),
-            torrents: wire
-                .torrents
+            pending: wire
+                .pending
                 .into_iter()
                 .map(TorrentSummaryItem::from)
                 .collect(),
-            files: wire.files.into_iter().map(ManagedFileItem::from).collect(),
             downloads: wire.downloads.into_iter().map(DownloadItem::from).collect(),
             scan: wire.scan.map(ScanStatusItem::from),
             unfinished_scans: wire.unfinished_scans,
@@ -1628,20 +1444,7 @@ impl DashboardViewData {
     }
 
     pub fn has_resolving_magnets(&self) -> bool {
-        self.torrents.iter().any(|t| t.status.is_resolving())
-    }
-
-    pub fn filter_count(&self, filter: TransferFilter) -> usize {
-        self.torrents
-            .iter()
-            .filter(|t| filter.matches_torrent(t))
-            .count()
-            + self
-                .downloads
-                .iter()
-                .filter(|d| filter.matches_download(d))
-                .count()
-            + self.files.iter().filter(|f| filter.matches_file(f)).count()
+        self.pending.iter().any(|t| t.status.is_resolving())
     }
 }
 
