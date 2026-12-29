@@ -152,8 +152,7 @@ fn tabs(
         } else {
             p.dim
         };
-        let mut tab = filter_tab(title, selected, ink, w, p)
-            .help(help)
+        let mut tab = filter_hint(filter_tab(title, selected, ink, w, p), help, w)
             .key(format!("subset-{title}"));
         if subset == MemberFilter::All && w > 460. {
             tab = tab.child(label(number(t.files), NUM, ink));
@@ -212,7 +211,7 @@ pub(super) fn pane(
             .wrap(),
         );
     }
-    body = body.child(tabs(q, t, pieces, p, w).key("member-filters"));
+    body = body.child(tabs(q, t, pieces, p, w));
     if updating {
         return body.child(
             pane_message("Loading files…", p)

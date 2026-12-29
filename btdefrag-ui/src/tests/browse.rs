@@ -276,6 +276,31 @@ fn following_a_copy_changes_disk_scope_but_keeps_the_source_and_file() {
 }
 
 #[test]
+fn piece_hints_leave_every_filter_and_the_first_result_visible() {
+    for width in [320., 390., 768., 1440.] {
+        for tab in ["Has pieces", "Gaps"] {
+            let fake = FakeBackend::new();
+            let q = BrowseQuery {
+                torrent: sample_hash().into(),
+                q: "iso".into(),
+                ..Default::default()
+            };
+            let mut rt = boot(&fake, Route::browse(q), width);
+            let (x, y) = rt.find(&format!("subset-{tab}")).expect("piece filter");
+            rt.pointer_move(x, y);
+            let _ = rt.frame(0.048);
+            let _ = rt.frame(1.25);
+            let _ = rt.frame(1.5);
+            let (_, [_, top, _, height]) = rt.help_tooltip().expect("piece hint");
+            for key in ["subset-Matches", "subset-Files", "member-0"] {
+                let (_, center) = rt.find(key).expect(key);
+                assert!(top + height < center, "{tab} hint covers {key} at {width}");
+            }
+        }
+    }
+}
+
+#[test]
 fn piece_filters_pin_the_active_torrent_and_only_reset_the_inner_pages() {
     for width in [320., 390., 1260., 1440.] {
         for (tab, subset) in [

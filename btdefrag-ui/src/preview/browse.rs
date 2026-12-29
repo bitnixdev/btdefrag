@@ -152,10 +152,9 @@ fn contents(s: &Preview, p: Palette, width: f32, members: Vec<&FileViewData>) ->
         } else {
             p.dim
         };
-        let mut item = filter_tab(title, selected, ink, width, p)
+        let mut item = filter_hint(filter_tab(title, selected, ink, width, p), help, width)
             .key(format!("filter-{title}"))
             .label(format!("{title} {n}"))
-            .help(help)
             .on_press(move |s: &mut Preview, tx: &mut Tx| s.filter(scope, tx));
         if show_counts || (scope == Scope::All && width > 460.) {
             item = item.child(label(number(n), NUM, ink));
@@ -170,8 +169,6 @@ fn contents(s: &Preview, p: Palette, width: f32, members: Vec<&FileViewData>) ->
     let mut related = action(row().items_center().px(5.).gap(5.).h(26.).radius(4.), p)
         .key("open-related")
         .label("Show related torrents")
-        .help(count(linked, "related torrent"))
-        .help_above()
         .child(icon(&RELATED, 15.).color(p.accent))
         .on_press(|s: &mut Preview, tx: &mut Tx| s.switch(Design::Related, tx));
     if width >= 350. {
@@ -182,7 +179,11 @@ fn contents(s: &Preview, p: Palette, width: f32, members: Vec<&FileViewData>) ->
         };
         related = related.child(label(text, STRONG, p.accent));
     }
-    filters = filters.child(el().grow(1.0)).child(related);
+    filters = filters.child(el().grow(1.0)).child(filter_hint(
+        related,
+        count(linked, "related torrent"),
+        width,
+    ));
     let total = members.len();
     let visible: Vec<_> = members
         .into_iter()

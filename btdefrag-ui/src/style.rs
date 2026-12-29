@@ -360,8 +360,11 @@ pub(crate) fn pane_message(title: &str, p: Palette) -> El {
         .child(label(title, NAME, p.dim).wrap().align(rune::Align::Center))
 }
 
+const MEMBER_FILTERS: &str = "member-filters";
+
 pub(crate) fn filter_bar(p: Palette) -> El {
     row()
+        .key(MEMBER_FILTERS)
         .w_full()
         .px(6.)
         .min_h(38.)
@@ -371,6 +374,16 @@ pub(crate) fn filter_bar(p: Palette) -> El {
         .items_center()
         .fill(p.stripe)
         .border_sides([1., 0., 1., 0.], p.line)
+}
+
+pub(crate) fn filter_hint(control: El, text: impl Into<String>, width: f32) -> El {
+    // Keep the first result and, on narrow panes, any earlier row of tabs visible.
+    let control = control.help(text).help_above();
+    if width < 660. {
+        control.help_anchor(MEMBER_FILTERS)
+    } else {
+        control
+    }
 }
 
 pub(crate) fn filter_tab(title: &str, selected: bool, ink: Color, w: f32, p: Palette) -> El {
@@ -391,8 +404,6 @@ pub(crate) fn filter_tab(title: &str, selected: bool, ink: Color, w: f32, p: Pal
     )
     .label(title)
     .a11y_selected(selected)
-    // Leave the first result visible while the pointer rests on a filter.
-    .help_above()
     .child(label(title, STRONG, ink));
     if selected {
         tab = tab.fill(p.selected);
