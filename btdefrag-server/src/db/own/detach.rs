@@ -247,10 +247,62 @@ async fn resume_memberships<'a>(
     Ok((ids, topics))
 }
 
+/// Capture before piece verification. A missing or unreadable sibling
+/// may leave a hole without preventing unrelated pieces from verifying.
+pub(crate) struct ResumeNeighbor {
+    path: std::path::PathBuf,
+    pieces: std::ops::RangeInclusive<i32>,
+    before: std::io::Result<Option<Evidence>>,
+}
+
+impl ResumePlan {
+    pub(crate) async fn neighbors(
+        &self,
+        layout: &TorrentLayout,
+        piece_length: i64,
+        scope: Option<&[i32]>,
+    ) -> Result<Vec<ResumeNeighbor>> {
+        ensure!(piece_length > 0, "invalid resume piece length");
+        let mut neighbors = Vec::new();
+        for file in layout.files.iter() {
+            if file.is_padding
+                || file.size == 0
+                || file.disk_path.as_os_str().is_empty()
+                || file.disk_path == std::path::Path::new(&self.verified_path)
+            {
+                continue;
+            }
+            let first = i32::try_from(file.offset_in_torrent / piece_length)?;
+            let end = file
+                .offset_in_torrent
+                .checked_add(file.size)
+                .context("resume extent overflow")?;
+            let last = i32::try_from((end - 1) / piece_length)?;
+            // Scoped resume builds an ordered set of piece indices.
+            if let Some(scope) = scope {
+                let start = scope.partition_point(|&piece| piece < first);
+                if scope.get(start).is_none_or(|&piece| piece > last) {
+                    continue;
+                }
+            }
+            let before = tokio::fs::symlink_metadata(&file.disk_path)
+                .await
+                .map(|meta| Evidence::regular(&meta));
+            neighbors.push(ResumeNeighbor {
+                path: file.disk_path.clone(),
+                pieces: first..=last,
+                before,
+            });
+        }
+        Ok(neighbors)
+    }
+}
+
 /// Pre-verified piece availability update for one torrent during `resume_file`.
 pub(crate) struct ResumeTorrentUpdate {
     pub(crate) info_hash: Topic,
     pub(crate) snapshot_paths: Vec<(i32, String)>,
+    pub(crate) neighbors: Vec<ResumeNeighbor>,
     /// Piece indices checked during this resume (`None` for full-torrent BEP 30 Merkle).
     pub(crate) scoped_pieces: Option<Vec<i32>>,
     pub(crate) verified_pieces: Vec<i32>,
@@ -612,6 +664,30 @@ impl OwnDb {
                 current_paths == update.snapshot_paths,
                 "concurrent torrent layout change during resume; retry"
             );
+            if !update.neighbors.is_empty() {
+                let credited = update
+                    .verified_pieces
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>();
+                for neighbor in &update.neighbors {
+                    if credited.range(neighbor.pieces.clone()).next().is_none() {
+                        continue;
+                    }
+                    let path = &neighbor.path;
+                    let before = neighbor.before.as_ref().map_err(|error| {
+                        anyhow::anyhow!("check resume neighbor {}: {error}", path.display())
+                    })?;
+                    let meta = tokio::fs::symlink_metadata(path)
+                        .await
+                        .with_context(|| format!("recheck resume neighbor {}", path.display()))?;
+                    ensure!(
+                        before.as_ref().is_some_and(|stamp| stamp.matches(&meta)),
+                        "neighbor {} changed during resume; retry",
+                        path.display()
+                    );
+                }
+            }
         }
 
         sqlx::query("UPDATE managed_files SET paused = 0 WHERE id = ?1")

@@ -1282,6 +1282,7 @@ async fn resume_rejects_revoked_location_or_membership_with_unchanged_layout() -
         let updates = [first, second].map(|info_hash| crate::db::own::ResumeTorrentUpdate {
             info_hash,
             snapshot_paths: vec![(0, String::new())],
+            neighbors: Vec::new(),
             scoped_pieces: Some(vec![0]),
             verified_pieces: vec![0],
             merkle_leaves: None,
@@ -1353,6 +1354,7 @@ async fn resume_rejects_same_size_overwrite_after_alternate_verification() -> Re
     let update = crate::db::own::ResumeTorrentUpdate {
         info_hash: topic,
         snapshot_paths: vec![(0, String::new())],
+        neighbors: Vec::new(),
         scoped_pieces: Some(vec![0]),
         verified_pieces: vec![0],
         merkle_leaves: None,

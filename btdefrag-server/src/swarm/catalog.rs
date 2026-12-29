@@ -2222,6 +2222,9 @@ impl SeedCatalog {
                     Some(piece_set.into_iter().collect::<Vec<i32>>())
                 };
 
+                let neighbors = plan
+                    .neighbors(&layout, row.piece_length, scoped_pieces.as_deref())
+                    .await?;
                 let (verified_pieces, merkle_leaves) = self
                     .compute_verified_pieces_in_scope(
                         &topic,
@@ -2233,6 +2236,7 @@ impl SeedCatalog {
                 updates.push(crate::db::own::ResumeTorrentUpdate {
                     info_hash: topic,
                     snapshot_paths,
+                    neighbors,
                     scoped_pieces,
                     verified_pieces,
                     merkle_leaves,
@@ -4314,6 +4318,7 @@ mod tests {
                 &[crate::db::own::ResumeTorrentUpdate {
                     info_hash,
                     snapshot_paths: stale_snapshot,
+                    neighbors: Vec::new(),
                     scoped_pieces: Some(vec![0]),
                     verified_pieces: vec![0],
                     merkle_leaves: None,
@@ -4442,6 +4447,49 @@ mod tests {
         let canonical_b = tokio::fs::canonicalize(&path_b).await?;
         catalog.stop_file(&canonical_a.to_string_lossy()).await?;
         assert_eq!(db.get_have_piece_indices(&info_hash).await?, vec![2, 3]);
+
+        // A same-size change in b's contribution after verification
+        // must not publish piece 1, even though both paths are unchanged.
+        let plan = db.plan_resume_file(&canonical_a.to_string_lossy()).await?;
+        let row = db.get_torrent_info(&info_hash).await?.unwrap();
+        let layout = db
+            .get_torrent_layout(&info_hash, row.meta_version, piece_length)
+            .await?;
+        let snapshot_paths = layout
+            .files
+            .iter()
+            .map(|f| (f.file_index, f.disk_path.to_string_lossy().into_owned()))
+            .collect();
+        let layout = layout.with_disk_path(0, canonical_a.clone())?;
+        let scope = vec![0, 1];
+        let neighbors = plan.neighbors(&layout, piece_length, Some(&scope)).await?;
+        assert_eq!(neighbors.len(), 1);
+        let (verified_pieces, merkle_leaves) = catalog
+            .compute_verified_pieces_in_scope(&info_hash, &row, &layout, Some(&scope))
+            .await?;
+        assert_eq!(verified_pieces, scope);
+        let update = crate::db::own::ResumeTorrentUpdate {
+            info_hash,
+            snapshot_paths,
+            neighbors,
+            scoped_pieces: Some(scope),
+            verified_pieces,
+            merkle_leaves,
+        };
+        let mut changed = data_b.clone();
+        changed[..8192].fill(0x44);
+        std::fs::write(&path_b, changed)?;
+        let result = db
+            .commit_resume_file(&plan, &[update], |_, indices, _| Ok(indices))
+            .await;
+        let error = result.expect_err("stale boundary proof published");
+        assert!(
+            error.to_string().contains("changed during resume"),
+            "{error:#}"
+        );
+        assert!(db.is_torrent_file_paused(&info_hash, 0).await?);
+        assert_eq!(db.get_have_piece_indices(&info_hash).await?, vec![2, 3]);
+        std::fs::write(&path_b, &data_b)?;
 
         // Also remove b.bin so boundary piece 1 has a missing neighbor (only c.bin's piece 3 stays).
         catalog.remove_file(&canonical_b.to_string_lossy()).await?;

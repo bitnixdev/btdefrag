@@ -58,10 +58,14 @@ pub(super) struct Evidence {
 impl Evidence {
     fn read(path: &str) -> Result<Option<Self>> {
         let meta = std::fs::symlink_metadata(path)?;
-        Ok(meta.is_file().then(|| Self {
-            stamp: Stamp::from(&meta),
+        Ok(Self::regular(&meta))
+    }
+
+    pub(super) fn regular(meta: &std::fs::Metadata) -> Option<Self> {
+        meta.is_file().then(|| Self {
+            stamp: Stamp::from(meta),
             ctime: (meta.ctime(), meta.ctime_nsec()),
-        }))
+        })
     }
 
     pub(super) fn matches(&self, meta: &std::fs::Metadata) -> bool {
