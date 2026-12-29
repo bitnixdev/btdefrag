@@ -76,9 +76,11 @@ Run `btdefrag-server --help` and `btdefrag --help` for all flags and subcommands
 
 Run `nix run .#btdefrag-ui-preview` and open [Browse](http://127.0.0.1:8080/?preview=browse). Set `PORT` to choose another port. This separate build uses a sample library. It never contacts the daemon. Pause and Resume affect one sample file across torrents until reload.
 
-- **Browse** opens a torrent with its files, disk paths and peer activity. Follow **Also in** to see the same content under another torrent's filename.
+- **Browse** starts with disk roots and folders. Filter matching torrents by name, state and file condition. Follow **Also in** to see the same content under another torrent's filename. Try **Move** on a full-size copy to rehearse a rename across all its sources. No disk writes.
 - **Related** groups shared files by torrent. Expand **Ubuntu LTS** to see the renamed desktop ISO. A file can appear in several groups and counts once in the total.
 - **Compare** pairs filenames by SHA-256 and shows piece coverage on each side. Overlap measures shared bytes divided by the combined size of distinct files. Additional paths do not increase it.
+
+See the [Browse walkthrough and production plan](BROWSE.md) for the 100,000-torrent fixture, query boundaries and safe relocation requirements.
 
 ## Roadmap
 

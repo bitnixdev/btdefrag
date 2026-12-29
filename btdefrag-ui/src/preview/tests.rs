@@ -1,9 +1,11 @@
 use rune::{Key, KeyEvent, Runtime};
 use std::collections::HashSet;
 
+use super::catalog::{Filters, Results};
 use super::compare::Partition;
+use super::editions::Archive;
 use super::file::{PathSize, SeedFile};
-use super::model::{Preview, bytes};
+use super::model::{Preview, Scope, SourceCoverage, bytes};
 use super::{Design, app, sample};
 use crate::domain::{FileIndex, FileViewData, PieceRatio, TorrentStatus};
 
@@ -83,6 +85,64 @@ fn disk_length_and_membership_coverage_are_independent_even_for_empty_files() {
         assert_eq!(file.coverage(&second), None);
         assert_eq!(file.full(), 3);
     }
+}
+
+#[test]
+fn verified_counts_require_every_slot_in_just_the_selected_torrent() {
+    let mut s = Preview::new("/");
+    let mut f = s
+        .files
+        .iter()
+        .find(|f| f.file.display_name() == "README.txt")
+        .unwrap()
+        .clone();
+    let a = f.file.torrents[0].info_hash.clone();
+    let b = f.file.torrents[2].info_hash.clone();
+    f.file.torrents[1].pieces = PieceRatio::new(0, 0);
+    for _ in 0..3 {
+        f.file.torrents.rotate_left(1);
+        s.focus.base = a.clone();
+        assert!(Scope::Attention.matches(&f, &s));
+        assert_eq!(SourceCoverage::of(&[&f], &a).verified, 0);
+        s.focus.base = b.clone();
+        assert!(!Scope::Attention.matches(&f, &s));
+        assert_eq!(SourceCoverage::of(&[&f], &b).verified, 1);
+    }
+    f.file.paused = true;
+    assert!(Scope::Attention.matches(&f, &s));
+    assert_eq!(
+        SourceCoverage::of(&[&f], &b).label(),
+        "1/1 file verified · 1 paused"
+    );
+    let empty = s.files.iter().find(|f| f.size == 0).unwrap();
+    let coverage = SourceCoverage::of(&[empty], &empty.file.torrents[0].info_hash);
+    assert_eq!(
+        (coverage.verified, coverage.nonempty, coverage.empty),
+        (0, 0, 1)
+    );
+    assert_eq!(coverage.label(), "1 empty");
+}
+
+#[test]
+fn tiny_shared_files_and_last_missing_pieces_never_round_to_exact_endpoints() {
+    use super::style::{overlap, piece_percent};
+    for total in [2, 100, 1_000, 46_752, 1 << 30, i64::MAX] {
+        for n in [0, 1, total / 2, total - 1, total] {
+            let piece = piece_percent(PieceRatio::new(n as u64, total as u64));
+            assert_eq!(piece == "0%", n == 0);
+            assert_eq!(piece == "100%", n == total);
+            assert_eq!(overlap(n, total) == "0.0%", n == 0);
+            assert_eq!(overlap(n, total) == "100.0%", n == total);
+        }
+    }
+    let s = Preview::new("/?preview=compare&folder=/atlas/linux/debian&name=v1250");
+    let sets = Partition::of(&s, s.other().unwrap());
+    let shared = bytes(&sets.both);
+    assert_eq!(shared, 4 << 20);
+    assert_eq!(
+        overlap(shared, bytes(&sets.left) + shared + bytes(&sets.right)),
+        "<0.1%"
+    );
 }
 
 #[test]
@@ -353,7 +413,7 @@ fn mobile_search_by_hash_opens_file_details_and_returns_to_the_file_list() {
         mods: Default::default(),
     });
     let _ = rt.frame(0.032);
-    assert_eq!(rt.state.find_files().len(), 1);
+    assert_eq!(rt.state.nav.results.file_count, 1);
     rt.click(&format!("find-{id}"));
     let _ = rt.frame(0.048);
     assert_eq!(rt.state.selected().unwrap().digest(), id);
@@ -364,4 +424,433 @@ fn mobile_search_by_hash_opens_file_details_and_returns_to_the_file_list() {
     rt.click("close-file");
     let _ = rt.frame(0.08);
     assert!(rt.find_by_role("button", "Inspect empty-index.txt").is_ok());
+}
+
+#[test]
+fn release_search_preserves_both_sides_and_reaches_the_correct_member() {
+    let archive = Archive::new();
+    // Include the first, interior and last issues of every status band.
+    for version in [
+        1, 2, 249, 250, 256, 659, 660, 661, 1249, 1250, 2119, 2120, 2121, 6249,
+    ] {
+        let text = format!("v{version:04}");
+        let result = Results::search(&archive, &Filters::default(), &text);
+        let hits = result.torrents(&archive, 0);
+        let ids: HashSet<_> = hits.iter().map(|h| &h.item.info_hash).collect();
+        assert_eq!(
+            ids.len(),
+            16,
+            "{text} must identify both releases in each series"
+        );
+        assert_eq!(result.file_count, 480);
+        for (idx, h) in hits.iter().enumerate() {
+            let base = &h.item.info_hash;
+            assert_eq!(
+                result.position(&archive, base),
+                Some(idx),
+                "{text} · {}",
+                h.item.name
+            );
+            let window = archive.window(base, None);
+            assert!(
+                window
+                    .iter()
+                    .any(|f| f.file.sha256.as_ref() == Some(&h.via) && f.in_torrent(base))
+            );
+        }
+    }
+}
+
+#[test]
+fn page_boundaries_preserve_unique_identities_and_reverse_lookup() {
+    use super::catalog::PAGE;
+    let archive = Archive::new();
+    let all = Results::search(&archive, &Filters::default(), "");
+    assert_eq!((all.torrent_count, all.file_count), (100_000, 2_999_568));
+    let mut seen = HashSet::new();
+    let last = (all.torrent_count - 1) / PAGE;
+    // Deterministic spread across every series plus both page boundaries.
+    let mut pages: Vec<_> = (0..=last)
+        .step_by(47)
+        .chain([0, 1, last - 1, last])
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    for page in pages {
+        let rows = all.torrents(&archive, page);
+        assert_eq!(rows.len(), PAGE.min(all.torrent_count - page * PAGE));
+        for (i, row) in rows.iter().enumerate() {
+            let base = &row.item.info_hash;
+            assert!(
+                seen.insert(base.clone()),
+                "duplicate on page {page}, slot {i}"
+            );
+            assert_eq!(
+                all.position(&archive, base),
+                Some(page * PAGE + i),
+                "page {page}, slot {i}"
+            );
+        }
+    }
+    let last = (all.file_count - 1) / PAGE;
+    let mut seen = HashSet::new();
+    for page in [0, 1, last - 1, last] {
+        let rows = all.files(&archive, page);
+        assert_eq!(rows.len(), PAGE.min(all.file_count - page * PAGE));
+        for row in rows {
+            assert!(seen.insert(row.digest.full().to_owned()));
+        }
+    }
+    assert!(all.files(&archive, usize::MAX).is_empty());
+    assert!(all.torrents(&archive, usize::MAX).is_empty());
+}
+
+#[test]
+fn folder_counts_equal_the_union_of_source_torrents_even_with_aliases() {
+    use super::catalog::{CONDITIONS, STATES, directory};
+    use std::collections::BTreeSet;
+    // The hand-authored library includes repeated indices, alternative disk
+    // paths, an empty file, partial data and files without any membership.
+    let mut archive = Archive::new();
+    archive.0.truncate(1);
+    let files = &archive.0[0].files;
+    let folders: BTreeSet<_> = files
+        .iter()
+        .flat_map(|f| &f.locations)
+        .flat_map(|l| ["", directory(&l.path), directory(directory(&l.path))])
+        .collect();
+    for state in std::iter::once(None).chain(STATES.map(Some)) {
+        for condition in std::iter::once(None).chain(CONDITIONS.map(Some)) {
+            let mut filters = Filters {
+                state,
+                condition,
+                ..Default::default()
+            };
+            let root = Results::search(&archive, &filters, "");
+            for dir in &folders {
+                filters.folder = dir.to_string();
+                let prefix = format!("{dir}/");
+                let mut expected = HashSet::new();
+                let mut contents = HashSet::new();
+                for f in files {
+                    use super::catalog::Condition;
+                    let locations: Vec<_> = f
+                        .locations
+                        .iter()
+                        .filter(|l| l.path.starts_with(&prefix))
+                        .collect();
+                    if locations.is_empty() {
+                        continue;
+                    }
+                    let sources: HashSet<_> =
+                        f.file.torrents.iter().map(|r| &r.info_hash).collect();
+                    let eligible = match condition {
+                        None => true,
+                        Some(Condition::Shared) => sources.len() > 1,
+                        Some(Condition::Pieces) => f.size > 0,
+                        Some(Condition::Paused) => f.file.paused,
+                        Some(Condition::Missing) => locations
+                            .iter()
+                            .any(|l| l.state == btdefrag_web_types::LocationState::Missing),
+                        Some(Condition::Incomplete) => !f.locations.iter().any(|l| {
+                            l.state == btdefrag_web_types::LocationState::Present(f.size as u64)
+                        }),
+                    };
+                    if !eligible {
+                        continue;
+                    }
+                    if state.is_none() && condition != Some(Condition::Pieces) {
+                        contents.insert(f.digest());
+                    }
+                    for r in &f.file.torrents {
+                        if condition == Some(Condition::Pieces) && r.pieces.is_complete() {
+                            continue;
+                        }
+                        if state.is_none() || state == Some(r.status) {
+                            expected.insert(&r.info_hash);
+                            contents.insert(f.digest());
+                        }
+                    }
+                }
+                let result = Results::search(&archive, &filters, "");
+                let cases = format!("{dir} / {state:?} / {condition:?}");
+                assert_eq!(
+                    root.directories.get(*dir).copied().unwrap_or_default(),
+                    expected.len(),
+                    "{cases}"
+                );
+                let rows = result.torrents(&archive, 0);
+                assert_eq!(rows.len(), expected.len(), "{cases}");
+                assert_eq!(
+                    rows.iter()
+                        .map(|r| &r.item.info_hash)
+                        .collect::<HashSet<_>>(),
+                    expected,
+                    "{cases}"
+                );
+                assert_eq!(result.file_count, contents.len(), "{cases}");
+            }
+        }
+    }
+}
+
+#[test]
+fn path_search_requires_the_same_copy_but_original_names_follow_the_content() {
+    let archive = Archive::new();
+    let scope = Filters {
+        folder: "/atlas/notes".to_owned(),
+        ..Default::default()
+    };
+    let local = Results::search(&archive, &scope, "/atlas/notes/rename");
+    assert_eq!((local.torrent_count, local.file_count), (2, 1));
+    assert_eq!(local.files(&archive, 0)[0].name, "rename.txt");
+    let original = Results::search(&archive, &scope, "docs/linux/README.txt");
+    assert_eq!((original.torrent_count, original.file_count), (1, 1));
+    assert_eq!(
+        original.files(&archive, 0)[0].digest,
+        local.files(&archive, 0)[0].digest
+    );
+    assert_eq!(
+        Results::search(&archive, &scope, "/atlas/linux/README.txt").file_count,
+        0
+    );
+    let sibling = Filters {
+        folder: "/atlas/note".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(Results::search(&archive, &sibling, "").torrent_count, 0);
+}
+
+#[test]
+fn filtering_a_folder_and_showing_the_entire_source_preserves_the_selected_file() {
+    let mut rt = screen("browse", (1440., 900.));
+    rt.click("dir-/atlas/linux/debian");
+    let _ = rt.frame(0.032);
+    rt.click("has-incomplete");
+    let _ = rt.frame(0.048);
+    let selected = rt.state.focus.file.clone();
+    assert_eq!(
+        (
+            rt.state.nav.results.torrent_count,
+            rt.state.nav.results.file_count
+        ),
+        (1740, 5220)
+    );
+    assert_eq!(rt.state.nav.torrents[0].matched, 3);
+    assert!(rt.state.scope == Scope::Matched);
+    rt.click("show-whole-torrent");
+    let _ = rt.frame(0.064);
+    assert!(rt.state.scope == Scope::All);
+    assert_eq!(selected, rt.state.focus.file);
+    assert_eq!(rt.state.members(&rt.state.focus.base).len(), 32);
+    rt.click("Last-torrents");
+    let _ = rt.frame(0.080);
+    let saved = Preview::new(&rt.state.url());
+    assert_eq!(saved.nav.page, 27);
+    assert_eq!(saved.nav.torrents.len(), 12);
+    assert_eq!(saved.nav.filters.folder, "/atlas/linux/debian");
+    assert_eq!(saved.nav.results.torrent_count, 1740);
+}
+
+#[test]
+fn move_and_undo_via_another_torrent_preserve_every_source_and_other_copy() {
+    let mut rt = screen("browse", (1440., 900.));
+    let original = rt.state.selected().unwrap().clone();
+    let hash = original.digest();
+    assert_eq!(original.views(), (3, 3));
+    rt.click("move-0");
+    let _ = rt.frame(0.032);
+    rt.click("use-/vault/favorites");
+    let _ = rt.frame(0.048);
+    rt.click("apply-move");
+    let _ = rt.frame(0.064);
+    let moved = rt.state.selected().unwrap();
+    assert_eq!(hash, moved.digest());
+    assert_eq!(moved.file.torrents, original.file.torrents);
+    assert_eq!(moved.locations[1..], original.locations[1..]);
+    assert_eq!(
+        moved.locations[0].path,
+        "/vault/favorites/ubuntu-24.04.3-desktop-amd64.iso"
+    );
+    assert_eq!(
+        (
+            rt.state.nav.results.torrent_count,
+            rt.state.nav.results.file_count
+        ),
+        (3, 1)
+    );
+    assert!(!rt.state.nav.archive.occupied(&original.locations[0].path));
+    rt.click_by_role("button", "Open Ubuntu LTS");
+    let _ = rt.frame(0.08);
+    assert_eq!(
+        rt.state.selected().unwrap().name_in(&rt.state.focus.base),
+        "desktop-amd64.iso"
+    );
+    assert_eq!(rt.state.selected().unwrap().digest(), hash);
+    rt.click("undo-move");
+    let _ = rt.frame(0.096);
+    assert_eq!(rt.state.selected(), Some(&original));
+    assert!(!rt.state.nav.folders.contains("/vault/favorites"));
+}
+
+#[test]
+fn changing_one_generated_release_keeps_unseen_neighbours_and_all_hash_lookups() {
+    let mut rt = screen(
+        "browse&folder=/atlas/linux/debian&name=v3456",
+        (1440., 900.),
+    );
+    let original = rt.state.selected().unwrap().clone();
+    let hash = original.digest();
+    let before = rt.state.nav.archive.0.len();
+    rt.click("move-0");
+    let _ = rt.frame(0.032);
+    rt.click("use-/atlas/library");
+    let _ = rt.frame(0.048);
+    rt.click("apply-move");
+    let _ = rt.frame(0.064);
+    let archive = &rt.state.nav.archive;
+    assert_eq!(archive.0.len(), before + 2);
+    assert_eq!(rt.state.nav.results.torrent_count, 2);
+    let all = Results::search(archive, &Filters::default(), "");
+    assert_eq!((all.torrent_count, all.file_count), (100_000, 2_999_568));
+    for n in [3455, 3456, 3457] {
+        let path = format!("/atlas/linux/debian/release/debian-v{n}-index.txt");
+        assert_eq!(archive.occupied(&path), n != 3456);
+    }
+    for q in [hash.to_owned(), format!("sha256:{}", &hash[..8])] {
+        let found = Results::search(archive, &Filters::default(), &q);
+        assert_eq!((found.torrent_count, found.file_count), (2, 1));
+        assert_eq!(found.files(archive, 0)[0].digest.full(), hash);
+    }
+    assert_eq!(
+        rt.state.selected().unwrap().file.torrents,
+        original.file.torrents
+    );
+}
+
+#[test]
+fn search_for_a_renamed_copy_opens_its_folder_then_preserves_every_original_name() {
+    let mut rt = screen("browse", (1280., 800.));
+    rt.click("search");
+    rt.key(KeyEvent {
+        key: Key::Text("/atlas/notes/rename".into()),
+        mods: Default::default(),
+    });
+    let _ = rt.frame(0.032);
+    let row = &rt.state.nav.files[0];
+    assert_eq!(row.folder, "/atlas/notes");
+    assert_eq!(row.name, "rename.txt");
+    rt.click(&format!("find-{}", row.digest.full()));
+    let _ = rt.frame(0.048);
+    let f = rt.state.selected().unwrap();
+    assert_eq!(rt.state.nav.filters.disk_name(f), Some("rename.txt"));
+    assert_eq!(f.file.torrents.len(), 3);
+    assert_eq!(f.views(), (2, 2));
+    assert_eq!(f.name_in(&rt.state.focus.base), "README.txt");
+    rt.click("move-2");
+    let _ = rt.frame(0.064);
+    rt.click("use-/atlas/library");
+    let _ = rt.frame(0.08);
+    rt.click("apply-move");
+    let _ = rt.frame(0.096);
+    let moved = rt.state.selected().unwrap();
+    assert_eq!(moved.locations[2].path, "/atlas/library/rename.txt");
+    assert_eq!(
+        moved
+            .file
+            .torrents
+            .iter()
+            .map(|m| m.path_in_torrent.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "linux/README.txt",
+            "docs/linux/README.txt",
+            "linux/README.txt"
+        ]
+    );
+    assert_eq!(rt.state.nav.results.torrent_count, 2);
+}
+
+#[test]
+fn incremental_names_and_hash_prefixes_select_the_same_files_as_an_individual_issue() {
+    let archive = Archive::new();
+    for (name, expected) in [
+        ("debian amd64 · v62", 50),
+        ("debian amd64 · v624", 10),
+        ("debian amd64 · v6249", 1),
+        ("Debian arm64 · v6250", 0),
+    ] {
+        let filters = Filters {
+            name: rune::TextEdit::new(name),
+            ..Default::default()
+        };
+        let hits = Results::search(&archive, &filters, "");
+        assert_eq!(hits.torrent_count, expected, "{name}");
+        assert_eq!(hits.file_count, expected * 32, "{name}");
+        let rows = hits.torrents(&archive, 0);
+        assert!(
+            rows.iter()
+                .all(|r| r.item.name.to_lowercase().contains(&name.to_lowercase()))
+        );
+    }
+    let query = "debian-amd64-v6249-27.iso";
+    let result = Results::search(&archive, &Filters::default(), query);
+    let row = &result.torrents(&archive, 0)[0];
+    assert_eq!(result.file_count, 1);
+    let whole = Results::search(&archive, &Filters::default(), row.item.info_hash.full());
+    assert_eq!((whole.torrent_count, whole.file_count), (1, 32));
+    let digest = row.via.full();
+    for len in [6, 7, 8, 16, 64] {
+        let q = format!("sha256:{}", &digest[..len]);
+        let page = Results::search(&archive, &Filters::default(), &q);
+        let matches: Vec<_> = (0..page.file_count.div_ceil(super::catalog::PAGE))
+            .flat_map(|i| page.files(&archive, i))
+            .collect();
+        assert!(
+            matches
+                .iter()
+                .all(|f| f.digest.full().starts_with(&digest[..len])),
+            "{q}"
+        );
+        assert!(matches.iter().any(|f| f.digest == row.via), "{q}");
+    }
+}
+
+#[test]
+fn missing_pieces_selects_the_source_with_a_gap_even_when_the_path_is_full_size() {
+    let mut rt = screen("browse", (1440., 900.));
+    rt.click("search");
+    rt.key(KeyEvent {
+        key: Key::Text("wikipedia_de_all_maxi.zim".into()),
+        mods: Default::default(),
+    });
+    let _ = rt.frame(0.032);
+    assert_eq!(rt.state.nav.results.torrent_count, 2);
+    rt.click("has-pieces");
+    let _ = rt.frame(0.048);
+    assert_eq!(rt.state.nav.results.torrent_count, 1);
+    assert_eq!(rt.state.nav.results.file_count, 1);
+    assert_eq!(rt.state.nav.torrents[0].item.name, "Wikimedia offline");
+    assert_eq!(
+        rt.state.nav.files[0].via.as_ref(),
+        Some(&rt.state.nav.torrents[0].item.info_hash)
+    );
+    rt.click_by_role("button", "Clear search");
+    let _ = rt.frame(0.064);
+    assert!(rt.state.query.text.is_empty());
+    assert!(rt.state.scope == Scope::Matched);
+    let selected = rt.state.selected().unwrap();
+    assert!(selected.needs_pieces(&rt.state.focus.base));
+    assert!(
+        rt.state
+            .nav
+            .filters
+            .contains(selected, &rt.state.focus.base)
+    );
+    let restored = Preview::new(&rt.state.url());
+    assert_eq!(
+        restored.nav.filters.condition,
+        Some(super::catalog::Condition::Pieces)
+    );
+    assert_eq!(restored.focus.file, rt.state.focus.file);
 }

@@ -6,12 +6,18 @@ use super::{
     file::{PathSize, SeedFile},
     jump,
     model::Preview,
+    relocate,
     style::*,
 };
 use crate::domain::{ByteSize, FileViewData};
 
 pub(super) fn pane(s: &Preview, f: &FileViewData, p: Palette, kit: &Kit, w: f32) -> El {
-    let name = f.file.display_name();
+    let name = s
+        .nav
+        .filters
+        .disk_name(f)
+        .map(str::to_owned)
+        .unwrap_or_else(|| f.file.display_name());
     let color = p.status(f.status());
     let title = col()
         .w_full()
@@ -48,13 +54,14 @@ pub(super) fn pane(s: &Preview, f: &FileViewData, p: Palette, kit: &Kit, w: f32)
         .fill(p.base)
         .border_sides([0.0, 0.0, 0.0, 1.0], p.line)
         .child(title)
+        .child(relocate::notice(s, f, p))
         .child(
             flex()
                 .w_full()
                 .key(format!("detail-{}", f.digest()))
                 .scroll(Default::default())
                 .child(torrents(s, f, p))
-                .child(paths(f, p)),
+                .child(paths(s, f, p)),
         )
 }
 
@@ -96,7 +103,7 @@ pub(super) fn copy(s: &Preview, f: &FileViewData, p: Palette, kit: &Kit) -> El {
     })
 }
 
-pub(super) fn paths(f: &FileViewData, p: Palette) -> El {
+pub(super) fn paths(s: &Preview, f: &FileViewData, p: Palette) -> El {
     let mut list = col().w_full().child(separator(p)).child(
         section("DISK PATHS", f.locations.len(), p)
             .child(el().grow(1.0))
@@ -105,7 +112,14 @@ pub(super) fn paths(f: &FileViewData, p: Palette) -> El {
                 "Full size means the observed length matches. See each torrent for piece coverage.",
             ),
     );
-    for loc in &f.locations {
+    let highlight = s
+        .nav
+        .filters
+        .location(f)
+        .filter(|_| s.nav.filters.files_scoped());
+    let mut locations: Vec<_> = f.locations.iter().enumerate().collect();
+    locations.sort_by_key(|(_, loc)| highlight != Some(loc));
+    for (index, loc) in locations {
         let state = PathSize::at(loc, f.size);
         let mut item = flex().gap(5.0).child(
             label(&loc.path, NUM, p.ink)
@@ -125,6 +139,27 @@ pub(super) fn paths(f: &FileViewData, p: Palette) -> El {
                 p.dim,
             ));
         }
+        let path = loc.path.clone();
+        let dir = super::catalog::directory(&path).to_owned();
+        meta = meta.w_full().flex_wrap().child(el().grow(1.)).child(
+            action(row().h(22.).items_center().gap(4.), p)
+                .key(format!("show-folder-{index}"))
+                .label(format!("Browse folder {dir}"))
+                .child(icon(&FOLDER, 14.).color(p.accent))
+                .child(label("Folder", STRONG, p.accent))
+                .on_press(move |s: &mut Preview, tx: &mut Tx| s.follow_folder(dir.clone(), tx)),
+        );
+        if state == PathSize::Full {
+            meta = meta.child(
+                button("Move", p)
+                    .h(22.)
+                    .key(format!("move-{index}"))
+                    .label(format!("Move {path}"))
+                    .on_press(move |s: &mut Preview| {
+                        s.movement = Some(relocate::Draft::new(path.clone()));
+                    }),
+            );
+        }
         item = item.child(meta);
         list = list.child(
             row()
@@ -132,7 +167,11 @@ pub(super) fn paths(f: &FileViewData, p: Palette) -> El {
                 .px(14.0)
                 .py(9.0)
                 .gap(8.0)
-                .child(icon(&DRIVE, 15.0).color(p.dim))
+                .child(icon(&DRIVE, 15.0).color(if highlight == Some(loc) {
+                    p.accent
+                } else {
+                    p.dim
+                }))
                 .child(item)
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.line),
         );
@@ -143,7 +182,7 @@ pub(super) fn paths(f: &FileViewData, p: Palette) -> El {
 pub(super) fn torrents(s: &Preview, f: &FileViewData, p: Palette) -> El {
     let (active, total) = f.views();
     let mut list = col().w_full().child(separator(p)).child(
-        section("IN TORRENTS", total, p)
+        section("SOURCE TORRENTS", total, p)
             .child(el().grow(1.0))
             .child(label(format!("{active} seeding"), CAPTION, p.dim)),
     );
@@ -195,7 +234,7 @@ pub(super) fn torrents(s: &Preview, f: &FileViewData, p: Palette) -> El {
             if pieces.is_complete() || pieces.is_partial() {
                 bar = bar
                     .child(meter(pieces.fraction(), ink, p, 60.0))
-                    .child(label(pieces.percent_text(), NUM, ink));
+                    .child(label(piece_percent(pieces), NUM, ink));
             }
             entry = entry
                 .child(clipped(&link.path_in_torrent, NUM, p.dim))

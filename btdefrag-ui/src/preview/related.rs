@@ -202,7 +202,7 @@ fn entry(s: &Preview, p: Palette, r: &TorrentRefItem, f: &FileViewData, w: f32) 
             title = title.child(meter(ratio.fraction(), color, p, 44.0));
         }
         title = title.child(
-            label(ratio.percent_text(), NUM, color).help(format!("{ratio} pieces in {}", r.name)),
+            label(piece_percent(ratio), NUM, color).help(format!("{ratio} pieces in {}", r.name)),
         );
     }
     let mut line = row()

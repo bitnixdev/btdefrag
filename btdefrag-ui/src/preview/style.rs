@@ -2,7 +2,7 @@ use rune::{Color, Cursor, El, Icon, TextStyle, col, el, row, text};
 
 use super::Design;
 use super::file::{FileState, PathSize};
-use crate::domain::TorrentStatus;
+use crate::domain::{PieceRatio, TorrentStatus};
 
 pub(super) const WORDMARK: TextStyle = TextStyle::new(17.0, 700.0);
 pub(super) const HEADING: TextStyle = TextStyle::new(22.0, 680.0);
@@ -134,6 +134,29 @@ pub(super) fn dot(color: Color) -> El {
     el().size(6.0, 6.0).radius(3.0).fill(color)
 }
 
+// Keep the endpoints exact even when a single piece or file is tiny
+// compared with the rest of the torrent.
+pub(super) fn piece_percent(pieces: PieceRatio) -> String {
+    if pieces.is_partial() && pieces.fraction() > 0.99 {
+        ">99%".into()
+    } else if pieces.has_any() && pieces.fraction() < 0.01 {
+        "<1%".into()
+    } else {
+        pieces.percent_text()
+    }
+}
+
+pub(super) fn overlap(shared: i64, union: i64) -> String {
+    let percent = 100.0 * shared as f64 / union as f64;
+    if shared > 0 && percent < 0.1 {
+        "<0.1%".into()
+    } else if shared < union && percent > 99.9 {
+        ">99.9%".into()
+    } else {
+        format!("{percent:.1}%")
+    }
+}
+
 pub(super) fn meter(fraction: f32, color: Color, p: Palette, width: f32) -> El {
     row().w(width).h(5.0).radius(1.5).fill(p.line).child(
         el().w((width * fraction.clamp(0.0, 1.0)).round())
@@ -183,6 +206,12 @@ pub(super) static RIGHT: Icon = Icon {
     name: "collapsed",
     view: 16.0,
     body: r#"<path d="m6 3.5 4.5 4.5L6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub(super) static FOLDER: Icon = Icon {
+    name: "folder",
+    view: 16.0,
+    body: r#"<path d="M1.5 4V3h5l1.8 2h6.2v8h-13V4ZM2 6.8h12" stroke="currentColor" fill="none" stroke-width="1.3" stroke-linejoin="round"/>"#,
 };
 
 pub(super) static COMPARE: Icon = Icon {

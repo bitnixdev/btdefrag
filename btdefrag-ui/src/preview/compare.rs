@@ -158,10 +158,7 @@ pub(super) fn view(s: &Preview, p: Palette, kit: &Kit, w: f32, h: f32) -> El {
     if union > 0 {
         totals = totals.child(
             label(
-                format!(
-                    "{:.1}% overlap",
-                    100.0 * bytes(&sets.both) as f64 / union as f64
-                ),
+                format!("{} overlap", overlap(bytes(&sets.both), union)),
                 STRONG,
                 p.ink,
             )
@@ -210,7 +207,10 @@ pub(super) fn view(s: &Preview, p: Palette, kit: &Kit, w: f32, h: f32) -> El {
 fn change_base(p: Palette) -> El {
     button("Change A", p)
         .key("choose-torrent")
-        .on_press(|s: &mut Preview| s.choosing = true)
+        .on_press(|s: &mut Preview| {
+            s.choosing = true;
+            s.nav.panel = super::navigator::Panel::Torrents;
+        })
 }
 
 fn identity(
@@ -447,7 +447,7 @@ fn occurrence(r: &TorrentRefItem, f: &FileViewData, color: Color, p: Palette, wi
     } else if let Some(pieces) = f.coverage(&r.info_hash) {
         let ink = if pieces.is_complete() { p.good } else { p.warn };
         info = info.child(
-            label(pieces.percent_text(), NUM, ink).help(format!("{pieces} pieces in {}", r.name)),
+            label(piece_percent(pieces), NUM, ink).help(format!("{pieces} pieces in {}", r.name)),
         );
     }
     if wide {
@@ -557,7 +557,7 @@ fn dock(s: &Preview, f: &FileViewData, p: Palette, kit: &Kit, h: f32) -> El {
                     flex()
                         .h_full()
                         .scroll(Default::default())
-                        .child(detail::paths(f, p)),
+                        .child(detail::paths(s, f, p)),
                 )
                 .child(
                     flex()

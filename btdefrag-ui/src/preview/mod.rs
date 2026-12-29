@@ -1,11 +1,16 @@
 //! Three ways to follow the same torrent → file → torrent relationships.
 //! Separate, opt-in Rune entry point. No daemon or disk operations.
 mod browse;
+mod catalog;
 mod compare;
 mod detail;
+mod editions;
 mod file;
 mod model;
+mod navigation;
+mod navigator;
 mod related;
+mod relocate;
 mod sample;
 mod style;
 #[cfg(test)]
@@ -16,7 +21,8 @@ use rune_kit_core::{Kit, TextInput};
 
 use crate::domain::{FileViewData, TorrentRefItem};
 use file::SeedFile;
-use model::{Focus, Preview, amount, count};
+use model::{Focus, Preview};
+use navigator::Panel;
 use style::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,9 +80,20 @@ fn view(s: &Preview, cx: &mut Cx<Preview>) -> El {
     let [t, r, b, l] = cx.safe_area();
     let (width, height) = cx.window_size();
     let w = width - l - r;
+    if let (Some(draft), Some(file)) = (&s.movement, s.selected()) {
+        return col()
+            .w_full()
+            .h_full()
+            .pt(t)
+            .pr(r)
+            .pb(b)
+            .pl(l)
+            .fill(p.stripe)
+            .child(relocate::view(draft, s, file, p, &kit, w));
+    }
     let h = height - t - b - if w < 740.0 { 85.0 } else { 50.0 };
     let body = if s.choosing || !s.query.text.trim().is_empty() {
-        search_results(s, p, w).key("library-results")
+        navigation::results(s, p, &kit, w).key("library-results")
     } else if s.inspecting
         && let Some(f) = s.selected()
         && (w < 900.0 || f.file.torrents.is_empty())
@@ -182,12 +199,16 @@ fn header(s: &Preview, kit: &Kit, p: Palette, w: f32) -> El {
         })
         .leading_icon(kit.glyph.search)
         .leading_icon_size(15.0)
-        .on_edit(|s: &mut Preview| &mut s.query);
+        .on_edit(|s: &mut Preview| &mut s.query)
+        .on_change(Preview::search);
     if !s.query.text.is_empty() {
         search = search
             .clear_button()
             .clear_button_label("Clear search")
-            .on_action(|s: &mut Preview, _| s.query = Default::default());
+            .on_action(|s: &mut Preview, tx: &mut Tx| {
+                s.query = Default::default();
+                s.search(tx);
+            });
     }
     let search = search.build(kit).key("search");
     let badge = label("SAMPLE DATA", SMALL, p.dim);
@@ -223,14 +244,31 @@ fn header(s: &Preview, kit: &Kit, p: Palette, w: f32) -> El {
 fn chooser(p: Palette) -> El {
     button("Torrents", p)
         .key("choose-torrent")
-        .on_press(|s: &mut Preview| s.choosing = true)
+        .on_press(|s: &mut Preview| {
+            s.choosing = true;
+            s.nav.panel = Panel::Torrents;
+        })
 }
 
-fn torrent_row(s: &Preview, r: &TorrentRefItem, p: Palette) -> El {
+fn torrent_row(s: &Preview, choice: &catalog::TorrentChoice, p: Palette) -> El {
+    let r = &choice.item;
     let id = r.info_hash.clone();
     let active = s.focus.base == id;
-    let linked = s.selected().filter(|f| !active && f.in_torrent(&id));
-    let via = linked.and_then(|f| f.file.sha256.clone());
+    let linked = s.selected().filter(|f| {
+        !active
+            && f.in_torrent(&id)
+            && s.nav.filters.contains(f, &id)
+            && s.query.text.trim().is_empty()
+    });
+    let scoped = s.nav.filters.files_scoped() || !s.query.text.trim().is_empty();
+    let via = linked
+        .and_then(|f| f.file.sha256.clone())
+        .or_else(|| scoped.then(|| choice.via.clone()));
+    let metadata = if scoped && choice.matched < choice.total {
+        format!("{} matched · {} files", choice.matched, choice.total)
+    } else {
+        choice.summary.clone()
+    };
     let mut title = row().w_full().gap(6.0).items_center().child(clipped(
         &r.name,
         NAME,
@@ -247,7 +285,6 @@ fn torrent_row(s: &Preview, r: &TorrentRefItem, p: Palette) -> El {
         format!("{} · {} · {}", r.name, r.status.label(), id.full())
     };
     let mut line = action(row().w_full().items_center().gap(9.0).px(13.0).h(48.0), p)
-        .key(format!("torrent-{}", id.short()))
         .label(format!("Open {}", r.name))
         .help(help)
         .child(dot(p.swarm(r.status)))
@@ -255,7 +292,7 @@ fn torrent_row(s: &Preview, r: &TorrentRefItem, p: Palette) -> El {
             flex()
                 .gap(3.0)
                 .child(title)
-                .child(label(amount(&s.members(&id)), CAPTION, p.dim)),
+                .child(clipped(metadata, CAPTION, p.dim)),
         )
         .child(icon(&PEOPLE, 14.0).color(p.dim))
         .child(label(r.peer_count.to_string(), NUM, p.dim))
@@ -286,112 +323,6 @@ fn torrent_row(s: &Preview, r: &TorrentRefItem, p: Palette) -> El {
             .border_sides([0.0, 0.0, 0.0, 3.0], p.accent);
     }
     line
-}
-
-fn search_results(s: &Preview, p: Palette, w: f32) -> El {
-    let files = s.find_files();
-    let torrents: Vec<_> = s
-        .catalog()
-        .filter(|r| files.iter().any(|f| f.in_torrent(&r.info_hash)))
-        .collect();
-    let mut body = flex()
-        .w_full()
-        .child(
-            row()
-                .w_full()
-                .h(45.0)
-                .px(14.0)
-                .items_center()
-                .justify_between()
-                .child(label(
-                    if s.choosing {
-                        "Library"
-                    } else {
-                        "Search results"
-                    },
-                    TITLE,
-                    p.ink,
-                ))
-                .child(
-                    button("Close", p)
-                        .key("close-search")
-                        .on_press(|s: &mut Preview| {
-                            s.query = Default::default();
-                            s.choosing = false;
-                        }),
-                ),
-        )
-        .child(separator(p));
-    if files.is_empty() {
-        return body.child(flex().w_full().items_center().justify_center().child(label(
-            "No matching torrents or files",
-            TITLE,
-            p.dim,
-        )));
-    }
-    let torrent_list = col()
-        .w_full()
-        .child(section("TORRENTS", torrents.len(), p))
-        .children(torrents.into_iter().map(|r| torrent_row(s, r, p)));
-    let mut file_list = col().w_full().child(section("FILES", files.len(), p));
-    for f in files {
-        let file = f.file.sha256.clone();
-        let base = if f.in_torrent(&s.focus.base) {
-            s.focus.base.clone()
-        } else {
-            f.swarms()
-                .next()
-                .map_or_else(|| s.focus.base.clone(), |r| r.info_hash.clone())
-        };
-        let title = f.file.display_name();
-        file_list = file_list.child(
-            action(row().items_center().w_full().h(39.0).px(14.0).gap(10.0), p)
-                .child(icon(&FILE, 16.0).color(p.accent))
-                .child(flex().child(clipped(&title, NAME, p.ink)))
-                .child(label(f.file.size.to_string(), NUM, p.dim))
-                .child(label(count(f.views().1, "torrent"), CAPTION, p.dim))
-                .key(format!("find-{}", f.digest()))
-                .label(format!("Inspect {title}"))
-                .on_press(move |s: &mut Preview, tx: &mut Tx| {
-                    s.navigate(
-                        Focus {
-                            design: Design::Browse,
-                            base: base.clone(),
-                            other: None,
-                            file: file.clone(),
-                        },
-                        tx,
-                    );
-                    s.inspecting = true;
-                }),
-        );
-    }
-    if w >= 770.0 {
-        body = body.child(
-            row()
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .child(
-                    col()
-                        .w(320.0)
-                        .h_full()
-                        .scroll(Default::default())
-                        .fill(p.stripe)
-                        .child(torrent_list),
-                )
-                .child(flex().h_full().scroll(Default::default()).child(file_list)),
-        );
-    } else {
-        body = body.child(
-            flex()
-                .w_full()
-                .scroll(Default::default())
-                .child(torrent_list)
-                .child(file_list),
-        );
-    }
-    body
 }
 
 fn open_file(line: El, f: &FileViewData, p: Palette) -> El {

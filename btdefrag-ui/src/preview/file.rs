@@ -67,6 +67,7 @@ pub(super) trait SeedFile {
     fn name_in(&self, hash: &InfoHashHex) -> &str;
     fn full(&self) -> usize;
     fn coverage(&self, id: &InfoHashHex) -> Option<PieceRatio>;
+    fn needs_pieces(&self, id: &InfoHashHex) -> bool;
     fn swarms(&self) -> impl Iterator<Item = &TorrentRefItem>;
     fn views(&self) -> (usize, usize);
     fn status(&self) -> FileState;
@@ -103,13 +104,19 @@ impl SeedFile for FileViewData {
     }
 
     fn coverage(&self, id: &InfoHashHex) -> Option<PieceRatio> {
+        // A digest may occupy several slots, each with its own boundary
+        // pieces. A slot without a ratio must not inherit its sibling's 100%.
         self.file
             .torrents
             .iter()
             .filter(|r| &r.info_hash == id)
             .map(|r| r.pieces)
+            .min_by(|a, b| {
+                (a.is_complete(), a.is_partial())
+                    .cmp(&(b.is_complete(), b.is_partial()))
+                    .then_with(|| a.fraction().total_cmp(&b.fraction()))
+            })
             .filter(|p| p.is_partial() || p.is_complete())
-            .min_by(|a, b| a.fraction().total_cmp(&b.fraction()))
     }
 
     fn swarms(&self) -> impl Iterator<Item = &TorrentRefItem> {
@@ -118,6 +125,15 @@ impl SeedFile for FileViewData {
             .torrents
             .iter()
             .filter(move |r| seen.insert(&r.info_hash))
+    }
+
+    fn needs_pieces(&self, id: &InfoHashHex) -> bool {
+        self.size > 0
+            && self
+                .file
+                .torrents
+                .iter()
+                .any(|r| &r.info_hash == id && !r.pieces.is_complete())
     }
 
     fn views(&self) -> (usize, usize) {

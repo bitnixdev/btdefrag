@@ -5,62 +5,46 @@ use super::{
     Design, chooser, detail,
     file::{PathSize, SeedFile},
     jump,
-    model::{Preview, Scope, amount, count},
-    open_file,
+    model::{Preview, Scope, SourceCoverage, bytes, count},
+    navigation, open_file,
     style::*,
-    torrent_row,
 };
-use crate::domain::FileViewData;
+use crate::domain::{ByteSize, FileViewData};
 
 pub(super) fn view(s: &Preview, p: Palette, kit: &Kit, w: f32) -> El {
-    let rail = if w >= 1160.0 {
-        (w * 0.205).clamp(245.0, 328.0)
+    let tree = if w >= 1190.0 {
+        (w * 0.143).clamp(194.0, 260.0)
+    } else {
+        0.0
+    };
+    let rail = if w >= 960.0 {
+        (w * 0.18).clamp(235.0, 328.0)
     } else {
         0.0
     };
     let side = if w >= 900.0 {
-        (w * 0.285).clamp(335.0, 476.0)
+        (w * 0.268).clamp(316.0, 466.0)
     } else {
         0.0
     };
-    let width = w - side - rail;
+    let width = w - side - rail - tree;
     let mut page = row().w_full();
+    if tree > 0.0 {
+        page = page.child(navigation::tree(s, p).w(tree));
+    }
     if rail > 0.0 {
-        let mut catalog: Vec<_> = s.catalog().collect();
-        catalog.sort_by_key(|r| std::cmp::Reverse(r.peer_count));
-        let library = col()
-            .w(rail)
-            .h_full()
-            .fill(p.stripe)
-            .border_sides([0.0, 1.0, 0.0, 0.0], p.line)
-            .child(
-                section("TORRENTS", catalog.len(), p)
-                    .h(38.0)
-                    .child(el().grow(1.0))
-                    .child(label("PEERS", SMALL, p.dim)),
-            )
-            .child(
-                flex()
-                    .w_full()
-                    .scroll(Default::default())
-                    .children(catalog.into_iter().map(|r| torrent_row(s, r, p))),
-            )
-            .child(separator(p))
-            .child(
-                action(row().items_center().h(38.0).w_full().px(14.0).gap(8.0), p)
-                    .key("all-files")
-                    .label("Browse all files")
-                    .child(icon(&FILE, 16.0).color(p.accent))
-                    .child(label("All files", STRONG, p.accent))
-                    .child(label(s.files.len().to_string(), NUM, p.dim))
-                    .child(el().grow(1.0))
-                    .child(icon(&NEXT, 15.0).color(p.accent))
-                    .on_press(|s: &mut Preview| s.choosing = true),
-            );
-        page = page.child(library);
+        page = page.child(navigation::rail(s, p, kit, tree == 0.0, true).w(rail));
+    }
+    let mut center = flex().h_full();
+    if s.nav.filters.active() || rail == 0.0 {
+        center = center.child(navigation::scope(s, p));
+    }
+    if s.nav.results.torrent_count == 0 {
+        return page.child(center.child(navigation::empty(s, p, rail == 0.0)));
     }
     let base = s.base();
     let members = s.members(&s.focus.base);
+    let coverage = SourceCoverage::of(&members, &s.focus.base);
     let mut heading = col().w_full().px(16.0).pt(15.0).pb(13.0).gap(9.0);
     let title = row()
         .w_full()
@@ -90,7 +74,14 @@ pub(super) fn view(s: &Preview, p: Palette, kit: &Kit, w: f32) -> El {
                 .gap(10.0)
                 .child(dot(p.swarm(base.status)))
                 .child(label(base.status.label(), STRONG, p.swarm(base.status)))
-                .child(label(amount(&members), BODY, p.ink))
+                .child(label(coverage.label(), BODY, p.ink).help(
+                    "Every entry for a nonempty file must have all its pieces in this torrent.",
+                ))
+                .child(label(
+                    ByteSize::new(bytes(&members)).to_string(),
+                    BODY,
+                    p.ink,
+                ))
                 .child(label(format!("{} peers", base.peer_count), BODY, p.ink))
                 .child(label(format!("{} uploaded", base.uploaded), BODY, p.ink))
                 .child(label(base.info_hash.short(), NUM, p.dim).help(base.info_hash.full())),
@@ -99,7 +90,7 @@ pub(super) fn view(s: &Preview, p: Palette, kit: &Kit, w: f32) -> El {
         Design::Related => super::related::groups(s, p, width),
         _ => contents(s, p, width, members),
     };
-    let center = flex().h_full().child(heading).child(list);
+    let center = center.child(heading).child(list);
     page = page.child(center);
     if side > 0.0 {
         page = page.child(if let Some(f) = s.selected() {
@@ -133,11 +124,15 @@ fn contents(s: &Preview, p: Palette, width: f32, members: Vec<&FileViewData>) ->
         .fill(p.stripe)
         .border_sides([1.0, 0.0, 1.0, 0.0], p.line);
     for (scope, title) in [
+        (Scope::Matched, "Matched"),
         (Scope::All, "Files"),
         (Scope::Shared, "Shared"),
         (Scope::Attention, "Attention"),
     ] {
-        let n = members.iter().filter(|f| scope.matches(f)).count();
+        if scope == Scope::Matched && !s.nav.filters.files_scoped() {
+            continue;
+        }
+        let n = members.iter().filter(|f| scope.matches(f, s)).count();
         let ink = if scope == s.scope { p.accent } else { p.dim };
         let mut item = action(row().items_center().gap(6.0).h(26.0).px(9.0).radius(4.0), p)
             .key(format!("filter-{title}"))
@@ -165,13 +160,29 @@ fn contents(s: &Preview, p: Palette, width: f32, members: Vec<&FileViewData>) ->
         ))
         .on_press(|s: &mut Preview, tx: &mut Tx| s.switch(Design::Related, tx));
     filters = filters.child(el().grow(1.0)).child(related);
-    let visible: Vec<_> = members.into_iter().filter(|f| s.scope.matches(f)).collect();
+    let total = members.len();
+    let visible: Vec<_> = members
+        .into_iter()
+        .filter(|f| s.scope.matches(f, s))
+        .collect();
     let mut contents = flex().w_full().key("contents").scroll(Default::default());
     if visible.is_empty() {
         contents = contents.child(label("No files match this filter", BODY, p.dim).padding(20.0));
     }
+    let hidden = total - visible.len();
     for f in visible {
         contents = contents.child(file(s, f, p, width));
+    }
+    if s.scope == Scope::Matched && hidden > 0 {
+        let text = format!("Show {} in this torrent", count(hidden, "more file"));
+        contents = contents.child(
+            action(row().w_full().h(38.).px(14.).gap(9.).items_center(), p)
+                .key("show-whole-torrent")
+                .label(&text)
+                .child(icon(&DOWN, 16.).color(p.accent))
+                .child(label(text, STRONG, p.accent))
+                .on_press(|s: &mut Preview, tx: &mut Tx| s.filter(Scope::All, tx)),
+        );
     }
     flex().w_full().child(filters).child(contents)
 }
@@ -197,7 +208,7 @@ fn file(s: &Preview, f: &FileViewData, p: Palette, w: f32) -> El {
             title = title.child(meter(pieces.fraction(), tint, p, 65.0));
         }
         title = title.child(
-            label(pieces.percent_text(), NUM, tint)
+            label(piece_percent(pieces), NUM, tint)
                 .help(format!("{pieces} pieces in this torrent")),
         );
     }
@@ -211,6 +222,16 @@ fn file(s: &Preview, f: &FileViewData, p: Palette, w: f32) -> El {
         .flex_wrap();
     if f.file.paused {
         context = context.child(label("Paused", STRONG, p.idle));
+    }
+    if let Some(disk) = s.nav.filters.disk_name(f).filter(|disk| *disk != name) {
+        context = context.child(
+            row()
+                .gap(5.)
+                .items_center()
+                .max_w((w - 55.).max(120.))
+                .child(icon(&DRIVE, 14.).color(p.dim))
+                .child(clipped(disk, NUM, p.dim).help(format!("On disk as {disk}"))),
+        );
     }
     let n = f.locations.len();
     let (paths, ink) = if let Some(issue) = f.path_issue() {

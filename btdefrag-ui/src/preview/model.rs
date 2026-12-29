@@ -1,9 +1,12 @@
 use std::{cmp::Reverse, collections::HashSet};
 
-use btdefrag_web_types::LibraryQuery;
 use rune::{TextEdit, Tx};
 
-use super::{Design, file::SeedFile, sample};
+use super::{
+    Design,
+    file::SeedFile,
+    navigator::{Navigator, Panel},
+};
 use crate::domain::{ByteSize, FileHash, FileViewData, InfoHashHex, TorrentRefItem};
 
 // Keep the same two torrent identities and content address across the three
@@ -35,20 +38,65 @@ impl Focus {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
+    Matched,
     All,
     Shared,
     Attention,
 }
 
 impl Scope {
-    pub fn matches(self, f: &FileViewData) -> bool {
+    pub fn matches(self, f: &FileViewData, s: &Preview) -> bool {
         match self {
+            Self::Matched => s.nav.filters.contains(f, &s.focus.base),
             Self::All => true,
             Self::Shared => f.views().1 > 1,
             Self::Attention => {
-                f.path_issue().is_some() || f.full() == 0 || f.file.is_partial() || f.file.paused
+                f.path_issue().is_some()
+                    || f.full() == 0
+                    || f.file.paused
+                    || f.needs_pieces(&s.focus.base)
             }
         }
+    }
+}
+
+pub(super) struct SourceCoverage {
+    pub verified: usize,
+    pub nonempty: usize,
+    pub empty: usize,
+    pub paused: usize,
+}
+
+impl SourceCoverage {
+    pub fn of(files: &[&FileViewData], id: &InfoHashHex) -> Self {
+        let empty = files.iter().filter(|f| f.size == 0).count();
+        Self {
+            verified: files
+                .iter()
+                .filter(|f| f.size > 0 && f.coverage(id).is_some_and(|p| p.is_complete()))
+                .count(),
+            nonempty: files.len() - empty,
+            empty,
+            paused: files.iter().filter(|f| f.file.paused).count(),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.nonempty > 0 {
+            parts.push(format!(
+                "{}/{} verified",
+                self.verified,
+                count(self.nonempty, "file")
+            ));
+        }
+        if self.empty > 0 {
+            parts.push(format!("{} empty", self.empty));
+        }
+        if self.paused > 0 {
+            parts.push(format!("{} paused", self.paused));
+        }
+        parts.join(" · ")
     }
 }
 
@@ -74,6 +122,9 @@ pub(super) fn count(n: usize, noun: &str) -> String {
 }
 
 pub(super) struct Preview {
+    pub movement: Option<super::relocate::Draft>,
+    pub undo: Option<super::relocate::Moved>,
+    pub nav: Navigator,
     pub files: Vec<FileViewData>,
     pub focus: Focus,
     pub query: TextEdit,
@@ -87,7 +138,8 @@ pub(super) struct Preview {
 
 impl Preview {
     pub fn new(url: &str) -> Self {
-        let files = sample::library();
+        let nav = Navigator::new();
+        let files = &nav.archive.0[0].files;
         let base = files
             .iter()
             .flat_map(|f| &f.file.torrents)
@@ -102,7 +154,10 @@ impl Preview {
             file: None,
         };
         let mut s = Self {
-            files,
+            movement: None,
+            undo: None,
+            nav,
+            files: Vec::new(),
             focus,
             query: Default::default(),
             scope: Scope::All,
@@ -164,24 +219,103 @@ impl Preview {
         links
     }
 
-    pub fn find_files(&self) -> Vec<&FileViewData> {
-        let query = LibraryQuery {
-            q: self.query.text.trim().to_owned(),
-            ..Default::default()
+    pub fn url(&self) -> String {
+        self.nav.url(self.focus.url())
+    }
+
+    pub fn search(&mut self, tx: &mut Tx) {
+        self.nav.panel = if self.query.text.trim().is_empty() {
+            Panel::Torrents
+        } else {
+            Panel::Files
         };
-        self.files
+        self.refine(tx);
+    }
+
+    pub fn close_search(&mut self, tx: &mut Tx) {
+        self.choosing = false;
+        if !self.query.text.is_empty() {
+            self.query = TextEdit::default();
+            self.search(tx);
+        } else {
+            self.reconcile(tx);
+        }
+    }
+
+    pub fn page(&mut self, panel: Panel, page: usize, tx: &mut Tx) {
+        self.nav.page_to(panel, page);
+        tx.scroll_to_y(
+            if panel == Panel::Files {
+                "file-viewport"
+            } else {
+                "torrent-viewport"
+            },
+            0.,
+        );
+        if self.query.text.is_empty() {
+            let _ = tx.replace_url(&self.url());
+        }
+    }
+
+    pub fn refine(&mut self, tx: &mut Tx) {
+        self.nav.refresh(&self.query.text, true);
+        tx.scroll_to_y("torrent-viewport", 0.);
+        tx.scroll_to_y("file-viewport", 0.);
+        if self.query.text.trim().is_empty() {
+            self.reconcile(tx);
+        }
+    }
+
+    // The selected file may have several paths. Prefer it when it still
+    // matches, then another match in this torrent, then the first result.
+    fn reconcile(&mut self, tx: &mut Tx) {
+        self.nav.locate(&self.focus.base);
+        if let Some(choice) = self
+            .nav
+            .torrents
             .iter()
-            .filter(|f| match query.hash_prefix() {
-                Some(prefix) => f
-                    .digest()
-                    .get(..prefix.len())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(prefix)),
-                None => query.q.is_empty() || f.file.matches_query(&query.q),
-            })
-            .collect()
+            .find(|t| t.item.info_hash == self.focus.base)
+            .or_else(|| self.nav.torrents.first())
+        {
+            let choosing = self.choosing;
+            let current = choice.item.info_hash == self.focus.base;
+            let file = self
+                .selected()
+                .filter(|f| {
+                    current
+                        && f.in_torrent(&self.focus.base)
+                        && self.nav.filters.contains(f, &self.focus.base)
+                })
+                .and_then(|f| f.file.sha256.clone())
+                .or_else(|| Some(choice.via.clone()));
+            let next = Focus {
+                design: self.focus.design,
+                base: choice.item.info_hash.clone(),
+                other: self
+                    .focus
+                    .other
+                    .clone()
+                    .filter(|_| current || self.focus.design == Design::Compare),
+                file,
+            };
+            self.apply(next);
+            self.choosing = choosing;
+            self.reveal(tx);
+        } else {
+            self.focus.file = None;
+            self.inspecting = false;
+        }
+        let _ = tx.replace_url(&self.url());
+    }
+
+    pub fn folder(&mut self, path: String, tx: &mut Tx) {
+        self.nav.filters.folder = path;
+        self.nav.expand_scope();
+        self.refine(tx);
     }
 
     pub fn restore(&mut self, raw: &str) {
+        self.movement = None;
         let url = url::Url::parse(raw)
             .or_else(|_| url::Url::parse("http://localhost/")?.join(raw))
             .ok();
@@ -191,23 +325,28 @@ impl Preview {
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.into_owned())
         };
-        let torrent = |key: &str| {
-            InfoHashHex::parse(&param(key)?).filter(|id| self.catalog().any(|r| r.info_hash == *id))
-        };
+        self.nav.restore(param);
+        let torrent =
+            |key: &str| InfoHashHex::parse(&param(key)?).filter(|id| self.nav.archive.contains(id));
         let design = match param("preview").as_deref() {
             Some("related" | "web") => Design::Related,
             Some("compare") => Design::Compare,
             _ => Design::Browse,
         };
-        let base = torrent("torrent").unwrap_or_else(|| {
-            self.catalog()
-                .next()
-                .expect("library has torrents")
-                .info_hash
-                .clone()
-        });
+        let choice = self.nav.torrents.first();
+        let base = torrent("torrent")
+            .or_else(|| choice.map(|c| c.item.info_hash.clone()))
+            .unwrap_or_else(|| {
+                self.nav.archive.0[0].files[0].file.torrents[0]
+                    .info_hash
+                    .clone()
+            });
         let other = torrent("with");
         let file = param("file").as_deref().and_then(FileHash::parse);
+        if param("page").is_none() {
+            self.nav.locate(&base);
+        }
+        self.query = Default::default();
         self.apply(Focus {
             design,
             base,
@@ -217,6 +356,7 @@ impl Preview {
     }
 
     fn apply(&mut self, mut next: Focus) {
+        self.files = self.nav.archive.window(&next.base, next.other.as_ref());
         let mut links = self.links(&next.base);
         if next.design != Design::Compare {
             links.retain(|l| !l.files.is_empty());
@@ -253,11 +393,25 @@ impl Preview {
         let first = link
             .and_then(|l| l.files.iter().max_by_key(|f| f.size).copied())
             .or_else(|| self.files.iter().find(|f| f.in_torrent(&next.base)));
-        next.file = wanted.or(first).and_then(|f| f.file.sha256.clone());
+        let scoped = self.nav.filters.files_scoped() && next.design == Design::Browse;
+        let matched = self.files.iter().find(|f| {
+            scoped && f.in_torrent(&next.base) && self.nav.filters.contains(f, &next.base)
+        });
+        next.file = wanted
+            .or(matched)
+            .or(first)
+            .and_then(|f| f.file.sha256.clone());
         self.folded.clear();
         self.focus = next;
-        self.query = TextEdit::default();
-        self.scope = Scope::All;
+        self.scope = if scoped
+            && self
+                .selected()
+                .is_some_and(|f| self.nav.filters.contains(f, &self.focus.base))
+        {
+            Scope::Matched
+        } else {
+            Scope::All
+        };
         self.choosing = false;
         self.picking_other = false;
         self.inspecting = self.selected().is_some_and(|f| f.file.torrents.is_empty());
@@ -265,15 +419,27 @@ impl Preview {
     }
 
     pub fn navigate(&mut self, next: Focus, tx: &mut Tx) {
-        let old = self.focus.clone();
-        self.apply(next);
-        if old != self.focus {
-            let _ = tx.push_url(&self.focus.url());
-            self.reveal(tx);
+        self.transition(self.url(), next, tx);
+    }
+
+    pub fn transition(&mut self, old: String, next: Focus, tx: &mut Tx) {
+        if !self.query.text.is_empty() {
+            self.query = Default::default();
+            self.nav.refresh("", true);
         }
+        self.nav.locate(&next.base);
+        self.apply(next);
+        if old != self.url() {
+            let _ = tx.push_url(&self.url());
+        }
+        self.reveal(tx);
     }
 
     pub fn reveal(&self, tx: &mut Tx) {
+        tx.scroll_into_view(format!("torrent-{}", self.focus.base.full()));
+        if !self.nav.filters.folder.is_empty() {
+            tx.scroll_into_view(format!("folder-{}", self.nav.filters.folder));
+        }
         let Some(sha) = &self.focus.file else {
             return;
         };
@@ -341,23 +507,23 @@ impl Preview {
         self.focus.file = Some(file);
         self.copied = None;
         self.inspecting = true;
-        let _ = tx.replace_url(&self.focus.url());
+        let _ = tx.replace_url(&self.url());
     }
 
     pub fn filter(&mut self, scope: Scope, tx: &mut Tx) {
         self.scope = scope;
         if !self
             .selected()
-            .is_some_and(|f| f.in_torrent(&self.focus.base) && scope.matches(f))
+            .is_some_and(|f| f.in_torrent(&self.focus.base) && scope.matches(f, self))
         {
             self.focus.file = self
                 .members(&self.focus.base)
                 .into_iter()
-                .find(|f| scope.matches(f))
+                .find(|f| scope.matches(f, self))
                 .and_then(|f| f.file.sha256.clone());
             self.copied = None;
             self.inspecting = false;
-            let _ = tx.replace_url(&self.focus.url());
+            let _ = tx.replace_url(&self.url());
         }
         tx.scroll_to_y("contents", 0.0);
     }
@@ -369,8 +535,15 @@ impl Preview {
             .find(|f| f.file.sha256 == self.focus.file)
         {
             file.file.paused = !file.file.paused;
+            self.nav.archive.save(file);
+            self.nav.refresh("", false);
         }
-        if self.scope == Scope::Attention && self.selected().is_some_and(|f| !self.scope.matches(f))
+        if self.nav.filters.condition.is_some() {
+            self.reconcile(tx);
+        } else if self.scope == Scope::Attention
+            && self
+                .selected()
+                .is_some_and(|f| !self.scope.matches(f, self))
         {
             self.filter(self.scope, tx);
         }

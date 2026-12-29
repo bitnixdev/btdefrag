@@ -212,7 +212,7 @@ const FILES: &[Spec] = &[
 ];
 
 // Opaque fixture identifiers only. No content verification takes place in this demo.
-fn identity(name: &str) -> String {
+pub(super) fn identity(name: &str) -> String {
     (0..4)
         .map(|part| {
             let mut hash = DefaultHasher::new();
