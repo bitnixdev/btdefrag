@@ -63,24 +63,6 @@ impl std::fmt::Display for RetryRegistration {
     }
 }
 
-impl RetryRegistration {
-    fn rejected(
-        claim: Option<Claim>,
-        path: String,
-        observed: Option<Stamp>,
-        error: anyhow::Error,
-    ) -> anyhow::Error {
-        match claim {
-            Some(claim) => error.context(Self {
-                claim,
-                path,
-                observed,
-            }),
-            None => error,
-        }
-    }
-}
-
 enum Identity {
     Known(i64),
     Hashed(ScanDigest),
@@ -207,7 +189,7 @@ impl FileStore {
         let stamp = file.stamp;
         let mut tx = self.db.begin_scan_batch().await?;
         attempt.check(&mut tx, path, expected).await?;
-        let (mut rows, _) = Self::register(&mut tx, vec![file]).await?;
+        let (mut rows, _) = self.register(&mut tx, vec![file]).await?;
         let row = rows.pop().context("missing candidate registration")??;
         let id = match row.result {
             RegisterResult::Registered(id) | RegisterResult::AlreadyKnown(id) => id,
@@ -304,6 +286,7 @@ impl FileStore {
                 file.path.as_str(),
                 known,
                 matches!(file.identity, Identity::Hashed(_)),
+                file.stamp,
             ));
         }
         let timing_page = timing::Page::new("staging", files.len(), None);
@@ -363,7 +346,7 @@ impl FileStore {
                 Err(error) => rows.push(Err(error)),
             }
         }
-        let (added, queued) = Self::register(&mut tx, files).await?;
+        let (added, queued) = self.register(&mut tx, files).await?;
         rows.extend(added);
         anyhow::ensure!(
             rows.iter().flatten().all(|row| row.edited.is_empty()),
@@ -491,7 +474,7 @@ impl FileStore {
         // A rejected edit must not consume its receipt or leave old piece
         // credit behind an apparently successful registration.
         let mut rows = Vec::with_capacity(files.len());
-        let (registered, _) = Self::register(&mut tx, files).await?;
+        let (registered, _) = self.register(&mut tx, files).await?;
         for result in registered {
             match result {
                 Ok(mut row) => {
@@ -535,12 +518,39 @@ impl FileStore {
         // Hashes can wait behind another catalog command. Never publish stale evidence.
         use crate::storage::scan::observe_ingest;
         let mut tx = observe_ingest("registration.begin", self.db.begin_scan_batch()).await?;
-        let (rows, _) = Self::register(&mut tx, files).await?;
+        let (rows, _) = self.register(&mut tx, files).await?;
         observe_ingest("registration.commit", tx.commit()).await?;
         Ok(rows)
     }
 
+    /// Close live views when the check fails, before any subsequent SQL
+    /// can abort the page. A rollback leaves the original staged receipt
+    /// for the next view publication to check.
+    async fn rejected(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        claim: Option<Claim>,
+        path: String,
+        observed: Option<Stamp>,
+        error: anyhow::Error,
+    ) -> Result<anyhow::Error> {
+        let Some(claim) = claim else { return Ok(error) };
+        if let Some(live) = &self.withdrawals {
+            let mut paths = std::collections::HashSet::from([path.clone()]);
+            if let Some(stamp) = observed {
+                paths.extend(OwnDb::aliases_in(&mut *tx, stamp.inode, stamp.device).await?);
+            }
+            live.withdraw(&paths);
+        }
+        Ok(error.context(RetryRegistration {
+            claim,
+            path,
+            observed,
+        }))
+    }
+
     async fn register(
+        &self,
         tx: &mut sqlx::SqliteConnection,
         files: Vec<PreparedFile>,
     ) -> Result<(Vec<Result<Registration>>, bool)> {
@@ -573,18 +583,15 @@ impl FileStore {
                 Ok(m) if m.is_file() && Stamp::from(&m) == stamp => {}
                 Ok(m) => {
                     let error = anyhow::anyhow!("file changed before registration: {path}");
-                    rows.push(Err(RetryRegistration::rejected(
-                        claim,
-                        path,
-                        m.is_file().then(|| Stamp::from(&m)),
-                        error,
-                    )));
+                    rows.push(Err(self
+                        .rejected(tx, claim, path, m.is_file().then(|| Stamp::from(&m)), error)
+                        .await?));
                     continue;
                 }
                 Err(err) => {
                     let error = anyhow::Error::new(err)
                         .context(format!("check file before registration: {path}"));
-                    rows.push(Err(RetryRegistration::rejected(claim, path, None, error)));
+                    rows.push(Err(self.rejected(tx, claim, path, None, error).await?));
                     continue;
                 }
             }
@@ -598,12 +605,9 @@ impl FileStore {
                     {
                         let error =
                             anyhow::anyhow!("cached identity changed before registration: {path}");
-                        rows.push(Err(RetryRegistration::rejected(
-                            claim,
-                            path,
-                            Some(stamp),
-                            error,
-                        )));
+                        rows.push(Err(self
+                            .rejected(tx, claim, path, Some(stamp), error)
+                            .await?));
                         continue;
                     }
                     (id, RegisterResult::AlreadyKnown(id))

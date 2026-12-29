@@ -124,7 +124,7 @@ impl Receipt {
 
     pub(crate) async fn publish(
         tx: &mut SqliteConnection,
-        rows: &[(&Claim, &str, Option<i64>, bool)],
+        rows: &[(&Claim, &str, Option<i64>, bool, Stamp)],
     ) -> Result<RangeInclusive<i64>> {
         // Do not let a delayed batch overwrite the new dispatcher's receipts.
         let first = rows.first().context("empty receipt batch")?.0;
@@ -136,9 +136,9 @@ impl Receipt {
         super::ensure_lease(tx, first.run_id, first.lease).await?;
         let staged = chrono::Utc::now().timestamp_micros();
         let mut query = QueryBuilder::new(
-            "INSERT INTO scan_ready(run_id,lease,path,generation,canonical,known_id,hashed,staged_at_us) ",
+            "INSERT INTO scan_ready(run_id,lease,path,generation,canonical,known_id,hashed,staged_at_us,staged_device,staged_inode,staged_size,staged_mtime) ",
         );
-        query.push_values(rows, |mut row, (claim, path, known, hashed)| {
+        query.push_values(rows, |mut row, (claim, path, known, hashed, stamp)| {
             row.push_bind(claim.run_id)
                 .push_bind(claim.lease)
                 .push_bind(&claim.path)
@@ -146,7 +146,11 @@ impl Receipt {
                 .push_bind(*path)
                 .push_bind(*known)
                 .push_bind(*hashed)
-                .push_bind(staged);
+                .push_bind(staged)
+                .push_bind(stamp.device)
+                .push_bind(stamp.inode)
+                .push_bind(stamp.size)
+                .push_bind(stamp.mtime);
         });
         // An interrupted request may have receipts from before the restart.
         // Move validated ones to fresh ids; never drain an old receipt blindly.
@@ -154,7 +158,9 @@ impl Receipt {
             .push(
                 " ON CONFLICT(run_id,path) DO UPDATE SET id=excluded.id,
              lease=excluded.lease, generation=excluded.generation, canonical=excluded.canonical,
-             known_id=excluded.known_id, hashed=excluded.hashed, staged_at_us=excluded.staged_at_us RETURNING id",
+             known_id=excluded.known_id, hashed=excluded.hashed, staged_at_us=excluded.staged_at_us,
+             staged_device=excluded.staged_device, staged_inode=excluded.staged_inode,
+             staged_size=excluded.staged_size, staged_mtime=excluded.staged_mtime RETURNING id",
             )
             .build_query_scalar()
             .fetch_all(tx)

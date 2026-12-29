@@ -182,7 +182,7 @@ impl OwnDb {
         &self,
         layout: &super::TorrentLayout,
     ) -> Result<std::collections::HashSet<String>> {
-        let any: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scan_withdrawals)")
+        let any: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scan_ready)")
             .fetch_one(&self.pool)
             .await?;
         if !any {
@@ -193,17 +193,48 @@ impl OwnDb {
             .iter()
             .filter_map(|f| f.disk_path.to_str())
             .collect::<Vec<_>>();
-        Ok(sqlx::query_scalar(
+        let mut guarded: std::collections::HashSet<String> = sqlx::query_scalar(
             "SELECT value FROM json_each(?1) AS paths
              WHERE EXISTS (SELECT 1 FROM scan_withdrawals w WHERE w.path=paths.value)
                 OR EXISTS (SELECT 1 FROM file_locations fl JOIN scan_withdrawals w
                     ON w.device=fl.device AND w.inode=fl.inode WHERE fl.path=paths.value)",
         )
-        .bind(sqlx::types::Json(paths))
+        .bind(sqlx::types::Json(&paths))
         .fetch_all(&self.pool)
         .await?
         .into_iter()
-        .collect())
+        .collect();
+
+        // The withdrawal itself can fail to commit. Until replay takes
+        // the staged receipt, check the seed's actual directory entry
+        // against the prepared stamp. Unchanged additions stay live.
+        let pending = sqlx::query_as::<_,(String,i64,i64,i64,i64)>(
+            "SELECT p.value,r.staged_device,r.staged_inode,r.staged_size,r.staged_mtime
+             FROM json_each(?1) p CROSS JOIN scan_ready r ON r.canonical=p.value
+             WHERE r.staged_device IS NOT NULL AND NOT EXISTS(SELECT 1 FROM scan_withdrawals WHERE receipt=r.id)
+             UNION
+             SELECT p.value,r.staged_device,r.staged_inode,r.staged_size,r.staged_mtime
+             FROM json_each(?1) p CROSS JOIN file_locations fl ON fl.path=p.value
+             CROSS JOIN scan_ready r ON r.staged_device=fl.device AND r.staged_inode=fl.inode
+             WHERE NOT EXISTS(SELECT 1 FROM scan_withdrawals WHERE receipt=r.id)"
+        ).bind(sqlx::types::Json(&paths)).fetch_all(&self.pool).await?;
+        for (path, device, inode, size, mtime) in pending {
+            if !guarded.contains(&path)
+                && !tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| {
+                    m.is_file()
+                        && Stamp::from(&m)
+                            == Stamp {
+                                device,
+                                inode,
+                                size,
+                                mtime,
+                            }
+                })
+            {
+                guarded.insert(path);
+            }
+        }
+        Ok(guarded)
     }
 
     /// Only inspect input paths and their recorded inode siblings. The
@@ -228,11 +259,19 @@ impl OwnDb {
     }
 
     pub(crate) async fn edit_aliases(&self, inode: i64, device: i64) -> Result<Vec<String>> {
+        Self::aliases_in(&self.pool, inode, device).await
+    }
+
+    pub(crate) async fn aliases_in<'a>(
+        db: impl SqliteExecutor<'a>,
+        inode: i64,
+        device: i64,
+    ) -> Result<Vec<String>> {
         Ok(
             sqlx::query_scalar("SELECT path FROM file_locations WHERE inode=? AND device=?")
                 .bind(inode)
                 .bind(device)
-                .fetch_all(&self.pool)
+                .fetch_all(db)
                 .await?,
         )
     }

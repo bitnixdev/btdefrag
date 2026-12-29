@@ -381,6 +381,111 @@ async fn recover_registration(
 }
 
 #[tokio::test]
+async fn pending_stamp_belongs_to_receipt_not_replayed_input() -> Result<()> {
+    use futures::TryStreamExt;
+    let tmp = TempDir::new()?;
+    let base = tmp.path().canonicalize()?;
+    let mut catalog = test_catalog().await;
+    let original = base.join("original");
+    let topic = seed(&mut catalog, &original, b"old bytes").await?;
+    let alias = base.join("alias");
+    fs::hard_link(&original, &alias)?;
+    let roots = [alias.display().to_string()];
+    let run = catalog.db.discovery(&roots, false).await?;
+    let (_, _, row) = run.start().1.try_collect::<Vec<_>>().await?.pop().unwrap();
+    let file = catalog
+        .file_store
+        .prepare_observed(&alias, None, row)
+        .await?;
+    catalog.file_store.stage(&[file]).await?;
+    let swarm = &catalog.active_swarms[&topic];
+    let good = swarm.current_view();
+    swarm.publish(good.clone()).await;
+    assert!(swarm.current_view().serves(0), "unchanged pending addition");
+    // Replay validates the new stamp before it stages a replacement
+    // receipt. A refresh in that gap must still see the old evidence.
+    fs::write(&alias, b"changed during interruption")?;
+    let run = catalog
+        .db
+        .interrupted_scans()
+        .await?
+        .remove(0)
+        .reopen()
+        .await?;
+    let (_, _, row) = run.start().1.try_collect::<Vec<_>>().await?.pop().unwrap();
+    let _file = catalog
+        .file_store
+        .prepare_observed(&alias, None, row)
+        .await?;
+    swarm.publish(good).await;
+    assert!(
+        !swarm.current_view().serves(0),
+        "new input authorized old credit"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_of_late_withdrawal_blocks_live_refresh_and_restart() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let base = tmp.path().canonicalize()?;
+    let database = base.join("catalog.db");
+    let open = |db| {
+        SeedCatalog::new(
+            db,
+            SwarmRoutes::default(),
+            [5; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        )
+    };
+    let mut catalog = open(OwnDb::connect(&database).await?);
+    let original = base.join("original");
+    let topic = seed(&mut catalog, &original, b"old bytes").await?;
+    let alias = base.join("alias");
+    fs::hard_link(&original, &alias)?;
+    let stale = catalog.active_swarms[&topic].current_view();
+    let live = catalog.active_swarms[&topic].subscribe();
+    let path = alias.clone();
+    catalog.file_store = catalog.file_store.clone().with_report(move |sample| {
+        if sample.stage == "staging" {
+            fs::write(&path, b"new longer bytes").unwrap();
+        }
+    });
+    catalog.db.execute_raw("CREATE TRIGGER fail_late BEFORE INSERT ON scan_withdrawals BEGIN SELECT RAISE(ABORT,'late guard fault'); END").await?;
+    let failure = register_edit(&mut catalog, &alias)
+        .await
+        .err()
+        .expect("guard insertion must fail");
+    assert!(
+        format!("{failure:#}").contains("late guard fault"),
+        "{failure:#}"
+    );
+    assert_eq!(catalog.db.count_have_pieces(&topic).await?, (1, 1));
+    assert!(
+        !live.borrow().serves(0),
+        "rolled back guard left stale alias live"
+    );
+    catalog.active_swarms[&topic].publish(stale).await;
+    assert!(!live.borrow().serves(0), "refresh undid the withdrawal");
+    catalog.stop_torrent(&topic).await?;
+    drop(catalog);
+    let db = OwnDb::connect(&database).await?;
+    let mut catalog = open(db.clone());
+    catalog.start_torrent(&topic).await?;
+    assert!(
+        !catalog.active_swarms[&topic].current_view().serves(0),
+        "reopened stale alias"
+    );
+    db.execute_raw("DROP TRIGGER fail_late").await?;
+    let status = recover_registration(catalog, &db).await?;
+    assert_eq!(status.phase, "done", "{status:?}");
+    assert!(db.interrupted_scans().await?.is_empty());
+    assert_eq!(db.count_have_pieces(&topic).await?, (0, 1));
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_late_edit_survives_root_replacement_and_detach_until_sibling_returns()
 -> Result<()> {
     use btdefrag_web_types::ScanRootIssue;
