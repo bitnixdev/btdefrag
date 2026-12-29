@@ -18,7 +18,9 @@ impl OwnDb {
     pub(crate) fn validate_browse(query: &BrowseQuery) -> Result<()> {
         let q = query;
         ensure!(
-            !q.q.contains('\0') && !q.folder.contains('\0'),
+            [&q.q, &q.folder, &q.name, &q.within]
+                .iter()
+                .all(|term| !term.contains('\0')),
             "Invalid library search"
         );
         ensure!(
@@ -76,6 +78,21 @@ impl OwnDb {
             }
         }
         Ok(())
+    }
+
+    /// Read only what the inspector needs, without fetching the bencoded manifest.
+    pub(crate) async fn browse_metadata(
+        &self,
+        hash: &[u8],
+    ) -> Result<Option<(i64, Vec<Vec<String>>)>> {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT piece_length,tracker_urls FROM torrents WHERE info_hash=?",
+        )
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|(length, urls)| Ok((length, super::parse_tracker_urls(&urls)?)))
+        .transpose()
     }
 
     pub(crate) async fn browse(&self, q: &BrowseQuery) -> Result<BrowsePage> {
@@ -150,7 +167,9 @@ impl OwnDb {
         } else {
             Some(q.file.as_str())
         };
-        if let Some(sha) = digest {
+        if let Some(sha) = digest
+            && !(q.info && q.view == BrowseView::Torrents)
+        {
             page.inspector = contents::inspect(&mut tx, q, sha).await?;
         }
         tx.commit().await?;

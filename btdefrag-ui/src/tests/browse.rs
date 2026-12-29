@@ -136,6 +136,8 @@ fn deep_links_and_each_window_round_trip_without_losing_filter_boundaries() {
             members: token.into(),
             sources: token.into(),
             paths: token.into(),
+            within: token.into(),
+            info: true,
         };
         let route = Route::browse(q.clone());
         assert_eq!(Route::parse(&route.canonical_path()), route);

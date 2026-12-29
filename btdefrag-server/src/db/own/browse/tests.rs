@@ -362,6 +362,72 @@ async fn one_verified_piece_finds_both_unbound_entries_beyond_the_first_page() -
 }
 
 #[tokio::test]
+async fn local_search_intersects_piece_filters_before_paging_and_keeps_library_results()
+-> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    for n in [1, 2] {
+        register(&db, n, "collection", 1).await?;
+    }
+    let id = db.upsert_managed_file(&[0xab; 32], 16).await?;
+    db.upsert_file_location(id, "/copies/first", 1, 1).await?;
+    db.upsert_file_location(id, "/copies/ReNamed%_file", 2, 1)
+        .await?;
+    let tail = (2 * PAGE + 7) as i32;
+    for i in 0..=tail {
+        slot(&db, 1, i, 16, (i == tail).then_some(id)).await?;
+    }
+    db.insert_torrent_pieces(&[1; 20], &vec![[1; 20]; (tail + 1) as usize])
+        .await?;
+    let mut q = BrowseQuery {
+        torrent: hex::encode([1; 20]),
+        name: "collect".into(),
+        ..Default::default()
+    };
+    let library = db.browse(&q).await?.torrents;
+    assert_eq!(library.rows.len(), 2);
+    for subset in [
+        MemberFilter::Gaps,
+        MemberFilter::HasPieces,
+        MemberFilter::All,
+    ] {
+        if subset == MemberFilter::HasPieces {
+            db.mark_pieces_have(&[1; 20], &(0..=tail).collect::<Vec<_>>())
+                .await?;
+        }
+        q.subset = subset;
+        for term in [
+            format!("ENTRY#{tail}."),
+            "renamed%_".into(),
+            "ABabABab".into(),
+        ] {
+            q.within = term;
+            let page = db.browse(&q).await?;
+            assert_eq!(page.torrents, library);
+            assert_eq!(
+                page.members
+                    .rows
+                    .iter()
+                    .map(|m| m.index)
+                    .collect::<Vec<_>>(),
+                [tail]
+            );
+            assert!(page.members.previous.is_none() && page.members.next.is_none());
+        }
+        q.within = "entry#".into();
+        let first = db.browse(&q).await?.members;
+        q.members = first.next.clone().unwrap();
+        let next = db.browse(&q).await?.members;
+        assert_eq!(next.rows.first().unwrap().index, PAGE as i32);
+        q.members = next.previous.unwrap();
+        assert_eq!(db.browse(&q).await?.members, first);
+        q.members.clear();
+    }
+    q.within = "R%_file".into();
+    assert!(db.browse(&q).await?.members.rows.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn deep_source_link_retains_content_and_every_original_entry_and_copy() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let id = db.upsert_managed_file(&[9; 32], 42).await?;

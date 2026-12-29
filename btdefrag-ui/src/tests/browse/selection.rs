@@ -44,6 +44,8 @@ fn window(hash: &str, indices: &[i32]) -> Arc<BrowsePage> {
             id: 31,
             state: "downloading".into(),
             target_path: "/target".into(),
+            target_size: 200,
+            peers_connected: 2,
             bytes_downloaded: 100,
             bytes_verified: 80,
         }),

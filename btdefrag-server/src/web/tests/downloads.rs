@@ -94,6 +94,7 @@ async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()>
                     .find(|d| d.file_index == row.index)
                     .unwrap();
                 assert_eq!(download.id, transfer.download_id);
+                assert_eq!(download.target_size, transfer.total_size);
                 assert_eq!(
                     download.target_path,
                     dir.path().join("bundle").join(row.path).to_string_lossy()

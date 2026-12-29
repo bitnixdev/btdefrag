@@ -26,13 +26,19 @@ fn torrent(row: &SqliteRow) -> Result<BrowseTorrent> {
 }
 
 pub(super) async fn source(db: &mut SqliteConnection, hash: &str) -> Result<Option<BrowseTorrent>> {
-    sqlx::query(&format!("{TORRENT} AND t.info_hash=?"))
-        .bind(hex::decode(hash)?)
-        .fetch_optional(db)
-        .await?
-        .as_ref()
-        .map(torrent)
-        .transpose()
+    // Older magnet links may use the truncated v2 hash of a hybrid. Always
+    // prefer the primary key, including when a wire hash has two matches.
+    let hash = hex::decode(hash)?;
+    for key in ["t.info_hash", "substr(t.info_hash_v2, 1, 20)"] {
+        if let Some(row) = sqlx::query(&format!("{TORRENT} AND {key}=? LIMIT 1"))
+            .bind(&hash)
+            .fetch_optional(&mut *db)
+            .await?
+        {
+            return Ok(Some(torrent(&row)?));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) const FACTS: &str = "m.id,m.content_sha256,m.size AS file_size,m.paused,

@@ -54,6 +54,12 @@ pub struct BrowseQuery {
     pub view: BrowseView,
     #[serde(skip_serializing_if = "is_default")]
     pub torrent: String,
+    /// Show the active torrent's summary in place of the file inspector.
+    #[serde(skip_serializing_if = "is_default")]
+    pub info: bool,
+    /// Limit only the active torrent's entries, leaving library results intact.
+    #[serde(skip_serializing_if = "is_default")]
+    pub within: String,
     #[serde(skip_serializing_if = "is_default")]
     pub file: String,
     #[serde(skip_serializing_if = "is_default")]
@@ -108,6 +114,8 @@ pub struct BrowsePage {
     pub torrents: BrowseWindow<BrowseTorrent>,
     pub files: BrowseWindow<BrowseFile>,
     pub active: Option<BrowseTorrent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<BrowseDetails>,
     /// Stored piece availability across the entire active torrent. A piece
     /// may overlap more than one entry, so the row counts cannot be summed.
     #[serde(default)]
@@ -121,6 +129,14 @@ pub struct BrowsePage {
     pub copies: i64,
     pub paused: i64,
     pub unmatched: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseDetails {
+    pub piece_length: i64,
+    pub staged_pieces: u64,
+    pub trackers: Vec<String>,
+    pub status_detail: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +196,10 @@ pub struct BrowseDownload {
     pub id: i64,
     pub state: String,
     pub target_path: String,
+    #[serde(default)]
+    pub target_size: i64,
+    #[serde(default)]
+    pub peers_connected: u32,
     pub bytes_downloaded: i64,
     pub bytes_verified: i64,
 }

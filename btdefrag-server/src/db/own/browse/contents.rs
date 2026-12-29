@@ -31,7 +31,7 @@ pub(super) async fn members(
     let anchor;
     let mut cursor = Cursor(&q.members);
     // Following an inline source link may land far inside a large manifest.
-    if q.members.is_empty() && q.subset==MemberFilter::All && !q.file.is_empty()
+    if q.members.is_empty() && q.within.is_empty() && q.subset==MemberFilter::All && !q.file.is_empty()
         && let Some(index)=sqlx::query_scalar::<_,i32>(
             "SELECT tm.file_index FROM managed_files m JOIN torrent_memberships tm ON tm.file_id=m.id
              WHERE m.content_sha256=? AND tm.info_hash=? ORDER BY tm.file_index LIMIT 1")
@@ -41,7 +41,7 @@ pub(super) async fn members(
         cursor=Cursor(&anchor);
     }
     let mut sql=QueryBuilder::<Sqlite>::new(format!("SELECT f.file_index,f.path,f.size,f.disk_path,
-        (SELECT json_object('id', d.id, 'state', d.state, 'target_path', d.target_path,
+        (SELECT json_object('id', d.id, 'state', d.state, 'target_path', d.target_path, 'target_size', d.target_size,
               'bytes_downloaded', d.bytes_downloaded, 'bytes_verified', d.bytes_verified)
          FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
          WHERE ds.info_hash=f.info_hash AND ds.file_index=f.file_index
@@ -56,6 +56,15 @@ pub(super) async fn members(
         WHERE f.is_padding=0 AND f.info_hash=",results::FACTS));
     sql.push_bind(hash.clone());
     cursor.seek_id(&mut sql, "f.file_index")?;
+    if !q.within.is_empty() {
+        sql.push(" AND (instr(lower(f.path),lower(")
+            .push_bind(q.within.clone())
+            .push("))>0 OR (m.id IS NOT NULL AND (instr(hex(m.content_sha256),upper(")
+            .push_bind(q.within.clone())
+            .push("))>0 OR EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id AND instr(lower(l.path),lower(")
+            .push_bind(q.within.clone())
+            .push("))>0))))");
+    }
     match q.subset {
         MemberFilter::Matched => scope.member(&mut sql),
         MemberFilter::All => {}
@@ -71,7 +80,15 @@ pub(super) async fn members(
             if matching == 0 || length <= 0 {
                 sql.push(" AND 0");
             } else {
-                overlapping_pieces(&mut sql, &hash, length, version, cursor, verified)?;
+                overlapping_pieces(
+                    &mut sql,
+                    &hash,
+                    length,
+                    version,
+                    cursor,
+                    verified,
+                    q.within.is_empty(),
+                )?;
             }
         }
     }
@@ -131,6 +148,7 @@ fn overlapping_pieces(
     version: TorrentVersion,
     cursor: Cursor<'_>,
     verified: bool,
+    limit_spans: bool,
 ) -> Result<()> {
     sql.push(
         " AND f.file_index IN (
@@ -160,11 +178,16 @@ fn overlapping_pieces(
         .push_bind(length)
         .push(" AND (start+size-1)/")
         .push_bind(length)
-        .push(") ORDER BY file_index")
-        .push(cursor.order())
-        .push(" LIMIT ")
-        .push_bind((PAGE + 1) as i64)
         .push(")");
+    // A local search can be much sparser than piece coverage. In that case
+    // limit only after applying the outer path/hash predicate.
+    if limit_spans {
+        sql.push(" ORDER BY file_index")
+            .push(cursor.order())
+            .push(" LIMIT ")
+            .push_bind((PAGE + 1) as i64);
+    }
+    sql.push(")");
     Ok(())
 }
 

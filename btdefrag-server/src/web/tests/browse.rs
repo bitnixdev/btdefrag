@@ -54,6 +54,8 @@ async fn browse_inspects_real_paths_rejects_bad_keys_and_keeps_activity_separate
         "torrent=abc",
         "q=sha256:zzz",
         "has=bogus",
+        "within=a%00b",
+        "info=xyz",
     ] {
         let response = server
             .client
@@ -115,5 +117,83 @@ async fn browse_inspects_real_paths_rejects_bad_keys_and_keeps_activity_separate
     assert_eq!(library.torrents.rows.len(), 1);
     assert_eq!(library.active.unwrap().name, "offline");
     assert!(library.members.rows.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn browse_details_resolve_wire_aliases_and_pending_magnets_without_exposing_credentials()
+-> anyhow::Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let hash = [0xaa; 20];
+    db.upsert_torrent(
+        &hash,
+        "on disk",
+        16384,
+        0,
+        &[vec![
+            "https://user:secret@tracker.invalid/secret/announce?key=secret".into(),
+            "https://tracker.invalid/another".into(),
+        ]],
+        &[0; 20],
+        6881,
+        None,
+        Some(&[0xbb; 32]),
+        TorrentVersion::Hybrid,
+    )
+    .await?;
+    db.update_torrent_state(&hash, TorrentState::Registered)
+        .await?;
+    for n in [0xbb, 0xcc] {
+        db.upsert_pending_magnet(
+            &[n; 20],
+            &format!(
+                "magnet:?xt=urn:btih:{}&tr=https%3A%2F%2Ftracker.invalid%2Fsecret",
+                hex::encode([n; 20])
+            ),
+            "still resolving",
+            None,
+        )
+        .await?;
+    }
+    let server = TestServer::start(base_state(db, None).await).await;
+    for (n, expected) in [
+        (0xaa, "on disk"),
+        (0xbb, "on disk"),
+        (0xcc, "still resolving"),
+        (0xdd, "missing"),
+    ] {
+        let url = server.url(&format!(
+            "/api/browse?torrent={}&info=true",
+            hex::encode([n; 20])
+        ));
+        let raw = server
+            .client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        assert!(!raw.contains("secret") && !raw.contains("tracked_files"));
+        let page: BrowsePage = serde_json::from_str(&raw)?;
+        assert!(page.inspector.is_none());
+        assert_eq!(page.torrents.rows.len(), 1);
+        if expected == "missing" {
+            assert!(page.active.is_none() && page.details.is_none());
+            continue;
+        }
+        let active = page.active.unwrap();
+        assert_eq!(active.name, expected);
+        let details = page.details.unwrap();
+        assert_eq!(details.trackers, ["https://tracker.invalid"]);
+        if n == 0xcc {
+            assert_eq!(active.state, "fetching_metadata");
+            assert!(details.status_detail.is_some());
+        } else {
+            assert_eq!(active.info_hash, hex::encode(hash));
+            assert_eq!(details.piece_length, 16384);
+            assert_eq!(details.staged_pieces, 0);
+        }
+    }
     Ok(())
 }

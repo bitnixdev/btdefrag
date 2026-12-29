@@ -673,6 +673,17 @@ impl Downloads {
         hash: &[u8],
     ) -> Result<(u32, u32, u32)> {
         let (published, total) = db.count_have_pieces(hash).await?;
+        Self::with_staged(db, downloads, hash, published, total).await
+    }
+
+    /// Reuse an existing availability count when enriching a Browse snapshot.
+    pub(crate) async fn with_staged(
+        db: &OwnDb,
+        downloads: Option<&Arc<tokio::sync::Mutex<Self>>>,
+        hash: &[u8],
+        published: u32,
+        total: u32,
+    ) -> Result<(u32, u32, u32)> {
         let Some(downloads) = downloads.filter(|_| published < total) else {
             return Ok((published, 0, total));
         };
@@ -689,6 +700,22 @@ impl Downloads {
             staged.clear(index as u32);
         }
         Ok((durable.len() as u32, staged.count_ones(), total))
+    }
+
+    /// Count only live connections for this transfer, without loading unrelated rows.
+    pub(crate) fn connected_peers(&self, id: i64) -> u32 {
+        self.active_downloads
+            .get(&id)
+            .filter(|active| !active.task.is_finished())
+            .map(|active| {
+                let count: usize = active
+                    .peers
+                    .iter()
+                    .map(|p| p.load(std::sync::atomic::Ordering::Relaxed))
+                    .sum();
+                u32::try_from(count).unwrap_or(u32::MAX)
+            })
+            .unwrap_or(0)
     }
 
     /// List current attempts, retaining unrelated stopped transfers.
@@ -728,19 +755,7 @@ impl Downloads {
                     output_paths.push(path.clone());
                 }
             }
-            let peers_connected = self
-                .active_downloads
-                .get(&row.id)
-                .filter(|active| !active.task.is_finished())
-                .map(|active| {
-                    let count: usize = active
-                        .peers
-                        .iter()
-                        .map(|p| p.load(std::sync::atomic::Ordering::Relaxed))
-                        .sum();
-                    u32::try_from(count).unwrap_or(u32::MAX)
-                })
-                .unwrap_or(0);
+            let peers_connected = self.connected_peers(row.id);
             result.push(DownloadStatus {
                 content_sha256: row.content_sha256,
                 output_paths,
