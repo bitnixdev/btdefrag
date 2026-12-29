@@ -572,6 +572,11 @@ fn shared_navigation_restores_the_selected_file_after_detail_and_settings_errors
                 .to_string()
                 .contains("File no longer available")
         );
+        if width < 900. {
+            rt.click("back-to-files");
+            let _ = rt.frame(0.016);
+            assert_eq!(rt.state.route(), &Route::browse(q.clone()));
+        }
         rt.click("open-settings");
         assert!(fake.reply_next_tracker_settings(Err(BackendError::Unavailable("Offline".into()))));
         let _ = rt.frame(0.064);
@@ -580,6 +585,11 @@ fn shared_navigation_restores_the_selected_file_after_detail_and_settings_errors
         assert_eq!(latest(&fake), q);
         assert!(fake.reply_next_library(Ok(shared(false))));
         let _ = rt.frame(0.080);
+        if width < 900. {
+            assert!(rt.find("manage-file").is_some());
+            rt.click("back-to-files");
+            let _ = rt.frame(0.016);
+        }
         rt.click("nav-browse");
         assert_eq!(latest(&fake), BrowseQuery::default());
     }
@@ -614,10 +624,8 @@ fn torrent_inspection_keeps_the_file_window_and_closes_back_to_the_selection() {
             let _ = rt.frame(0.064 + i as f64 * 0.1);
             assert!(rt.find("torrent-info").is_some());
             assert!(rt.find("copy-tracker-0").is_some());
-            if width >= 900. {
-                assert!(rt.find("member-2").is_some());
-                assert!(rt.find("torrent-filter").is_some());
-            }
+            assert!(rt.find("member-2").is_some());
+            assert!(rt.find("torrent-filter").is_some());
             if i == 0 {
                 rt.click(if width >= 900. {
                     "close-torrent"
@@ -802,6 +810,34 @@ fn a_source_jump_drops_file_only_conditions_before_showing_pieces() {
             ..Default::default()
         }
     );
+}
+
+#[test]
+fn compact_inspector_dismisses_with_escape_without_losing_visible_members() {
+    for width in [320., 768.] {
+        let fake = FakeBackend::new();
+        let q = BrowseQuery {
+            torrent: sample_hash().into(),
+            ..Default::default()
+        };
+        let mut rt = boot(&fake, Route::browse(q.clone()), width);
+        rt.click("torrent-details");
+        assert!(fake.reply_next_library(Ok(sample_torrent(false))));
+        let _ = rt.frame(0.032);
+        rt.settle_all();
+        assert!(rt.find("member-2").is_some());
+        assert!(rt.find("torrent-info").is_some());
+        assert!(!find_nodes_by_role(&a11y_value(&rt), "dialog").is_empty());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        let _ = rt.frame(0.032);
+        assert!(rt.state.pane() == Pane::Contents);
+        assert_eq!(latest(&fake), q);
+        assert!(rt.find("member-2").is_some());
+        assert!(rt.find("torrent-info").is_none());
+    }
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! interaction state (draft text, small-screen panes and timers) stays here.
 use super::{Route, TextEdit, Tx, UiState};
 use btdefrag_web_types::{BrowsePage, BrowseQuery, BrowseView, FileFilter, MemberFilter};
+use rune_kit_core::DrawerState;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -229,6 +230,7 @@ enum SearchScope {
 pub(super) struct BrowseControls {
     last: BrowseQuery,
     pane: Pane,
+    inspector: DrawerState,
     updating: Option<BrowseUpdate>,
     query: TextEdit,
     name: TextEdit,
@@ -241,6 +243,15 @@ pub(super) struct BrowseControls {
 }
 
 impl BrowseControls {
+    fn show(&mut self, pane: Pane) {
+        self.pane = pane;
+        if pane == Pane::Inspector {
+            drop(self.inspector.open());
+        } else {
+            drop(self.inspector.close());
+        }
+    }
+
     pub(super) fn transition(
         &mut self,
         old: &Route,
@@ -300,7 +311,7 @@ impl BrowseControls {
         }
         self.reveal_member = reset_members && !next.file.is_empty();
         self.reveal_result = reset_list || (changed_torrent && next.subset == MemberFilter::All);
-        self.pane = Self::destination(next);
+        self.show(Self::destination(next));
     }
 
     fn destination(q: &BrowseQuery) -> Pane {
@@ -317,7 +328,7 @@ impl BrowseControls {
 
     pub(super) fn load(&mut self, q: &BrowseQuery, initial: bool) {
         if initial {
-            self.pane = Self::destination(q);
+            self.show(Self::destination(q));
             self.reveal_result = true;
             self.reveal_member = !q.file.is_empty();
         }
@@ -397,8 +408,42 @@ impl UiState {
         self.view.controls.browse.pane
     }
     pub(crate) fn show_pane(&mut self, pane: Pane) {
-        self.view.controls.browse.pane = pane;
+        self.view.controls.browse.show(pane);
     }
+
+    pub(crate) fn inspector_drawer(&self) -> &DrawerState {
+        &self.view.controls.browse.inspector
+    }
+
+    pub(crate) fn inspector_drawer_mut(&mut self) -> &mut DrawerState {
+        &mut self.view.controls.browse.inspector
+    }
+
+    pub(crate) fn dismiss_inspector(&mut self, tx: &mut Tx) {
+        let Some(q) = self.route.library_query() else {
+            return;
+        };
+        if q.view == BrowseView::Files {
+            self.show_pane(Pane::Results);
+        } else if q.info {
+            let missing = self
+                .library()
+                .ready()
+                .and_then(|p| p.active.as_ref())
+                .is_none_or(|t| crate::domain::TorrentStatus::parse(&t.state).is_pending_magnet());
+            self.browse(
+                if missing {
+                    BrowseAction::Reset
+                } else {
+                    BrowseAction::Info(false)
+                },
+                tx,
+            );
+        } else {
+            self.show_pane(Pane::Contents);
+        }
+    }
+
     pub(crate) fn browse_update(&self) -> Option<&BrowseUpdate> {
         self.view.controls.browse.updating.as_ref()
     }

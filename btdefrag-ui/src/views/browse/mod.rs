@@ -18,7 +18,7 @@ use btdefrag_web_types::{
     BrowsePage, BrowseQuery, BrowseView, BrowseWindow, FileFilter, MemberFilter,
 };
 use rune::{Cx, El, Tx, col, el, icon, row};
-use rune_kit_core::Kit;
+use rune_kit_core::{Drawer, Kit};
 
 pub struct Browse;
 
@@ -53,6 +53,49 @@ impl View for Browse {
     }
 }
 
+fn has_sidebar(q: &BrowseQuery, width: f32) -> bool {
+    width
+        >= if q.view == BrowseView::Files {
+            700.
+        } else {
+            900.
+        }
+}
+
+/// The compact inspector floats above the original scroll surface. Opening a
+/// file or its torrent must not destroy the current window of virtual rows.
+pub(super) fn inspector_drawer(s: &UiState, cx: &Cx<UiState>, kit: &Kit, layer: &mut Vec<El>) {
+    let Some(q) = s.route().library_query() else {
+        return;
+    };
+    let w = super::width(cx);
+    if has_sidebar(q, w) || s.pane() != Pane::Inspector {
+        return;
+    }
+    let Some(page) = s.library().ready() else {
+        return;
+    };
+    let [_, right, _, _] = cx.safe_area();
+    let width = (w - 24.).clamp(304., 460.);
+    let mut drawer = Drawer::new("browse-inspector", s.inspector_drawer())
+        .edge(rune::SwipeEdge::Right)
+        .width(width + right)
+        .max_fraction(1.)
+        .padding(0.)
+        .label("Browse inspector")
+        .child(inspector::pane(s, q, page, kit, Palette::browse(), true))
+        .bind(UiState::inspector_drawer_mut)
+        .on_close_tx(UiState::dismiss_inspector);
+    if s.selection().reviewing() {
+        drawer = drawer.focus_return("review-selection");
+    } else if let Some(entry) = s.selection().entry(page) {
+        drawer = drawer.focus_return(format!("member-{}", entry.index));
+    } else if q.info {
+        drawer = drawer.focus_return("torrent-details");
+    }
+    drawer.build(kit, cx, layer);
+}
+
 fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette, w: f32) -> El {
     let files = q.view == BrowseView::Files;
     let loading_folders = s.browse_update().is_some_and(|update| update.folders);
@@ -66,7 +109,7 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
     } else {
         0.
     };
-    let side = if w >= if files { 700. } else { 900. } {
+    let side = if has_sidebar(q, w) {
         if files {
             (w * 0.36).clamp(325., 560.)
         } else {
@@ -89,13 +132,6 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
     }
     if page.total_files == 0 && page.states.is_empty() && q == &BrowseQuery::default() {
         return body.child(header::welcome(p));
-    }
-    if side == 0. && s.pane() == Pane::Inspector {
-        return body.child(
-            inspector::pane(s, q, page, kit, p, w, true)
-                .grow(1.)
-                .shrink(),
-        );
     }
     let mut panes = row()
         .key("browse-panes")
@@ -133,7 +169,7 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
             panes.child(contents::pane(s, q, page, kit, p, width, rail == 0.).key("contents-pane"));
     }
     if side > 0. {
-        panes = panes.child(inspector::pane(s, q, page, kit, p, side, false));
+        panes = panes.child(inspector::pane(s, q, page, kit, p, false).w(side));
     }
     body.child(panes)
 }

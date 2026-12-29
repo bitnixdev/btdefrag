@@ -165,32 +165,30 @@ pub(super) fn pane(
     page: &BrowsePage,
     kit: &Kit,
     p: Palette,
-    w: f32,
     compact: bool,
 ) -> El {
     let mut panel = col()
         .key("inspector-pane")
-        .w(w)
+        .w_full()
         .h_full()
         .min_h(0.)
         .fill(p.base)
         .border_sides([0., 0., 0., 1.], p.line);
     if compact {
-        let back = if q.view == BrowseView::Files {
-            show("Back to files", Pane::Results, p)
-        } else if q.info {
-            if page
-                .active
-                .as_ref()
-                .is_none_or(|t| TorrentStatus::parse(&t.state).is_pending_magnet())
+        let back = button(
+            if q.info
+                && page
+                    .active
+                    .as_ref()
+                    .is_none_or(|t| TorrentStatus::parse(&t.state).is_pending_magnet())
             {
-                go(button("Back to results", p), Go::Reset)
+                "Back to results"
             } else {
-                go(button("Back to files", p), Go::Info(false))
-            }
-        } else {
-            show("Back to files", Pane::Contents, p)
-        };
+                "Back to files"
+            },
+            p,
+        )
+        .on_press(UiState::dismiss_inspector);
         panel = panel.child(
             row()
                 .w_full()

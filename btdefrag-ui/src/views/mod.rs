@@ -316,6 +316,7 @@ impl<V: View> View for WithToast<V> {
     fn element(&self, state: &UiState, cx: &mut Cx<UiState>, kit: &Kit) -> El {
         let body = self.inner.element(state, cx, kit);
         let mut layer = Vec::new();
+        browse::inspector_drawer(state, cx, kit, &mut layer);
         if let Some(notice) = state.toast() {
             let [_, right, bottom, _] = cx.safe_area();
             let toast = notification(notice, kit, (width(cx) - 24.).clamp(0., 340.));

@@ -140,6 +140,34 @@ fn review_and_submit_sparse_files_across_windows_without_losing_original_indices
 }
 
 #[test]
+fn compact_review_dismisses_by_swipe_without_submitting_or_forgetting_files() {
+    use rune::TouchPhase::{Ended, Moved, Started};
+    let fake = FakeBackend::new();
+    let mut rt = loaded(&fake, 390.);
+    rt.click("select-page");
+    let _ = rt.frame(0.032);
+    rt.click("review-selection");
+    let _ = rt.frame(0.032);
+    rt.settle_all();
+    assert!(rt.find("selection-review").is_some());
+    assert!(rt.find("select-17").is_some());
+    for (phase, x, time) in [
+        (Started, 60., 1.),
+        (Moved, 100., 1.02),
+        (Moved, 300., 1.14),
+        (Ended, 336., 1.16),
+    ] {
+        rt.touch(1, phase, x, 500., time);
+    }
+    let _ = rt.frame(0.032);
+    rt.settle_all();
+    assert!(rt.state.pane() == Pane::Contents);
+    assert!(rt.find("selection-review").is_none());
+    assert_eq!(rt.state.selection().indices(), [3, 17, 42]);
+    assert!(submitted(&fake).is_empty());
+}
+
+#[test]
 fn inspector_and_single_download_are_independent_of_the_checked_files() {
     for width in [320., 1440.] {
         let fake = FakeBackend::new();

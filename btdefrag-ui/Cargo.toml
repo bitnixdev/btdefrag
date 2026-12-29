@@ -31,7 +31,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "848d8363d83deb81a276b
     "web-browser",
     "wgsl-compiler",
 ] }
-rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "848d8363d83deb81a276be375e70da88650f9851", default-features = false }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "848d8363d83deb81a276be375e70da88650f9851", default-features = false, features = ["extra-widgets"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded = "0.7"
