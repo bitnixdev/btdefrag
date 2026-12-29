@@ -1328,6 +1328,7 @@ impl UiState {
         match self.route {
             Route::Browse(_) => self.library().ready().is_some_and(|p| {
                 p.members.rows.iter().any(|m| m.download.is_some())
+                    || p.availability.is_some_and(|files| files.downloading > 0)
                     || p.active.as_ref().is_some_and(|t| {
                         crate::domain::TorrentStatus::parse(&t.state).is_resolving()
                     })

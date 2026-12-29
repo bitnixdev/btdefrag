@@ -30,6 +30,9 @@ pub enum MemberFilter {
     All,
     Shared,
     Unbound,
+    Linked,
+    Downloading,
+    Available,
     /// Nonempty entries touched by a verified piece of the selected torrent.
     HasPieces,
     Gaps,
@@ -116,6 +119,9 @@ pub struct BrowsePage {
     pub active: Option<BrowseTorrent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<BrowseDetails>,
+    /// Counts of original entries for the torrent inspector, independent of the visible window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<BrowseAvailability>,
     /// Stored piece availability across the entire active torrent. A piece
     /// may overlap more than one entry, so the row counts cannot be summed.
     #[serde(default)]
@@ -137,6 +143,13 @@ pub struct BrowseDetails {
     pub staged_pieces: u64,
     pub trackers: Vec<String>,
     pub status_detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseAvailability {
+    pub linked: i64,
+    pub downloading: i64,
+    pub available: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

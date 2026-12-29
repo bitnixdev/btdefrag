@@ -19,7 +19,7 @@ fn heading(title: &str, p: Palette) -> El {
         .child(label(title, SMALL, p.dim))
 }
 
-fn option(title: &str, n: i64, selected: bool, p: Palette) -> El {
+pub(super) fn option(title: &str, n: i64, selected: bool, p: Palette) -> El {
     let mut item = action(row().w_full().items_center().gap(7.).px(12.).h(25.), p).label(title);
     if selected {
         item = item.fill(p.selected);

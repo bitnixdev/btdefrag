@@ -91,7 +91,7 @@ impl Selection {
         page.members
             .rows
             .iter()
-            .find(|m| m.index == index && m.file.is_none())
+            .find(|m| m.index == index && (m.file.is_none() || m.download.is_some()))
     }
 
     pub(crate) fn eligible(&self, m: &BrowseMember) -> bool {
@@ -137,7 +137,7 @@ impl UiState {
                         .members
                         .rows
                         .iter()
-                        .any(|m| m.index == index && m.file.is_none())
+                        .any(|m| m.index == index && (m.file.is_none() || m.download.is_some()))
             })
         {
             return;

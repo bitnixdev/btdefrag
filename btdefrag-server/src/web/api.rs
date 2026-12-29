@@ -412,6 +412,7 @@ async fn browse_details(
             total: pending.total_pieces,
         });
         page.members = Default::default();
+        page.availability = None;
         page.details = Some(BrowseDetails {
             piece_length: 0,
             staged_pieces: 0,

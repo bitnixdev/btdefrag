@@ -3,7 +3,7 @@
 use super::*;
 use crate::domain::ActionKind;
 use crate::views::{actions, empty, fact, item, line, list_heading, notice, settings, status};
-use btdefrag_web_types::{BrowseDetails, BrowsePieces, BrowseTorrent};
+use btdefrag_web_types::{BrowseAvailability, BrowseDetails, BrowsePieces, BrowseTorrent};
 
 pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compact: bool) -> El {
     let panel = flex()
@@ -135,6 +135,11 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
             panel = panel.child(coverage(t, details, pieces, p));
         }
     }
+    if let Some(files) = page.availability
+        && !state.is_pending_magnet()
+    {
+        panel = panel.child(availability(files, p));
+    }
     panel = panel.child(
         item()
             .child(
@@ -163,6 +168,27 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
             .enumerate()
             .map(|(i, url)| settings::endpoint(kit, url, i)),
     )
+}
+
+fn availability(files: BrowseAvailability, p: Palette) -> El {
+    let mut list = col().w_full().child(crate::views::band("All file entries"));
+    for (subset, title, total) in [
+        (MemberFilter::Available, "Available", files.available),
+        (MemberFilter::Downloading, "Downloading", files.downloading),
+        (MemberFilter::Linked, "Linked", files.linked),
+    ] {
+        let row = filters::option(title, total, false, p)
+            .h(34.)
+            .key(format!("torrent-{title}"))
+            .label(format!(
+                "Show {} {} files",
+                number(total),
+                title.to_ascii_lowercase()
+            ))
+            .child(icon(&NEXT, 14.).color(p.accent));
+        list = list.child(go(row, Go::Subset(subset)));
+    }
+    list.child(separator(p))
 }
 
 fn magnet(state: TorrentStatus, details: &BrowseDetails, p: Palette) -> El {

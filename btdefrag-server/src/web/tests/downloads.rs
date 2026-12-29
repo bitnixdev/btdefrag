@@ -86,8 +86,16 @@ async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()>
     );
 
     let browse = server.url(&format!("/api/browse?torrent={}", hex::encode(hash)));
-    let page: BrowsePage =
-        read_json(server.client.get(browse).send().await?.error_for_status()?).await;
+    let page: BrowsePage = read_json(
+        server
+            .client
+            .get(&browse)
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert!(page.availability.is_none());
     let rows = page.members.rows;
     assert_eq!(rows.len(), 4);
     for row in rows {
@@ -111,6 +119,40 @@ async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()>
             }
             other => panic!("unexpected file index {other}"),
         }
+    }
+    for (subset, expected) in [
+        ("available", &[1][..]),
+        ("linked", &[3][..]),
+        ("downloading", &[0, 2][..]),
+        ("unbound", &[0, 1, 2][..]),
+        ("downloading&within=c", &[2][..]),
+    ] {
+        let page: BrowsePage = read_json(
+            server
+                .client
+                .get(format!("{browse}&info=true&subset={subset}"))
+                .send()
+                .await?
+                .error_for_status()?,
+        )
+        .await;
+        assert_eq!(
+            page.availability,
+            Some(btdefrag_web_types::BrowseAvailability {
+                linked: 1,
+                downloading: 2,
+                available: 1
+            })
+        );
+        assert_eq!(
+            page.members
+                .rows
+                .iter()
+                .map(|m| m.index)
+                .collect::<Vec<_>>(),
+            expected,
+            "{subset}"
+        );
     }
     Ok(())
 }

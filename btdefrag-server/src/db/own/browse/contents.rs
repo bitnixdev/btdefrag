@@ -1,12 +1,41 @@
 use anyhow::Result;
 use btdefrag_web_types::{
-    BrowseDownload, BrowseInspector, BrowseMember, BrowsePieces, BrowseQuery, BrowseTorrent,
-    BrowseWindow, FileTorrentRef, LocationSnapshot, LocationState, MemberFilter, SourceLink,
+    BrowseAvailability, BrowseDownload, BrowseInspector, BrowseMember, BrowsePieces, BrowseQuery,
+    BrowseTorrent, BrowseWindow, FileTorrentRef, LocationSnapshot, LocationState, MemberFilter,
+    SourceLink,
 };
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, types::Json};
 
 use super::{Cursor, DETAIL, PAGE, results};
 use crate::bep::bep_0052::metainfo::TorrentVersion;
+
+/// Look up the active set once per torrent. An entry can supply several
+/// downloads, and a managed file may occur at several original indices.
+const TRANSFERS: &str = "SELECT ds.file_index FROM download_sources ds
+    JOIN downloads d ON d.id=ds.download_id
+    WHERE d.state IN ('pending','downloading') AND ds.info_hash=";
+
+pub(super) async fn availability(
+    db: &mut SqliteConnection,
+    active: &BrowseTorrent,
+) -> Result<BrowseAvailability> {
+    let (linked, downloading, available) = sqlx::query_as::<_, (i64, i64, i64)>(&format!(
+        "WITH transfers AS ({TRANSFERS}?1),
+            linked AS (SELECT file_index FROM torrent_memberships WHERE info_hash=?1)
+         SELECT count(*) FILTER (WHERE file_index IN linked),
+                count(*) FILTER (WHERE file_index IN transfers),
+                count(*) FILTER (WHERE file_index NOT IN linked AND file_index NOT IN transfers)
+         FROM torrent_files WHERE info_hash=?1 AND is_padding=0"
+    ))
+    .bind(hex::decode(&active.info_hash)?)
+    .fetch_one(&mut *db)
+    .await?;
+    Ok(BrowseAvailability {
+        linked,
+        downloading,
+        available,
+    })
+}
 
 pub(super) async fn members(
     db: &mut SqliteConnection,
@@ -73,6 +102,19 @@ pub(super) async fn members(
         }
         MemberFilter::Unbound => {
             sql.push(" AND m.id IS NULL");
+        }
+        MemberFilter::Linked => {
+            sql.push(" AND m.id IS NOT NULL");
+        }
+        MemberFilter::Available | MemberFilter::Downloading => {
+            sql.push(if q.subset == MemberFilter::Available {
+                " AND m.id IS NULL AND f.file_index NOT IN ("
+            } else {
+                " AND f.file_index IN ("
+            })
+            .push(TRANSFERS)
+            .push_bind(hash.clone())
+            .push(")");
         }
         MemberFilter::HasPieces | MemberFilter::Gaps => {
             let verified = q.subset == MemberFilter::HasPieces;

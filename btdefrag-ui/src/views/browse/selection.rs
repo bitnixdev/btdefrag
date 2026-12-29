@@ -141,7 +141,8 @@ impl<'a> Choices<'a> {
                         number(n),
                         if n == 1 { "file" } else { "files" }
                     ))
-                    .help("Download checked files across pages of this torrent"),
+                    .help("Download checked files across pages of this torrent")
+                    .help_above(),
             ),
         )
     }

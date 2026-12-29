@@ -14,7 +14,9 @@ The piece count covers the whole torrent and uses the catalog’s stored verific
 
 Use **Filter files** to narrow the current list by original filename, tracked path or SHA-256. It searches all pages and works alongside the piece filters. **Details** opens seeding controls, piece counts and tracker hosts in the inspector while keeping your folder, filters and page. On narrow screens the inspector slides over the list. Swipe right, press Escape or choose **Back to files** to return to the same rows. Old links at `/torrents/<hash>` and `/files/<sha256>` open Browse with the appropriate inspector selected.
 
-Check unbound files to download them together. **Select page** affects available entries on this page only. Checks persist across filters and pages in the same torrent. Choose the selected count to review the full list, remove a file or start the download. Changing torrents, leaving Browse or reloading clears the checks. Clicking a filename opens its inspector independently of its checkbox. Downloads use the torrent’s output directory when set, otherwise the server’s default download directory. Active transfers show their destination, verified progress, peer count and **Cancel**.
+In **Details**, choose **Available**, **Downloading** or **Linked** to filter the list. Their counts cover all original file entries in the torrent. A linked file can also be downloading to another location. **Available** only includes unbound entries without an active transfer.
+
+Check available files to download them together. **Select page** affects available entries on this page only. Checks persist across filters and pages in the same torrent. Choose the selected count to review the full list, remove a file or start the download. Changing torrents, leaving Browse or reloading clears the checks. Clicking a filename opens its inspector independently of its checkbox. Downloads use the torrent’s output directory when set, otherwise the server’s default download directory. Active transfers show their destination, verified progress, peer count and **Cancel**.
 
 Choose a file to see its SHA-256, recorded paths and original entries. **Also in** opens another torrent and follows the same content. The results stay in their original scope, even when the source is outside it. **Folder** on a disk path takes you to that folder, clears previous filters and keeps the digest selected. Use the browser's Back button to retrace your steps. On narrow screens **Filters** opens the hierarchy.
 
@@ -39,7 +41,7 @@ Rune virtualizes folder and result rows. Torrent and file results have separate 
 
 ## Requests
 
-`GET /api/browse` accepts `within` for a literal search inside the current torrent. `info=true` requests a torrent summary in place of the file inspector. It keeps the bounded file page and omits the full manifest. A resolving magnet can show its status here before any files are known.
+`GET /api/browse` accepts `within` for a literal search inside the current torrent. `info=true` requests a torrent summary in place of the file inspector. The `available`, `downloading` and `linked` values for `subset` filter by original entry before pagination. The response keeps the bounded file page and omits the full manifest. A resolving magnet can show its status here before any files are known.
 
 `POST /api/torrents/{hash}/files/download` accepts a JSON body such as `{"file_indices":[2,17,5904]}`. Each number is an original zero-based index in that torrent. Checks stay in the browser until submission. The server validates the selection and destinations before queuing any files. A stale selection that includes a linked file or active transfer returns HTTP 409 with `unavailable_indices`. Browse removes those checks even on other pages. No downloads start until you retry the remaining selection.
 

@@ -247,6 +247,58 @@ fn failed_selection_survives_refresh_but_a_newly_linked_file_drops_out() {
 }
 
 #[test]
+fn file_groups_in_details_filter_browse_and_retain_hidden_checks() {
+    use btdefrag_web_types::BrowseAvailability;
+    for (title, subset, index) in [
+        ("Available", MemberFilter::Available, 42),
+        ("Downloading", MemberFilter::Downloading, 90),
+        ("Linked", MemberFilter::Linked, 0),
+    ] {
+        for width in [320., 1280.] {
+            let fake = FakeBackend::new();
+            let mut rt = loaded(&fake, width);
+            let query = latest(&fake);
+            rt.click("select-17");
+            let _ = rt.frame(0.032);
+            rt.click("torrent-details");
+            let mut info = window(sample_hash(), &[3, 17, 42]);
+            let page = Arc::make_mut(&mut info);
+            page.inspector = None;
+            page.details = sample_torrent(true).details.clone();
+            page.availability = Some(BrowseAvailability {
+                available: 98,
+                linked: 1,
+                downloading: 1,
+            });
+            assert!(fake.reply_next_library(Ok(info)));
+            let _ = rt.frame(0.032);
+            rt.settle_all();
+            rt.click(&format!("torrent-{title}"));
+            assert_eq!(latest(&fake), BrowseQuery { subset, ..query });
+            let mut group = window(sample_hash(), &[3, 17, 42]);
+            let page = Arc::make_mut(&mut group);
+            page.members.rows.retain(|m| m.index == index);
+            if subset == MemberFilter::Downloading {
+                // Another copy has since been linked. The transfer remains reachable.
+                page.members.rows[0].file = shared(false).members.rows[0].file.clone();
+            }
+            assert!(fake.reply_next_library(Ok(group)));
+            let _ = rt.frame(0.032);
+            assert!(rt.find(&format!("subset-{title}")).is_some());
+            assert!(rt.find(&format!("member-{index}")).is_some());
+            assert!(rt.find("torrent-info").is_none());
+            assert_eq!(rt.state.selection().indices(), [17]);
+            if subset == MemberFilter::Downloading {
+                rt.click("member-90");
+                let _ = rt.frame(0.032);
+                assert!(rt.find("cancel-entry-31").is_some());
+                assert!(rt.find("select-90").is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn stale_files_from_other_pages_are_removed_before_an_explicit_retry() {
     let fake = FakeBackend::new();
     let mut rt = loaded(&fake, 1280.);

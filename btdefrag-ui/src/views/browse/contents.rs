@@ -111,7 +111,7 @@ fn file_filter(s: &UiState, kit: &Kit) -> El {
                 s.search_within(tx);
             });
     }
-    col().w(148.).grow(1.).child(
+    col().min_w(134.).grow(1.).child(
         input
             .build(kit)
             .key("torrent-filter")
@@ -152,6 +152,21 @@ fn tabs(
             "Original entries with no linked file",
         ),
         (
+            MemberFilter::Available,
+            "Available",
+            "Entries that can be selected for download",
+        ),
+        (
+            MemberFilter::Downloading,
+            "Downloading",
+            "Entries with a pending or active transfer",
+        ),
+        (
+            MemberFilter::Linked,
+            "Linked",
+            "Entries linked to a managed file",
+        ),
+        (
             MemberFilter::HasPieces,
             "Has pieces",
             "Files with at least one verified piece in this torrent",
@@ -162,6 +177,15 @@ fn tabs(
             "Entries touched by a missing piece in this torrent",
         ),
     ] {
+        // The inspector opens one of these file groups. Keep only the active
+        // group in the tab strip so the common filters remain easy to reach.
+        if matches!(
+            subset,
+            MemberFilter::Available | MemberFilter::Downloading | MemberFilter::Linked
+        ) && q.subset != subset
+        {
+            continue;
+        }
         if subset == MemberFilter::Matched && !scoped {
             continue;
         }
@@ -284,6 +308,9 @@ pub(super) fn pane(
     if page.members.rows.is_empty() {
         let text = match q.subset {
             _ if !q.within.is_empty() => "No files match this search",
+            MemberFilter::Available => "No files available for download",
+            MemberFilter::Downloading => "No downloads in progress",
+            MemberFilter::Linked => "No files linked",
             MemberFilter::Shared => "No files shared with another torrent",
             MemberFilter::Unbound => "All entries are linked",
             MemberFilter::HasPieces | MemberFilter::Gaps if pieces.is_none() => {
@@ -349,7 +376,12 @@ fn member(
             .fill(p.selected)
             .border_sides([0., 0., 1., 3.], p.accent);
     }
-    let Some(f) = &m.file else {
+    // A file can already have a location while another copy is downloading.
+    let Some(f) = m
+        .file
+        .as_ref()
+        .filter(|_| subset != MemberFilter::Downloading || m.download.is_none())
+    else {
         return choices.entry(m, item, subset, p, w, ink);
     };
     let title = row()

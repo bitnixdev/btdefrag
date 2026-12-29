@@ -154,6 +154,9 @@ impl OwnDb {
                     let (members, pieces) = contents::members(&mut tx, q, active, &scope).await?;
                     page.members = members;
                     page.pieces = Some(pieces);
+                    if q.info {
+                        page.availability = Some(contents::availability(&mut tx, active).await?);
+                    }
                     selected = page.members.rows.iter().find_map(|m| m.file.as_ref());
                 }
             }

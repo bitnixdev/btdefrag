@@ -525,6 +525,78 @@ async fn slot(db: &OwnDb, torrent: u8, index: i32, size: i64, file: Option<i64>)
 }
 
 #[tokio::test]
+async fn availability_counts_original_indices_and_filters_before_paging() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    register(&db, 1, "bundle", 1).await?;
+    let file = db.upsert_managed_file(&[3; 32], 10).await?;
+    db.upsert_file_location(file, "/data/copy", 1, 1).await?;
+    for index in 0..150 {
+        slot(&db, 1, index, 10, (index % 3 == 1).then_some(file)).await?;
+    }
+    sqlx::query("UPDATE torrent_files SET is_padding=1 WHERE file_index=3")
+        .execute(&db.pool)
+        .await?;
+    // Two targets may refer to the same source entry. Only one slot is busy.
+    for (id, index, state) in [
+        (1, 2, "pending"),
+        (2, 2, "downloading"),
+        (3, 9, "failed"),
+        (4, 6, "cancelled"),
+        (5, 146, "downloading"),
+    ] {
+        sqlx::query("INSERT INTO downloads(id,target_path,target_size,state) VALUES(?,?,10,?)")
+            .bind(id)
+            .bind(format!("/data/out-{id}"))
+            .bind(state)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("INSERT INTO download_sources(download_id,info_hash,file_index,file_offset_in_torrent) VALUES(?,?,?,0)")
+            .bind(id).bind([1u8;20].as_slice()).bind(index).execute(&db.pool).await?;
+    }
+    let mut q = BrowseQuery {
+        info: true,
+        subset: MemberFilter::Available,
+        ..Default::default()
+    };
+    let mut seen = vec![];
+    loop {
+        let page = db.browse(&q).await?;
+        assert_eq!(
+            page.availability,
+            Some(btdefrag_web_types::BrowseAvailability {
+                linked: 50,
+                downloading: 2,
+                available: 97
+            })
+        );
+        for m in page.members.rows {
+            assert!(m.download.is_none() && m.file.is_none());
+            seen.push(m.index);
+        }
+        let Some(next) = page.members.next else { break };
+        q.members = next;
+    }
+    assert_eq!(
+        seen,
+        (0..150)
+            .filter(|&i| i % 3 != 1 && ![2, 3, 146].contains(&i))
+            .collect::<Vec<_>>()
+    );
+    q.members.clear();
+    q.subset = MemberFilter::Downloading;
+    let page = db.browse(&q).await?;
+    assert_eq!(
+        page.members
+            .rows
+            .iter()
+            .map(|m| m.index)
+            .collect::<Vec<_>>(),
+        [2, 146]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn shared_ancestors_open_the_tree_without_hiding_unbound_sources() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     register(&db, 1, "Unbound", 1).await?;
