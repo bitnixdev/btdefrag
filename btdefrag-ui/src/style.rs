@@ -391,6 +391,8 @@ pub(crate) fn filter_tab(title: &str, selected: bool, ink: Color, w: f32, p: Pal
     )
     .label(title)
     .a11y_selected(selected)
+    // Leave the first result visible while the pointer rests on a filter.
+    .help_above()
     .child(label(title, STRONG, ink));
     if selected {
         tab = tab.fill(p.selected);

@@ -171,6 +171,7 @@ fn contents(s: &Preview, p: Palette, width: f32, members: Vec<&FileViewData>) ->
         .key("open-related")
         .label("Show related torrents")
         .help(count(linked, "related torrent"))
+        .help_above()
         .child(icon(&RELATED, 15.).color(p.accent))
         .on_press(|s: &mut Preview, tx: &mut Tx| s.switch(Design::Related, tx));
     if width >= 350. {
