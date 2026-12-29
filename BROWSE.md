@@ -4,7 +4,9 @@ A file has one SHA-256 identity, any number of paths on disk and possibly severa
 
 ## Live Browse
 
-Open `/` and choose a folder. Each torrent appears once when any of its files has a location in that subtree. Filter by state and by the file condition. A file must satisfy the folder and condition together. **Matches** shows the qualifying entries, **Files** the entire original manifest, **Shared** entries with other sources and **Unbound** entries without a managed file.
+Open `/` to see **All locations**, including torrents without a disk match. The tree skips shared parent directories and opens at the deepest folder common to all tracked paths. Select that folder or one of its children to narrow the results.
+
+Each torrent appears once when any of its files has a location in that subtree. Filter by state and by the file condition. A file must satisfy the folder and condition together. **Matches** shows the qualifying entries, **Files** the entire original manifest, **Shared** entries with other sources and **Unbound** entries without a managed file.
 
 **Gaps** lists nonempty entries that overlap a missing piece in the selected torrent. The piece count covers the entire torrent, including entries outside the current folder. A boundary piece counts once in the total and can flag two files. Padding contributes to offsets and stays out of the list. These counts use the catalog's stored verification state. A torrent with no recorded pieces can still be browsed.
 
@@ -41,15 +43,15 @@ A local HTTP run used 100,000 torrents and 3,000,000 managed files, separate fro
 
 | Request | Elapsed |
 | --- | ---: |
-| First 64 torrents with selected manifest and file | 31–34 ms |
-| Deep torrent page | 48–51 ms |
-| Global original path `Tape 99999/Track 02` | 44 ms |
-| Folder containing 1,000 torrents | 76–78 ms |
-| Folder containing 10,000 torrents | 379–382 ms |
+| First 64 torrents with selected manifest and file | 37–41 ms |
+| Deep torrent page | 53–55 ms |
+| Global original path `Tape 99999/Track 02` | 48–49 ms |
+| Folder containing 1,000 torrents | 74–75 ms |
+| Folder containing 10,000 torrents | 375–377 ms |
 
 Filters start with a selective text, title, digest, folder or file lookup when possible. Common terms use an ordered seek so a request can stop at a page of hits. In three further runs a torrent name with no matches in file results took 27–28 ms. The original-path search within a 10,000-torrent folder took 44–55 ms.
 
-A separate 100,000-entry torrent with every thousandth piece missing returned 64 then 36 entries under **Gaps**. One file linked to 2,049 torrents and 1,200 locations returned only the first 16 source entries and 16 paths. This exercise measured the API, excluding swarm activity, concurrent scans and browser rendering.
+A separate 100,000-entry torrent with every thousandth piece missing returned 64 then 36 entries under **Gaps**. One file linked to 2,049 torrents and 1,200 locations returned only the first 16 source entries and 16 paths. The first file page with that inspector took 26–30 ms. This exercise measured the API, excluding swarm activity, concurrent scans and browser rendering.
 
 The global original-path lookup took about 3 seconds before indexing. Building the text indexes on the populated fixture took 50 seconds and added about 262 MiB. Relationship counts added about 30 MiB in 10 seconds. Those figures exclude ordinary ordering indexes and temporary migration space. Existing libraries pay the initial build cost on upgrade. Subsequent writes maintain the indexes incrementally.
 

@@ -190,7 +190,7 @@ impl<'a> Scope<'a> {
         }
         if self.by_location() && self.q.view == BrowseView::Torrents {
             let mut sql = Sql::new("SELECT 1 FROM file_locations l WHERE 1");
-            self.location(&mut sql);
+            self.location(&mut sql, "l.path");
             sql.push(" LIMIT 1 OFFSET 327680");
             if sql.build().fetch_optional(&mut *db).await?.is_none() {
                 return Ok(Seek::Folder);
@@ -208,7 +208,7 @@ impl<'a> Scope<'a> {
         !self.q.folder.is_empty() || self.q.q.starts_with('/')
     }
 
-    fn location(&self, sql: &mut Sql) {
+    fn location(&self, sql: &mut Sql, column: &'static str) {
         let folder = self.q.folder.as_str();
         let prefix = self.q.q.as_str();
         if prefix.starts_with('/') && !folder.starts_with(prefix) && !prefix.starts_with(folder) {
@@ -222,7 +222,7 @@ impl<'a> Scope<'a> {
         };
         if !path.is_empty() {
             sql.push(" AND ");
-            path_range(sql, path);
+            path_range(sql, column, path);
         }
     }
 
@@ -231,9 +231,12 @@ impl<'a> Scope<'a> {
         (!q.is_empty() && !q.starts_with('/') && self.digest.is_none()).then_some(q)
     }
 
-    fn path_text(&self, sql: &mut Sql) {
+    fn matching_path(&self, sql: &mut Sql, column: &'static str) {
+        self.location(sql, column);
         if let Some(term) = self.term() {
-            sql.push(" AND instr(lower(l.path),lower(")
+            sql.push(" AND instr(lower(")
+                .push(column)
+                .push("),lower(")
                 .push_bind(term.to_owned())
                 .push("))>0");
         }
@@ -291,7 +294,7 @@ impl<'a> Scope<'a> {
         self.digest_range(sql);
         if self.by_location() {
             sql.push(" AND EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id");
-            self.location(sql);
+            self.location(sql, "l.path");
             sql.push(")");
         }
         if let Some(term) = self.term() {
@@ -300,8 +303,7 @@ impl<'a> Scope<'a> {
                 .push("))>0 OR instr(lower(f.path),lower(")
                 .push_bind(term.to_owned())
                 .push("))>0 OR EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id");
-            self.location(sql);
-            self.path_text(sql);
+            self.matching_path(sql, "l.path");
             sql.push("))");
         }
     }
@@ -318,7 +320,7 @@ impl<'a> Scope<'a> {
             }
         } else if matches!(self.seek, Seek::Folder) {
             sql.push(" AND t.info_hash IN (SELECT x.info_hash FROM file_locations l CROSS JOIN torrent_memberships x WHERE x.file_id=l.file_id");
-            self.location(sql);
+            self.location(sql, "l.path");
             sql.push(")");
             if self.q.has == FileFilter::Any && self.term().is_none() {
                 return;
@@ -338,8 +340,7 @@ impl<'a> Scope<'a> {
             if let Some(grams) = grams {
                 search_index(sql, "l.id", "browse_location_text", grams);
             }
-            self.location(sql);
-            self.path_text(sql);
+            self.matching_path(sql, "l.path");
             sql.push(")");
             if !scoped {
                 return;
@@ -414,16 +415,16 @@ impl<'a> Scope<'a> {
                 .push(cursor.comparison())
                 .push_bind(key.to_owned());
         }
-        self.location(&mut sql);
-        self.path_text(&mut sql);
+        self.matching_path(&mut sql, "l.path");
         self.digest_range(&mut sql);
         self.condition(&mut sql);
         if let Seek::Text(Some(grams)) = &self.seek {
             search_index(&mut sql, "l.id", "browse_location_text", grams);
         }
-        sql.push(" AND l.path=(SELECT min(l.path) FROM file_locations l WHERE l.file_id=m.id");
-        self.location(&mut sql);
-        self.path_text(&mut sql);
+        // Stop at the first earlier matching copy. Recomputing min(path)
+        // for each candidate visits every alias for every row.
+        sql.push(" AND NOT EXISTS(SELECT 1 FROM file_locations earlier WHERE earlier.file_id=m.id AND earlier.path<l.path");
+        self.matching_path(&mut sql, "earlier.path");
         sql.push(")");
         if matches!(self.seek, Seek::Title(_)) {
             sql.push(" AND m.id IN (SELECT tm.file_id FROM torrents t CROSS JOIN torrent_memberships tm WHERE tm.info_hash=t.info_hash");

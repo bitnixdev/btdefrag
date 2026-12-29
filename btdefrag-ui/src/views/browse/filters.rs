@@ -32,8 +32,14 @@ fn option(title: &str, n: i64, selected: bool, p: Palette) -> El {
         ))
 }
 
-fn folder(path: &str, selected: bool, open: bool, total: Option<i64>, p: Palette) -> El {
-    let depth = path.trim_matches('/').matches('/').count();
+fn folder(
+    path: &str,
+    depth: usize,
+    selected: bool,
+    open: bool,
+    total: Option<i64>,
+    p: Palette,
+) -> El {
     let ink = if selected { p.accent } else { p.dim };
     let mut item = action(
         row()
@@ -92,15 +98,22 @@ pub(super) fn tree(q: &BrowseQuery, page: &BrowsePage, p: Palette, full: bool) -
             option("All locations", total, q.folder.is_empty(), p).key("all-locations"),
             Go::Folder(String::new()),
         ));
-    for (i, _) in q.folder.match_indices('/').skip(1) {
-        let path = &q.folder[..=i];
-        folders = folders.child(folder(path, path == q.folder, true, None, p));
+    let root = page.root.as_deref().unwrap_or("/");
+    let current = if q.folder.is_empty() { root } else { &q.folder };
+    let mut depth = 0;
+    for (i, _) in current.match_indices('/').skip(1) {
+        let path = &current[..=i];
+        if path.len() < root.len() && current.starts_with(root) {
+            continue;
+        }
+        folders = folders.child(folder(path, depth, path == q.folder, true, None, p));
+        depth += 1;
     }
     for child in &page.folders.rows {
         let total = if files { child.files } else { child.torrents };
-        folders = folders.child(folder(&child.path, false, false, total, p));
+        folders = folders.child(folder(&child.path, depth, false, false, total, p));
     }
-    if page.folders.rows.is_empty() && q.folder.is_empty() {
+    if page.root.is_none() && page.folders.rows.is_empty() && q.folder.is_empty() {
         folders = folders.child(label("No tracked folders", CAPTION, p.dim).ml(12.).mt(12.));
     }
     let mut facets = col()

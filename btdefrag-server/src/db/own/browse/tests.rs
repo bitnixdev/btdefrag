@@ -430,6 +430,80 @@ async fn slot(db: &OwnDb, torrent: u8, index: i32, size: i64, file: Option<i64>)
 }
 
 #[tokio::test]
+async fn shared_ancestors_open_the_tree_without_hiding_unbound_sources() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    register(&db, 1, "Unbound", 1).await?;
+    register(&db, 2, "Shared", 1).await?;
+    let q = BrowseQuery::default();
+    assert!(db.browse(&q).await?.root.is_none());
+    let id = db.upsert_managed_file(&[1; 32], 1).await?;
+    slot(&db, 2, 0, 1, Some(id)).await?;
+    let root = "/media/音%_/Archive/";
+    let mut expected = Vec::new();
+    for n in 0..=PAGE {
+        let child = format!("{root}Mix{n:03}/");
+        db.upsert_file_location(id, &format!("{child}one.bin"), n as i64 + 1, 1)
+            .await?;
+        if n == 0 {
+            let first = db.browse(&q).await?;
+            assert_eq!(first.root.as_ref(), Some(&child));
+            assert!(first.folders.rows.is_empty());
+        }
+        expected.push(child);
+    }
+    let first = db.browse(&q).await?;
+    assert_eq!(first.root.as_deref(), Some(root));
+    assert_eq!(first.torrents.rows.len(), 2);
+    let next = BrowseQuery {
+        dirs: first.folders.next.clone().unwrap(),
+        ..Default::default()
+    };
+    let second = db.browse(&next).await?;
+    assert_eq!(
+        first
+            .folders
+            .rows
+            .iter()
+            .chain(&second.folders.rows)
+            .map(|row| &row.path)
+            .collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
+    let prev = BrowseQuery {
+        dirs: second.folders.previous.unwrap(),
+        ..Default::default()
+    };
+    assert_eq!(db.browse(&prev).await?.folders, first.folders);
+    let scoped = db
+        .browse(&BrowseQuery {
+            folder: root.into(),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(scoped.torrents.rows.len(), 1);
+    assert_eq!(scoped.torrents.rows[0].name, "Shared");
+
+    // An incremental scan changes the automatic root. Neither direction
+    // of a bookmarked directory cursor may clip the new siblings.
+    db.upsert_file_location(id, "/another/copy.bin", 999, 1)
+        .await?;
+    for query in [q, next, prev] {
+        let page = db.browse(&query).await?;
+        assert_eq!(page.root, None);
+        assert_eq!(
+            page.folders
+                .rows
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/another/", "/media/"]
+        );
+        assert!(page.folders.previous.is_none() && page.folders.next.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn folders_titles_and_files_round_trip_across_duplicates_and_aliases() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let root = "/音%_/".to_owned();
@@ -515,6 +589,26 @@ async fn folders_titles_and_files_round_trip_across_duplicates_and_aliases() -> 
         q.results = next;
     }
     assert_eq!(actual, ids);
+    // A later alias becomes the representative when the first path is
+    // filtered out. Walking backwards must keep that choice on every page.
+    q.q = "RENAMED".into();
+    q.results.clear();
+    for _ in 0..2 {
+        q.results = db.browse(&q).await?.files.next.unwrap();
+    }
+    for start in [128, 64, 0] {
+        let files = db.browse(&q).await?.files;
+        let end = (start + PAGE).min(ids.len());
+        assert_eq!(
+            files.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            ids[start..end]
+        );
+        for (file, dir) in files.rows.iter().zip(&folders[start..end]) {
+            assert_eq!(file.path, Some(format!("{dir}inner/renamed")));
+        }
+        q.results = files.previous.unwrap_or_default();
+    }
+    q.q.clear();
     q.results.clear();
     q.has = FileFilter::Shared;
     assert!(

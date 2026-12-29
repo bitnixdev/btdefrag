@@ -88,12 +88,19 @@ impl OwnDb {
         )
         .fetch_one(&mut *tx)
         .await?;
+        let root = common_root(&mut tx).await?;
+        let folder = if q.folder.is_empty() {
+            root.as_deref().unwrap_or("/")
+        } else {
+            &q.folder
+        };
         let mut page = BrowsePage {
             shared,
             copies,
             paused,
             unmatched,
-            folders: children(&mut tx, q).await?,
+            folders: children(&mut tx, folder, &q.dirs).await?,
+            root,
             states: sqlx::query_as("SELECT state,count(*) FROM torrents GROUP BY state")
                 .fetch_all(&mut *tx)
                 .await?,
@@ -203,22 +210,58 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn path_range(sql: &mut QueryBuilder<'_, Sqlite>, prefix: &str) {
-    sql.push("l.path >= ")
+fn path_range(sql: &mut QueryBuilder<'_, Sqlite>, column: &'static str, prefix: &str) {
+    sql.push(column)
+        .push(" >= ")
         .push_bind(prefix.to_owned())
-        .push(" AND l.path < CAST(")
+        .push(" AND ")
+        .push(column)
+        .push(" < CAST(")
         .push_bind(prefix.to_owned())
         .push(" || X'FF' AS TEXT)");
+}
+
+// Paths with the same prefix are contiguous in the BINARY path index. Two
+// endpoint seeks suffice, even for a library with millions of locations.
+async fn common_root(db: &mut SqliteConnection) -> Result<Option<String>> {
+    let (first, last): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT min(path) FROM file_locations WHERE path >= '/' AND path < '0'),
+                (SELECT max(path) FROM file_locations WHERE path >= '/' AND path < '0')",
+    )
+    .fetch_one(db)
+    .await?;
+    let Some((first, last)) = first.zip(last) else {
+        return Ok(None);
+    };
+    let root: String = first
+        .split_inclusive('/')
+        .zip(last.split_inclusive('/'))
+        .take_while(|(a, b)| a == b && a.ends_with('/'))
+        .map(|(part, _)| part)
+        .collect();
+    Ok((root.len() > 1).then_some(root))
 }
 
 // Seek to the next immediate child. '/' + 1 is '0' in SQLite BINARY order,
 // so even a branch with millions of descendants takes a single seek to skip.
 async fn children(
     db: &mut SqliteConnection,
-    q: &BrowseQuery,
+    folder: &str,
+    token: &str,
 ) -> Result<BrowseWindow<btdefrag_web_types::BrowseFolder>> {
-    let folder = if q.folder.is_empty() { "/" } else { &q.folder };
-    let cursor = Cursor(&q.dirs);
+    // A scan can change the shared root while a bookmark is open. Restart
+    // paging if the old bound no longer names an immediate child.
+    let cursor = match Cursor(token).key() {
+        Some(path)
+            if path
+                .strip_prefix(folder)
+                .and_then(|s| s.strip_suffix('/'))
+                .is_none_or(|name| name.contains('/')) =>
+        {
+            Cursor("")
+        }
+        _ => Cursor(token),
+    };
     let mut rows = Vec::new();
     let mut bound = cursor.key().map(str::to_owned);
     while rows.len() <= PAGE {
@@ -257,7 +300,7 @@ async fn children(
         // extra row bounds each probe even for a single file in many torrents.
         let mut counts=QueryBuilder::new("SELECT count(*),count(DISTINCT info_hash),count(DISTINCT file_id)
             FROM (SELECT x.info_hash,l.file_id FROM file_locations l LEFT JOIN torrent_memberships x ON x.file_id=l.file_id WHERE ");
-        path_range(&mut counts, &directory);
+        path_range(&mut counts, "l.path", &directory);
         counts.push(" LIMIT 257)");
         let (n, torrents, files) = counts
             .build_query_as::<(i64, i64, i64)>()

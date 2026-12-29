@@ -334,6 +334,35 @@ fn a_changing_scope_rejects_page_keys_and_pause_from_the_old_results() {
 }
 
 #[test]
+fn shared_root_opens_without_filtering_until_a_directory_is_selected() {
+    let fake = FakeBackend::new();
+    let root = "/Volumes/Media/storage/";
+    let child = format!("{root}atlas/");
+    let mut rt = boot_runtime(&fake, Route::parse("/"), (1440., 900.), None);
+    let mut page = shared(false);
+    let tree = Arc::make_mut(&mut page);
+    tree.root = Some(root.into());
+    tree.folders.rows.push(btdefrag_web_types::BrowseFolder {
+        path: child.clone(),
+        files: Some(1),
+        torrents: Some(2),
+    });
+    assert!(fake.reply_next_library(Ok(page.clone())));
+    let _ = rt.frame(0.032);
+    assert_eq!(latest(&fake).folder, "");
+    assert!(rt.find(&format!("dir-{root}")).is_some());
+    assert!(rt.find("dir-/Volumes/").is_none());
+    assert!(rt.find("dir-/Volumes/Media/").is_none());
+    rt.click(&format!("dir-{child}"));
+    assert_eq!(latest(&fake).folder, child);
+    Arc::make_mut(&mut page).folders.rows.clear();
+    assert!(fake.reply_next_library(Ok(page)));
+    let _ = rt.frame(0.048);
+    rt.click(&format!("dir-{root}"));
+    assert_eq!(latest(&fake).folder, root);
+}
+
+#[test]
 fn scanned_files_are_reachable_without_any_torrent_and_retain_the_folder() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(

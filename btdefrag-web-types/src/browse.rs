@@ -99,6 +99,9 @@ impl<T> Default for BrowseWindow<T> {
 pub struct BrowsePage {
     pub scan: Option<crate::ScanStatusSummary>,
     pub unfinished_scans: crate::ScanRunPage,
+    /// Shared directory at which to open the tree. This never scopes results.
+    #[serde(default)]
+    pub root: Option<String>,
     pub folders: BrowseWindow<BrowseFolder>,
     pub torrents: BrowseWindow<BrowseTorrent>,
     pub files: BrowseWindow<BrowseFile>,
