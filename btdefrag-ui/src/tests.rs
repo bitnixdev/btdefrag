@@ -2627,3 +2627,59 @@ fn pending_magnet_displays_fetching_state_polls_and_cancels() {
     ));
     clear_event_subscription();
 }
+
+#[test]
+fn feedback_restarts_for_new_success_and_keeps_errors_until_dismissed() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(
+        &fake,
+        Route::NotFound("/missing".into()),
+        (320., 600.),
+        None,
+    );
+    rt.update(|s, tx| s.copied("destination", true, tx));
+    rt.frame(3.);
+    rt.update(|s, tx| s.copied("info hash", true, tx));
+    rt.frame(2.);
+    assert!(rt.state.toast().unwrap().message().contains("info hash"));
+    rt.frame(3.);
+    assert!(rt.state.toast().is_none());
+
+    rt.update(|s, tx| s.copied("destination", true, tx));
+    rt.frame(1.);
+    rt.update(|s, tx| s.copied("SHA-256", false, tx));
+    rt.frame(90.);
+    assert_eq!(
+        rt.state.toast().unwrap().message(),
+        "Could not copy SHA-256"
+    );
+    rt.update(|s, _| s.dismiss_toast());
+    assert!(rt.state.toast().is_none());
+}
+
+#[test]
+fn feedback_pauses_until_pointer_and_keyboard_both_leave() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(
+        &fake,
+        Route::NotFound("/missing".into()),
+        (320., 600.),
+        None,
+    );
+    rt.update(|s, tx| s.copied("destination", true, tx));
+    rt.frame(2.);
+    rt.update(|s, tx| s.hover_toast(true, tx));
+    rt.frame(10.);
+    assert!(rt.state.toast().is_some());
+    rt.update(|s, tx| {
+        s.focus_toast(true, tx);
+        s.hover_toast(false, tx);
+    });
+    rt.frame(10.);
+    assert!(rt.state.toast().is_some());
+    rt.update(|s, tx| s.focus_toast(false, tx));
+    rt.frame(1.);
+    assert!(rt.state.toast().is_some());
+    rt.frame(2.);
+    assert!(rt.state.toast().is_none());
+}

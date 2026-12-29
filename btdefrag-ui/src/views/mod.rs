@@ -300,21 +300,25 @@ impl<V: View> View for WithToast<V> {
 
 fn notification(notice: &ToastNotice, kit: &Kit, width: f32) -> El {
     let p = Palette::browse();
-    let (ink, role) = if notice.is_ok() {
-        (p.good, "status")
+    let (ink, role, glyph) = if notice.is_ok() {
+        (p.good, "status", kit.glyph.check)
     } else {
-        (p.bad, "alert")
+        (p.bad, "alert", kit.glyph.circle_x)
     };
     Toast::custom(
         "btdefrag-toast",
-        label(notice.message(), STRONG, ink)
-            .w_full()
-            .wrap_anywhere()
-            .max_lines(4)
-            .selectable(true),
+        col().w_full().max_h(130.).scroll(Default::default()).child(
+            label(notice.message(), STRONG, p.ink)
+                .w_full()
+                .wrap_anywhere()
+                .selectable(true),
+        ),
     )
+    .lead(icon(glyph, 16.).color(ink))
     .role(role)
     .width(width)
+    .on_hover_change(UiState::hover_toast)
+    .on_focus_within_change(UiState::focus_toast)
     .on_close(|s: &mut UiState| s.dismiss_toast())
     .build(kit)
     .fill(p.base)

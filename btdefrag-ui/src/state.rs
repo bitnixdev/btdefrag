@@ -11,6 +11,7 @@ use crate::domain::{
 };
 
 mod browse;
+mod feedback;
 mod filters;
 pub(crate) use browse::{BrowseAction, Pane, Window};
 pub(crate) use filters::{DownloadFilter, Matches};
@@ -294,7 +295,7 @@ pub struct ViewStore {
     tracker_settings: LoadState<Arc<TrackerListSettingsViewData>>,
     cancel_scan: Option<(i64, i64)>,
     actions: ActionTracker,
-    toast: Option<ToastNotice>,
+    feedback: feedback::Feedback,
     controls: WorkspaceControls,
 }
 
@@ -308,7 +309,7 @@ impl Default for ViewStore {
             tracker_settings: LoadState::Idle,
             cancel_scan: None,
             actions: ActionTracker::default(),
-            toast: None,
+            feedback: feedback::Feedback::default(),
             controls: WorkspaceControls::default(),
         }
     }
@@ -493,10 +494,6 @@ impl UiState {
         &mut self.view.controls.tracker_url_input
     }
 
-    pub fn toast(&self) -> Option<&ToastNotice> {
-        self.view.toast.as_ref()
-    }
-
     pub fn search_edit(&self) -> &TextEdit {
         &self.view.controls.search
     }
@@ -530,21 +527,6 @@ impl UiState {
 
     pub fn is_action_pending(&self, key: &ActionKey) -> bool {
         self.view.actions.contains(key)
-    }
-
-    pub(crate) fn copied(&mut self, name: &str, ok: bool) {
-        self.view.toast = Some(ToastNotice::new(
-            ok,
-            if ok {
-                format!("{name} copied")
-            } else {
-                format!("Could not copy {name}")
-            },
-        ));
-    }
-
-    pub fn dismiss_toast(&mut self) {
-        self.view.toast = None;
     }
 
     pub fn open_magnet_composer(&mut self) {
@@ -663,7 +645,7 @@ impl UiState {
                     .set_upload_file_if_gen(expected_gen, name, bytes);
             }
             Err(message) => {
-                self.view.toast = Some(ToastNotice::new(false, message));
+                self.view.feedback.error(message);
             }
         }
         true
@@ -724,9 +706,8 @@ impl UiState {
             .map(FileHandle::name)
             .unwrap_or("file")
             .to_owned();
-        self.view.toast = Some(ToastNotice::new(
-            false,
-            format!("Unsupported file \"{name}\" — drop a .torrent file"),
+        self.view.feedback.error(format!(
+            "Unsupported file \"{name}\" — drop a .torrent file"
         ));
         true
     }
@@ -828,10 +809,9 @@ impl UiState {
             .map(|s| s.urls.clone())
             .unwrap_or_default();
         if urls.iter().any(|existing| existing == &candidate) {
-            self.view.toast = Some(ToastNotice::new(
-                false,
-                "Tracker list URL is already configured",
-            ));
+            self.view
+                .feedback
+                .error("Tracker list URL is already configured");
             return false;
         }
         urls.push(candidate.clone());
@@ -879,7 +859,9 @@ impl UiState {
     }
 
     fn clear_refresh_warning(&mut self) {
-        self.view.toast.take_if(|notice| notice.is_refresh_error());
+        if self.toast().is_some_and(ToastNotice::is_refresh_error) {
+            self.dismiss_toast();
+        }
     }
 
     pub fn navigate(&mut self, route: Route, push_history: bool, tx: &mut Tx) -> bool {
@@ -1002,9 +984,10 @@ impl UiState {
                         self.view.controls.browse.loaded(&page, tx);
                         self.view.library = LoadState::Ready(page);
                     }
-                    Err(err) if !initial && self.view.library.ready().is_some() => {
-                        self.view.toast = Some(ToastNotice::refresh_error(err.to_string()))
-                    }
+                    Err(err) if !initial && self.view.library.ready().is_some() => self
+                        .view
+                        .feedback
+                        .show(ToastNotice::refresh_error(err.to_string()), tx),
                     Err(err) => self.view.library = LoadState::from_error(err),
                 }
                 self.sync_download_poll(tx);
@@ -1073,7 +1056,9 @@ impl UiState {
                 match result {
                     Ok(outcome) => {
                         let ok = outcome.ok;
-                        self.view.toast = Some(ToastNotice::from_outcome(outcome));
+                        self.view
+                            .feedback
+                            .show(ToastNotice::from_outcome(outcome), tx);
                         if ok {
                             if (key == ActionKey::new("add-magnet")
                                 || key == ActionKey::new("scan-directory"))
@@ -1086,7 +1071,7 @@ impl UiState {
                         }
                     }
                     Err(err) => {
-                        self.view.toast = Some(ToastNotice::new(false, err.to_string()));
+                        self.view.feedback.error(err.to_string());
                     }
                 }
                 true
@@ -1100,7 +1085,9 @@ impl UiState {
                 match result {
                     Ok((outcome, snapshot)) => {
                         let ok = outcome.ok;
-                        self.view.toast = Some(ToastNotice::from_outcome(outcome));
+                        self.view
+                            .feedback
+                            .show(ToastNotice::from_outcome(outcome), tx);
                         // Apply authoritative server snapshot immediately and fence older in-flight GETs.
                         self.view.controls.trackers.refresh(&snapshot);
                         self.view.tracker_settings = LoadState::Ready(snapshot);
@@ -1120,7 +1107,7 @@ impl UiState {
                         }
                     }
                     Err(err) => {
-                        self.view.toast = Some(ToastNotice::new(false, err.to_string()));
+                        self.view.feedback.error(err.to_string());
                     }
                 }
                 true
@@ -1141,7 +1128,9 @@ impl UiState {
                 match result {
                     Ok(outcome) => {
                         let ok = outcome.ok;
-                        self.view.toast = Some(ToastNotice::from_outcome(outcome));
+                        self.view
+                            .feedback
+                            .show(ToastNotice::from_outcome(outcome), tx);
                         if ok {
                             let same_submission = submission.as_ref().is_some_and(|ctx| {
                                 ctx.composer_gen == self.view.controls.composer_gen()
@@ -1166,7 +1155,7 @@ impl UiState {
                         }
                     }
                     Err(err) => {
-                        self.view.toast = Some(ToastNotice::new(false, err.to_string()));
+                        self.view.feedback.error(err.to_string());
                     }
                 }
                 true
@@ -1241,9 +1230,14 @@ impl UiState {
         true
     }
 
+    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let dismissed = self.view.feedback.poll(now, tx);
+        self.poll_page(now, tx) || dismissed
+    }
+
     /// Full reads only for downloads and resolving magnets; scan timers
     /// update the live card without reloading the surrounding collection.
-    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+    fn poll_page(&mut self, now: f64, tx: &mut Tx) -> bool {
         if self.poll_search(now, tx) {
             return true;
         }
@@ -1345,7 +1339,9 @@ impl UiState {
                             | BackendError::InvalidInput(_)
                     ) =>
             {
-                self.view.toast = Some(ToastNotice::refresh_error(err.to_string()));
+                self.view
+                    .feedback
+                    .show(ToastNotice::refresh_error(err.to_string()), tx);
             }
             Err(err) => *slot = LoadState::from_error(err),
         }

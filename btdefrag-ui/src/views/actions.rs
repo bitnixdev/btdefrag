@@ -48,8 +48,8 @@ pub(in crate::views) fn copy(kit: &Kit, name: &'static str, value: &str, p: Pale
     .help(title)
     .child(icon(kit.glyph.copy, 15.).color(p.dim))
     .on_press(move |_: &mut UiState, tx: &mut Tx| {
-        tx.copy_then(value.clone(), move |s: &mut UiState, result, _| {
-            s.copied(name, result.is_ok())
+        tx.copy_then(value.clone(), move |s: &mut UiState, result, tx| {
+            s.copied(name, result.is_ok(), tx)
         });
     })
 }
