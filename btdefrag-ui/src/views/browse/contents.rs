@@ -89,7 +89,7 @@ fn heading(
         .child(summary)
 }
 
-fn filters_by_piece(subset: MemberFilter) -> bool {
+pub(super) fn filters_by_piece(subset: MemberFilter) -> bool {
     matches!(subset, MemberFilter::HasPieces | MemberFilter::Gaps)
 }
 
@@ -177,12 +177,13 @@ fn tabs(
 }
 
 pub(super) fn pane(
+    s: &UiState,
     q: &BrowseQuery,
     page: &BrowsePage,
+    kit: &Kit,
     p: Palette,
     w: f32,
     compact: bool,
-    updating: bool,
 ) -> El {
     let Some(t) = page.active.as_ref() else {
         return if q.torrent.is_empty() {
@@ -212,12 +213,16 @@ pub(super) fn pane(
         );
     }
     body = body.child(tabs(q, t, pieces, p, w));
-    if updating {
+    if s.browse_update().is_some_and(|u| u.members) {
         return body.child(
             pane_message("Loading files…", p)
                 .role("status")
                 .key("members-loading"),
         );
+    }
+    let choices = selection::Choices::new(s, t, kit);
+    if let Some(bar) = choices.toolbar(&page.members.rows, p, w) {
+        body = body.child(bar);
     }
     if page.members.rows.is_empty() {
         let text = match q.subset {
@@ -244,12 +249,18 @@ pub(super) fn pane(
             .w_full()
             .key("browse-members")
             .scroll(Default::default());
+        let inspected = s.selection().entry(page);
         for m in &page.members.rows {
-            let active = page
-                .inspector
-                .as_ref()
-                .is_some_and(|i| m.file.as_ref().is_some_and(|f| i.file.id == f.id));
-            list = list.child(member(m, active, t, p, w, q.subset));
+            let active = if s.selection().reviewing() {
+                false
+            } else if let Some(entry) = inspected {
+                m.index == entry.index
+            } else {
+                page.inspector
+                    .as_ref()
+                    .is_some_and(|i| m.file.as_ref().is_some_and(|f| i.file.id == f.id))
+            };
+            list = list.child(member(m, active, &choices, p, w, q.subset));
         }
         body = body.child(list);
     }
@@ -259,7 +270,7 @@ pub(super) fn pane(
 fn member(
     m: &BrowseMember,
     selected: bool,
-    t: &BrowseTorrent,
+    choices: &selection::Choices<'_>,
     p: Palette,
     w: f32,
     subset: MemberFilter,
@@ -275,6 +286,9 @@ fn member(
             .fill(p.selected)
             .border_sides([0., 0., 1., 3.], p.accent);
     }
+    let Some(f) = &m.file else {
+        return choices.entry(m, item, subset, p, w, ink);
+    };
     let title = row()
         .w_full()
         .h(31.)
@@ -290,7 +304,6 @@ fn member(
             p,
             if w >= 510. { 65. } else { 0. },
         ));
-    // Keep exact counts beside the entry, even for unbound files without an inspector.
     let pieces = PieceRatio::new(m.have_pieces, m.total_pieces);
     let details = |line: El| {
         if filters_by_piece(subset) {
@@ -301,27 +314,6 @@ fn member(
         }
     };
     let mut line = row().w_full().h(21.).items_center().pl(38.).pr(13.).gap(7.);
-    let Some(f) = &m.file else {
-        let hash = InfoHashHex::new(&t.info_hash);
-        return action(item, p)
-            .label(format!("Unbound entry {}", m.path))
-            .help(if filters_by_piece(subset) {
-                format!("{pieces} pieces verified. Open torrent details")
-            } else {
-                "Open torrent details".to_owned()
-            })
-            .child(title)
-            .child(details(
-                line.child(label("Unbound", STRONG, p.warn)).child(clipped(
-                    "No file linked",
-                    CAPTION,
-                    p.dim,
-                )),
-            ))
-            .on_press(move |s: &mut UiState, tx: &mut Tx| {
-                s.open_torrent(hash.clone(), tx);
-            });
-    };
     let w = if filters_by_piece(subset) {
         w - 100.
     } else {

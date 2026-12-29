@@ -5,6 +5,7 @@ mod filters;
 mod header;
 mod inspector;
 mod results;
+mod selection;
 
 pub(super) use header::input;
 
@@ -56,7 +57,6 @@ impl View for Browse {
 fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette, w: f32) -> El {
     let files = q.view == BrowseView::Files;
     let loading_folders = s.browse_update().is_some_and(|update| update.folders);
-    let loading_members = s.browse_update().is_some_and(|update| update.members);
     let tree = if w >= if files { 860. } else { 1190. } {
         (w * 0.143).clamp(194., 260.)
     } else {
@@ -130,9 +130,8 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
         if show_list {
             return body.child(panes);
         }
-        panes = panes.child(
-            contents::pane(q, page, p, width, rail == 0., loading_members).key("contents-pane"),
-        );
+        panes =
+            panes.child(contents::pane(s, q, page, kit, p, width, rail == 0.).key("contents-pane"));
     }
     if side > 0. {
         panes = panes.child(inspector::pane(s, q, page, kit, p, side, false));

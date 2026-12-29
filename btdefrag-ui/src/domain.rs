@@ -174,6 +174,10 @@ impl InfoHashHex {
         format!("/api/torrents/{}/stop", self.0)
     }
 
+    pub fn download_key(&self) -> ActionKey {
+        ActionKey::new(format!("download:{}", self.0))
+    }
+
     pub fn start_key(&self) -> ActionKey {
         ActionKey::new(format!("start:{}", self.0))
     }
@@ -658,6 +662,10 @@ pub enum ActionKind {
         hash: InfoHashHex,
         file_id: FileId,
     },
+    DownloadFiles {
+        hash: InfoHashHex,
+        file_indices: Vec<i32>,
+    },
     DownloadFile {
         hash: InfoHashHex,
         file_index: FileIndex,
@@ -707,6 +715,7 @@ impl ActionKind {
             Self::DetachFile(id) => id.detach_key(),
             Self::UnregisterFile(id) => id.unregister_key(),
             Self::DetachTorrentFile { hash, file_id } => file_id.torrent_detach_key(hash),
+            Self::DownloadFiles { hash, .. } => hash.download_key(),
             Self::DownloadFile { hash, file_index } => file_index.download_key(hash),
             Self::AddMagnet { .. } => ActionKey::new("add-magnet"),
             Self::CancelMagnet(hash) => hash.cancel_magnet_key(),
@@ -733,6 +742,9 @@ impl ActionKind {
             Self::UnregisterFile(id) => ("DELETE", id.unregister_path()),
             Self::DetachTorrentFile { hash, file_id } => {
                 ("POST", file_id.torrent_detach_path(hash))
+            }
+            Self::DownloadFiles { hash, .. } => {
+                ("POST", format!("{}/files/download", hash.api_path()))
             }
             Self::DownloadFile { hash, file_index } => ("POST", file_index.download_path(hash)),
             Self::AddMagnet { .. } => ("POST", "/api/torrents/magnet".to_owned()),

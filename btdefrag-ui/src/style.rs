@@ -137,6 +137,14 @@ pub(crate) static BROWSE_KIT: LazyLock<Kit> = LazyLock::new(|| {
         },
         PaletteFocus::Accent,
     );
+    kit.metrics.checkbox = Some(rune_kit_core::CheckboxColors {
+        fill: p.accent,
+        border: p.accent,
+        mark: p.base,
+        unchecked_fill: Some(p.base),
+        unchecked_border: Some(p.dim),
+        ..rune_kit_core::CheckboxColors::kit(&kit)
+    });
     kit.metrics.progress = Some(rune_kit_core::ProgressMetrics {
         height: 5.,
         border_width: 0.,

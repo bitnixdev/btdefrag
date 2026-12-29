@@ -1,3 +1,5 @@
+mod selection;
+
 use super::*;
 use crate::state::{BrowseAction as Go, Pane, Window};
 use btdefrag_web_types::{

@@ -351,6 +351,7 @@ impl UiState {
         {
             return;
         }
+        self.view.controls.selection.reset_inspector();
         let pane = match &action {
             File(_) | Page(Window::Paths | Window::Sources, _) => Pane::Inspector,
             Torrent(_) | Subset(_) | Source { .. } | Page(Window::Members, _) => Pane::Contents,

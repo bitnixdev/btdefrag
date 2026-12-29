@@ -13,6 +13,7 @@ use crate::domain::{
 mod browse;
 mod feedback;
 mod filters;
+mod selection;
 pub(crate) use browse::{BrowseAction, Pane, Window};
 pub(crate) use filters::{DownloadFilter, Matches};
 
@@ -71,6 +72,7 @@ pub enum AddComposer {
 #[derive(Default)]
 pub struct WorkspaceControls {
     browse: browse::BrowseControls,
+    selection: selection::Selection,
     manifest: filters::Manifest,
     trackers: filters::Trackers,
     download_filter: DownloadFilter,
@@ -880,6 +882,11 @@ impl UiState {
         if self.route.library_query().is_none() {
             self.view.library = LoadState::Idle;
         }
+        if route.library_query().is_none() {
+            self.view.controls.selection = Default::default();
+        } else if self.route != route {
+            self.view.controls.selection.reset_inspector();
+        }
         if self.route != route {
             self.view.controls.manifest = Default::default();
             self.view.controls.trackers = Default::default();
@@ -981,6 +988,8 @@ impl UiState {
                 self.clear_refresh_warning();
                 match result {
                     Ok(page) => {
+                        self.view.controls.selection.reconcile(&page);
+                        self.close_empty_review();
                         self.view.controls.browse.loaded(&page, tx);
                         self.view.library = LoadState::Ready(page);
                     }
@@ -1053,9 +1062,17 @@ impl UiState {
                 result,
             } => {
                 let submission = self.view.actions.finish(&key, action_id);
+                let ok = result.as_ref().is_ok_and(|outcome| outcome.ok);
+                let download = self.view.controls.selection.finish(action_id, ok);
+                if download {
+                    self.close_empty_review();
+                }
+                if download && !ok {
+                    // Refresh a stale selection while retaining every still-eligible entry.
+                    self.request_refresh(false);
+                }
                 match result {
                     Ok(outcome) => {
-                        let ok = outcome.ok;
                         self.view
                             .feedback
                             .show(ToastNotice::from_outcome(outcome), tx);
@@ -1254,12 +1271,7 @@ impl UiState {
             Some(due) if now >= due => {
                 self.refresh.next_poll_at = Some(now + DOWNLOAD_POLL_SECS);
                 tx.wake_after(Duration::from_secs_f64(DOWNLOAD_POLL_SECS));
-                let full = matches!(self.route, Route::Activity)
-                    && self
-                        .view
-                        .activity
-                        .ready()
-                        .is_some_and(|d| d.has_active_downloads() || d.has_resolving_magnets());
+                let full = self.transfers_visible();
                 if !full && self.scan_visible() {
                     self.refresh_scan();
                 } else {
@@ -1347,17 +1359,24 @@ impl UiState {
         }
     }
 
+    fn transfers_visible(&self) -> bool {
+        match self.route {
+            Route::Browse(_) => self
+                .library()
+                .ready()
+                .is_some_and(|p| p.members.rows.iter().any(|m| m.download.is_some())),
+            Route::Activity => self
+                .activity()
+                .ready()
+                .is_some_and(|d| d.has_active_downloads() || d.has_resolving_magnets()),
+            _ => false,
+        }
+    }
+
     fn active_has_downloads(&self) -> bool {
         match self.route {
             Route::FileDetail(_) => false,
-            Route::Browse(_) => self
-                .view
-                .library
-                .ready()
-                .is_some_and(|p| p.scan.as_ref().is_some_and(|s| s.active)),
-            Route::Activity => self.view.activity.ready().is_some_and(|d| {
-                d.has_active_downloads() || d.has_active_scan() || d.has_resolving_magnets()
-            }),
+            Route::Browse(_) | Route::Activity => self.transfers_visible() || self.scan_visible(),
             Route::TorrentDetail(_) => self
                 .view
                 .torrent

@@ -109,10 +109,19 @@ pub(super) fn pane(
                 .child(show("Back to files", back, p).key("back-to-files")),
         );
     }
+    if let Some(t) = &page.active {
+        let choices = selection::Choices::new(s, t, kit);
+        if s.selection().reviewing() {
+            return panel.child(choices.review(p));
+        }
+        if let Some(entry) = s.selection().entry(page) {
+            return panel.child(choices.inspector(entry, p));
+        }
+    }
     let Some(i) = page.inspector.as_ref() else {
         return panel.child(pane_message(
             if q.file.is_empty() {
-                "Select a linked file"
+                "Select a file to see its details"
             } else {
                 "File no longer available"
             },

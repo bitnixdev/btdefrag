@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 
 use btdefrag_web_types::{
-    ActionOutcome, ActivitySnapshot, AddMagnetOutcome, AddMagnetRequest, ScanDirectoryRequest,
-    TorrentDetailSnapshot, TrackerListSettingsOutcome, TrackerListSettingsSnapshot,
-    UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
+    ActionOutcome, ActivitySnapshot, AddMagnetOutcome, AddMagnetRequest, DownloadFilesRequest,
+    ScanDirectoryRequest, TorrentDetailSnapshot, TrackerListSettingsOutcome,
+    TrackerListSettingsSnapshot, UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
 };
 use js_sys::Uint8Array;
 use js_sys::futures::{JsFuture, spawn_local};
@@ -384,35 +384,6 @@ impl Backend for HttpBackend {
                     });
                 });
             }
-            ActionKind::ScanDirectory {
-                path,
-                include_dotfiles,
-            } => {
-                spawn_local(async move {
-                    let payload = ScanDirectoryRequest {
-                        path,
-                        include_dotfiles,
-                    };
-                    let result = match serde_json::to_string(&payload) {
-                        Ok(json) => {
-                            let body = JsValue::from_str(&json);
-                            request_json_with_body::<ActionOutcome>(
-                                method,
-                                &url,
-                                Some("application/json"),
-                                Some(&body),
-                            )
-                            .await
-                        }
-                        Err(err) => Err(BackendError::Decode(err.to_string())),
-                    };
-                    reply(BackendReply::Action {
-                        key,
-                        action_id,
-                        result,
-                    });
-                });
-            }
             ActionKind::SaveTrackerListUrls(urls) => {
                 spawn_local(async move {
                     let payload = UpdateTrackerListSettingsRequest { urls };
@@ -465,9 +436,37 @@ impl Backend for HttpBackend {
                     });
                 });
             }
-            _ => {
+            other => {
+                let payload = match other {
+                    ActionKind::ScanDirectory {
+                        path,
+                        include_dotfiles,
+                    } => Some(serde_json::to_string(&ScanDirectoryRequest {
+                        path,
+                        include_dotfiles,
+                    })),
+                    ActionKind::DownloadFiles { file_indices, .. } => {
+                        Some(serde_json::to_string(&DownloadFilesRequest {
+                            file_indices,
+                        }))
+                    }
+                    _ => None,
+                };
                 spawn_local(async move {
-                    let result = request_json::<ActionOutcome>(method, &url).await;
+                    let result = match payload {
+                        Some(Ok(json)) => {
+                            let body = JsValue::from_str(&json);
+                            request_json_with_body::<ActionOutcome>(
+                                method,
+                                &url,
+                                Some("application/json"),
+                                Some(&body),
+                            )
+                            .await
+                        }
+                        Some(Err(err)) => Err(BackendError::Decode(err.to_string())),
+                        None => request_json::<ActionOutcome>(method, &url).await,
+                    };
                     reply(BackendReply::Action {
                         key,
                         action_id,
