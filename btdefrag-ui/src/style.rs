@@ -220,14 +220,26 @@ pub(crate) fn piece_meter(ratio: PieceRatio, width: f32, p: Palette) -> El {
     };
     let mut gauge = row().gap(6.).items_center();
     if width > 0. {
-        gauge = gauge.child(meter(ratio.fraction(), ink, p, width));
+        gauge = gauge.child(meter(piece_width(ratio, width), ink, p, width));
     }
     gauge.child(label(piece_percent(ratio), NUM, ink))
 }
 
-pub(crate) fn meter(fraction: f32, color: Color, p: Palette, width: f32) -> El {
+// Partial coverage always gets one pixel of ink and one pixel of track.
+// Use integer counts for the endpoints even if f32 rounded the ratio to 1.
+fn piece_width(ratio: PieceRatio, width: f32) -> f32 {
+    if ratio.is_complete() {
+        width
+    } else if ratio.has_any() && width >= 2. {
+        (width * ratio.fraction()).round().clamp(1., width - 1.)
+    } else {
+        0.
+    }
+}
+
+pub(crate) fn meter(filled: f32, color: Color, p: Palette, width: f32) -> El {
     row().w(width).h(5.0).radius(1.5).fill(p.line).child(
-        el().w((width * fraction.clamp(0.0, 1.0)).round())
+        el().w(filled.clamp(0., width))
             .h_full()
             .radius(1.5)
             .fill(color),
@@ -367,4 +379,25 @@ pub(crate) fn section(title: &str, n: usize, p: Palette) -> El {
             .child(label(title.to_ascii_uppercase(), SMALL, p.dim))
             .child(label(n, NUM, p.dim)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_empty_and_complete_piece_sets_reach_the_ends_of_a_meter() {
+        for total in [2, 103_242, u32::MAX as u64, u64::MAX] {
+            for width in [44., 60., 84.] {
+                assert_eq!(piece_width(PieceRatio::new(0, total), width), 0.);
+                assert_eq!(piece_width(PieceRatio::new(total, total), width), width);
+                for have in [1, total / 2, total - 1] {
+                    assert!(
+                        (1. ..=width - 1.)
+                            .contains(&piece_width(PieceRatio::new(have, total), width))
+                    );
+                }
+            }
+        }
+    }
 }

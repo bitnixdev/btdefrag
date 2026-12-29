@@ -95,6 +95,9 @@ pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
     let search = match s.route() {
         Route::Browse(_) => Some(browse::input(s, kit, false, w)),
         Route::Activity => Some(activity_filter(s, kit)),
+        Route::TorrentDetail(_) if s.torrent().ready().is_some_and(|d| !d.can_cancel_magnet()) => {
+            Some(torrent_detail::input(s, kit))
+        }
         _ => None,
     };
     let welcome = library

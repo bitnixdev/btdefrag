@@ -328,7 +328,7 @@ fn candidates(s: &Preview, p: Palette, links: &[Link<'_>], width: f32) -> El {
                     .w_full()
                     .child(label(amount(&link.files), CAPTION, p.dim))
                     .child(el().grow(1.0))
-                    .child(meter(count, p.good, p, 60.0))
+                    .child(meter((count * 60.).round(), p.good, p, 60.))
                     .help("Share of A's files present in B"),
             );
         }

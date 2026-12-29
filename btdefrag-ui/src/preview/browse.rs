@@ -203,14 +203,9 @@ fn file(s: &Preview, f: &FileViewData, p: Palette, w: f32) -> El {
         }))
         .child(label(f.file.size.to_string(), NUM, p.dim));
     if let Some(pieces) = f.coverage(&s.focus.base) {
-        let tint = if pieces.is_complete() { p.good } else { p.warn };
-        if w >= 510.0 {
-            title = title.child(meter(pieces.fraction(), tint, p, 65.0));
-        }
-        title = title.child(
-            label(piece_percent(pieces), NUM, tint)
-                .help(format!("{pieces} pieces in this torrent")),
-        );
+        let width = if w >= 510. { 65. } else { 0. };
+        title = title
+            .child(piece_meter(pieces, width, p).help(format!("{pieces} pieces in this torrent")));
     }
     let mut context = row()
         .w_full()

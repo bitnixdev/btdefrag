@@ -597,6 +597,68 @@ fn torrent_details_reach_piece_matches_and_trackers_across_a_long_manifest() {
 }
 
 #[test]
+fn torrent_filter_finds_offscreen_paths_and_keeps_the_original_download_target() {
+    for width in [320., 840., 1280.] {
+        let fake = FakeBackend::new();
+        let route = Route::TorrentDetail(InfoHashHex::new(sample_hash()));
+        let mut rt = boot_runtime(&fake, route.clone(), (width, 1000.), None);
+        let mut data = sample_torrent(true);
+        let list = &mut Arc::make_mut(&mut data).inactive_files;
+        let file = list[0].clone();
+        list.extend((3..5907).map(|i| crate::domain::InactiveFileItem {
+            file_index: FileIndex::new(i),
+            path_in_torrent: format!("images/copy-{i}.iso"),
+            ..file.clone()
+        }));
+        assert!(fake.reply_next_torrent(Ok(Arc::clone(&data))));
+        let _ = rt.frame(0.032);
+        for (query, visible, hidden) in [
+            (" /SRV/media ", "iso/linux.iso", "iso/sha256.txt"),
+            ("ABABAB", "iso/linux.iso", "iso/README.txt"),
+            ("Sha256", "iso/sha256.txt", "iso/linux.iso"),
+            ("missing", "No matching files", "iso/README.txt"),
+            ("copy-59.", "images/copy-59.iso", "images/copy-590.iso"),
+            ("COPY-5906", "images/copy-5906.iso", "iso/linux.iso"),
+        ] {
+            assert!(
+                rt.find("torrent-filter").is_some(),
+                "missing filter at {width}"
+            );
+            rt.click("torrent-filter");
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(query.into()),
+                mods: Default::default(),
+            });
+            let _ = rt.frame(0.064);
+            let dump = rt.accessibility_json().to_string();
+            assert!(
+                dump.contains(visible) && !dump.contains(hidden),
+                "{width} {query}"
+            );
+            assert_eq!(rt.state.route(), &route);
+            if query != "COPY-5906" {
+                rt.click_by_role("button", "Clear torrent filter");
+                let _ = rt.frame(0.08);
+                assert!(rt.find("pause-torrent-file-7").is_some());
+            }
+        }
+        assert_eq!(fake.pending_count(), 0);
+        // A refresh can move a matching file to a different position.
+        Arc::make_mut(&mut data).inactive_files.reverse();
+        rt.update(|s, _| {
+            s.invalidate(crate::backend::Invalidation::Page);
+        });
+        assert!(fake.reply_next_torrent(Ok(data)));
+        let _ = rt.frame(0.1);
+        rt.click("download-file-5906");
+        assert!(matches!(fake.history().last(),
+            Some(FakeRequest::Action {action: ActionKind::DownloadFile { hash, file_index },..})
+            if hash.full() == sample_hash() && *file_index == FileIndex::new(5906)
+        ));
+    }
+}
+
+#[test]
 fn piece_links_drop_file_only_filters_and_cursors_when_switching_views() {
     let fake = FakeBackend::new();
     let files = BrowseQuery {

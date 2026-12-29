@@ -11,7 +11,9 @@ use crate::domain::{
 };
 
 mod browse;
+mod manifest;
 pub(crate) use browse::{BrowseAction, Pane, Window};
+pub(crate) use manifest::Matches;
 
 const DOWNLOAD_POLL_SECS: f64 = 1.5;
 
@@ -68,6 +70,7 @@ pub enum AddComposer {
 #[derive(Default)]
 pub struct WorkspaceControls {
     browse: browse::BrowseControls,
+    manifest: manifest::Manifest,
     pub search: TextEdit,
     pub composer: AddComposer,
     composer_gen: u64,
@@ -518,13 +521,13 @@ impl UiState {
         self.view.actions.contains(key)
     }
 
-    pub fn hash_copied(&mut self, ok: bool) {
+    pub(crate) fn copied(&mut self, name: &str, ok: bool) {
         self.view.toast = Some(ToastNotice::new(
             ok,
             if ok {
-                "SHA-256 copied"
+                format!("{name} copied")
             } else {
-                "Could not copy SHA-256"
+                format!("Could not copy {name}")
             },
         ));
     }
@@ -884,6 +887,9 @@ impl UiState {
         if self.route.library_query().is_none() {
             self.view.library = LoadState::Idle;
         }
+        if self.route != route {
+            self.view.controls.manifest = Default::default();
+        }
         self.route = route;
         tx.scroll_to_instant("page-scroll", 0.0, 0.0);
         tx.scroll_to_instant("page-aside", 0., 0.);
@@ -1019,6 +1025,9 @@ impl UiState {
                     return false;
                 }
                 self.apply_page(|view| &mut view.torrent, result, initial, tx);
+                if let Some(data) = self.view.torrent.ready() {
+                    self.view.controls.manifest.refresh(data);
+                }
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);

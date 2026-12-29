@@ -20,6 +20,27 @@ pub(super) fn control<M>(
     }
 }
 
+pub(in crate::views) fn copy(kit: &Kit, name: &'static str, value: &str, p: Palette) -> El {
+    let value = value.to_owned();
+    let title = format!("Copy {name}");
+    action(
+        row()
+            .size(22., 22.)
+            .items_center()
+            .justify_center()
+            .radius(3.),
+        p,
+    )
+    .label(&title)
+    .help(title)
+    .child(icon(kit.glyph.copy, 15.).color(p.dim))
+    .on_press(move |_: &mut UiState, tx: &mut Tx| {
+        tx.copy_then(value.clone(), move |s: &mut UiState, result, _| {
+            s.copied(name, result.is_ok())
+        });
+    })
+}
+
 pub(super) fn mutation(
     state: &UiState,
     action: ActionKind,

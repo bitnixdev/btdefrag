@@ -85,6 +85,13 @@ fn columns(width: f32, main: El, aside: El) -> El {
     )
 }
 
+fn list_heading(title: &str, total: usize) -> El {
+    let p = Palette::browse();
+    section(title, total, p)
+        .fill(p.stripe)
+        .border_sides([0., 0., 1., 0.], p.line)
+}
+
 fn band(title: impl Into<String>) -> El {
     let p = Palette::browse();
     row()

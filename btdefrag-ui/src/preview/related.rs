@@ -197,13 +197,9 @@ fn entry(s: &Preview, p: Palette, r: &TorrentRefItem, f: &FileViewData, w: f32) 
     if f.file.paused {
         title = title.child(label("Paused", STRONG, p.idle));
     } else if let Some(ratio) = f.coverage(id) {
-        let color = if ratio.is_complete() { p.good } else { p.warn };
-        if w > 550.0 {
-            title = title.child(meter(ratio.fraction(), color, p, 44.0));
-        }
-        title = title.child(
-            label(piece_percent(ratio), NUM, color).help(format!("{ratio} pieces in {}", r.name)),
-        );
+        let width = if w > 550. { 44. } else { 0. };
+        title =
+            title.child(piece_meter(ratio, width, p).help(format!("{ratio} pieces in {}", r.name)));
     }
     let mut line = row()
         .w_full()

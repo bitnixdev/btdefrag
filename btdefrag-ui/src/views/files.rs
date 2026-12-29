@@ -43,26 +43,6 @@ pub(super) fn file_status(paused: bool, sources: i64, p: Palette) -> El {
     }
 }
 
-pub(super) fn copy_hash(kit: &Kit, digest: &str, p: Palette) -> El {
-    let digest = digest.to_owned();
-    action(
-        row()
-            .size(22., 22.)
-            .items_center()
-            .justify_center()
-            .radius(3.),
-        p,
-    )
-    .label("Copy SHA-256")
-    .help("Copy SHA-256")
-    .child(icon(kit.glyph.copy, 15.).color(p.dim))
-    .on_press(move |_: &mut UiState, tx: &mut Tx| {
-        tx.copy_then(digest.clone(), |s: &mut UiState, result, _| {
-            s.hash_copied(result.is_ok())
-        });
-    })
-}
-
 pub(super) fn location(loc: &LocationSnapshot, expected: i64, p: Palette, route: &Route) -> El {
     let size = PathSize::at(loc, expected);
     let mut meta =
@@ -209,7 +189,7 @@ fn detail(kit: &Kit, state: &UiState, data: &FileViewData, width: f32) -> El {
                         .wrap_anywhere()
                         .selectable(true),
                 )
-                .child(copy_hash(kit, hash.full(), p).key("copy-sha256")),
+                .child(actions::copy(kit, "SHA-256", hash.full(), p).key("copy-sha256")),
         );
     }
     if width < 620. {

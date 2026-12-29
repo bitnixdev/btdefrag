@@ -12,7 +12,7 @@ Each torrent appears once when any of its files has a location in that subtree. 
 
 The piece count covers the whole torrent and uses the catalog’s stored verification state. A boundary piece counts once in the total and can match multiple files. Padding contributes to offsets and stays out of the list. **Files** includes empty entries and remains available when no pieces are recorded.
 
-From **Details**, **Has pieces** opens the same filtered list and keeps your search and folder. On small screens **Info & trackers** jumps past the file list. Use **Back to top** to reach the filters again.
+In **Details**, search across original filenames, disk paths and SHA-256 digests. Results include tracked, downloading and available files throughout the torrent. The filter stays local to that page. **Has pieces** opens the verified-piece list in Browse and keeps the library search and folder. On small screens **Info & trackers** jumps past the file list. Use **Back to top** to reach the filters again.
 
 Choose a file to see its SHA-256, recorded paths and original entries. **Also in** opens another torrent and follows the same content. The results stay in their original scope, even when the source is outside it. **Folder** on a disk path takes you to that folder, clears previous filters and keeps the digest selected. Use the browser's Back button to retrace your steps. On narrow screens **Filters** opens the hierarchy.
 

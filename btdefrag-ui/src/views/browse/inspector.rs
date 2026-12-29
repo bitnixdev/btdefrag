@@ -1,6 +1,9 @@
 use super::*;
 use crate::domain::{ActionKind, FileId, TorrentRefItem};
-use crate::views::files::{copy_hash, file_status, location};
+use crate::views::{
+    actions,
+    files::{file_status, location},
+};
 use btdefrag_web_types::{BrowseFile, FileTorrentRef};
 
 fn pause(s: &UiState, f: &BrowseFile, p: Palette) -> El {
@@ -45,7 +48,7 @@ fn identity(s: &UiState, f: &BrowseFile, path: &str, p: Palette, kit: &Kit) -> E
                 }),
         );
     }
-    let copy = copy_hash(kit, &f.sha256, p).key("copy-digest");
+    let copy = actions::copy(kit, "SHA-256", &f.sha256, p).key("copy-digest");
     col()
         .w_full()
         .gap(8.)
