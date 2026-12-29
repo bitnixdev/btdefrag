@@ -361,6 +361,103 @@ async fn unseen_hardlink_edit_survives_rollback_detach_and_overlapping_root_reco
 }
 
 #[tokio::test]
+async fn replacement_after_staging_keeps_only_current_work_for_replay() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    for seeded in [false, true] {
+        let tmp = TempDir::new()?;
+        let base = tmp.path().canonicalize()?;
+        let database = base.join("catalog.db");
+        let open = |db| {
+            SeedCatalog::new(
+                db,
+                SwarmRoutes::default(),
+                [5; 20],
+                None,
+                Arc::new(TrackerClient::new()),
+            )
+        };
+        let mut catalog = open(OwnDb::connect(&database).await?);
+        let original = base.join("original");
+        let root = base.join("scan");
+        fs::create_dir(&root)?;
+        let link = root.join("late");
+        let topic = if seeded {
+            let topic = seed(&mut catalog, &original, b"old bytes").await?;
+            fs::hard_link(&original, &link)?;
+            Some(topic)
+        } else {
+            fs::write(&link, b"old bytes")?;
+            None
+        };
+        let changed = b"changed after preparation";
+        let path = link.clone();
+        let once = std::sync::Once::new();
+        catalog.file_store = catalog.file_store.clone().with_report(move |sample| {
+            if sample.stage == "staging" {
+                once.call_once(|| fs::write(&path, changed).unwrap());
+            }
+        });
+        let roots = [link.display().to_string()];
+        let result = register_roots(&mut catalog, &roots).await?;
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.contains("changed before registration")),
+            "{:?}",
+            result.errors
+        );
+        if let Some(topic) = topic {
+            assert!(
+                !catalog.active_swarms[&topic].current_view().serves(0),
+                "late edit still live"
+            );
+            catalog.stop_torrent(&topic).await?;
+        }
+        assert!(result.reconciled().await.is_err(), "retired rejected work");
+        assert!(
+            catalog
+                .db
+                .find_file_paths_matching(&roots)
+                .await?
+                .is_empty()
+        );
+        drop(catalog);
+        let db = OwnDb::connect(&database).await?;
+        let mut catalog = open(db.clone());
+        if let Some(topic) = topic {
+            catalog.start_torrent(&topic).await?;
+            assert!(!catalog.active_swarms[&topic].current_view().serves(0));
+        }
+        let (tx, rx) = mpsc::channel(4);
+        let tracker = crate::web::ScanTracker::default();
+        let actor = crate::swarm::command_loop::SeedingLoop::new(
+            catalog,
+            rx,
+            tokio::sync::broadcast::channel(8).0,
+        )
+        .with_scan_recovery(&db, tracker.clone())
+        .await?;
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(10), actor.run()).await?;
+        let status = tracker.snapshot().unwrap();
+        assert_eq!(status.phase, "done", "{status:?}");
+        assert_eq!(status.rates.unwrap().bytes_hashed, changed.len() as u64);
+        let file = db.find_by_sha256(&Sha256::digest(changed)).await?.unwrap();
+        assert!(
+            db.file_location_paths_for_id(file.id)
+                .await?
+                .contains(&link.display().to_string())
+        );
+        assert!(db.interrupted_scans().await?.is_empty());
+        if let Some(topic) = topic {
+            assert_eq!(db.count_have_pieces(&topic).await?, (0, 1));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn removed_only_replay_name_settles_siblings_after_restart() -> Result<()> {
     use crate::swarm::command_loop::SeedingLoop;
     use crate::web::ScanTracker;

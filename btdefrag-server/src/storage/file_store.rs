@@ -23,7 +23,7 @@ pub enum RegisterResult {
     AlreadyKnown(i64),
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq, sqlx::FromRow, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, sqlx::FromRow, serde::Serialize)]
 pub(crate) struct Stamp {
     pub(crate) size: i64,
     pub(crate) inode: i64,
@@ -46,6 +46,39 @@ impl From<&std::fs::Metadata> for Stamp {
 enum EditSource {
     Receipt,
     Attachment,
+}
+
+/// Distinguish a failed publication check from an intentionally revoked
+/// claim. Only the former needs another preparation pass.
+#[derive(Debug)]
+pub(super) struct RetryRegistration {
+    claim: Claim,
+    path: String,
+    observed: Option<Stamp>,
+}
+
+impl std::fmt::Display for RetryRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "registration needs replay: {}", self.path)
+    }
+}
+
+impl RetryRegistration {
+    fn rejected(
+        claim: Option<Claim>,
+        path: String,
+        observed: Option<Stamp>,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        match claim {
+            Some(claim) => error.context(Self {
+                claim,
+                path,
+                observed,
+            }),
+            None => error,
+        }
+    }
 }
 
 enum Identity {
@@ -336,8 +369,23 @@ impl FileStore {
             rows.iter().flatten().all(|row| row.edited.is_empty()),
             "registration requires catalog withdrawal"
         );
+        let mut withdrawn = std::collections::HashSet::new();
+        for retry in rows
+            .iter()
+            .filter_map(|row| row.as_ref().err()?.downcast_ref::<RetryRegistration>())
+        {
+            withdrawn.extend(
+                Receipt::retry_registration(&mut tx, &retry.claim, &retry.path, retry.observed)
+                    .await?,
+            );
+        }
         let sample = write.commit(tx).await?;
         drop(conn);
+        if !withdrawn.is_empty()
+            && let Some(live) = &self.withdrawals
+        {
+            live.withdraw(&withdrawn);
+        }
         (self.report)(sample);
         Ok((rows, deferred, bytes, queued))
     }
@@ -523,14 +571,20 @@ impl FileStore {
             }
             match tokio::fs::symlink_metadata(&path).await {
                 Ok(m) if m.is_file() && Stamp::from(&m) == stamp => {}
-                Ok(_) => {
-                    rows.push(Err(anyhow::anyhow!(
-                        "file changed before registration: {path}"
+                Ok(m) => {
+                    let error = anyhow::anyhow!("file changed before registration: {path}");
+                    rows.push(Err(RetryRegistration::rejected(
+                        claim,
+                        path,
+                        m.is_file().then(|| Stamp::from(&m)),
+                        error,
                     )));
                     continue;
                 }
                 Err(err) => {
-                    rows.push(Err(anyhow::anyhow!("{path}: {err}")));
+                    let error = anyhow::Error::new(err)
+                        .context(format!("check file before registration: {path}"));
+                    rows.push(Err(RetryRegistration::rejected(claim, path, None, error)));
                     continue;
                 }
             }
@@ -542,8 +596,13 @@ impl FileStore {
                         .await?
                         != Some(id)
                     {
-                        rows.push(Err(anyhow::anyhow!(
-                            "cached identity changed before registration: {path}"
+                        let error =
+                            anyhow::anyhow!("cached identity changed before registration: {path}");
+                        rows.push(Err(RetryRegistration::rejected(
+                            claim,
+                            path,
+                            Some(stamp),
+                            error,
                         )));
                         continue;
                     }
@@ -803,6 +862,55 @@ mod tests {
             count.load(std::sync::atomic::Ordering::Relaxed),
             data.len() as u64
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_addition_does_not_roll_back_healthy_or_revive_removed_paths() -> Result<()> {
+        use futures::TryStreamExt;
+        use std::fs;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let db = OwnDb::connect_in_memory().await?;
+        let store = FileStore::new(db.clone());
+        for name in ["changed", "removed", "healthy"] {
+            fs::write(root.join(name), name)?;
+        }
+        let removed = root.join("removed");
+        store.register_file(&removed).await?;
+        let run = db.discovery(&[root.display().to_string()], false).await?;
+        let mut files = Vec::new();
+        for (path, _, row) in run.start().1.try_collect::<Vec<_>>().await? {
+            files.push(store.prepare_observed(&path, None, row).await?);
+        }
+        let range = store.stage(&files).await?;
+        let page = run.receipts(range).await?;
+        assert!(
+            db.unregister_file_by_path(removed.to_str().unwrap())
+                .await?
+        );
+        fs::remove_file(root.join("changed"))?;
+        let (step, _) = tokio::sync::watch::channel(btdefrag_web_types::AdditionStep::Loading);
+        let (rows, edits, _, _) = store.commit_additions(page, &step).await?;
+        assert!(edits.is_none());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().flatten().count(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter_map(|r| r.as_ref().err())
+                .filter(|e| e.is::<RetryRegistration>())
+                .count(),
+            1
+        );
+        assert_eq!(db.count_managed_files().await?, 1);
+        assert!(
+            db.find_by_sha256(&Sha256::digest(b"healthy"))
+                .await?
+                .is_some()
+        );
+        assert!(run.receipts(1..=i64::MAX).await?.is_empty());
+        let checkpoint = db.unfinished_scans(None, None).await?.runs.remove(0);
+        assert!(checkpoint.registration_pending);
         Ok(())
     }
 

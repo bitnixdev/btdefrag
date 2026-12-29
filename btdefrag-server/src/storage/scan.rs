@@ -18,7 +18,7 @@ use walkdir::WalkDir;
 
 use crate::db::own::discovery::{Discovery, PendingScan, Resume};
 use crate::storage::file_store::{
-    FileStore, PreparedFile, RegisterResult, Registration, ScanHashes,
+    FileStore, PreparedFile, RegisterResult, Registration, RetryRegistration, ScanHashes,
 };
 
 enum ScanInput<'a> {
@@ -167,6 +167,7 @@ pub struct ScanResult {
     /// Scanned `(file_id, canonical_disk_path)` pairs observed during this scan.
     pub seen_files: Vec<(i64, String)>,
     pub(crate) pending: Option<Discovery>,
+    pub(crate) retry_registration: u64,
 }
 
 impl ScanResult {
@@ -174,6 +175,13 @@ impl ScanResult {
     /// of pending reconciliation, even after all additive receipts are gone.
     pub(crate) async fn reconciled(mut self) -> Result<Self> {
         if let Some(run) = self.pending.take() {
+            // Healthy siblings still reach matching and verification. Never
+            // retire the durable observations needed by rejected additions.
+            anyhow::ensure!(
+                self.retry_registration == 0,
+                "{} file(s) need registration replay; resume scan or restart",
+                self.retry_registration
+            );
             self.errors.extend(run.finish().await?);
         }
         Ok(self)
@@ -334,6 +342,7 @@ impl DirectoryScan {
         let activity = Arc::new(work::Activity::default());
         let mut prepared = 0u64;
         let mut pending_registration = 0u64;
+        let mut retry_registration = 0;
         let mut registration_bytes = 0u64;
         let work = work::scheduled(
             paths,
@@ -424,6 +433,7 @@ impl DirectoryScan {
                             seen_files_map.insert(id, row.path);
                         }
                         Err(e) => {
+                            retry_registration += u64::from(e.is::<RetryRegistration>());
                             failures.registration += 1;
                             errors.push(format!("{e:#}"));
                         }
@@ -522,6 +532,7 @@ impl DirectoryScan {
             edited_paths,
             seen_files,
             pending: discovery,
+            retry_registration,
         })
     }
 }

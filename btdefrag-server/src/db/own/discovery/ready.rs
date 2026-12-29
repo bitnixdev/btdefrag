@@ -50,6 +50,45 @@ impl Receipt {
         .await?)
     }
 
+    /// A late filesystem change disproves prepared evidence, but does not
+    /// cancel the observation. Leave an unclaimed receipt: neither consumer
+    /// can see it until a new lease validates and republishes the path.
+    pub(crate) async fn retry_registration(
+        tx: &mut SqliteConnection,
+        claim: &Claim,
+        canonical: &str,
+        observed: Option<Stamp>,
+    ) -> Result<Vec<String>> {
+        let generation: i64 = sqlx::query_scalar(
+            "UPDATE scan_inputs SET generation=generation+1,sha256=NULL,pieces_root=NULL
+             WHERE path=? AND generation=? RETURNING generation",
+        )
+        .bind(&claim.path)
+        .bind(claim.generation)
+        .fetch_one(&mut *tx)
+        .await?;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO scan_ready(run_id,path,generation,canonical,hashed)
+             VALUES(?,?,?,?,0) RETURNING id",
+        )
+        .bind(claim.run_id)
+        .bind(&claim.path)
+        .bind(generation)
+        .bind(canonical)
+        .fetch_one(&mut *tx)
+        .await?;
+        // Only the inode actually observed at publication is evidence
+        // against siblings. A missing/replaced name alone isn't.
+        sqlx::query("INSERT INTO scan_withdrawals(receipt,path,device,inode) VALUES(?,?,?,?)")
+            .bind(id)
+            .bind(canonical)
+            .bind(observed.map(|s| s.device))
+            .bind(observed.map(|s| s.inode))
+            .execute(&mut *tx)
+            .await?;
+        guarded(&mut *tx, id).await
+    }
+
     pub(crate) async fn withdrawals(
         tx: &mut SqliteConnection,
         range: &RangeInclusive<i64>,

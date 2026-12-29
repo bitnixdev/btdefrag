@@ -22,7 +22,7 @@ pub(crate) struct Observation {
     pieces_root: Option<Vec<u8>>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Debug, sqlx::FromRow)]
 pub(crate) struct Claim {
     pub(super) run_id: i64,
     pub(super) lease: i64,
