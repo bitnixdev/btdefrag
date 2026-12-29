@@ -1,5 +1,5 @@
-//! Match a torrent's original entries once per edit or fresh snapshot. Virtual
-//! rows share the positions, leaving the original file indices and actions intact.
+//! Match each snapshot once per edit or refresh. Keep original positions for
+//! virtual rows and their actions, without copying the source records.
 use super::*;
 
 /// The unfiltered path needs no allocation, even for very large torrents.
@@ -11,7 +11,7 @@ impl Matches {
         Self(Some(
             rows.iter()
                 .enumerate()
-                .filter_map(|(i, file)| keep(file).then_some(i))
+                .filter_map(|(i, row)| keep(row).then_some(i))
                 .collect(),
         ))
     }
@@ -70,5 +70,44 @@ impl UiState {
             self.view.controls.manifest.refresh(data);
         }
         tx.scroll_to_instant("page-scroll", 0., 0.);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Trackers {
+    pub(crate) query: TextEdit,
+    pub(crate) sources: Matches,
+    pub(crate) active: Matches,
+}
+
+impl Trackers {
+    pub(super) fn refresh(&mut self, data: &TrackerListSettingsViewData) {
+        let query = self.query.text.trim().to_lowercase();
+        if query.is_empty() {
+            self.sources = Matches::default();
+            self.active = Matches::default();
+            return;
+        }
+        let includes = |url: &str| url.to_lowercase().contains(&query);
+        self.sources = Matches::in_rows(&data.sources, |s| includes(&s.url));
+        self.active = Matches::in_rows(&data.trackers, |url| includes(url));
+    }
+}
+
+impl UiState {
+    pub(crate) fn trackers(&self) -> &Trackers {
+        &self.view.controls.trackers
+    }
+
+    pub(crate) fn tracker_filter_edit(&mut self) -> &mut TextEdit {
+        &mut self.view.controls.trackers.query
+    }
+
+    pub(crate) fn filter_trackers(&mut self, tx: &mut Tx) {
+        if let Some(data) = self.view.tracker_settings.ready() {
+            self.view.controls.trackers.refresh(data);
+        }
+        tx.scroll_to_instant("page-scroll", 0., 0.);
+        tx.scroll_to_instant("page-aside", 0., 0.);
     }
 }

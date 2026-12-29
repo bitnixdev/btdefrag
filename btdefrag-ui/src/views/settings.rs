@@ -1,5 +1,7 @@
 use super::*;
 use crate::domain::{ActionKey, TrackerListSettingsViewData, TrackerListSourceItem};
+use rune::GrowthSpec;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct SettingsView;
@@ -23,14 +25,14 @@ impl View for SettingsView {
             LoadState::Error(msg) => error("Failed to load settings", msg).key("settings-error"),
             LoadState::Ready(data) => columns(
                 width(cx),
-                sources(kit, state, data).key("settings-view"),
-                resolved(data),
+                sources(kit, state, data, width(cx)).key("settings-view"),
+                resolved(kit, state, data),
             ),
         }
     }
 }
 
-fn sources(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData) -> El {
+fn sources(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData, width: f32) -> El {
     let p = Palette::browse();
     let busy = state.is_action_pending(&ActionKey::new("tracker-settings"));
     let refresh = actions::control(
@@ -66,14 +68,19 @@ fn sources(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData) -> El
         .items_center()
         .gap(8.)
         .child(
-            label("Public trackers", HEADING, p.ink)
-                .wrap()
-                .grow(1.)
-                .shrink(),
+            label(
+                "Public trackers",
+                if width < 500. { TITLE } else { HEADING },
+                p.ink,
+            )
+            .role("heading")
+            .wrap()
+            .grow(1.)
+            .shrink(),
         )
         .child(refresh);
     let description = label(
-        "Active public torrents announce to these trackers. Private torrents are excluded.",
+        "Active public torrents use these lists for peer discovery. Private torrents are excluded.",
         BODY,
         p.dim,
     )
@@ -86,10 +93,15 @@ fn sources(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData) -> El
         .items_center()
         .child(flex().child(field))
         .child(add);
+    let sources = &state.trackers().sources;
+    let visible = sources.len(data.sources.len());
     let mut list = col()
         .w_full()
         .child(item().gap(9.).py(14.).child(heading).child(description))
-        .child(band(format!("Tracker List URLs ({})", data.urls.len())))
+        .child(list_heading(
+            "Tracker list URLs",
+            sources.len(data.urls.len()),
+        ))
         .child(
             item()
                 .child(
@@ -103,27 +115,38 @@ fn sources(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData) -> El
                 )
                 .child(entry),
         );
-    if data.sources.is_empty() {
-        list = list.child(empty("No tracker list URLs configured.").key("tracker-lists-empty"));
+    if visible == 0 {
+        list = list.child(
+            empty(if data.urls.is_empty() {
+                "No tracker list URLs configured."
+            } else {
+                "No matching lists"
+            })
+            .key("tracker-lists-empty"),
+        );
     }
-    list.children(
-        data.sources
-            .iter()
-            .enumerate()
-            .map(|(i, source)| source_row(source, i, busy)),
-    )
+    list.children((0..visible).map(|i| {
+        let idx = sources.position(i);
+        source_row(&data.sources[idx], idx, busy, width < 500.)
+    }))
 }
 
-fn source_row(source: &TrackerListSourceItem, idx: usize, busy: bool) -> El {
+fn timestamp(time: &str) -> String {
+    match time
+        .strip_suffix('Z')
+        .and_then(|stamp| stamp.split_once('T'))
+    {
+        Some((date, clock)) => format!("{date} {clock} UTC"),
+        None => time.to_owned(),
+    }
+}
+
+fn source_row(source: &TrackerListSourceItem, idx: usize, busy: bool, narrow: bool) -> El {
     let p = Palette::browse();
     let fetched = if source.last_error.is_some() {
         status("Fetch error", p.bad)
     } else if source.last_fetched_at.is_some() {
-        let n = source.tracker_count;
-        status(
-            format!("{n} tracker{}", if n == 1 { "" } else { "s" }),
-            p.good,
-        )
+        status(count(source.tracker_count as u64, "tracker"), p.good)
     } else {
         status("Pending", p.dim)
     };
@@ -134,54 +157,102 @@ fn source_row(source: &TrackerListSourceItem, idx: usize, busy: bool) -> El {
     .key(format!("remove-tracker-list-{idx}"));
     let mut details = line().child(fetched);
     if let Some(time) = &source.last_fetched_at {
-        details = details.child(label(format!("Fetched {time}"), CAPTION, p.dim).wrap_anywhere());
+        details = details
+            .child(label(format!("Fetched {}", timestamp(time)), CAPTION, p.dim).wrap_anywhere());
     }
-    let mut entry = item()
-        .key(format!("tracker-source-{idx}"))
-        .child(
-            row()
-                .w_full()
-                .gap(10.)
-                .items_center()
-                .child(flex().child(endpoint(&source.url)))
-                .child(remove),
-        )
-        .child(details);
-    if let Some(err) = &source.last_error {
-        entry = entry.child(label(err, CAPTION, p.bad).w_full().wrap_anywhere());
-    }
-    entry
-}
-
-pub(super) fn endpoint(url: &str) -> El {
-    label(url, NUM, Palette::browse().ink)
+    let title = label(&source.url, if narrow { STRONG } else { NAME }, p.ink)
         .w_full()
         .wrap_anywhere()
-        .selectable(true)
+        .selectable(true);
+    let mut content = flex().gap(5.).child(title);
+    let mut line = row()
+        .w_full()
+        .gap(9.)
+        .items_center()
+        .child(icon(&FILE, 16.).color(p.dim));
+    let trailing = if narrow {
+        content = content.child(
+            row()
+                .w_full()
+                .gap(6.)
+                .items_center()
+                .child(flex().child(details))
+                .child(remove),
+        );
+        None
+    } else {
+        content = content.child(details);
+        Some(remove)
+    };
+    if let Some(err) = &source.last_error {
+        content = content.child(label(err, CAPTION, p.bad).w_full().wrap_anywhere());
+    }
+    line = line.child(content);
+    if let Some(remove) = trailing {
+        line = line.child(remove);
+    }
+    item().key(format!("tracker-source-{idx}")).child(line)
 }
 
-fn resolved(data: &TrackerListSettingsViewData) -> El {
+pub(super) fn endpoint(kit: &Kit, url: &str, idx: usize) -> El {
     let p = Palette::browse();
-    let mut list = col().w_full().child(band(format!(
-        "Active Public Trackers ({})",
-        data.active_tracker_count
-    )));
+    item().py(6.).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(6.)
+            .child(
+                flex().child(
+                    label(url, BODY, p.ink)
+                        .w_full()
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
+            )
+            .child(actions::copy(kit, "tracker URL", url, p).key(format!("copy-tracker-{idx}"))),
+    )
+}
+
+fn resolved(kit: &Kit, state: &UiState, data: &Arc<TrackerListSettingsViewData>) -> El {
+    let p = Palette::browse();
+    let positions = state.trackers().active.clone();
+    let visible = positions.len(data.trackers.len());
+    let mut list = col().w_full().child(list_heading(
+        "Active public trackers",
+        positions.len(data.active_tracker_count),
+    ));
     if let Some(time) = &data.last_refreshed_at {
         list = list.child(
-            item().child(
-                label(format!("Last refresh {time}"), CAPTION, p.dim)
+            item().py(8.).child(
+                label(format!("Last refresh {}", timestamp(time)), CAPTION, p.dim)
                     .w_full()
                     .wrap_anywhere(),
             ),
         );
     }
-    if data.trackers.is_empty() {
-        return list.child(empty("No extra public trackers currently active."));
+    if visible == 0 {
+        return list.child(empty(if data.trackers.is_empty() {
+            "No extra public trackers currently active."
+        } else {
+            "No matching trackers"
+        }));
     }
-    list.children(data.trackers.iter().enumerate().map(|(idx, url)| {
-        item()
-            .key(format!("active-tracker-{idx}"))
-            .py(8.)
-            .child(endpoint(url))
-    }))
+    let kit = kit.clone();
+    let snapshot = Arc::clone(data);
+    let keys = positions.clone();
+    list.child(
+        col()
+            .w_full()
+            .key("active-trackers")
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                visible,
+                35.,
+                move |_: &UiState, i| format!("active-tracker-{}", keys.position(i)).into(),
+                move |_: &UiState, i| {
+                    let idx = positions.position(i);
+                    endpoint(&kit, &snapshot.trackers[idx], idx)
+                },
+            ),
+    )
 }

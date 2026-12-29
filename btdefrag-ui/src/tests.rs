@@ -1587,6 +1587,89 @@ fn late_submission_reply_does_not_discard_edits_in_same_composer() {
 }
 
 #[test]
+fn tracker_search_preserves_drafts_and_targets_the_original_source_after_refresh() {
+    for width in [320., 840., 1280.] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, Route::Settings, (width, 1050.), None);
+        let urls = vec![
+            "https://lists.example/public.txt".to_owned(),
+            "https://lists.example/udp-984.txt".to_owned(),
+        ];
+        let trackers = (0..985)
+            .map(|i| format!("udp://node-{i}.example:80/announce"))
+            .collect::<Vec<_>>();
+        let snapshot = |trackers: Vec<String>| {
+            crate::domain::TrackerListSettingsViewData::from_wire(TrackerListSettingsSnapshot {
+                urls: urls.clone(),
+                sources: urls
+                    .iter()
+                    .map(|url| TrackerListSourceStatus {
+                        url: url.clone(),
+                        tracker_count: 0,
+                        last_error: None,
+                        last_fetched_at: None,
+                    })
+                    .collect(),
+                active_tracker_count: trackers.len(),
+                trackers,
+                last_refreshed_at: None,
+            })
+        };
+        assert!(fake.reply_next_tracker_settings(Ok(snapshot(trackers))));
+        let _ = rt.frame(0.032);
+        let dump = rt.accessibility_json().to_string();
+        assert!(dump.contains("node-0.example") && !dump.contains("node-984.example"));
+        let draft = "https://lists.example/draft.txt";
+        rt.update(|s, _| s.tracker_url_edit_mut().text = draft.into());
+        let _ = rt.frame(0.048);
+        for query in ["MISSING", " -984 "] {
+            assert!(
+                rt.find("tracker-filter").is_some(),
+                "missing filter at {width}"
+            );
+            rt.click("tracker-filter");
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(query.into()),
+                mods: Default::default(),
+            });
+            let _ = rt.frame(0.064);
+            let dump = rt.accessibility_json().to_string();
+            assert!(!dump.contains("node-0.example") && !dump.contains(&urls[0]));
+            if query == "MISSING" {
+                assert!(
+                    dump.contains("No matching trackers") && dump.contains("No matching lists")
+                );
+                rt.click_by_role("button", "Clear tracker filter");
+                let _ = rt.frame(0.08);
+                assert!(rt.find("remove-tracker-list-0").is_some());
+            } else {
+                assert!(dump.contains("node-984.example") && dump.contains(&urls[1]));
+            }
+        }
+        assert_eq!(fake.pending_count(), 0);
+        rt.update(|s, _| {
+            s.invalidate(crate::backend::Invalidation::Page);
+        });
+        assert!(fake.reply_next_tracker_settings(Ok(snapshot(vec![
+            "udp://new-984.example/announce".into()
+        ]))));
+        let _ = rt.frame(0.1);
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("new-984.example")
+        );
+        assert_eq!(rt.state.tracker_url_edit().text, draft);
+        rt.click("remove-tracker-list-1");
+        assert!(matches!(fake.history().last(),
+            Some(FakeRequest::Action { action: ActionKind::SaveTrackerListUrls(remaining), .. })
+            if remaining == &urls[..1]
+        ));
+        clear_event_subscription();
+    }
+}
+
+#[test]
 fn settings_route_renders_and_manages_tracker_list_urls() {
     assert_eq!(Route::parse("/settings"), Route::Settings);
     assert_eq!(Route::Settings.canonical_path(), "/settings");
@@ -1626,8 +1709,8 @@ fn settings_route_renders_and_manages_tracker_list_urls() {
     let _ = rt.frame(0.048);
 
     let tree = rt.accessibility_json().to_string();
-    assert!(tree.contains("Tracker List URLs (1)"));
-    assert!(tree.contains("Active Public Trackers (1)"));
+    assert!(tree.contains("Tracker list URLs (1)"));
+    assert!(tree.contains("Active public trackers (1)"));
     assert!(tree.contains("udp://tracker.opentrackr.org:1337/announce"));
 
     // Add a second URL and verify PUT action + input clear on success.

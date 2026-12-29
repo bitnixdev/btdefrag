@@ -37,18 +37,67 @@ pub(super) fn tools(p: Palette) -> El {
         ))
 }
 
-fn activity_filter(s: &UiState, kit: &Kit) -> El {
-    let mut input = search_field(s.search_edit(), kit)
+// Local filters are applied immediately to a loaded snapshot. Clearing the field
+// must refresh the same rows and scroll positions as editing the query.
+fn local_filter(
+    kit: &Kit,
+    text: &rune::TextEdit,
+    edit: fn(&mut UiState) -> &mut rune::TextEdit,
+    changed: fn(&mut UiState, &mut Tx),
+    clear: &'static str,
+) -> rune_kit_core::TextInput {
+    let mut input = search_field(text, kit).on_edit(edit).on_change(changed);
+    if !text.text.is_empty() {
+        input = input.clear_button().clear_button_label(clear).on_action(
+            move |s: &mut UiState, tx: &mut Tx| {
+                *edit(s) = Default::default();
+                changed(s, tx);
+            },
+        );
+    }
+    input
+}
+
+fn search(s: &UiState, kit: &Kit, w: f32) -> Option<El> {
+    Some(match s.route() {
+        Route::Browse(_) => browse::input(s, kit, false, w),
+        Route::Activity => local_filter(
+            kit,
+            s.search_edit(),
+            UiState::search_edit_mut,
+            |_, tx| tx.scroll_to_instant("page-scroll", 0., 0.),
+            "Clear activity filter",
+        )
         .label("Filter downloads and magnets")
         .placeholder("Filter downloads & magnets…")
-        .on_edit(UiState::search_edit_mut);
-    if !s.search_query().is_empty() {
-        input = input
-            .clear_button()
-            .clear_button_label("Clear activity filter")
-            .on_action(|s: &mut UiState, _| *s.search_edit_mut() = Default::default());
-    }
-    input.build(kit).key("search-filter")
+        .build(kit)
+        .key("search-filter"),
+        Route::TorrentDetail(_) if s.torrent().ready().is_some_and(|d| !d.can_cancel_magnet()) => {
+            local_filter(
+                kit,
+                &s.manifest().query,
+                UiState::manifest_edit,
+                UiState::filter_manifest,
+                "Clear torrent filter",
+            )
+            .label("Filter torrent files")
+            .placeholder("Filter files by path or SHA-256")
+            .build(kit)
+            .key("torrent-filter")
+        }
+        Route::Settings if s.tracker_settings().ready().is_some() => local_filter(
+            kit,
+            &s.trackers().query,
+            UiState::tracker_filter_edit,
+            UiState::filter_trackers,
+            "Clear tracker filter",
+        )
+        .label("Filter trackers and lists")
+        .placeholder("Filter trackers & lists…")
+        .build(kit)
+        .key("tracker-filter"),
+        _ => return None,
+    })
 }
 
 pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
@@ -92,14 +141,7 @@ pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
         s.open_settings(tx);
     });
     let mut bar = nav_bar([browse, activity_tab, settings_tab], w, p);
-    let search = match s.route() {
-        Route::Browse(_) => Some(browse::input(s, kit, false, w)),
-        Route::Activity => Some(activity_filter(s, kit)),
-        Route::TorrentDetail(_) if s.torrent().ready().is_some_and(|d| !d.can_cancel_magnet()) => {
-            Some(torrent_detail::input(s, kit))
-        }
-        _ => None,
-    };
+    let search = search(s, kit, w);
     let welcome = library
         && s.library()
             .ready()

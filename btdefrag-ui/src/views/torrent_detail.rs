@@ -32,25 +32,6 @@ impl View for TorrentDetailView {
     }
 }
 
-pub(super) fn input(state: &UiState, kit: &Kit) -> El {
-    let edit = &state.manifest().query;
-    let mut input = search_field(edit, kit)
-        .label("Filter torrent files")
-        .placeholder("Filter files by path or SHA-256")
-        .on_edit(UiState::manifest_edit)
-        .on_change(UiState::filter_manifest);
-    if !edit.text.is_empty() {
-        input = input
-            .clear_button()
-            .clear_button_label("Clear torrent filter")
-            .on_action(|s: &mut UiState, tx: &mut Tx| {
-                *s.manifest_edit() = Default::default();
-                s.filter_manifest(tx);
-            });
-    }
-    input.build(kit).key("torrent-filter")
-}
-
 fn detail(kit: &Kit, state: &UiState, data: &Arc<TorrentDetailViewData>, width: f32) -> El {
     let p = Palette::browse();
     let mut main = col().w_full().child(header(state, data, width));
@@ -352,7 +333,8 @@ fn inspector(kit: &Kit, data: &TorrentDetailViewData, width: f32) -> El {
     panel.children(
         data.trackers
             .iter()
-            .map(|url| item().py(8.).child(settings::endpoint(url))),
+            .enumerate()
+            .map(|(i, url)| settings::endpoint(kit, url, i)),
     )
 }
 

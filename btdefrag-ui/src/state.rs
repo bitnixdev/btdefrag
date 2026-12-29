@@ -11,9 +11,9 @@ use crate::domain::{
 };
 
 mod browse;
-mod manifest;
+mod filters;
 pub(crate) use browse::{BrowseAction, Pane, Window};
-pub(crate) use manifest::Matches;
+pub(crate) use filters::Matches;
 
 const DOWNLOAD_POLL_SECS: f64 = 1.5;
 
@@ -70,7 +70,8 @@ pub enum AddComposer {
 #[derive(Default)]
 pub struct WorkspaceControls {
     browse: browse::BrowseControls,
-    manifest: manifest::Manifest,
+    manifest: filters::Manifest,
+    trackers: filters::Trackers,
     pub search: TextEdit,
     pub composer: AddComposer,
     composer_gen: u64,
@@ -889,6 +890,7 @@ impl UiState {
         }
         if self.route != route {
             self.view.controls.manifest = Default::default();
+            self.view.controls.trackers = Default::default();
         }
         self.route = route;
         tx.scroll_to_instant("page-scroll", 0.0, 0.0);
@@ -1043,6 +1045,9 @@ impl UiState {
                     return false;
                 }
                 self.apply_page(|view| &mut view.tracker_settings, result, initial, tx);
+                if let Some(data) = self.view.tracker_settings.ready() {
+                    self.view.controls.trackers.refresh(data);
+                }
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
@@ -1087,6 +1092,7 @@ impl UiState {
                         let ok = outcome.ok;
                         self.view.toast = Some(ToastNotice::from_outcome(outcome));
                         // Apply authoritative server snapshot immediately and fence older in-flight GETs.
+                        self.view.controls.trackers.refresh(&snapshot);
                         self.view.tracker_settings = LoadState::Ready(snapshot);
                         if self.route == Route::Settings {
                             self.refresh.reset_for_route();
