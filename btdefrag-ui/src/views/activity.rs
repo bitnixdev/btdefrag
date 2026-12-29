@@ -252,8 +252,8 @@ fn magnets(state: &UiState, data: &Arc<ActivityViewData>) -> El {
 fn magnet(state: &UiState, magnet: &TorrentSummaryItem) -> El {
     let p = Palette::browse();
     let hash = &magnet.info_hash;
-    let link = files::link(&magnet.name, Route::TorrentDetail(hash.clone()))
-        .key(format!("torrent-link-{}", hash.full()));
+    let link =
+        files::link(&magnet.name, hash.browse()).key(format!("torrent-link-{}", hash.full()));
     let mut details = line().child(status(magnet.status.label(), p.swarm(magnet.status)));
     if let Some(detail) = &magnet.status_detail {
         details = details.child(label(detail, BODY, p.dim).max_w_full().wrap_anywhere());

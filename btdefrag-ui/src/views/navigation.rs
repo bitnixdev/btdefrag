@@ -88,19 +88,6 @@ fn search(s: &UiState, kit: &Kit, w: f32) -> Option<El> {
         .placeholder("Filter downloads & magnets…")
         .build(kit)
         .key("search-filter"),
-        Route::TorrentDetail(_) if s.torrent().ready().is_some_and(|d| !d.can_cancel_magnet()) => {
-            local_filter(
-                kit,
-                &s.manifest().query,
-                UiState::manifest_edit,
-                UiState::filter_manifest,
-                "Clear torrent filter",
-            )
-            .label("Filter torrent files")
-            .placeholder("Filter files by path or SHA-256")
-            .build(kit)
-            .key("torrent-filter")
-        }
         Route::Settings if s.tracker_settings().ready().is_some() => local_filter(
             kit,
             &s.trackers().query,
@@ -119,14 +106,7 @@ fn search(s: &UiState, kit: &Kit, w: f32) -> Option<El> {
 pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
     let library = matches!(s.route(), Route::Browse(_));
     let activity = matches!(s.route(), Route::Activity);
-    let browse = nav_tab(
-        "Browse",
-        &BROWSE,
-        library || matches!(s.route(), Route::TorrentDetail(_)),
-        w,
-        p,
-    )
-    .key("nav-browse");
+    let browse = nav_tab("Browse", &BROWSE, library, w, p).key("nav-browse");
     let browse = if library {
         browse
             .help("Browse all locations")

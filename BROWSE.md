@@ -12,7 +12,9 @@ Each torrent appears once when any of its files has a location in that subtree. 
 
 The piece count covers the whole torrent and uses the catalog’s stored verification state. A boundary piece counts once in the total and can match multiple files. Padding contributes to offsets and stays out of the list. **Files** includes empty entries and remains available when no pieces are recorded.
 
-In **Details**, search across original filenames, disk paths and SHA-256 digests. Results include tracked, downloading and available files throughout the torrent. The filter stays local to that page. **Has pieces** opens the verified-piece list in Browse and keeps the library search and folder. On small screens **Info & trackers** jumps past the file list. Use **Back to top** to reach the filters again.
+Use **Filter files** to narrow the current list by original filename, tracked path or SHA-256. It searches all pages and works alongside the piece filters. **Details** opens seeding controls, piece counts and tracker hosts in the inspector while keeping your folder, filters and page. Old links at `/torrents/<hash>` and `/files/<sha256>` open Browse with the appropriate inspector selected.
+
+Check unbound files to download them together. **Select page** affects available entries on this page only. Checks persist across filters and pages in the same torrent. Choose the selected count to review the full list, remove a file or start the download. Changing torrents, leaving Browse or reloading clears the checks. Clicking a filename opens its inspector independently of its checkbox. Downloads use the torrent’s output directory when set, otherwise the server’s default download directory. Active transfers show their destination, verified progress, peer count and **Cancel**.
 
 Choose a file to see its SHA-256, recorded paths and original entries. **Also in** opens another torrent and follows the same content. The results stay in their original scope, even when the source is outside it. **Folder** on a disk path takes you to that folder, clears previous filters and keeps the digest selected. Use the browser's Back button to retrace your steps. On narrow screens **Filters** opens the hierarchy.
 
@@ -34,6 +36,12 @@ Folder counts include descendants. A torrent counts once per branch even when se
 The sample represents 100,000 torrents and 2,999,568 distinct files. Eight series each contain 6,249 pairs of 32-file releases sharing four files per pair. A hand-authored set adds 16 torrents and 48 files. The initial catalog compresses repeated layouts into 41 batches. Editing a generated file splits out that release.
 
 Rune virtualizes folder and result rows. Torrent and file results have separate 64-row pages. The preview materializes a small working set for details and comparisons. The repeated data keeps each directory tree, torrent and source list small. This exercises navigation and counting semantics.
+
+## Requests
+
+`GET /api/browse` accepts `within` for a literal search inside the current torrent. `info=true` requests a torrent summary in place of the file inspector. It keeps the bounded file page and omits the full manifest. A resolving magnet can show its status here before any files are known.
+
+`POST /api/torrents/{hash}/files/download` accepts a JSON body such as `{"file_indices":[2,17,5904]}`. Each number is an original zero-based index in that torrent. Checks stay in the browser until submission. The server validates the selection and destinations before queuing any files. A stale selection that includes a linked file or active transfer returns HTTP 409. Refresh the selection and retry.
 
 ## Production read path
 

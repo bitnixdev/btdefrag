@@ -4,8 +4,7 @@ use std::sync::{Arc, Mutex};
 use btdefrag_web_types::ActionOutcome;
 
 use crate::domain::{
-    ActionKey, ActionKind, ActivityViewData, InfoHashHex, TorrentDetailViewData,
-    TrackerListSettingsViewData,
+    ActionKey, ActionKind, ActivityViewData, InfoHashHex, TrackerListSettingsViewData,
 };
 
 /// Typed transport and HTTP error states surfaced explicitly in the UI.
@@ -59,11 +58,6 @@ pub enum BackendReply {
         epoch: u64,
         initial: bool,
         result: Result<Arc<btdefrag_web_types::BrowsePage>, BackendError>,
-    },
-    Torrent {
-        epoch: u64,
-        initial: bool,
-        result: Result<Arc<TorrentDetailViewData>, BackendError>,
     },
     TrackerSettings {
         epoch: u64,
@@ -125,7 +119,6 @@ pub trait Backend: Send + Sync + 'static {
         initial: bool,
         reply: BackendSink,
     );
-    fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink);
     fn fetch_tracker_settings(&self, epoch: u64, initial: bool, reply: BackendSink);
     fn execute_action(&self, action: ActionKind, action_id: u64, reply: BackendSink);
     fn subscribe_events(&self, _sink: EventSink) -> Option<Box<dyn EventSubscription>> {
@@ -157,7 +150,6 @@ impl Backend for IdleBackend {
         _reply: BackendSink,
     ) {
     }
-    fn fetch_torrent(&self, _hash: InfoHashHex, _epoch: u64, _initial: bool, _reply: BackendSink) {}
     fn fetch_tracker_settings(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
     fn execute_action(&self, _action: ActionKind, _action_id: u64, _reply: BackendSink) {}
 }
@@ -176,11 +168,6 @@ pub enum FakeRequest {
     Library {
         scan_after: Option<i64>,
         query: Box<btdefrag_web_types::BrowseQuery>,
-        epoch: u64,
-        initial: bool,
-    },
-    Torrent {
-        hash: InfoHashHex,
         epoch: u64,
         initial: bool,
     },
@@ -334,33 +321,6 @@ impl FakeBackend {
             false
         }
     }
-    pub fn reply_next_torrent(
-        &self,
-        result: Result<Arc<TorrentDetailViewData>, BackendError>,
-    ) -> bool {
-        let found = {
-            let mut inner = self.inner.lock().unwrap();
-            let pos = inner
-                .pending
-                .iter()
-                .position(|p| matches!(p.request, FakeRequest::Torrent { .. }));
-            pos.map(|idx| inner.pending.remove(idx))
-        };
-        let Some(PendingRequest { request, reply }) = found else {
-            return false;
-        };
-        if let FakeRequest::Torrent { epoch, initial, .. } = request {
-            reply(BackendReply::Torrent {
-                epoch,
-                initial,
-                result,
-            });
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn reply_next_tracker_settings(
         &self,
         result: Result<Arc<TrackerListSettingsViewData>, BackendError>,
@@ -565,20 +525,6 @@ impl Backend for FakeBackend {
             reply,
         });
     }
-    fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink) {
-        let req = FakeRequest::Torrent {
-            hash,
-            epoch,
-            initial,
-        };
-        let mut inner = self.inner.lock().unwrap();
-        inner.history.push(req.clone());
-        inner.pending.push(PendingRequest {
-            request: req,
-            reply,
-        });
-    }
-
     fn fetch_tracker_settings(&self, epoch: u64, initial: bool, reply: BackendSink) {
         let req = FakeRequest::TrackerSettings { epoch, initial };
         let mut inner = self.inner.lock().unwrap();

@@ -1,0 +1,212 @@
+//! The torrent is context for the visible files. Its controls share the same
+//! inspector as an original entry, a linked file and the download selection.
+use super::*;
+use crate::domain::ActionKind;
+use crate::views::{actions, empty, fact, item, line, list_heading, notice, settings, status};
+use btdefrag_web_types::{BrowseDetails, BrowsePieces, BrowseTorrent};
+
+pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compact: bool) -> El {
+    let panel = flex()
+        .w_full()
+        .key("torrent-info")
+        .scroll(Default::default());
+    if s.browse_update()
+        .is_some_and(|update| update.members || page.details.is_none())
+    {
+        return panel.child(pane_message("Loading details…", p).role("status"));
+    }
+    let Some(t) = &page.active else {
+        return panel.child(
+            pane_message("Torrent no longer available", p)
+                .key("torrent-not-found")
+                .role("alert")
+                .child(reset(p)),
+        );
+    };
+    let hash = InfoHashHex::new(&t.info_hash);
+    let state = TorrentStatus::parse(&t.state);
+    let mut heading = row()
+        .w_full()
+        .items_center()
+        .gap(8.)
+        .child(label("TORRENT", SMALL, p.dim).role("heading"))
+        .child(status(
+            if state == TorrentStatus::Unknown {
+                t.state.as_str()
+            } else {
+                state.label()
+            },
+            p.swarm(state),
+        ));
+    if !compact {
+        let close = if state.is_pending_magnet() {
+            Go::Reset
+        } else {
+            Go::Info(false)
+        };
+        heading = heading.child(el().grow(1.)).child(go(
+            button("Close", p)
+                .label("Close torrent details")
+                .key("close-torrent"),
+            close,
+        ));
+    }
+    let mut header = item()
+        .fill(p.chrome)
+        .gap(9.)
+        .key("torrent-header")
+        .child(heading)
+        .child(
+            label(&t.name, TITLE, p.ink)
+                .w_full()
+                .wrap_anywhere()
+                .selectable(true),
+        );
+    if compact || state.is_pending_magnet() {
+        let mut summary = line();
+        let version = TorrentMetaVersion::parse(&t.meta_version);
+        if version.is_known() {
+            summary = summary.child(label(version.label(), STRONG, p.dim));
+        }
+        if !state.is_pending_magnet() {
+            summary = summary
+                .child(label(count(t.files, "file"), BODY, p.ink))
+                .child(label(ByteSize::new(t.size).to_string(), BODY, p.ink))
+                .child(label(
+                    format!("{} uploaded", ByteSize::new(t.uploaded)),
+                    BODY,
+                    p.ink,
+                ));
+        }
+        summary = summary.child(label(count(t.peer_count, "peer"), BODY, p.ink));
+        header = header.child(summary);
+    }
+    let mut controls = line();
+    if state.is_pending_magnet() {
+        controls = controls.child(actions::cancel_magnet(
+            s,
+            &hash,
+            state == TorrentStatus::Failed,
+        ));
+    } else {
+        if state == TorrentStatus::Seeding {
+            controls = controls.child(
+                actions::mutation(
+                    s,
+                    ActionKind::StopTorrent(hash.clone()),
+                    "Stop seeding",
+                    "Stopping…",
+                    p.warn,
+                    true,
+                )
+                .key(format!("stop-torrent-{hash}")),
+            );
+        } else if matches!(state, TorrentStatus::Registered | TorrentStatus::Stopped)
+            && page.pieces.is_some_and(|counts| counts.have > 0)
+        {
+            controls = controls.child(
+                actions::mutation(
+                    s,
+                    ActionKind::StartTorrent(hash.clone()),
+                    "Start seeding",
+                    "Starting…",
+                    p.good,
+                    true,
+                )
+                .key(format!("start-torrent-{hash}")),
+            );
+        }
+        controls = controls.child(go(
+            button_with_ink("Has pieces", p.good, p)
+                .key("torrent-has-pieces")
+                .help("Show files with at least one verified piece")
+                .child(icon(&NEXT, 14.).color(p.good)),
+            Go::Subset(MemberFilter::HasPieces),
+        ));
+    }
+    let mut panel = panel.child(header.child(controls));
+    if let Some(details) = &page.details {
+        if state.is_pending_magnet() {
+            panel = panel.child(magnet(state, details, p));
+        }
+        if let Some(pieces) = page.pieces
+            && (pieces.total > 0 || !state.is_pending_magnet())
+        {
+            panel = panel.child(coverage(t, details, pieces, p));
+        }
+    }
+    panel = panel.child(
+        item()
+            .child(
+                line()
+                    .child(label("Info hash", STRONG, p.ink))
+                    .child(actions::copy(kit, "info hash", hash.full(), p).key("copy-info-hash")),
+            )
+            .child(
+                label(hash.full(), NUM, p.dim)
+                    .w_full()
+                    .wrap_anywhere()
+                    .selectable(true),
+            ),
+    );
+    let Some(details) = &page.details else {
+        return panel.child(empty("Tracker details unavailable"));
+    };
+    panel = panel.child(list_heading("Trackers", details.trackers.len()));
+    if details.trackers.is_empty() {
+        return panel.child(empty("No trackers"));
+    }
+    panel.children(
+        details
+            .trackers
+            .iter()
+            .enumerate()
+            .map(|(i, url)| settings::endpoint(kit, url, i)),
+    )
+}
+
+fn magnet(state: TorrentStatus, details: &BrowseDetails, p: Palette) -> El {
+    let detail = details.status_detail.as_deref().unwrap_or_default();
+    if state == TorrentStatus::Failed {
+        notice("Magnet resolution failed", detail, p.bad)
+            .key("magnet-failed-callout")
+            .role("alert")
+    } else {
+        let title = if state == TorrentStatus::AwaitingRegistration {
+            "Metadata verified"
+        } else {
+            "Fetching magnet metadata"
+        };
+        notice(title, detail, p.accent)
+            .key("magnet-resolving-callout")
+            .role("status")
+    }
+}
+
+fn coverage(t: &BrowseTorrent, details: &BrowseDetails, pieces: BrowsePieces, p: Palette) -> El {
+    let ratio = PieceRatio::new(pieces.have, pieces.total);
+    let title = if TorrentStatus::parse(&t.state).is_pending_magnet() {
+        "Metadata pieces"
+    } else {
+        "Verified pieces"
+    };
+    let mut body = item().child(
+        line()
+            .child(fact(
+                title,
+                format!(
+                    "{}/{}",
+                    number(pieces.have as i64),
+                    number(pieces.total as i64)
+                ),
+            ))
+            .child(piece_meter(ratio, 82., p)),
+    );
+    if details.staged_pieces > 0 {
+        body = body.child(fact("Staged pieces", number(details.staged_pieces as i64)));
+    }
+    if details.piece_length > 0 {
+        body = body.child(fact("Piece size", ByteSize::new(details.piece_length)));
+    }
+    body
+}

@@ -65,8 +65,10 @@ The web UI opens **Browse** at `/`. Pick a disk folder, then a matching torrent.
 - **Filter torrent names** narrows the result list. Combine it with torrent state, shared files, multiple paths or paused files. **Unmatched** opens files with no source. Use **All files** to browse disk paths directly.
 - Search a torrent name, original entry or disk path within the selected folder. In file results, search looks at disk paths. Text search is literal and ASCII case-insensitive. Press Enter for one or two characters.
 - Enter `/media/music/` to open that folder. Enter `/media/music/live` for a case-sensitive path prefix across subfolders. A SHA-256 or hexadecimal prefix searches globally. Use at least eight digits or qualify shorter prefixes with `sha256:`.
-- Bookmark your selection, including filters and pages. `/files` and `/torrents` open the corresponding Browse results. Detail links at `/files/<sha256>` and `/torrents/<hash>` still work. **Activity** holds downloads, pending magnets, uploads and directory scans.
-- In **Details**, filter torrent files by their original name, tracked path or SHA-256. Use **Has pieces** to open the matching entries in Browse. A partially verified file can appear in both **Has pieces** and **Gaps**.
+- Bookmark your selection, including filters and pages. `/files` and `/torrents` open the corresponding Browse results. Links at `/files/<sha256>` and `/torrents/<hash>` open the corresponding Browse inspector. **Activity** holds downloads, pending magnets, uploads and directory scans.
+- Use **Filter files** to search original names, tracked paths and SHA-256 digests in the current torrent. Combine it with **Has pieces** or **Gaps**. A partially verified file can appear in both.
+- Check available files across pages and filters. **Select page** checks every available entry on the visible page. Choose the selected count to review or remove files, then **Download** to start the batch. Click a filename to inspect a single file or cancel a transfer.
+- **Details** opens the torrent inspector beside the current list. It includes seeding controls, piece availability, the info hash and tracker hosts.
 - In **Activity**, combine a text search with **Active**, **Failed** or **Complete**. In **Settings**, one search filters tracker lists and active tracker URLs.
 
 **Full size** compares the current length on disk with the catalog. Only piece verification establishes coverage for each source. A piece can span files. Peers and uploaded bytes belong to the torrent.

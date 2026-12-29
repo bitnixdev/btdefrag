@@ -391,6 +391,7 @@ impl<'a> Choices<'a> {
                     .selectable(true),
             );
         if let Some(d) = &m.download {
+            let verified = crate::domain::ProgressRatio::new(d.bytes_verified, d.target_size);
             body = body
                 .child(label("DESTINATION", SMALL, p.dim).mt(6.))
                 .child(
@@ -402,9 +403,11 @@ impl<'a> Choices<'a> {
                 .child(
                     label(
                         format!(
-                            "{} received · {} verified",
+                            "{} received · {} of {} verified · {}",
                             ByteSize::new(d.bytes_downloaded),
-                            ByteSize::new(d.bytes_verified)
+                            ByteSize::new(d.bytes_verified),
+                            ByteSize::new(d.target_size),
+                            count(i64::from(d.peers_connected), "peer")
                         ),
                         CAPTION,
                         p.dim,
@@ -412,6 +415,13 @@ impl<'a> Choices<'a> {
                     .w_full()
                     .wrap(),
                 )
+                .child(crate::views::progress(
+                    self.kit,
+                    verified.fraction(),
+                    &verified.summary(),
+                    format!("Verified download for {}", m.path),
+                    p.accent,
+                ))
                 .child(actions::cancel_download(
                     self.state,
                     DownloadId::new(d.id),

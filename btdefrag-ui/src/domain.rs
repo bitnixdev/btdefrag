@@ -2,10 +2,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use btdefrag_web_types::{
-    ActionOutcome, ActivitySnapshot, ContributingFileDetail, DownloadSummary,
-    DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
-    ScanStatusSummary, TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot,
-    TrackerListSourceStatus,
+    ActionOutcome, ActivitySnapshot, DownloadSummary, FileTorrentRef, ManagedFileSummary,
+    ScanStatusSummary, TorrentSummary, TrackerListSettingsSnapshot, TrackerListSourceStatus,
 };
 
 /// Unique identifier for a managed file row in btdefrag.
@@ -96,14 +94,6 @@ impl FileIndex {
     pub fn new(index: i32) -> Self {
         Self(index)
     }
-
-    pub fn download_path(&self, hash: &InfoHashHex) -> String {
-        format!("/api/torrents/{}/files/{}/download", hash.full(), self.0)
-    }
-
-    pub fn download_key(&self, hash: &InfoHashHex) -> ActionKey {
-        ActionKey::new(format!("download:{}:{}", hash.full(), self.0))
-    }
 }
 
 impl fmt::Display for FileIndex {
@@ -159,8 +149,12 @@ impl InfoHashHex {
         &self.0
     }
 
-    pub fn detail_path(&self) -> String {
-        format!("/torrents/{}", self.0)
+    pub fn browse(&self) -> Route {
+        Route::browse(btdefrag_web_types::BrowseQuery {
+            torrent: self.full().to_owned(),
+            info: true,
+            ..Default::default()
+        })
     }
 
     pub fn api_path(&self) -> String {
@@ -482,7 +476,6 @@ impl DownloadStatus {
 pub enum Route {
     Browse(Box<btdefrag_web_types::BrowseQuery>),
     Activity,
-    TorrentDetail(InfoHashHex),
     Settings,
     NotFound(String),
 }
@@ -518,11 +511,11 @@ impl Route {
         if normalized == "/settings" {
             return Self::Settings;
         }
-        if let Some(rest) = normalized.strip_prefix("/torrents/")
-            && !rest.is_empty()
-            && !rest.contains('/')
+        if let Some(hash) = normalized
+            .strip_prefix("/torrents/")
+            .and_then(InfoHashHex::parse)
         {
-            return Self::TorrentDetail(InfoHashHex::new(rest));
+            return hash.browse();
         }
         Self::NotFound(if path.is_empty() {
             "/".to_owned()
@@ -566,7 +559,6 @@ impl Route {
         match self {
             Self::Browse(q) => Self::library_path("/", q),
             Self::Activity => "/activity".to_owned(),
-            Self::TorrentDetail(hash) => hash.detail_path(),
             Self::Settings => "/settings".to_owned(),
             Self::NotFound(path) => path.clone(),
         }
@@ -665,10 +657,6 @@ pub enum ActionKind {
         hash: InfoHashHex,
         file_indices: Vec<i32>,
     },
-    DownloadFile {
-        hash: InfoHashHex,
-        file_index: FileIndex,
-    },
     AddMagnet {
         uri: String,
         data_directory: Option<String>,
@@ -715,7 +703,6 @@ impl ActionKind {
             Self::UnregisterFile(id) => id.unregister_key(),
             Self::DetachTorrentFile { hash, file_id } => file_id.torrent_detach_key(hash),
             Self::DownloadFiles { hash, .. } => hash.download_key(),
-            Self::DownloadFile { hash, file_index } => file_index.download_key(hash),
             Self::AddMagnet { .. } => ActionKey::new("add-magnet"),
             Self::CancelMagnet(hash) => hash.cancel_magnet_key(),
             Self::UploadTorrent { .. } => ActionKey::new("upload-torrent"),
@@ -745,7 +732,6 @@ impl ActionKind {
             Self::DownloadFiles { hash, .. } => {
                 ("POST", format!("{}/files/download", hash.api_path()))
             }
-            Self::DownloadFile { hash, file_index } => ("POST", file_index.download_path(hash)),
             Self::AddMagnet { .. } => ("POST", "/api/torrents/magnet".to_owned()),
             Self::CancelMagnet(hash) => ("DELETE", hash.cancel_magnet_path()),
             Self::UploadTorrent { data_directory, .. } => {
@@ -1594,158 +1580,6 @@ impl ActivityViewData {
 
     pub fn has_resolving_magnets(&self) -> bool {
         self.pending.iter().any(|t| t.status.is_resolving())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContributingFileItem {
-    pub sha256: Option<FileHash>,
-    pub file_id: FileId,
-    pub file_index: FileIndex,
-    pub path_in_torrent: String,
-    pub size: ByteSize,
-    pub pieces: PieceRatio,
-    pub paused: bool,
-    pub disk_paths: Vec<String>,
-}
-
-impl From<ContributingFileDetail> for ContributingFileItem {
-    fn from(wire: ContributingFileDetail) -> Self {
-        Self {
-            sha256: FileHash::parse(&wire.sha256),
-            file_id: FileId::new(wire.file_id),
-            file_index: FileIndex::new(wire.file_index),
-            path_in_torrent: wire.path_in_torrent,
-            size: ByteSize::new(wire.size),
-            pieces: PieceRatio::new(wire.have_pieces, wire.total_pieces),
-            paused: wire.paused,
-            disk_paths: wire.disk_paths,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DownloadingFileItem {
-    pub download_id: DownloadId,
-    pub file_index: FileIndex,
-    pub path_in_torrent: String,
-    pub size: ByteSize,
-    pub status: DownloadStatus,
-    pub bytes_downloaded: ByteSize,
-    pub bytes_verified: ByteSize,
-    pub progress: ProgressRatio,
-    pub peers_connected: u32,
-}
-
-impl From<DownloadingFileDetail> for DownloadingFileItem {
-    fn from(wire: DownloadingFileDetail) -> Self {
-        Self {
-            download_id: DownloadId::new(wire.download_id),
-            file_index: FileIndex::new(wire.file_index),
-            path_in_torrent: wire.path_in_torrent,
-            size: ByteSize::new(wire.size),
-            status: DownloadStatus::parse(&wire.state),
-            bytes_downloaded: ByteSize::new(wire.bytes_downloaded),
-            bytes_verified: ByteSize::new(wire.bytes_verified),
-            progress: ProgressRatio::new(wire.bytes_verified, wire.total_size),
-            peers_connected: wire.peers_connected,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InactiveFileItem {
-    pub file_index: FileIndex,
-    pub path_in_torrent: String,
-    pub size: ByteSize,
-}
-
-impl From<InactiveFileDetail> for InactiveFileItem {
-    fn from(wire: InactiveFileDetail) -> Self {
-        Self {
-            file_index: FileIndex::new(wire.file_index),
-            path_in_torrent: wire.path_in_torrent,
-            size: ByteSize::new(wire.size),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TorrentDetailViewData {
-    pub info_hash: InfoHashHex,
-    pub name: String,
-    pub status: TorrentStatus,
-    pub meta_version: TorrentMetaVersion,
-    pub pieces: PieceRatio,
-    has_published_pieces: bool,
-    pub uploaded: ByteSize,
-    pub peer_count: i64,
-    pub piece_length: ByteSize,
-    pub total_size: ByteSize,
-    pub trackers: Vec<String>,
-    pub tracked_files: Vec<ContributingFileItem>,
-    pub downloading_files: Vec<DownloadingFileItem>,
-    pub inactive_files: Vec<InactiveFileItem>,
-    pub status_detail: Option<String>,
-}
-
-impl TorrentDetailViewData {
-    pub fn from_wire(wire: TorrentDetailSnapshot) -> Arc<Self> {
-        Arc::new(Self {
-            info_hash: InfoHashHex::new(wire.info_hash),
-            name: wire.name,
-            status: TorrentStatus::parse(&wire.state),
-            meta_version: TorrentMetaVersion::parse(&wire.meta_version),
-            pieces: PieceRatio::new(
-                wire.have_pieces.saturating_add(wire.staged_pieces),
-                wire.total_pieces,
-            ),
-            has_published_pieces: wire.have_pieces > 0,
-            uploaded: ByteSize::new(wire.uploaded),
-            peer_count: wire.peer_count,
-            piece_length: ByteSize::new(wire.piece_length),
-            total_size: ByteSize::new(wire.total_size),
-            trackers: wire.trackers,
-            tracked_files: wire
-                .tracked_files
-                .into_iter()
-                .map(ContributingFileItem::from)
-                .collect(),
-            downloading_files: wire
-                .downloading_files
-                .into_iter()
-                .map(DownloadingFileItem::from)
-                .collect(),
-            inactive_files: wire
-                .inactive_files
-                .into_iter()
-                .map(InactiveFileItem::from)
-                .collect(),
-            status_detail: wire.status_detail,
-        })
-    }
-
-    pub fn has_active_downloads(&self) -> bool {
-        self.downloading_files.iter().any(|d| d.status.is_active())
-    }
-
-    pub fn is_resolving_magnet(&self) -> bool {
-        self.status.is_resolving()
-    }
-
-    pub fn can_cancel_magnet(&self) -> bool {
-        self.status.is_pending_magnet()
-    }
-
-    pub fn can_stop(&self) -> bool {
-        self.status == TorrentStatus::Seeding
-    }
-
-    pub fn can_start(&self) -> bool {
-        matches!(
-            self.status,
-            TorrentStatus::Stopped | TorrentStatus::Registered
-        ) && self.has_published_pieces
     }
 }
 

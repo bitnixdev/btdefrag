@@ -7,7 +7,7 @@ use rune::{FileHandle, TextEdit, Tx};
 use crate::backend::{Backend, BackendError, BackendReply, BackendSink, EventSink, FilePickSink};
 use crate::domain::{
     ActionKey, ActionKind, ActivityViewData, DownloadId, FileId, InfoHashHex, Route, ToastNotice,
-    TorrentDetailViewData, TrackerListSettingsViewData,
+    TrackerListSettingsViewData,
 };
 
 mod browse;
@@ -74,7 +74,6 @@ pub struct WorkspaceControls {
     browse: browse::BrowseControls,
     selection: selection::Selection,
     manage_file: Option<FileId>,
-    manifest: filters::Manifest,
     trackers: filters::Trackers,
     download_filter: DownloadFilter,
     show_scan_errors: bool,
@@ -293,7 +292,6 @@ impl ActionTracker {
 pub struct ViewStore {
     activity: LoadState<Arc<ActivityViewData>>,
     library: LoadState<Arc<btdefrag_web_types::BrowsePage>>,
-    torrent: LoadState<Arc<TorrentDetailViewData>>,
     tracker_settings: LoadState<Arc<TrackerListSettingsViewData>>,
     cancel_scan: Option<(i64, i64)>,
     actions: ActionTracker,
@@ -306,7 +304,6 @@ impl Default for ViewStore {
         Self {
             activity: LoadState::Idle,
             library: LoadState::Idle,
-            torrent: LoadState::Idle,
             tracker_settings: LoadState::Idle,
             cancel_scan: None,
             actions: ActionTracker::default(),
@@ -424,10 +421,6 @@ impl Transport {
                 initial,
                 sink,
             ),
-            Route::TorrentDetail(hash) => {
-                self.backend
-                    .fetch_torrent(hash.clone(), epoch, initial, sink)
-            }
             Route::Settings => self.backend.fetch_tracker_settings(epoch, initial, sink),
             Route::NotFound(_) => {}
         }
@@ -472,10 +465,6 @@ impl UiState {
 
     pub fn activity(&self) -> &LoadState<Arc<ActivityViewData>> {
         &self.view.activity
-    }
-
-    pub fn torrent(&self) -> &LoadState<Arc<TorrentDetailViewData>> {
-        &self.view.torrent
     }
 
     pub fn tracker_settings(&self) -> &LoadState<Arc<TrackerListSettingsViewData>> {
@@ -869,16 +858,11 @@ impl UiState {
         }
         self.clear_refresh_warning();
         self.view.cancel_scan = None;
-        let active = self
-            .view
-            .library
-            .ready()
-            .and_then(|page| page.active.as_ref())
-            .map(|t| t.info_hash.as_str());
+        let current = self.view.library.ready().map(AsRef::as_ref);
         self.view
             .controls
             .browse
-            .transition(&self.route, &route, active, tx);
+            .transition(&self.route, &route, current, tx);
         if self.route.library_query().is_none() {
             self.view.library = LoadState::Idle;
         }
@@ -889,7 +873,6 @@ impl UiState {
         }
         if self.route != route {
             self.view.controls.manage_file = None;
-            self.view.controls.manifest = Default::default();
             self.view.controls.trackers = Default::default();
         }
         self.route = route;
@@ -1006,24 +989,6 @@ impl UiState {
                 }
                 true
             }
-            BackendReply::Torrent {
-                epoch,
-                initial,
-                result,
-            } => {
-                if !self.refresh.finish(epoch) || !matches!(self.route, Route::TorrentDetail(_)) {
-                    return false;
-                }
-                self.apply_page(|view| &mut view.torrent, result, initial, tx);
-                if let Some(data) = self.view.torrent.ready() {
-                    self.view.controls.manifest.refresh(data);
-                }
-                self.sync_download_poll(tx);
-                if self.refresh.take_pending() {
-                    self.request_refresh(false);
-                }
-                true
-            }
             BackendReply::TrackerSettings {
                 epoch,
                 initial,
@@ -1070,7 +1035,13 @@ impl UiState {
                             {
                                 self.view.controls.close_composer_if_gen(ctx.composer_gen);
                             }
-                            self.request_refresh(false);
+                            if self.route.library_query().is_some_and(|q| {
+                                q.info && key == InfoHashHex::new(&q.torrent).cancel_magnet_key()
+                            }) {
+                                self.browse(BrowseAction::Reset, tx);
+                            } else {
+                                self.request_refresh(false);
+                            }
                         }
                     }
                     Err(err) => {
@@ -1151,7 +1122,7 @@ impl UiState {
                                 && same_route
                                 && let Some(hash) = info_hash
                             {
-                                self.navigate(Route::TorrentDetail(hash), true, tx);
+                                self.open_torrent(hash, tx);
                             } else {
                                 self.request_refresh(false);
                             }
@@ -1273,7 +1244,7 @@ impl UiState {
         &self.view.library
     }
     pub fn open_torrent(&mut self, hash: InfoHashHex, tx: &mut Tx) -> bool {
-        self.navigate(Route::TorrentDetail(hash), true, tx)
+        self.navigate(hash.browse(), true, tx)
     }
 
     pub fn open_activity(&mut self, tx: &mut Tx) -> bool {
@@ -1307,7 +1278,6 @@ impl UiState {
                     .browse
                     .load(query, self.view.library.ready().is_none());
             }
-            Route::TorrentDetail(_) => self.view.torrent = LoadState::Loading,
             Route::Settings => self.view.tracker_settings = LoadState::Loading,
             Route::NotFound(_) => {}
         }
@@ -1346,10 +1316,12 @@ impl UiState {
 
     fn transfers_visible(&self) -> bool {
         match self.route {
-            Route::Browse(_) => self
-                .library()
-                .ready()
-                .is_some_and(|p| p.members.rows.iter().any(|m| m.download.is_some())),
+            Route::Browse(_) => self.library().ready().is_some_and(|p| {
+                p.members.rows.iter().any(|m| m.download.is_some())
+                    || p.active.as_ref().is_some_and(|t| {
+                        crate::domain::TorrentStatus::parse(&t.state).is_resolving()
+                    })
+            }),
             Route::Activity => self
                 .activity()
                 .ready()
@@ -1361,11 +1333,6 @@ impl UiState {
     fn active_has_downloads(&self) -> bool {
         match self.route {
             Route::Browse(_) | Route::Activity => self.transfers_visible() || self.scan_visible(),
-            Route::TorrentDetail(_) => self
-                .view
-                .torrent
-                .ready()
-                .is_some_and(|d| d.has_active_downloads() || d.is_resolving_magnet()),
             Route::Settings | Route::NotFound(_) => false,
         }
     }

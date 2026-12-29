@@ -1,6 +1,6 @@
 //! Compact controls for pending requests and scoped file operations.
 use super::*;
-use crate::domain::{ActionKind, DownloadId, FileId, InfoHashHex};
+use crate::domain::{ActionKind, DownloadId, InfoHashHex};
 use rune::IntoPressHandler;
 
 pub(super) fn control<M>(
@@ -95,70 +95,4 @@ pub(super) fn cancel_download(state: &UiState, id: DownloadId, enabled: bool, pr
         enabled,
     )
     .key(format!("cancel-{prefix}-{id}"))
-}
-
-pub(super) fn file_actions(
-    state: &UiState,
-    id: FileId,
-    paused: bool,
-    source: Option<&InfoHashHex>,
-) -> El {
-    let p = Palette::browse();
-    let (prefix, detach, scope) = match source {
-        Some(hash) => (
-            "torrent-file",
-            ActionKind::DetachTorrentFile {
-                hash: hash.clone(),
-                file_id: id,
-            },
-            "Detach this file from this torrent",
-        ),
-        None => (
-            "file",
-            ActionKind::DetachFile(id),
-            "Detach this file from all torrents",
-        ),
-    };
-    let pause = if paused {
-        mutation(
-            state,
-            ActionKind::ResumeFile(id),
-            "Resume",
-            "Resuming…",
-            p.good,
-            true,
-        )
-        .key(format!("resume-{prefix}-{id}"))
-    } else {
-        mutation(
-            state,
-            ActionKind::PauseFile(id),
-            "Pause",
-            "Pausing…",
-            p.accent,
-            true,
-        )
-        .key(format!("pause-{prefix}-{id}"))
-    };
-    row()
-        .flex_wrap()
-        .gap(6.)
-        .child(pause.help("Applies to this file across all torrents"))
-        .child(
-            mutation(state, detach, "Detach", "Detaching…", p.warn, true)
-                .key(format!("detach-{prefix}-{id}"))
-                .help(scope),
-        )
-        .child(
-            mutation(
-                state,
-                ActionKind::UnregisterFile(id),
-                "Unregister",
-                "Unregistering…",
-                p.bad,
-                true,
-            )
-            .key(format!("unregister-{prefix}-{id}"))
-            .help("Stop tracking this file across all torrents"),
-        )
 }

@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
 use btdefrag_web_types::{
-    ActionOutcome, ActivitySnapshot, ContributingFileDetail, DownloadSummary,
-    DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ScanStatusSummary,
-    TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot, TrackerListSourceStatus,
+    ActionOutcome, ActivitySnapshot, DownloadSummary, FileTorrentRef, ScanStatusSummary,
+    TorrentSummary, TrackerListSettingsSnapshot, TrackerListSourceStatus,
 };
 use rune::{FileHandle, HistoryAction, HistoryRequest, Runtime};
 use serde_json::Value;
@@ -12,8 +11,7 @@ use super::*;
 use crate::backend::{BackendError, FakeBackend, FakeRequest};
 use crate::domain::{
     ActionKey, ActionKind, ActivityViewData, ByteSize, DownloadId, DownloadStatus, FileId,
-    FileIndex, InfoHashHex, ProgressRatio, TorrentDetailViewData, TorrentStatus,
-    parse_http_error_message, upload_torrent_path,
+    InfoHashHex, ProgressRatio, TorrentStatus, parse_http_error_message, upload_torrent_path,
 };
 use crate::state::AddComposer;
 
@@ -84,53 +82,56 @@ fn live_pieces_display_without_enabling_seed_controls() {
     assert!(!item.can_start());
 }
 
-fn sample_torrent(downloading: bool) -> Arc<TorrentDetailViewData> {
-    TorrentDetailViewData::from_wire(TorrentDetailSnapshot {
-        info_hash: sample_hash().to_owned(),
-        name: "linux-iso".to_owned(),
-        state: "seeding".to_owned(),
-        meta_version: "v1".to_owned(),
-        have_pieces: 10,
-        staged_pieces: 0,
-        total_pieces: 20,
-        uploaded: 4096,
-        peer_count: 2,
+fn sample_torrent(downloading: bool) -> Arc<btdefrag_web_types::BrowsePage> {
+    use btdefrag_web_types::{BrowseDetails, BrowseDownload, BrowseMember, BrowsePieces};
+    let mut page = browse::shared(false);
+    let p = Arc::make_mut(&mut page);
+    p.inspector = None;
+    let torrent = p.active.as_mut().unwrap();
+    torrent.name = "linux-iso".into();
+    torrent.size = 20480;
+    torrent.uploaded = 4096;
+    torrent.files = 3;
+    torrent.peer_count = 2;
+    p.torrents.rows = vec![torrent.clone()];
+    p.details = Some(BrowseDetails {
         piece_length: 1024,
-        total_size: 20480,
-        trackers: vec!["https://tracker.example/announce".to_owned()],
-        tracked_files: vec![ContributingFileDetail {
-            sha256: "ab".repeat(32),
-            file_id: 7,
-            file_index: 0,
-            path_in_torrent: "iso/linux.iso".to_owned(),
-            size: 10240,
-            have_pieces: 10,
-            total_pieces: 10,
-            paused: false,
-            disk_paths: vec!["/srv/media/linux.iso".to_owned()],
-        }],
-        downloading_files: if downloading {
-            vec![DownloadingFileDetail {
-                download_id: 42,
-                file_index: 1,
-                path_in_torrent: "iso/sha256.txt".to_owned(),
-                size: 1000,
-                state: "downloading".to_owned(),
-                bytes_downloaded: 750,
-                bytes_verified: 500,
-                total_size: 1000,
-                peers_connected: 3,
-            }]
-        } else {
-            Vec::new()
-        },
-        inactive_files: vec![InactiveFileDetail {
-            file_index: 2,
-            path_in_torrent: "iso/README.txt".to_owned(),
-            size: 256,
-        }],
+        staged_pieces: 2,
+        trackers: vec!["https://tracker.example".into()],
         status_detail: None,
-    })
+    });
+    p.pieces = Some(BrowsePieces {
+        have: 10,
+        total: 20,
+    });
+    p.members.rows[0].path = "iso/linux.iso".into();
+    p.members.rows.push(BrowseMember {
+        index: 1,
+        path: "iso/sha256.txt".into(),
+        size: 1000,
+        file: None,
+        disk_path: None,
+        download: downloading.then(|| BrowseDownload {
+            id: 42,
+            state: "downloading".into(),
+            target_path: "/srv/media/sha256.txt".into(),
+            bytes_downloaded: 750,
+            bytes_verified: 500,
+            target_size: 1000,
+            peers_connected: 3,
+        }),
+        have_pieces: 0,
+        total_pieces: 1,
+        also_in: vec![],
+    });
+    p.members.rows.push(BrowseMember {
+        index: 2,
+        path: "iso/README.txt".into(),
+        size: 256,
+        download: None,
+        ..p.members.rows[1].clone()
+    });
+    page
 }
 
 fn boot_runtime(
@@ -221,7 +222,7 @@ fn domain_formatting_and_route_parsing() {
             "http://localhost:3000/torrents/{}?x=1",
             sample_hash()
         )),
-        Route::TorrentDetail(InfoHashHex::new(sample_hash()))
+        InfoHashHex::new(sample_hash()).browse()
     );
     assert_eq!(
         Route::parse("/unknown/path"),
@@ -266,8 +267,15 @@ fn domain_formatting_and_route_parsing() {
         format!("/api/torrents/{}/files/7/detach", sample_hash())
     );
     assert_eq!(
-        FileIndex::new(2).download_path(&hash),
-        format!("/api/torrents/{}/files/2/download", sample_hash())
+        ActionKind::DownloadFiles {
+            hash,
+            file_indices: vec![2]
+        }
+        .method_and_path(),
+        (
+            "POST",
+            format!("/api/torrents/{}/files/download", sample_hash())
+        )
     );
 }
 
@@ -796,14 +804,14 @@ fn magnet_and_upload_composers_submit_and_navigate() {
     ));
     let _ = rt.frame(0.200);
     assert!(matches!(rt.state.composer(), AddComposer::Closed));
-    assert_eq!(rt.state.route(), &Route::TorrentDetail(uploaded_hash));
+    assert_eq!(rt.state.route(), &uploaded_hash.browse());
     let upload_tree = a11y_value(&rt);
     assert!(!find_nodes_by_role(&upload_tree, "status").is_empty());
     assert!(upload_tree.to_string().contains("Uploaded demo.torrent"));
     assert_eq!(
         rt.take_history_requests(),
         vec![HistoryRequest {
-            url: format!("http://localhost:3000/torrents/{}", sample_hash()),
+            url: format!("http://localhost:3000/?torrent={}&info=true", sample_hash()),
             action: HistoryAction::Push,
         }]
     );
@@ -811,248 +819,115 @@ fn magnet_and_upload_composers_submit_and_navigate() {
 }
 
 #[test]
-fn torrent_detail_renders_info_cards_trackers_files_and_controls() {
-    let fake = FakeBackend::new();
-    let route = Route::TorrentDetail(InfoHashHex::new(sample_hash()));
-    let mut rt = boot_runtime(&fake, route, (1280.0, 1200.0), None);
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(true))));
-    let _ = rt.frame(0.032);
-
-    let tree = a11y_value(&rt);
-    let dump = tree.to_string();
-    for expected in [
-        "linux-iso",
-        sample_hash(),
-        "Stop seeding",
-        "State",
-        "Pieces",
-        "10/20",
-        "4.0 KiB uploaded",
-        "2 peers",
-        "Piece size",
-        "1.0 KiB",
-        "Copy info hash",
-        "20.0 KiB",
-        "Tracked files",
-        "Trackers",
-        "https://tracker.example/announce",
-        "iso/linux.iso",
-        "/srv/media/linux.iso",
-        "Pause",
-        "Downloading",
-        "downloading",
-        "iso/sha256.txt",
-        "50.0% — 500 B / 1000 B",
-        "Cancel",
-        "Available files",
-        "iso/README.txt",
-        "Download",
+fn torrent_sidebar_and_transfer_controls_share_the_browse_list() {
+    for (state, verb, busy, action) in [
+        (
+            "seeding",
+            "Stop",
+            "Stopping",
+            ActionKind::StopTorrent(InfoHashHex::new(sample_hash())),
+        ),
+        (
+            "stopped",
+            "Start",
+            "Starting",
+            ActionKind::StartTorrent(InfoHashHex::new(sample_hash())),
+        ),
+        (
+            "registered",
+            "Start",
+            "Starting",
+            ActionKind::StartTorrent(InfoHashHex::new(sample_hash())),
+        ),
     ] {
-        assert!(dump.contains(expected), "missing detail text: {expected}");
-    }
-
-    let bars = find_nodes_by_role(&tree, "progress-indicator");
-    assert_eq!(
-        bars.len(),
-        1,
-        "expected 1 progress-indicator, got: {bars:?}"
-    );
-    assert!(
-        node_text(bars[0]).contains("iso/sha256.txt"),
-        "expected progress-indicator label to mention file, got: {:?}",
-        bars[0]
-    );
-    assert_eq!(
-        bars[0].get("value").and_then(Value::as_str),
-        Some("50.0% — 500 B / 1000 B")
-    );
-
-    // Click Stop torrent, Pause tracked file, and Cancel download — verify pending disabled states.
-    let stop_key = format!("stop-torrent-{}", sample_hash());
-    rt.click(&stop_key);
-    let _ = rt.frame(0.048);
-    assert!(matches!(
-        fake.history().last(),
-        Some(FakeRequest::Action {
-            action: ActionKind::StopTorrent(h),
-            ..
-        }) if h.full() == sample_hash()
-    ));
-    let tree = a11y_value(&rt);
-    let stopping_btn = find_nodes_by_role(&tree, "button")
-        .into_iter()
-        .find(|n| node_text(n).contains("Stopping"))
-        .expect("expected Stopping button");
-    assert!(is_disabled(stopping_btn));
-    assert!(fake.reply_next_action(Ok(ActionOutcome {
-        ok: true,
-        message: "stopped".to_owned(),
-    })));
-    let _ = rt.frame(0.052);
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(true))));
-    let _ = rt.frame(0.056);
-
-    rt.click("pause-torrent-file-7");
-    let _ = rt.frame(0.064);
-    assert!(matches!(
-        fake.history().last(),
-        Some(FakeRequest::Action {
-            action: ActionKind::PauseFile(id),
-            ..
-        }) if *id == FileId::new(7)
-    ));
-    let tree = a11y_value(&rt);
-    let pausing_btn = find_nodes_by_role(&tree, "button")
-        .into_iter()
-        .find(|n| node_text(n).contains("Pausing"))
-        .expect("expected Pausing button");
-    assert!(is_disabled(pausing_btn));
-    assert!(fake.reply_next_action(Ok(ActionOutcome {
-        ok: true,
-        message: "paused".to_owned(),
-    })));
-    let _ = rt.frame(0.068);
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(true))));
-    let _ = rt.frame(0.072);
-
-    rt.click("cancel-torrent-download-42");
-    let _ = rt.frame(0.080);
-    assert!(matches!(
-        fake.history().last(),
-        Some(FakeRequest::Action {
-            action: ActionKind::CancelDownload(id),
-            ..
-        }) if *id == DownloadId::new(42)
-    ));
-    let tree = a11y_value(&rt);
-    let cancelling_btn = find_nodes_by_role(&tree, "button")
-        .into_iter()
-        .find(|n| node_text(n).contains("Cancelling"))
-        .expect("expected Cancelling button");
-    assert!(is_disabled(cancelling_btn));
-    assert!(fake.reply_next_action(Ok(ActionOutcome {
-        ok: true,
-        message: "cancelled".to_owned(),
-    })));
-    let _ = rt.frame(0.084);
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(true))));
-    let _ = rt.frame(0.088);
-
-    // Stopped torrent + paused file expose Start and Resume with disabled pending states.
-    let stopped_torrent = TorrentDetailViewData::from_wire(TorrentDetailSnapshot {
-        info_hash: sample_hash().to_owned(),
-        name: "linux-iso".to_owned(),
-        state: "stopped".to_owned(),
-        meta_version: "v1".to_owned(),
-        have_pieces: 10,
-        staged_pieces: 0,
-        total_pieces: 20,
-        uploaded: 4096,
-        peer_count: 0,
-        piece_length: 1024,
-        total_size: 20480,
-        trackers: vec!["https://tracker.example/announce".to_owned()],
-        tracked_files: vec![ContributingFileDetail {
-            sha256: "ab".repeat(32),
-            file_id: 7,
-            file_index: 0,
-            path_in_torrent: "iso/linux.iso".to_owned(),
-            size: 10240,
-            have_pieces: 10,
-            total_pieces: 10,
-            paused: true,
-            disk_paths: vec!["/srv/media/linux.iso".to_owned()],
-        }],
-        downloading_files: Vec::new(),
-        inactive_files: Vec::new(),
-        status_detail: None,
-    });
-    fake.emit_data_changed();
-    let _ = rt.frame(0.092);
-    assert!(fake.reply_next_torrent(Ok(stopped_torrent)));
-    let _ = rt.frame(0.096);
-
-    rt.click(&format!("start-torrent-{}", sample_hash()));
-    let _ = rt.frame(0.100);
-    assert!(matches!(
-        fake.history().last(),
-        Some(FakeRequest::Action {
-            action: ActionKind::StartTorrent(h),
-            ..
-        }) if h.full() == sample_hash()
-    ));
-    let tree = a11y_value(&rt);
-    let starting_btn = find_nodes_by_role(&tree, "button")
-        .into_iter()
-        .find(|n| node_text(n).contains("Starting"))
-        .expect("expected Starting button");
-    assert!(is_disabled(starting_btn));
-    assert!(fake.reply_next_action(Ok(ActionOutcome {
-        ok: true,
-        message: "started".to_owned(),
-    })));
-    let _ = rt.frame(0.104);
-    assert!(fake.reply_next_torrent(Ok(TorrentDetailViewData::from_wire(
-        TorrentDetailSnapshot {
-            info_hash: sample_hash().to_owned(),
-            name: "linux-iso".to_owned(),
-            state: "stopped".to_owned(),
-            meta_version: "v1".to_owned(),
-            have_pieces: 10,
-            staged_pieces: 0,
-            total_pieces: 20,
-            uploaded: 4096,
-            peer_count: 0,
-            piece_length: 1024,
-            total_size: 20480,
-            trackers: vec!["https://tracker.example/announce".to_owned()],
-            tracked_files: vec![ContributingFileDetail {
-                sha256: "ab".repeat(32),
-                file_id: 7,
-                file_index: 0,
-                path_in_torrent: "iso/linux.iso".to_owned(),
-                size: 10240,
-                have_pieces: 10,
-                total_pieces: 10,
-                paused: true,
-                disk_paths: vec!["/srv/media/linux.iso".to_owned()],
-            }],
-            downloading_files: Vec::new(),
-            inactive_files: Vec::new(),
-            status_detail: None,
+        let fake = FakeBackend::new();
+        let route = InfoHashHex::new(sample_hash()).browse();
+        let mut rt = boot_runtime(&fake, route, (1280., 1000.), None);
+        let mut data = sample_torrent(true);
+        let page = Arc::make_mut(&mut data);
+        page.active.as_mut().unwrap().state = state.into();
+        page.torrents.rows[0].state = state.into();
+        assert!(fake.reply_next_library(Ok(data)));
+        let _ = rt.frame(0.032);
+        let dump = rt.accessibility_json().to_string();
+        for expected in [
+            "linux-iso",
+            sample_hash(),
+            "Verified pieces",
+            "10/20",
+            "4.0 KiB uploaded",
+            "2 peers",
+            "Staged pieces",
+            "Piece size",
+            "1.0 KiB",
+            "Copy info hash",
+            "20.0 KiB",
+            "Trackers",
+            "https://tracker.example",
+            "iso/linux.iso",
+            "downloading",
+            "iso/README.txt",
+            "Download",
+        ] {
+            assert!(dump.contains(expected), "missing detail text {expected}");
         }
-    ))));
-    let _ = rt.frame(0.108);
-
-    rt.click("resume-torrent-file-7");
-    let _ = rt.frame(0.112);
-    assert!(matches!(
-        fake.history().last(),
-        Some(FakeRequest::Action {
-            action: ActionKind::ResumeFile(id),
-            ..
-        }) if *id == FileId::new(7)
-    ));
-    let tree = a11y_value(&rt);
-    let resuming_btn = find_nodes_by_role(&tree, "button")
-        .into_iter()
-        .find(|n| node_text(n).contains("Resuming"))
-        .expect("expected Resuming button");
-    assert!(is_disabled(resuming_btn));
-    assert!(fake.reply_next_action(Ok(ActionOutcome {
-        ok: true,
-        message: "resumed".to_owned(),
-    })));
-    let _ = rt.frame(0.116);
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(false))));
-    let _ = rt.frame(0.120);
-
-    let links = find_nodes_by_role(&tree, "link");
-    assert!(
-        links.iter().any(|n| node_text(n) == "Browse"),
-        "expected file navigation link: {links:?}"
-    );
-    clear_event_subscription();
+        assert!(rt.find("browse-members").is_some() && rt.find("torrent-info").is_some());
+        rt.click(&format!(
+            "{}-torrent-{}",
+            verb.to_lowercase(),
+            sample_hash()
+        ));
+        let _ = rt.frame(0.048);
+        assert!(
+            matches!(fake.history().last(),Some(FakeRequest::Action { action: sent,.. }) if *sent==action)
+        );
+        assert!(
+            find_nodes_by_role(&a11y_value(&rt), "button")
+                .iter()
+                .any(|n| node_text(n).contains(busy) && is_disabled(n))
+        );
+        assert!(fake.reply_next_action(Ok(ActionOutcome {
+            ok: true,
+            message: "updated".into()
+        })));
+        let _ = rt.frame(0.064);
+        assert!(fake.reply_next_library(Ok(sample_torrent(true))));
+        let _ = rt.frame(0.080);
+        rt.click("member-1");
+        let _ = rt.frame(0.096);
+        assert!(rt.find("torrent-info").is_none());
+        assert!(rt.find("entry-1").is_some());
+        assert_eq!(fake.pending_count(), 0);
+        let tree = a11y_value(&rt);
+        let bars = find_nodes_by_role(&tree, "progress-indicator");
+        assert_eq!(bars.len(), 1);
+        assert!(node_text(bars[0]).contains("iso/sha256.txt"));
+        assert_eq!(
+            bars[0].get("value").and_then(Value::as_str),
+            Some("50.0% — 500 B / 1000 B")
+        );
+        assert!(tree.to_string().contains("3 peers"));
+        rt.click("cancel-entry-42");
+        let _ = rt.frame(0.112);
+        assert!(
+            matches!(fake.history().last(),Some(FakeRequest::Action{action:ActionKind::CancelDownload(id),..}) if *id==DownloadId::new(42))
+        );
+        assert!(
+            find_nodes_by_role(&a11y_value(&rt), "button")
+                .iter()
+                .any(|n| node_text(n).contains("Cancelling") && is_disabled(n))
+        );
+        assert!(fake.reply_next_action(Ok(ActionOutcome {
+            ok: true,
+            message: "cancelled".into()
+        })));
+        let _ = rt.frame(0.128);
+        assert!(fake.reply_next_library(Ok(sample_torrent(false))));
+        let _ = rt.frame(0.144);
+        assert!(rt.find("cancel-entry-42").is_none());
+        assert!(rt.find("select-1").is_some());
+        clear_event_subscription();
+    }
 }
 
 #[test]
@@ -1074,11 +949,11 @@ fn url_navigation_and_back_forward_history() {
     assert_eq!(
         rt.take_history_requests(),
         vec![HistoryRequest {
-            url: format!("http://localhost:3000/torrents/{}", sample_hash()),
+            url: format!("http://localhost:3000/?torrent={}&info=true", sample_hash()),
             action: HistoryAction::Push,
         }]
     );
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(false))));
+    assert!(fake.reply_next_library(Ok(sample_torrent(false))));
     let _ = rt.frame(0.064);
     assert!(rt.accessibility_json().to_string().contains("Trackers"));
 
@@ -1100,7 +975,7 @@ fn url_navigation_and_back_forward_history() {
     assert!(rt.notify_popstate(&detail_url));
     let _ = rt.frame(0.112);
     assert!(rt.take_history_requests().is_empty());
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(false))));
+    assert!(fake.reply_next_library(Ok(sample_torrent(false))));
     let _ = rt.frame(0.128);
     assert!(rt.accessibility_json().to_string().contains("Trackers"));
 
@@ -1218,13 +1093,18 @@ fn all_four_mutations_disable_pending_buttons_and_show_status_or_alert_toasts() 
     );
     assert!(tree.to_string().contains("seeding loop unavailable"));
 
-    // Navigate to torrent detail for mutations 3 and 4.
+    // Open the linked file from a legacy torrent URL for mutations 3 and 4.
     assert!(rt.notify_url_change(&format!("http://localhost:3000/torrents/{}", sample_hash())));
     let _ = rt.frame(0.128);
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(false))));
+    assert!(fake.reply_next_library(Ok(sample_torrent(false))));
     let _ = rt.frame(0.144);
 
     // 3. Detach file from torrent.
+    rt.click("member-0");
+    assert!(fake.reply_next_library(Ok(browse::shared(false))));
+    let _ = rt.frame(0.148);
+    rt.click("manage-file");
+    let _ = rt.frame(0.152);
     rt.click("detach-torrent-file-7");
     let _ = rt.frame(0.160);
     assert!(matches!(
@@ -1250,18 +1130,20 @@ fn all_four_mutations_disable_pending_buttons_and_show_status_or_alert_toasts() 
             .to_string()
             .contains("detached 1 file(s) from torrent")
     );
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(false))));
+    assert!(fake.reply_next_library(Ok(sample_torrent(false))));
     let _ = rt.frame(0.192);
 
     // 4. Download inactive torrent file.
-    rt.click("download-file-2");
+    rt.click("member-2");
+    let _ = rt.frame(0.2);
+    rt.click("download-entry");
     let _ = rt.frame(0.208);
     assert!(matches!(
         fake.history().last(),
         Some(FakeRequest::Action {
-            action: ActionKind::DownloadFile { hash, file_index },
+            action: ActionKind::DownloadFiles { hash, file_indices },
             ..
-        }) if hash.full() == sample_hash() && *file_index == FileIndex::new(2)
+        }) if hash.full() == sample_hash() && file_indices == &[2]
     ));
     let tree = a11y_value(&rt);
     let pending_btn = find_nodes_by_role(&tree, "button")
@@ -1313,7 +1195,7 @@ fn refresh_coalescer_drops_stale_epoch_and_coalesces_events() {
         status: 500,
         message: "stale".to_owned(),
     })));
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(false))));
+    assert!(fake.reply_next_library(Ok(sample_torrent(false))));
     let _ = rt.frame(0.112);
     let dump = rt.accessibility_json().to_string();
     assert!(dump.contains("linux-iso"));
@@ -1322,11 +1204,11 @@ fn refresh_coalescer_drops_stale_epoch_and_coalesces_events() {
 }
 
 #[test]
-fn bounded_download_poll_runs_only_while_downloading_on_detail_and_activity() {
+fn bounded_download_poll_runs_only_while_downloading_in_browse_and_activity() {
     let fake = FakeBackend::new();
-    let detail_route = Route::TorrentDetail(InfoHashHex::new(sample_hash()));
+    let detail_route = InfoHashHex::new(sample_hash()).browse();
     let mut rt = boot_runtime(&fake, detail_route, (1280.0, 800.0), None);
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(false))));
+    assert!(fake.reply_next_library(Ok(sample_torrent(false))));
     let _ = rt.frame(0.032);
     // No downloads -> advancing time triggers zero refreshes.
     let _ = rt.frame(5.0);
@@ -1335,7 +1217,7 @@ fn bounded_download_poll_runs_only_while_downloading_on_detail_and_activity() {
     // Reload with active download -> poll arms at ~1.5s and refreshes once due.
     fake.emit_data_changed();
     let _ = rt.frame(5.016);
-    assert!(fake.reply_next_torrent(Ok(sample_torrent(true))));
+    assert!(fake.reply_next_library(Ok(sample_torrent(true))));
     let _ = rt.frame(5.1);
     assert_eq!(fake.pending_count(), 0);
     let _ = rt.frame(7.0);
@@ -1371,14 +1253,15 @@ fn bounded_download_poll_runs_only_while_downloading_on_detail_and_activity() {
 #[test]
 fn error_and_not_found_states_render_explicitly() {
     let fake = FakeBackend::new();
-    let detail_route = Route::TorrentDetail(InfoHashHex::new(sample_hash()));
+    let detail_route = InfoHashHex::new(sample_hash()).browse();
     let mut rt = boot_runtime(&fake, detail_route, (1280.0, 800.0), None);
-    assert!(fake.reply_next_torrent(Err(BackendError::NotFound("torrent not found".to_owned()))));
+    assert!(fake.reply_next_library(Ok(Arc::new(Default::default()))));
     let _ = rt.frame(0.032);
     let tree = a11y_value(&rt);
     assert!(!find_nodes_by_role(&tree, "alert").is_empty());
-    assert!(tree.to_string().contains("Torrent not found"));
-    assert!(tree.to_string().contains("torrent not found"));
+    assert!(tree.to_string().contains("Torrent no longer available"));
+    rt.click("reset-contents");
+    assert_eq!(rt.state.route(), &Route::home());
     clear_event_subscription();
 }
 
@@ -1530,10 +1413,10 @@ fn late_upload_reply_after_close_or_navigation_does_not_force_navigate() {
     rt2.click("submit-upload");
     let _ = rt2.frame(0.056);
 
-    let other_route = Route::TorrentDetail(InfoHashHex::new(other_hash()));
+    let other_route = InfoHashHex::new(other_hash()).browse();
     assert!(rt2.notify_url_change(&format!("http://localhost:3000/torrents/{}", other_hash())));
     let _ = rt2.frame(0.064);
-    assert!(fake2.reply_next_torrent(Ok(sample_torrent(false))));
+    assert!(fake2.reply_next_library(Ok(sample_torrent(false))));
     let _ = rt2.frame(0.072);
     assert_eq!(rt2.state.route(), &other_route);
 

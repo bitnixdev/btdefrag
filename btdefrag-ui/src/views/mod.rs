@@ -5,7 +5,6 @@ mod files;
 mod navigation;
 mod scans;
 mod settings;
-mod torrent_detail;
 
 use rune::{Align, Color, Cx, El, Tx, col, el, icon, row};
 use rune_kit_core::{Kit, Loader, Progress, Toast, ToastRegion, root};
@@ -18,7 +17,6 @@ use std::sync::Arc;
 pub use activity::ActivityView;
 pub use browse::Browse;
 pub use settings::SettingsView;
-pub use torrent_detail::TorrentDetailView;
 
 pub trait View {
     fn element(&self, state: &UiState, cx: &mut Cx<UiState>, kit: &Kit) -> El;
@@ -34,7 +32,6 @@ impl View for PageShell {
         let page: &dyn View = match state.route() {
             Route::Browse(_) => &Browse,
             Route::Activity => &ActivityView,
-            Route::TorrentDetail(_) => &TorrentDetailView,
             Route::Settings => &SettingsView,
             Route::NotFound(path) => &NotFoundView::new(path),
         };

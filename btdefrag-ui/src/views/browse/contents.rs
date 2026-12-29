@@ -1,15 +1,20 @@
 use super::*;
 use btdefrag_web_types::{BrowseMember, BrowsePieces, BrowseTorrent};
 
-fn details(t: &BrowseTorrent, p: Palette) -> El {
-    let hash = InfoHashHex::new(&t.info_hash);
-    button("Details", p)
-        .key("torrent-details")
-        .label("Torrent details")
-        .help("Seeding controls, tracker status and file actions")
-        .on_press(move |s: &mut UiState, tx: &mut Tx| {
-            s.open_torrent(hash.clone(), tx);
-        })
+fn details(p: Palette, open: bool) -> El {
+    go(
+        button("Details", p)
+            .key("torrent-details")
+            .label("Torrent details")
+            .a11y_selected(open)
+            .fill(if open { p.selected } else { p.base })
+            .help(if open {
+                "Hide torrent details"
+            } else {
+                "Show seeding controls, piece counts and trackers in the inspector"
+            }),
+        Go::Info(!open),
+    )
 }
 
 fn piece_count(pieces: BrowsePieces, p: Palette) -> El {
@@ -36,6 +41,7 @@ fn heading(
     p: Palette,
     w: f32,
     compact: bool,
+    open: bool,
 ) -> El {
     let status = TorrentStatus::parse(&t.state);
     let ink = p.swarm(status);
@@ -45,14 +51,14 @@ fn heading(
     }
     title = title
         .child(clipped(&t.name, if w < 450. { TITLE } else { HEADING }, p.ink).truncate_middle());
-    if w > 425. {
+    if w > 425. && !t.meta_version.is_empty() {
         title = title.child(label(
             TorrentMetaVersion::parse(&t.meta_version).label(),
             STRONG,
             p.dim,
         ));
     }
-    title = title.child(el().grow(1.)).child(details(t, p));
+    title = title.child(el().grow(1.)).child(details(p, open));
     let mut summary = row()
         .w_full()
         .items_center()
@@ -205,8 +211,42 @@ pub(super) fn pane(
             pane_message("Torrent no longer available", p).child(reset(p).key("reset-contents"))
         };
     };
+    let status = TorrentStatus::parse(&t.state);
+    if status.is_pending_magnet() {
+        let (title, message) = match status {
+            TorrentStatus::Failed => (
+                "Metadata unavailable",
+                "No files to show. Check the error in Details.",
+            ),
+            TorrentStatus::AwaitingRegistration => (
+                "Metadata verified",
+                "Files will appear when registration finishes.",
+            ),
+            _ => (
+                "Fetching metadata",
+                "Files will appear when the magnet resolves.",
+            ),
+        };
+        let mut body = flex().h_full();
+        if compact {
+            body = body.child(
+                row()
+                    .w_full()
+                    .px(12.)
+                    .py(8.)
+                    .items_center()
+                    .child(show("Results", Pane::Results, p).key("show-results"))
+                    .child(el().grow(1.))
+                    .child(details(p, false)),
+            );
+        }
+        return body.child(pane_message(title, p).child(label(message, BODY, p.dim).wrap()));
+    }
     let pieces = page.pieces.filter(|c| c.total > 0);
-    let mut body = flex().h_full().child(heading(t, pieces, p, w, compact));
+    let open = q.info && !s.selection().reviewing() && s.selection().entry(page).is_none();
+    let mut body = flex()
+        .h_full()
+        .child(heading(t, pieces, p, w, compact, open));
     if !page
         .torrents
         .rows
@@ -274,7 +314,7 @@ pub(super) fn pane(
             .scroll(Default::default());
         let inspected = s.selection().entry(page);
         for m in &page.members.rows {
-            let active = if s.selection().reviewing() {
+            let active = if s.selection().reviewing() || (q.info && inspected.is_none()) {
                 false
             } else if let Some(entry) = inspected {
                 m.index == entry.index

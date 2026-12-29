@@ -6,6 +6,7 @@ mod header;
 mod inspector;
 mod results;
 mod selection;
+mod torrent;
 
 pub(super) use header::input;
 

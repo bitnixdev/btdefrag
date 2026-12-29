@@ -177,9 +177,19 @@ pub(super) fn pane(
         .border_sides([0., 0., 0., 1.], p.line);
     if compact {
         let back = if q.view == BrowseView::Files {
-            Pane::Results
+            show("Back to files", Pane::Results, p)
+        } else if q.info {
+            if page
+                .active
+                .as_ref()
+                .is_none_or(|t| TorrentStatus::parse(&t.state).is_pending_magnet())
+            {
+                go(button("Back to results", p), Go::Reset)
+            } else {
+                go(button("Back to files", p), Go::Info(false))
+            }
         } else {
-            Pane::Contents
+            show("Back to files", Pane::Contents, p)
         };
         panel = panel.child(
             row()
@@ -187,17 +197,26 @@ pub(super) fn pane(
                 .h(40.)
                 .px(12.)
                 .items_center()
-                .child(show("Back to files", back, p).key("back-to-files")),
+                .child(back.key("back-to-files")),
         );
     }
     if let Some(t) = &page.active {
         let choices = selection::Choices::new(s, t, kit);
-        if s.selection().reviewing() {
+        let show_checks = !compact
+            && !q.info
+            && q.file.is_empty()
+            && page.inspector.is_none()
+            && s.selection().entry(page).is_none()
+            && s.selection().len() > 0;
+        if s.selection().reviewing() || show_checks {
             return panel.child(choices.review(p));
         }
         if let Some(entry) = s.selection().entry(page) {
             return panel.child(choices.inspector(entry, p));
         }
+    }
+    if q.info && q.view == BrowseView::Torrents {
+        return panel.child(torrent::pane(s, page, kit, p, compact));
     }
     let Some(i) = page.inspector.as_ref() else {
         return panel.child(pane_message(

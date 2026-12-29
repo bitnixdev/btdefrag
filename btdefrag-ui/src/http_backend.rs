@@ -2,8 +2,8 @@ use std::cell::RefCell;
 
 use btdefrag_web_types::{
     ActionOutcome, ActivitySnapshot, AddMagnetOutcome, AddMagnetRequest, DownloadFilesRequest,
-    ScanDirectoryRequest, TorrentDetailSnapshot, TrackerListSettingsOutcome,
-    TrackerListSettingsSnapshot, UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
+    ScanDirectoryRequest, TrackerListSettingsOutcome, TrackerListSettingsSnapshot,
+    UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
 };
 use js_sys::Uint8Array;
 use js_sys::futures::{JsFuture, spawn_local};
@@ -19,7 +19,7 @@ use crate::backend::{
     Invalidation,
 };
 use crate::domain::{
-    ActionKind, ActivityViewData, InfoHashHex, TorrentDetailViewData, TrackerListSettingsViewData,
+    ActionKind, ActivityViewData, InfoHashHex, TrackerListSettingsViewData,
     parse_http_error_message,
 };
 
@@ -249,20 +249,6 @@ impl Backend for HttpBackend {
                 .await
                 .map(ActivityViewData::from_wire);
             reply(BackendReply::Activity {
-                epoch,
-                initial,
-                result,
-            });
-        });
-    }
-
-    fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink) {
-        let url = hash.api_path();
-        spawn_local(async move {
-            let result = request_json::<TorrentDetailSnapshot>("GET", &url)
-                .await
-                .map(TorrentDetailViewData::from_wire);
-            reply(BackendReply::Torrent {
                 epoch,
                 initial,
                 result,

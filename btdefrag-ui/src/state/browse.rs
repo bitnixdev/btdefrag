@@ -1,6 +1,6 @@
 //! A route owns the filters, selections and opaque page keys. Only short-lived
 //! interaction state (draft text, small-screen panes and timers) stays here.
-use super::{InfoHashHex, Route, TextEdit, Tx, UiState};
+use super::{Route, TextEdit, Tx, UiState};
 use btdefrag_web_types::{BrowsePage, BrowseQuery, BrowseView, FileFilter, MemberFilter};
 use std::time::Duration;
 
@@ -34,6 +34,7 @@ pub(crate) enum BrowseAction {
     Search(String, String),
     Within(String),
     Torrent(String),
+    Info(bool),
     File(String),
     Source { torrent: String, file: String },
     Subset(MemberFilter),
@@ -66,6 +67,7 @@ impl BrowseAction {
         if matches!(
             self,
             File(_)
+                | Info(_)
                 | Within(_)
                 | Subset(_)
                 | Page(Window::Members | Window::Sources | Window::Paths, _)
@@ -92,6 +94,9 @@ impl BrowseAction {
             Source { torrent, file } => {
                 if q.view == BrowseView::Files {
                     q.view = BrowseView::Torrents;
+                    if q.has == FileFilter::Unmatched {
+                        q.has = FileFilter::Any;
+                    }
                     q.results.clear();
                 }
                 if selected() != Some(&file) {
@@ -105,6 +110,10 @@ impl BrowseAction {
                 q.subset = MemberFilter::All;
                 return q;
             }
+            Info(show) => {
+                q.info = show;
+                return q;
+            }
             Within(term) => {
                 clear_file(&mut q);
                 q.members.clear();
@@ -112,6 +121,7 @@ impl BrowseAction {
                 return q;
             }
             Subset(subset) => {
+                q.info = false;
                 clear_file(&mut q);
                 q.members.clear();
                 q.subset = subset;
@@ -123,6 +133,7 @@ impl BrowseAction {
                 return q;
             }
             File(sha) => {
+                q.info = false;
                 clear_file(&mut q);
                 q.file = sha;
                 return q;
@@ -234,7 +245,7 @@ impl BrowseControls {
         &mut self,
         old: &Route,
         new: &Route,
-        active: Option<&str>,
+        current: Option<&BrowsePage>,
         tx: &mut Tx,
     ) {
         self.debounce = None;
@@ -253,11 +264,20 @@ impl BrowseControls {
                 || q.has != next.has
                 || q.state != next.state
         });
-        // Pinning the implicitly displayed torrent for a link to a file
-        // must leave the current page mounted at its original scroll offset.
+        // Opening an inspector pins the implicit first result. Browser Back
+        // can unpin that same result without remounting or scrolling its files.
         let changed_torrent = prev.is_none_or(|q| {
             q.torrent != next.torrent
-                && !active.is_some_and(|hash| hash.eq_ignore_ascii_case(&next.torrent))
+                && !current.is_some_and(|page| {
+                    let target = if next.torrent.is_empty() {
+                        page.torrents.rows.first().map(|t| &t.info_hash)
+                    } else {
+                        Some(&next.torrent)
+                    };
+                    page.active.as_ref().is_some_and(|t| {
+                        target.is_some_and(|hash| hash.eq_ignore_ascii_case(&t.info_hash))
+                    })
+                })
         });
         let reset_members = reset_list
             || changed_torrent
@@ -284,7 +304,9 @@ impl BrowseControls {
     }
 
     fn destination(q: &BrowseQuery) -> Pane {
-        if !q.file.is_empty() && (q.view == BrowseView::Files || q.subset != MemberFilter::All) {
+        if (q.info && q.view == BrowseView::Torrents)
+            || !q.file.is_empty() && (q.view == BrowseView::Files || q.subset != MemberFilter::All)
+        {
             Pane::Inspector
         } else if !q.torrent.is_empty() && q.view == BrowseView::Torrents {
             Pane::Contents
@@ -371,16 +393,6 @@ impl UiState {
         Route::browse(self.view.controls.browse.last.clone())
     }
 
-    pub(crate) fn verified_files_route(&self, torrent: &InfoHashHex) -> Route {
-        let mut q = self.view.controls.browse.last.clone();
-        if q.view != BrowseView::Torrents {
-            q = BrowseAction::View(BrowseView::Torrents).apply(q, None);
-        }
-        let mut q = BrowseAction::Torrent(torrent.full().to_owned()).apply(q, None);
-        q.subset = MemberFilter::HasPieces;
-        Route::browse(q)
-    }
-
     pub(crate) fn pane(&self) -> Pane {
         self.view.controls.browse.pane
     }
@@ -400,17 +412,26 @@ impl UiState {
         if self.browse_update().is_some()
             && matches!(
                 action,
-                Page(..) | File(_) | Torrent(_) | Source { .. } | Location(_) | Subset(_)
+                Page(..)
+                    | File(_)
+                    | Info(true)
+                    | Torrent(_)
+                    | Source { .. }
+                    | Location(_)
+                    | Subset(_)
             )
         {
             return;
         }
         self.view.controls.selection.reset_inspector();
         let pane = match &action {
-            File(_) | Page(Window::Paths | Window::Sources, _) => Pane::Inspector,
-            Torrent(_) | Within(_) | Subset(_) | Source { .. } | Page(Window::Members, _) => {
-                Pane::Contents
-            }
+            File(_) | Info(true) | Page(Window::Paths | Window::Sources, _) => Pane::Inspector,
+            Torrent(_)
+            | Info(false)
+            | Within(_)
+            | Subset(_)
+            | Source { .. }
+            | Page(Window::Members, _) => Pane::Contents,
             Page(Window::Folders, _) => self.pane(),
             Folder(_) if self.pane() == Pane::Folders => Pane::Folders,
             _ => Pane::Results,

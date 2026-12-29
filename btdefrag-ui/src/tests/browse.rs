@@ -7,7 +7,7 @@ use btdefrag_web_types::{
     BrowseWindow, FileFilter, LocationSnapshot, LocationState, MemberFilter, SourceLink,
 };
 
-fn shared(paused: bool) -> Arc<BrowsePage> {
+pub(super) fn shared(paused: bool) -> Arc<BrowsePage> {
     let path = "/atlas/renamed.iso";
     let file = BrowseFile {
         id: 7,
@@ -586,47 +586,50 @@ fn shared_navigation_restores_the_selected_file_after_detail_and_settings_errors
 }
 
 #[test]
-fn torrent_details_reach_piece_matches_and_trackers_across_a_long_manifest() {
-    for width in [320., 390., 820., 1280.] {
+fn torrent_inspection_keeps_the_file_window_and_closes_back_to_the_selection() {
+    for width in [320., 390., 820., 940., 1280.] {
         let fake = FakeBackend::new();
         let q = BrowseQuery {
             folder: "/atlas/".into(),
             q: "linux".into(),
+            within: "iso".into(),
             torrent: sample_hash().into(),
             file: "ab".repeat(32),
             results: ">Set A".into(),
             members: ">64".into(),
+            paths: ">11".into(),
+            sources: ">15".into(),
             subset: MemberFilter::All,
             ..Default::default()
         };
         let mut rt = boot(&fake, Route::browse(q.clone()), width);
-        rt.click("torrent-details");
-        let mut data = sample_torrent(false);
-        let list = &mut Arc::make_mut(&mut data).inactive_files;
-        let first = list[0].clone();
-        list.extend((3..512).map(|i| crate::domain::InactiveFileItem {
-            file_index: FileIndex::new(i),
-            path_in_torrent: format!("folder/file-{i}.bin"),
-            ..first.clone()
-        }));
-        assert!(fake.reply_next_torrent(Ok(data)));
-        let _ = rt.frame(0.064);
-        assert!(
-            !rt.accessibility_json()
-                .to_string()
-                .contains("folder/file-256.bin")
-        );
-        if width < 840. {
-            rt.click("torrent-info-jump");
-            rt.click("download-file-511");
-            assert!(matches!(
-                fake.history().last(),
-                Some(FakeRequest::Action {
-                    action: ActionKind::DownloadFile { hash, file_index },
-                    ..
-                }) if hash.full() == sample_hash() && *file_index == FileIndex::new(511)
-            ));
-            rt.click("torrent-back-to-files");
+        let info = BrowseQuery {
+            info: true,
+            ..q.clone()
+        };
+        for i in 0..2 {
+            rt.click("torrent-details");
+            assert_eq!(latest(&fake), info);
+            assert!(fake.reply_next_library(Ok(sample_torrent(false))));
+            let _ = rt.frame(0.064 + i as f64 * 0.1);
+            assert!(rt.find("torrent-info").is_some());
+            assert!(rt.find("copy-tracker-0").is_some());
+            if width >= 900. {
+                assert!(rt.find("member-2").is_some());
+                assert!(rt.find("torrent-filter").is_some());
+            }
+            if i == 0 {
+                rt.click(if width >= 900. {
+                    "close-torrent"
+                } else {
+                    "back-to-files"
+                });
+                assert_eq!(latest(&fake), q);
+                assert!(fake.reply_next_library(Ok(shared(false))));
+                let _ = rt.frame(0.096);
+                assert!(rt.find("member-0").is_some());
+                assert!(rt.find("torrent-info").is_none());
+            }
         }
         rt.click("torrent-has-pieces");
         assert_eq!(
@@ -635,6 +638,8 @@ fn torrent_details_reach_piece_matches_and_trackers_across_a_long_manifest() {
                 subset: MemberFilter::HasPieces,
                 file: String::new(),
                 members: String::new(),
+                paths: String::new(),
+                sources: String::new(),
                 ..q
             }
         );
@@ -642,71 +647,138 @@ fn torrent_details_reach_piece_matches_and_trackers_across_a_long_manifest() {
 }
 
 #[test]
-fn torrent_filter_finds_offscreen_paths_and_keeps_the_original_download_target() {
-    for width in [320., 840., 1280.] {
+fn pending_magnets_poll_until_resolved_and_close_when_removed() {
+    for (state, callout, polling) in [
+        ("fetching_metadata", "magnet-resolving-callout", true),
+        ("awaiting_registration", "magnet-resolving-callout", true),
+        ("failed", "magnet-failed-callout", false),
+    ] {
         let fake = FakeBackend::new();
-        let route = Route::TorrentDetail(InfoHashHex::new(sample_hash()));
-        let mut rt = boot_runtime(&fake, route.clone(), (width, 1000.), None);
-        let mut data = sample_torrent(true);
-        let list = &mut Arc::make_mut(&mut data).inactive_files;
-        let file = list[0].clone();
-        list.extend((3..5907).map(|i| crate::domain::InactiveFileItem {
-            file_index: FileIndex::new(i),
-            path_in_torrent: format!("images/copy-{i}.iso"),
-            ..file.clone()
-        }));
-        assert!(fake.reply_next_torrent(Ok(Arc::clone(&data))));
+        let mut data = sample_torrent(false);
+        let p = Arc::make_mut(&mut data);
+        p.active.as_mut().unwrap().state = state.into();
+        p.members.rows.clear();
+        p.torrents.rows.clear();
+        p.details.as_mut().unwrap().status_detail = Some("Metadata progress".into());
+        let route = InfoHashHex::new(sample_hash()).browse();
+        let mut rt = boot_runtime(&fake, route, (1280., 770.), None);
+        assert!(fake.reply_next_library(Ok(data.clone())));
         let _ = rt.frame(0.032);
-        for (query, visible, hidden) in [
-            (" /SRV/media ", "iso/linux.iso", "iso/sha256.txt"),
-            ("ABABAB", "iso/linux.iso", "iso/README.txt"),
-            ("Sha256", "iso/sha256.txt", "iso/linux.iso"),
-            ("missing", "No matching files", "iso/README.txt"),
-            ("copy-59.", "images/copy-59.iso", "images/copy-590.iso"),
-            ("COPY-5906", "images/copy-5906.iso", "iso/linux.iso"),
-        ] {
-            assert!(
-                rt.find("torrent-filter").is_some(),
-                "missing filter at {width}"
-            );
-            rt.click("torrent-filter");
-            rt.key(rune::KeyEvent {
-                key: rune::Key::Text(query.into()),
-                mods: Default::default(),
-            });
-            let _ = rt.frame(0.064);
-            let dump = rt.accessibility_json().to_string();
-            assert!(
-                dump.contains(visible) && !dump.contains(hidden),
-                "{width} {query}"
-            );
-            assert_eq!(rt.state.route(), &route);
-            if query != "COPY-5906" {
-                rt.click_by_role("button", "Clear torrent filter");
-                let _ = rt.frame(0.08);
-                assert!(rt.find("pause-torrent-file-7").is_some());
-            }
+        assert!(rt.find(callout).is_some());
+        assert!(rt.find("torrent-has-pieces").is_none());
+        let _ = rt.frame(0.048);
+        let _ = rt.frame(2.);
+        assert_eq!(fake.pending_count(), usize::from(polling), "{state}");
+        if polling {
+            assert!(fake.reply_next_library(Ok(data)));
+            let _ = rt.frame(0.032);
         }
-        assert_eq!(fake.pending_count(), 0);
-        // A refresh can move a matching file to a different position.
-        Arc::make_mut(&mut data).inactive_files.reverse();
-        rt.update(|s, _| {
-            s.invalidate(crate::backend::Invalidation::Page);
-        });
-        assert!(fake.reply_next_torrent(Ok(data)));
-        let _ = rt.frame(0.1);
-        rt.click("download-file-5906");
-        assert!(matches!(fake.history().last(),
-            Some(FakeRequest::Action {action: ActionKind::DownloadFile { hash, file_index },..})
-            if hash.full() == sample_hash() && *file_index == FileIndex::new(5906)
-        ));
+        rt.click(&format!("cancel-magnet-{}", sample_hash()));
+        let _ = rt.frame(0.032);
+        assert!(matches!(fake.history().last(), Some(FakeRequest::Action {
+            action: ActionKind::CancelMagnet(h), ..
+        }) if h.full() == sample_hash()));
+        assert!(fake.reply_next_action(Ok(ActionOutcome {
+            ok: true,
+            message: "Removed".into()
+        })));
+        let _ = rt.frame(0.032);
+        assert_eq!(rt.state.route(), &Route::home());
+        assert_eq!(latest(&fake), BrowseQuery::default());
+        clear_event_subscription();
     }
 }
 
 #[test]
-fn piece_links_drop_file_only_filters_and_cursors_when_switching_views() {
+fn opening_and_closing_details_does_not_remount_the_implicit_first_result() {
     let fake = FakeBackend::new();
-    let files = BrowseQuery {
+    let mut rt = boot(&fake, Route::home(), 1440.);
+    rt.click("torrent-details");
+    let _ = rt.frame(0.048);
+    assert_eq!(latest(&fake).torrent, sample_hash());
+    assert!(latest(&fake).info);
+    assert!(rt.find("member-0").is_some());
+    assert!(fake.reply_next_library(Ok(sample_torrent(true))));
+    let _ = rt.frame(0.064);
+    assert!(rt.notify_popstate("http://localhost:3000/"));
+    let _ = rt.frame(0.08);
+    assert!(rt.find("member-0").is_some());
+    assert!(rt.find("members-loading").is_none());
+    assert!(fake.reply_next_library(Ok(shared(false))));
+    let _ = rt.frame(0.096);
+    assert!(rt.find("manage-file").is_some());
+}
+
+#[test]
+fn torrent_filter_submits_a_scoped_search_and_uses_the_returned_original_index() {
+    for width in [320., 840., 1280.] {
+        let fake = FakeBackend::new();
+        let q = BrowseQuery {
+            torrent: sample_hash().into(),
+            ..Default::default()
+        };
+        let mut rt = boot(&fake, Route::browse(q.clone()), width);
+        for (i, term) in [" /SRV/media ", "ABABAB", "missing", "COPY-5906"]
+            .into_iter()
+            .enumerate()
+        {
+            let now = 0.08 + i as f64;
+            rt.click("torrent-filter");
+            for key in [rune::Key::Text(term.into()), rune::Key::Enter] {
+                rt.key(rune::KeyEvent {
+                    key,
+                    mods: Default::default(),
+                });
+            }
+            let _ = rt.frame(now);
+            assert_eq!(
+                latest(&fake),
+                BrowseQuery {
+                    within: term.trim().into(),
+                    ..q.clone()
+                }
+            );
+            let mut data = shared(false);
+            let page = Arc::make_mut(&mut data);
+            if term == "missing" {
+                page.members.rows.clear();
+                page.inspector = None;
+            } else if term == "COPY-5906" {
+                let m = &mut page.members.rows[0];
+                m.index = 5906;
+                m.path = "images/copy-5906.iso".into();
+                m.file = None;
+                m.disk_path = None;
+                page.inspector = None;
+            }
+            assert!(fake.reply_next_library(Ok(data)));
+            let _ = rt.frame(now + 0.02);
+            if term == "missing" {
+                assert!(
+                    rt.accessibility_json()
+                        .to_string()
+                        .contains("No files match this search")
+                );
+            }
+            if term != "COPY-5906" {
+                rt.click_by_role("button", "Clear torrent filter");
+                assert_eq!(latest(&fake), q);
+                assert!(fake.reply_next_library(Ok(shared(false))));
+                let _ = rt.frame(now + 0.04);
+            }
+        }
+        rt.click("member-5906");
+        let _ = rt.frame(3.2);
+        rt.click("download-entry");
+        assert!(matches!(fake.history().last(),Some(FakeRequest::Action{
+            action:ActionKind::DownloadFiles{hash,file_indices},..
+        }) if hash.full()==sample_hash() && file_indices==&[5906]));
+    }
+}
+
+#[test]
+fn a_source_jump_drops_file_only_conditions_before_showing_pieces() {
+    let q = BrowseQuery {
         view: BrowseView::Files,
         has: FileFilter::Unmatched,
         results: ">disk".into(),
@@ -716,16 +788,19 @@ fn piece_links_drop_file_only_filters_and_cursors_when_switching_views() {
         folder: "/atlas/".into(),
         ..Default::default()
     };
-    let rt = boot(&fake, Route::browse(files), 390.);
+    let source = Go::Source {
+        torrent: sample_hash().into(),
+        file: q.file.clone(),
+    }
+    .apply(q, Some(&shared(false)));
     assert_eq!(
-        rt.state
-            .verified_files_route(&sample_torrent(false).info_hash),
-        Route::browse(BrowseQuery {
+        Go::Subset(MemberFilter::HasPieces).apply(source, None),
+        BrowseQuery {
             folder: "/atlas/".into(),
             torrent: sample_hash().into(),
             subset: MemberFilter::HasPieces,
             ..Default::default()
-        })
+        }
     );
 }
 
