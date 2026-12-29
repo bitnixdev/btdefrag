@@ -32,20 +32,18 @@ impl View for Browse {
         let body = match s.library() {
             LoadState::Ready(page) if s.pane() == Pane::Scans => scans(s, page, kit, p, width),
             LoadState::Ready(page) => layout(s, q, page, kit, p, width),
-            LoadState::Idle | LoadState::Loading => message("Opening library…", p),
+            LoadState::Idle | LoadState::Loading => super::loading(kit, "Opening library…"),
             LoadState::NotFound(err) | LoadState::Unavailable(err) | LoadState::Error(err) => {
-                message("Couldn’t load the library", p)
-                    .child(label(err, BODY, p.bad).wrap_anywhere())
-                    .child(
-                        row()
-                            .gap(10.)
-                            .child(button("Retry", p).key("browse-retry").on_press(
-                                |s: &mut UiState, tx: &mut Tx| {
-                                    s.navigate(s.route().clone(), false, tx);
-                                },
-                            ))
-                            .child(reset(p)),
-                    )
+                let mut actions = row().gap(10.).child(super::retry().key("browse-retry"));
+                if q != &BrowseQuery::default() {
+                    actions = actions.child(reset(p));
+                }
+                super::page_message(super::problem(
+                    "Couldn’t load the library",
+                    err,
+                    p.bad,
+                    actions,
+                ))
             }
         };
         flex()

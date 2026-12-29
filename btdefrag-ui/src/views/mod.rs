@@ -7,7 +7,7 @@ mod scans;
 mod settings;
 mod torrent_detail;
 
-use rune::{Color, Cx, El, Tx, col, el, icon, row};
+use rune::{Align, Color, Cx, El, Tx, col, el, icon, row};
 use rune_kit_core::{Kit, Loader, Progress, Toast, ToastRegion, root};
 
 use crate::domain::{DownloadStatus, Route, ToastNotice};
@@ -211,8 +211,10 @@ fn loading(kit: &Kit, message: &str) -> El {
         .items_center()
         .justify_center()
         .gap(8.)
-        .child(Loader::new().color(p.accent).build(kit))
-        .child(label(message, NAME, p.dim))
+        .role("status")
+        .label(message)
+        .child(Loader::new().color(p.accent).build(kit).a11y_hidden())
+        .child(label(message, NAME, p.dim).a11y_hidden())
 }
 
 fn notice(title: &str, detail: &str, ink: Color) -> El {
@@ -223,19 +225,57 @@ fn notice(title: &str, detail: &str, ink: Color) -> El {
         .child(label(detail, BODY, p.ink).w_full().wrap_anywhere())
 }
 
-fn retry_notice(title: &str, detail: &str, ink: Color) -> El {
-    let retry = button("Retry", Palette::browse())
+fn retry() -> El {
+    button("Retry", Palette::browse())
         .key("retry-page")
         .on_press(|s: &mut UiState, tx: &mut Tx| {
             s.navigate(s.route().clone(), false, tx);
-        });
-    notice(title, detail, ink)
+        })
+}
+
+fn problem(title: &str, detail: &str, ink: Color, actions: El) -> El {
+    let p = Palette::browse();
+    col()
+        .w_full()
         .role("alert")
-        .child(row().child(retry))
+        .label(title)
+        .items_center()
+        .px(16.)
+        .py(24.)
+        .gap(10.)
+        .child(icon(BROWSE_KIT.glyph.circle_x, 28.).color(ink))
+        .child(
+            label(title, TITLE, p.ink)
+                .role("heading")
+                .wrap()
+                .align(Align::Center),
+        )
+        .child(
+            label(detail, BODY, p.dim)
+                .w_full()
+                .max_w(460.)
+                .align(Align::Center)
+                .wrap_anywhere()
+                .selectable(true),
+        )
+        .child(actions)
+}
+
+fn retry_notice(title: &str, detail: &str, ink: Color) -> El {
+    problem(title, detail, ink, retry())
+}
+
+// Growing spacers keep short messages centered. Long server responses can
+// still scroll from their first line through to the recovery controls.
+fn page_message(body: El) -> El {
+    scroll()
+        .child(el().grow(1.))
+        .child(body)
+        .child(el().grow(1.))
 }
 
 fn error(title: &str, detail: &str) -> El {
-    scroll().child(retry_notice(title, detail, Palette::browse().bad))
+    page_message(retry_notice(title, detail, Palette::browse().bad))
 }
 
 pub struct NotFoundView {
@@ -251,19 +291,17 @@ impl NotFoundView {
 impl View for NotFoundView {
     fn element(&self, _state: &UiState, _cx: &mut Cx<UiState>, _kit: &Kit) -> El {
         let p = Palette::browse();
-        scroll().child(
-            notice(
+        let back = button("Back to Browse", p).on_press(|s: &mut UiState, tx: &mut Tx| {
+            s.navigate(s.browse_route(), true, tx);
+        });
+        page_message(
+            problem(
                 "Page not found",
-                &format!("No route matches “{}”.", self.path),
+                &format!("No page at “{}”.", self.path),
                 p.warn,
+                back,
             )
-            .key("not-found-callout")
-            .role("alert")
-            .child(row().child(button("Back to Browse", p).on_press(
-                |s: &mut UiState, tx: &mut Tx| {
-                    s.navigate(s.browse_route(), true, tx);
-                },
-            ))),
+            .key("not-found-callout"),
         )
     }
 }

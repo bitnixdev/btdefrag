@@ -74,8 +74,7 @@ fn app(url: String) -> App<Preview> {
 }
 
 fn view(s: &Preview, cx: &mut Cx<Preview>) -> El {
-    cx.web_focus();
-    cx.tab_into_view();
+    style::configure(cx);
     let p = Palette::browse();
     let kit = &BROWSE_KIT;
     let [t, r, b, l] = cx.safe_area();

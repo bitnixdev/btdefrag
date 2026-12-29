@@ -102,8 +102,7 @@ pub fn build_app_with_backend(backend: Arc<dyn Backend>, initial_route: Route) -
 }
 
 fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
-    cx.web_focus();
-    cx.tab_into_view();
+    style::configure(cx);
     WithToast::new(PageShell).element(state, cx, &style::BROWSE_KIT)
 }
 

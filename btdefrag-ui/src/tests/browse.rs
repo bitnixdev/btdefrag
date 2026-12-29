@@ -750,3 +750,36 @@ fn short_search_waits_for_enter_and_editing_after_enter_starts_new_history() {
         ]
     );
 }
+
+#[test]
+fn browse_announces_loading_and_retries_the_exact_selection() {
+    for width in [320., 1000.] {
+        let fake = FakeBackend::new();
+        let q = BrowseQuery {
+            torrent: sample_hash().into(),
+            subset: MemberFilter::HasPieces,
+            q: "ubuntu".into(),
+            ..Default::default()
+        };
+        let mut rt = boot_runtime(&fake, Route::browse(q.clone()), (width, 600.), None);
+        assert!(
+            find_nodes_by_role(&a11y_value(&rt), "status")
+                .iter()
+                .any(|node| node_text(node) == "Opening library…")
+        );
+        assert!(fake.reply_next_library(Err(BackendError::Unavailable("Offline".into()))));
+        rt.frame(0.016);
+        assert!(
+            find_nodes_by_role(&a11y_value(&rt), "alert")
+                .iter()
+                .any(|node| node_text(node) == "Couldn’t load the library")
+        );
+        rt.click("browse-retry");
+        assert_eq!(latest(&fake), q);
+        assert!(rt.take_history_requests().is_empty());
+        assert!(fake.reply_next_library(Ok(shared(false))));
+        rt.frame(0.016);
+        assert!(rt.find("browse-retry").is_none());
+        clear_event_subscription();
+    }
+}

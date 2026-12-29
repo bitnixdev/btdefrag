@@ -4,7 +4,7 @@ pub(crate) use source::*;
 pub(crate) use toolbar::*;
 
 use rune::{Color, Cursor, El, Icon, TextEdit, TextStyle, col, el, row, text};
-use rune_kit_core::{Kit, PaletteFocus, PaletteSeed, TextInput};
+use rune_kit_core::{Kit, PaletteFocus, PaletteSeed, TextInput, TooltipAppearance, TooltipStyle};
 use std::sync::LazyLock;
 
 #[cfg(feature = "design-preview")]
@@ -148,6 +148,24 @@ pub(crate) static BROWSE_KIT: LazyLock<Kit> = LazyLock::new(|| {
     kit.c.icon_muted = p.dim;
     kit
 });
+
+pub(crate) fn configure<S>(cx: &mut rune::Cx<S>) {
+    let p = Palette::browse();
+    cx.web_focus();
+    cx.tab_into_view();
+    cx.focus_ring(1.5, -1., p.accent);
+    cx.help_look(
+        TooltipStyle::from_kit(&BROWSE_KIT, TooltipAppearance::Standard)
+            .help_look()
+            .font(BODY)
+            .fill(p.base)
+            .ink(p.ink)
+            .ring(1., p.line)
+            .padding(9., 6.)
+            .radius(5.)
+            .max_width(Some(360.)),
+    );
+}
 
 pub(crate) fn text_field(edit: &TextEdit) -> TextInput {
     TextInput::new(edit)

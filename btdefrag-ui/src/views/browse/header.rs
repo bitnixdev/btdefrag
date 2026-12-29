@@ -159,6 +159,7 @@ pub(super) fn welcome(p: Palette) -> El {
                 BODY,
                 p.dim,
             )
+            .align(rune::Align::Center)
             .wrap(),
         )
         .child(super::super::navigation::tools(
