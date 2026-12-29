@@ -267,10 +267,13 @@ impl DirectoryScan {
             // No discovery, retry dispatch or speculative matches. The
             // catalog must still settle withdrawals and durable refreshes
             // before normal lease-guarded retirement.
-            Resume::Reconcile(run) => Ok(ScanResult {
-                pending: Some(run),
-                ..Default::default()
-            }),
+            Resume::Reconcile(run) => {
+                self.file_store.restore_withdrawals(&run).await?;
+                Ok(ScanResult {
+                    pending: Some(run),
+                    ..Default::default()
+                })
+            }
         }
     }
 
@@ -285,6 +288,7 @@ impl DirectoryScan {
         let _ = progress_tx.send(ScanProgress::Walking).await;
         let (discovery, totals, paths, mut errors) = match input {
             ScanInput::Durable(run) => {
+                self.file_store.restore_withdrawals(&run).await?;
                 // Only the lease travels here; registrations and pending
                 // work survive a closed receiver or an interrupted process.
                 if let Some(matching) = &self.matching {

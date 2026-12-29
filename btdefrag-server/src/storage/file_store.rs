@@ -31,6 +31,14 @@ pub(crate) struct Stamp {
     pub(crate) mtime: i64,
 }
 
+impl Stamp {
+    pub(crate) async fn matches(self, path: &str) -> bool {
+        tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|m| m.is_file() && Self::from(&m) == self)
+    }
+}
+
 impl From<&std::fs::Metadata> for Stamp {
     fn from(m: &std::fs::Metadata) -> Self {
         Self {
@@ -146,6 +154,13 @@ impl FileStore {
             withdrawals: Some(withdrawals),
             ..self
         }
+    }
+
+    pub(super) async fn restore_withdrawals(
+        &self,
+        run: &crate::db::own::discovery::Discovery,
+    ) -> Result<()> {
+        run.restore_withdrawals(self.withdrawals.as_deref()).await
     }
 
     pub(super) async fn discover(

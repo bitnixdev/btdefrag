@@ -197,6 +197,72 @@ impl OwnDb {
 // exclusions make a withdrawal non-replayable; a missing file, stale
 // generation or topic-only detach is not permission to forget it.
 impl Discovery {
+    /// A rollback may leave an additive receipt as the only evidence
+    /// protecting a bound hardlink. Before replacing or retiring receipts,
+    /// turn mismatching stamps into durable withdrawals. Do not inspect
+    /// removed roots: only surviving disk bindings are relevant here.
+    pub(crate) async fn restore_withdrawals(
+        &self,
+        live: Option<&dyn crate::storage::file_store::ScanWithdrawals>,
+    ) -> Result<()> {
+        let mut after = (i64::MIN, i64::MIN);
+        loop {
+            let page=sqlx::query_as::<_,(i64,i64,String,i64,i64,i64,i64)>(
+                "SELECT r.id,fl.id,fl.path,r.staged_device,r.staged_inode,r.staged_size,r.staged_mtime
+                 FROM scan_ready r JOIN file_locations fl
+                   ON fl.device=r.staged_device AND fl.inode=r.staged_inode
+                 WHERE r.run_id=?1 AND (r.id,fl.id)>(?2,?3)
+                   AND NOT EXISTS(SELECT 1 FROM scan_withdrawals WHERE receipt=r.id)
+                   AND EXISTS(SELECT 1 FROM torrent_files WHERE disk_path=fl.path)
+                 ORDER BY r.id,fl.id LIMIT 128"
+            ).bind(self.id).bind(after.0).bind(after.1).fetch_all(&self.db.pool).await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            let mut stale = std::collections::BTreeSet::new();
+            for (id, location, path, device, inode, size, mtime) in page {
+                after = (id, location);
+                let stamp = Stamp {
+                    device,
+                    inode,
+                    size,
+                    mtime,
+                };
+                if !stale.contains(&id) && !stamp.matches(&path).await {
+                    stale.insert(id);
+                }
+            }
+            if stale.is_empty() {
+                continue;
+            }
+            let mut writer = self.db.scan_writer().await?;
+            let mut tx = writer.begin().await?;
+            super::ensure_lease(&mut tx, self.id, self.lease).await?;
+            let inserted = sqlx::query(
+                "INSERT INTO scan_withdrawals(receipt,path,device,inode)
+                 SELECT id,canonical,staged_device,staged_inode FROM scan_ready
+                 WHERE run_id=? AND id IN (SELECT value FROM json_each(?))
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(self.id)
+            .bind(sqlx::types::Json(&stale))
+            .execute(&mut *tx)
+            .await?;
+            anyhow::ensure!(
+                inserted.rows_affected() == stale.len() as u64,
+                "receipt changed during withdrawal recovery"
+            );
+            let affected=sqlx::query_scalar(
+                "SELECT DISTINCT path FROM scan_guard_paths WHERE receipt IN (SELECT value FROM json_each(?))"
+            ).bind(sqlx::types::Json(&stale)).fetch_all(&mut *tx).await?;
+            tx.commit().await?;
+            drop(writer);
+            if let Some(live) = live {
+                live.withdraw(&affected.into_iter().collect());
+            }
+        }
+    }
+
     async fn excluded_edit<'a>(
         &self,
         db: impl sqlx::sqlite::SqliteExecutor<'a>,

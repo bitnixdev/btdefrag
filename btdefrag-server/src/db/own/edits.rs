@@ -219,18 +219,13 @@ impl OwnDb {
              WHERE NOT EXISTS(SELECT 1 FROM scan_withdrawals WHERE receipt=r.id)"
         ).bind(sqlx::types::Json(&paths)).fetch_all(&self.pool).await?;
         for (path, device, inode, size, mtime) in pending {
-            if !guarded.contains(&path)
-                && !tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| {
-                    m.is_file()
-                        && Stamp::from(&m)
-                            == Stamp {
-                                device,
-                                inode,
-                                size,
-                                mtime,
-                            }
-                })
-            {
+            let stamp = Stamp {
+                device,
+                inode,
+                size,
+                mtime,
+            };
+            if !guarded.contains(&path) && !stamp.matches(&path).await {
                 guarded.insert(path);
             }
         }

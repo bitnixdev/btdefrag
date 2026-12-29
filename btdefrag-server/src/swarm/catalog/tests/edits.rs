@@ -427,61 +427,91 @@ async fn pending_stamp_belongs_to_receipt_not_replayed_input() -> Result<()> {
 
 #[tokio::test]
 async fn rollback_of_late_withdrawal_blocks_live_refresh_and_restart() -> Result<()> {
-    let tmp = TempDir::new()?;
-    let base = tmp.path().canonicalize()?;
-    let database = base.join("catalog.db");
-    let open = |db| {
-        SeedCatalog::new(
-            db,
-            SwarmRoutes::default(),
-            [5; 20],
-            None,
-            Arc::new(TrackerClient::new()),
-        )
-    };
-    let mut catalog = open(OwnDb::connect(&database).await?);
-    let original = base.join("original");
-    let topic = seed(&mut catalog, &original, b"old bytes").await?;
-    let alias = base.join("alias");
-    fs::hard_link(&original, &alias)?;
-    let stale = catalog.active_swarms[&topic].current_view();
-    let live = catalog.active_swarms[&topic].subscribe();
-    let path = alias.clone();
-    catalog.file_store = catalog.file_store.clone().with_report(move |sample| {
-        if sample.stage == "staging" {
-            fs::write(&path, b"new longer bytes").unwrap();
+    enum Replay {
+        Same,
+        Replaced,
+        Removed,
+    }
+    for replay in [Replay::Same, Replay::Replaced, Replay::Removed] {
+        let tmp = TempDir::new()?;
+        let base = tmp.path().canonicalize()?;
+        let database = base.join("catalog.db");
+        let open = |db| {
+            SeedCatalog::new(
+                db,
+                SwarmRoutes::default(),
+                [5; 20],
+                None,
+                Arc::new(TrackerClient::new()),
+            )
+        };
+        let mut catalog = open(OwnDb::connect(&database).await?);
+        let original = base.join("original");
+        let topic = seed(&mut catalog, &original, b"old bytes").await?;
+        let root = base.join("scan");
+        fs::create_dir(&root)?;
+        let alias = root.join("alias");
+        fs::hard_link(&original, &alias)?;
+        let stale = catalog.active_swarms[&topic].current_view();
+        let live = catalog.active_swarms[&topic].subscribe();
+        let path = alias.clone();
+        catalog.file_store = catalog.file_store.clone().with_report(move |sample| {
+            if sample.stage == "staging" {
+                fs::write(&path, b"new longer bytes").unwrap();
+            }
+        });
+        catalog.db.execute_raw("CREATE TRIGGER fail_late BEFORE INSERT ON scan_withdrawals BEGIN SELECT RAISE(ABORT,'late guard fault'); END").await?;
+        let failure = register_roots(&mut catalog, &[root.display().to_string()])
+            .await
+            .err()
+            .expect("guard insertion must fail");
+        assert!(
+            format!("{failure:#}").contains("late guard fault"),
+            "{failure:#}"
+        );
+        assert_eq!(catalog.db.count_have_pieces(&topic).await?, (1, 1));
+        assert!(
+            !live.borrow().serves(0),
+            "rolled back guard left stale alias live"
+        );
+        catalog.active_swarms[&topic].publish(stale).await;
+        assert!(!live.borrow().serves(0), "refresh undid the withdrawal");
+        catalog.stop_torrent(&topic).await?;
+        drop(catalog);
+        let db = OwnDb::connect(&database).await?;
+        let mut catalog = open(db.clone());
+        catalog.start_torrent(&topic).await?;
+        assert!(
+            !catalog.active_swarms[&topic].current_view().serves(0),
+            "reopened stale alias"
+        );
+        db.execute_raw("DROP TRIGGER fail_late").await?;
+        match replay {
+            Replay::Same => {}
+            Replay::Removed => {
+                catalog.detach_all(&[root.display().to_string()]).await?;
+                fs::remove_dir_all(&root)?;
+            }
+            Replay::Replaced => {
+                fs::remove_file(&alias)?;
+                fs::write(&alias, b"unrelated replacement")?;
+            }
         }
-    });
-    catalog.db.execute_raw("CREATE TRIGGER fail_late BEFORE INSERT ON scan_withdrawals BEGIN SELECT RAISE(ABORT,'late guard fault'); END").await?;
-    let failure = register_edit(&mut catalog, &alias)
-        .await
-        .err()
-        .expect("guard insertion must fail");
-    assert!(
-        format!("{failure:#}").contains("late guard fault"),
-        "{failure:#}"
-    );
-    assert_eq!(catalog.db.count_have_pieces(&topic).await?, (1, 1));
-    assert!(
-        !live.borrow().serves(0),
-        "rolled back guard left stale alias live"
-    );
-    catalog.active_swarms[&topic].publish(stale).await;
-    assert!(!live.borrow().serves(0), "refresh undid the withdrawal");
-    catalog.stop_torrent(&topic).await?;
-    drop(catalog);
-    let db = OwnDb::connect(&database).await?;
-    let mut catalog = open(db.clone());
-    catalog.start_torrent(&topic).await?;
-    assert!(
-        !catalog.active_swarms[&topic].current_view().serves(0),
-        "reopened stale alias"
-    );
-    db.execute_raw("DROP TRIGGER fail_late").await?;
-    let status = recover_registration(catalog, &db).await?;
-    assert_eq!(status.phase, "done", "{status:?}");
-    assert!(db.interrupted_scans().await?.is_empty());
-    assert_eq!(db.count_have_pieces(&topic).await?, (0, 1));
+        let status = recover_registration(catalog, &db).await?;
+        assert_eq!(status.phase, "done", "{status:?}");
+        assert!(db.interrupted_scans().await?.is_empty());
+        assert_eq!(
+            db.count_have_pieces(&topic).await?,
+            (0, 1),
+            "old sibling kept stale credit"
+        );
+        assert_eq!(
+            db.find_file_paths_matching(&[alias.display().to_string()])
+                .await?
+                .is_empty(),
+            matches!(replay, Replay::Removed)
+        );
+    }
     Ok(())
 }
 
