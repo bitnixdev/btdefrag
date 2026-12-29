@@ -23,12 +23,21 @@ async fn register_roots(catalog: &mut SeedCatalog, roots: &[String]) -> Result<S
 }
 
 async fn seed(catalog: &mut SeedCatalog, path: &Path, data: &[u8]) -> Result<[u8; 20]> {
-    use serde_bencode::value::Value::{Bytes, Dict, Int};
     fs::write(path, data)?;
     catalog.register_file(path).await?;
+    seed_view(catalog, path, data, b"original").await
+}
+
+async fn seed_view(
+    catalog: &mut SeedCatalog,
+    path: &Path,
+    data: &[u8],
+    name: &[u8],
+) -> Result<[u8; 20]> {
+    use serde_bencode::value::Value::{Bytes, Dict, Int};
     let info = Dict(
         [
-            (b"name".to_vec(), Bytes(b"original".to_vec())),
+            (b"name".to_vec(), Bytes(name.to_vec())),
             (b"piece length".to_vec(), Int(16384)),
             (b"length".to_vec(), Int(data.len() as i64)),
             (b"pieces".to_vec(), Bytes(sha1_hash(data).to_vec())),
@@ -1176,6 +1185,102 @@ async fn failed_withdrawal_keeps_old_database_atomic_but_closes_the_live_alias()
         db.get_torrent_info(&hash).await?.unwrap().state,
         TorrentState::Registered
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn publication_rechecks_detach_per_topic_after_alternate_proof() -> Result<()> {
+    for (global, shared) in [(false, false), (false, true), (true, true)] {
+        for remaining in [false, true] {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let mut catalog = test_catalog().await;
+            let original = root.join("original");
+            let alternate = root.join("alternate");
+            let data = b"old bytes";
+            let first = seed(&mut catalog, &original, data).await?;
+            let second = seed_view(&mut catalog, &original, data, b"other").await?;
+            // Without another binding, even a scoped detach forgets the
+            // location. Its deletion fences every pending scan for that path.
+            let keeper = if shared {
+                Some(seed_view(&mut catalog, &original, data, b"keeper").await?)
+            } else {
+                None
+            };
+            let db = catalog.db.clone();
+            fs::write(&alternate, data)?;
+            catalog.register_file(&alternate).await?;
+            let paths = [original.display().to_string()];
+            let run = db.discovery(&paths, false).await?;
+            let id = db.interrupted_scans().await?.remove(0).run_id();
+            fs::write(&original, b"bad bytes")?;
+            let proofs = if remaining {
+                db.verify_remaining(&paths, id).await?
+            } else {
+                db.verify_scan_alternates(&paths, id).await?
+            };
+            // The proof covers the same physical copy for both topics.
+            // Detach reroutes the first topic to the restored original.
+            // Re-register without touching the alternate's bytes or stamp.
+            fs::write(&original, data)?;
+            let removed = [alternate.display().to_string()];
+            db.update_torrent_file_disk_path(&first, 0, &removed[0])
+                .await?;
+            if let Some(topic) = keeper {
+                db.update_torrent_file_disk_path(&topic, 0, &removed[0])
+                    .await?;
+            }
+            if global {
+                catalog.detach_all(&removed).await?;
+            } else {
+                catalog.detach_paths(&first, &removed).await?;
+            }
+            assert_eq!(
+                !db.find_file_paths_matching(&removed).await?.is_empty(),
+                shared && !global
+            );
+            catalog.register_file(&alternate).await?;
+            for topic in [first, second] {
+                assert_eq!(
+                    db.get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+                        .await?
+                        .files[0]
+                        .disk_path,
+                    original
+                );
+                assert_eq!(db.count_have_pieces(&topic).await?, (1, 1));
+            }
+            fs::write(&original, b"new bytes")?;
+            let mut tx = db.begin_scan_batch().await?;
+            let topics = OwnDb::invalidate_edits_in(&mut tx, &paths, &proofs).await?;
+            tx.commit().await?;
+            catalog.sync_invalidated_swarms(&topics).await;
+            for topic in [first, second] {
+                let allowed = topic == second && shared && !global;
+                assert_eq!(
+                    db.count_have_pieces(&topic).await?,
+                    (if allowed { 1 } else { 0 }, 1),
+                    "global={global} shared={shared} remaining={remaining} allowed={allowed}"
+                );
+                assert_eq!(
+                    catalog
+                        .active_swarms
+                        .get(&topic)
+                        .is_some_and(|s| s.current_view().serves(0)),
+                    allowed
+                );
+                let layout = db
+                    .get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+                    .await?;
+                if allowed {
+                    assert_eq!(layout.files[0].disk_path, alternate);
+                } else {
+                    assert!(layout.files[0].disk_path.as_os_str().is_empty());
+                }
+            }
+            run.finish().await?;
+        }
+    }
     Ok(())
 }
 
