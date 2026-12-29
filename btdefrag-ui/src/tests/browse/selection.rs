@@ -247,6 +247,32 @@ fn failed_selection_survives_refresh_but_a_newly_linked_file_drops_out() {
 }
 
 #[test]
+fn stale_files_from_other_pages_are_removed_before_an_explicit_retry() {
+    let fake = FakeBackend::new();
+    let mut rt = loaded(&fake, 1280.);
+    rt.click("select-page");
+    let _ = rt.frame(0.032);
+    rt.click("Next-entries");
+    assert!(fake.reply_next_library(Ok(window(sample_hash(), &[94, 98]))));
+    let _ = rt.frame(0.032);
+    rt.click("select-page");
+    let _ = rt.frame(0.032);
+    rt.click("download-selected");
+    let before = vec![3, 17, 42, 94, 98];
+    assert_eq!(submitted(&fake), std::slice::from_ref(&before));
+    let body = r#"{"ok":false,"message":"Files already linked","unavailable_indices":[17,3]}"#;
+    assert!(fake.reply_next_action(Err(BackendError::from_http_body(409, body))));
+    let _ = rt.frame(0.032);
+    assert_eq!(rt.state.selection().indices(), [42, 94, 98]);
+    assert_eq!(rt.state.toast().unwrap().message(), "Files already linked");
+    assert!(fake.reply_next_library(Ok(window(sample_hash(), &[94, 98]))));
+    let _ = rt.frame(0.032);
+    assert_eq!(submitted(&fake), std::slice::from_ref(&before));
+    rt.click("download-selected");
+    assert_eq!(submitted(&fake), [before, vec![42, 94, 98]]);
+}
+
+#[test]
 fn every_subset_round_trips_by_index_through_an_event_refresh() {
     for mask in 0..8 {
         let fake = FakeBackend::new();

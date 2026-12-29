@@ -41,13 +41,25 @@ enum SlotSelection<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct SelectionChanged;
+pub(crate) struct SelectionChanged(Vec<i32>);
+
+impl SelectionChanged {
+    pub(crate) fn into_indices(self) -> Vec<i32> {
+        self.0
+    }
+}
 
 impl std::fmt::Display for SelectionChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "A selected file was linked or started elsewhere. Review the selection and retry.",
-        )
+        match self.0.len() {
+            1 => f.write_str(
+                "A selected file is already linked or downloading. No downloads started.",
+            ),
+            n => write!(
+                f,
+                "{n} selected files are already linked or downloading. No downloads started."
+            ),
+        }
     }
 }
 
@@ -2117,20 +2129,22 @@ impl OwnDb {
         if let Admission::Unbound { hash, indices } = &admission {
             // The user may have left a selection open while another client
             // linked or started a file, even at a different destination.
-            let busy = sqlx::query_scalar::<_, bool>(
+            let busy = sqlx::query_scalar::<_, i32>(
                 "WITH picked AS (SELECT value AS file_index FROM json_each(?1))
-                 SELECT EXISTS(SELECT 1 FROM torrent_memberships
-                        WHERE info_hash=?2 AND file_index IN picked)
-                     OR EXISTS(SELECT 1 FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
-                        WHERE ds.info_hash=?2 AND ds.file_index IN picked
-                          AND d.state IN ('pending','downloading'))",
+                 SELECT file_index FROM torrent_memberships
+                    WHERE info_hash=?2 AND file_index IN picked
+                 UNION
+                 SELECT ds.file_index FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
+                    WHERE ds.info_hash=?2 AND ds.file_index IN picked
+                      AND d.state IN ('pending','downloading')
+                 ORDER BY 1",
             )
             .bind(sqlx::types::Json(*indices))
             .bind(hash.as_slice())
-            .fetch_one(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
-            if busy {
-                return Err(SelectionChanged.into());
+            if !busy.is_empty() {
+                return Err(SelectionChanged(busy).into());
             }
         }
         let mut ids = Vec::with_capacity(files.len());

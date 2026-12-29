@@ -11,6 +11,7 @@ use crate::domain::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendError {
     InvalidInput(String),
+    SelectionChanged(btdefrag_web_types::DownloadConflict),
     NotFound(String),
     Unavailable(String),
     Http { status: u16, message: String },
@@ -19,6 +20,20 @@ pub enum BackendError {
 }
 
 impl BackendError {
+    pub fn from_http_body(status: u16, body: &str) -> Self {
+        if status == 409
+            && let Ok(conflict) = serde_json::from_str::<btdefrag_web_types::DownloadConflict>(body)
+            && !conflict.ok
+            && !conflict.unavailable_indices.is_empty()
+        {
+            return Self::SelectionChanged(conflict);
+        }
+        Self::from_status(
+            status,
+            crate::domain::parse_http_error_message(status, body),
+        )
+    }
+
     pub fn from_status(status: u16, message: String) -> Self {
         match status {
             400 => Self::InvalidInput(message),
@@ -32,6 +47,7 @@ impl BackendError {
 impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SelectionChanged(conflict) => f.write_str(&conflict.message),
             Self::InvalidInput(msg) => f.write_str(msg),
             Self::NotFound(msg) => f.write_str(msg),
             Self::Unavailable(msg) => f.write_str(msg),

@@ -41,7 +41,7 @@ Rune virtualizes folder and result rows. Torrent and file results have separate 
 
 `GET /api/browse` accepts `within` for a literal search inside the current torrent. `info=true` requests a torrent summary in place of the file inspector. It keeps the bounded file page and omits the full manifest. A resolving magnet can show its status here before any files are known.
 
-`POST /api/torrents/{hash}/files/download` accepts a JSON body such as `{"file_indices":[2,17,5904]}`. Each number is an original zero-based index in that torrent. Checks stay in the browser until submission. The server validates the selection and destinations before queuing any files. A stale selection that includes a linked file or active transfer returns HTTP 409. Refresh the selection and retry.
+`POST /api/torrents/{hash}/files/download` accepts a JSON body such as `{"file_indices":[2,17,5904]}`. Each number is an original zero-based index in that torrent. Checks stay in the browser until submission. The server validates the selection and destinations before queuing any files. A stale selection that includes a linked file or active transfer returns HTTP 409 with `unavailable_indices`. Browse removes those checks even on other pages. No downloads start until you retry the remaining selection.
 
 ## Production read path
 

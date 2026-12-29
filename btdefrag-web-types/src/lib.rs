@@ -250,6 +250,14 @@ pub struct DownloadFilesRequest {
     pub file_indices: Vec<i32>,
 }
 
+/// A rejected batch. The same outcome fields remain readable by single-file clients.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadConflict {
+    pub ok: bool,
+    pub message: String,
+    pub unavailable_indices: Vec<i32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AddMagnetRequest {
     pub uri: String,

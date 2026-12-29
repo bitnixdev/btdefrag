@@ -1,5 +1,5 @@
 use super::*;
-use btdefrag_web_types::{BrowsePage, DownloadFilesRequest};
+use btdefrag_web_types::{BrowsePage, DownloadConflict, DownloadFilesRequest};
 
 #[tokio::test]
 async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()> {
@@ -62,6 +62,9 @@ async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()>
     let outcome: ActionOutcome = read_json(started).await;
     assert!(outcome.ok, "{}", outcome.message);
     assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let conflict: DownloadConflict = read_json(stale).await;
+    assert!(!conflict.ok);
+    assert_eq!(conflict.unavailable_indices, [0, 2]);
     assert!(matches!(events.try_recv(), Ok(StateEvent::DataChanged)));
     assert!(events.is_empty());
 
@@ -69,11 +72,13 @@ async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()>
         &server,
         &url,
         &DownloadFilesRequest {
-            file_indices: vec![0, 1],
+            file_indices: vec![3, 0, 1, 3],
         },
     )
     .await;
     assert_eq!(mixed.status(), StatusCode::CONFLICT);
+    let conflict: DownloadConflict = read_json(mixed).await;
+    assert_eq!(conflict.unavailable_indices, [0, 3]);
     let transfers = db.get_torrent_downloading_files(&hash).await?;
     assert_eq!(
         transfers.iter().map(|d| d.file_index).collect::<Vec<_>>(),

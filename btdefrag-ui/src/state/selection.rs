@@ -42,7 +42,7 @@ impl Selection {
         }
     }
 
-    pub(super) fn finish(&mut self, id: u64, ok: bool) -> bool {
+    pub(super) fn finish(&mut self, id: u64, ok: bool, unavailable: &[i32]) -> bool {
         if self
             .submitting
             .as_ref()
@@ -50,12 +50,17 @@ impl Selection {
         {
             return false;
         }
-        if let Some((_, indices)) = self.submitting.take()
-            && ok
-        {
+        if let Some((_, indices)) = self.submitting.take() {
+            // Only the submitted indices belong to this reply. They may now be
+            // on a different page, so a visible-window refresh is insufficient.
+            let stale: BTreeSet<_> = unavailable.iter().copied().collect();
             for index in indices {
-                self.files.remove(&index);
-                self.started.insert(index);
+                if ok || stale.contains(&index) {
+                    self.files.remove(&index);
+                }
+                if ok {
+                    self.started.insert(index);
+                }
             }
         }
         true

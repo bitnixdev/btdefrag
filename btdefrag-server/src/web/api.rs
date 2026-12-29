@@ -63,45 +63,30 @@ impl TryFrom<&str> for InfoHash {
 }
 
 /// Typed HTTP error serialized as `ActionOutcome { ok: false, message }`.
-pub(super) struct ApiError {
-    status: StatusCode,
-    message: String,
+pub(super) enum ApiError {
+    Http(StatusCode, String),
+    Selection(crate::db::own::SelectionChanged),
 }
 
 impl ApiError {
     fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: message.into(),
-        }
+        Self::Http(StatusCode::BAD_REQUEST, message.into())
     }
 
     fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: message.into(),
-        }
+        Self::Http(StatusCode::NOT_FOUND, message.into())
     }
 
     fn conflict(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            message: message.into(),
-        }
+        Self::Http(StatusCode::CONFLICT, message.into())
     }
 
     fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: message.into(),
-        }
+        Self::Http(StatusCode::SERVICE_UNAVAILABLE, message.into())
     }
 
     fn internal(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: message.into(),
-        }
+        Self::Http(StatusCode::INTERNAL_SERVER_ERROR, message.into())
     }
 
     fn db(err: anyhow::Error) -> Self {
@@ -112,14 +97,20 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(ActionOutcome {
-                ok: false,
-                message: self.message,
-            }),
-        )
-            .into_response()
+        match self {
+            Self::Http(status, message) => {
+                (status, Json(ActionOutcome { ok: false, message })).into_response()
+            }
+            Self::Selection(err) => (
+                StatusCode::CONFLICT,
+                Json(btdefrag_web_types::DownloadConflict {
+                    ok: false,
+                    message: err.to_string(),
+                    unavailable_indices: err.into_indices(),
+                }),
+            )
+                .into_response(),
+        }
     }
 }
 
@@ -1201,13 +1192,12 @@ async fn start_files(
         .await
         .start_downloads_from_db(hash.as_bytes(), targets)
         .await
-        .map_err(|err| {
-            if err.is::<crate::db::own::SelectionChanged>() {
-                ApiError::conflict(err.to_string())
-            } else {
-                ApiError::internal(format!("download failed: {err:#}"))
-            }
-        })?;
+        .map_err(
+            |err| match err.downcast::<crate::db::own::SelectionChanged>() {
+                Ok(stale) => ApiError::Selection(stale),
+                Err(err) => ApiError::internal(format!("download failed: {err:#}")),
+            },
+        )?;
     let _ = state.events.send(StateEvent::DataChanged);
     Ok(ok_outcome(message))
 }

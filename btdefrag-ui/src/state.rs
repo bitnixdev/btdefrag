@@ -1014,7 +1014,17 @@ impl UiState {
             } => {
                 let submission = self.view.actions.finish(&key, action_id);
                 let ok = result.as_ref().is_ok_and(|outcome| outcome.ok);
-                let download = self.view.controls.selection.finish(action_id, ok);
+                let unavailable = match &result {
+                    Err(BackendError::SelectionChanged(conflict)) => {
+                        conflict.unavailable_indices.as_slice()
+                    }
+                    _ => &[],
+                };
+                let download = self
+                    .view
+                    .controls
+                    .selection
+                    .finish(action_id, ok, unavailable);
                 if download {
                     self.close_empty_review();
                 }

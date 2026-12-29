@@ -18,10 +18,7 @@ use crate::backend::{
     Backend, BackendError, BackendReply, BackendSink, EventSink, EventSubscription, FilePickSink,
     Invalidation,
 };
-use crate::domain::{
-    ActionKind, ActivityViewData, InfoHashHex, TrackerListSettingsViewData,
-    parse_http_error_message,
-};
+use crate::domain::{ActionKind, ActivityViewData, InfoHashHex, TrackerListSettingsViewData};
 
 struct ActiveFilePicker {
     input: HtmlInputElement,
@@ -134,8 +131,7 @@ async fn request_json_with_body<T: DeserializeOwned>(
         .ok_or_else(|| BackendError::Decode("non-string response body".to_owned()))?;
 
     if !response.ok() {
-        let message = parse_http_error_message(status, &body_text);
-        return Err(BackendError::from_status(status, message));
+        return Err(BackendError::from_http_body(status, &body_text));
     }
 
     serde_json::from_str(&body_text).map_err(|err| BackendError::Decode(err.to_string()))
