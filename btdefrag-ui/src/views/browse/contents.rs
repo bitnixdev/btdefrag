@@ -42,6 +42,7 @@ fn heading(
     w: f32,
     compact: bool,
     open: bool,
+    short: bool,
 ) -> El {
     let status = TorrentStatus::parse(&t.state);
     let ink = p.swarm(status);
@@ -58,7 +59,16 @@ fn heading(
             p.dim,
         ));
     }
-    title = title.child(el().grow(1.)).child(details(p, open));
+    title = title.child(el().grow(1.));
+    if short {
+        if w >= 580.
+            && let Some(pieces) = pieces
+        {
+            title = title.child(piece_count(pieces, p));
+        }
+        return title.child(details(p, open)).px(10.).py(4.);
+    }
+    title = title.child(details(p, open));
     let mut summary = row()
         .w_full()
         .items_center()
@@ -225,7 +235,7 @@ pub(super) fn pane(
     page: &BrowsePage,
     kit: &Kit,
     p: Palette,
-    w: f32,
+    (w, h): (f32, f32),
     compact: bool,
 ) -> El {
     let Some(t) = page.active.as_ref() else {
@@ -268,16 +278,19 @@ pub(super) fn pane(
     }
     let pieces = page.pieces.filter(|c| c.total > 0);
     let open = q.info && !s.selection().reviewing() && s.selection().entry(page).is_none();
-    let mut body = flex()
-        .h_full()
-        .child(heading(t, pieces, p, w, compact, open));
+    // On short windows let the title and filters scroll away. Pin the
+    // download controls so a selection can be acted on from any row.
+    let short = h < 480.;
+    let mut header = col()
+        .w_full()
+        .child(heading(t, pieces, p, w, compact, open, short));
     if !page
         .torrents
         .rows
         .iter()
         .any(|row| row.info_hash == t.info_hash)
     {
-        body = body.child(
+        header = header.child(
             label(
                 "Viewing a source outside this results page",
                 CAPTION,
@@ -293,17 +306,33 @@ pub(super) fn pane(
     if t.files > 0 || !q.within.is_empty() {
         filters = filters.child(file_filter(s, kit));
     }
-    body = body.child(filters);
+    header = header.child(filters);
+    let mut body = flex().h_full();
+    let mut list = flex()
+        .w_full()
+        .key("browse-members")
+        .scroll(Default::default());
+    if short {
+        list = list.child(header);
+    } else {
+        body = body.child(header);
+    }
     if s.browse_update().is_some_and(|u| u.members) {
         return body.child(
-            pane_message("Loading files…", p)
-                .role("status")
-                .key("members-loading"),
+            list.child(
+                pane_message("Loading files…", p)
+                    .role("status")
+                    .key("members-loading"),
+            ),
         );
     }
     let choices = selection::Choices::new(s, t, kit);
     if let Some(bar) = choices.toolbar(&page.members.rows, p, w) {
-        body = body.child(bar);
+        if short {
+            list = list.child(bar.sticky_top(0.));
+        } else {
+            body = body.child(bar);
+        }
     }
     if page.members.rows.is_empty() {
         let text = match q.subset {
@@ -339,12 +368,8 @@ pub(super) fn pane(
                 Go::Subset(MemberFilter::All),
             ));
         }
-        body = body.child(notice.key("members-empty"));
+        list = list.child(notice.key("members-empty").py(16.));
     } else {
-        let mut list = flex()
-            .w_full()
-            .key("browse-members")
-            .scroll(Default::default());
         let inspected = s.selection().entry(page);
         for m in &page.members.rows {
             let active = if s.selection().reviewing() || (q.info && inspected.is_none()) {
@@ -358,9 +383,9 @@ pub(super) fn pane(
             };
             list = list.child(member(m, active, &choices, p, w, q.subset));
         }
-        body = body.child(list);
     }
-    body.child(pager(&page.members, Window::Members, "entries", p).key("members-pager"))
+    body.child(list)
+        .child(pager(&page.members, Window::Members, "entries", p).key("members-pager"))
 }
 
 fn member(

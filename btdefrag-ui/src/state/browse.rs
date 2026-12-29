@@ -371,12 +371,15 @@ impl BrowseControls {
         }
         if self.reveal_member {
             self.reveal_member = false;
-            if let Some(i) = page.members.rows.iter().position(|m| {
+            if let Some(m) = page.members.rows.iter().find(|m| {
                 m.file
                     .as_ref()
                     .is_some_and(|f| f.sha256.eq_ignore_ascii_case(&self.last.file))
             }) {
-                tx.scroll_to_instant("browse-members", 0., i.saturating_sub(2) as f32 * 57.);
+                tx.scroll_center_unless_visible_in_instant(
+                    "browse-members",
+                    format!("slot-{}", m.index),
+                );
             }
         }
     }

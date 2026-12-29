@@ -91,6 +91,41 @@ fn submitted(fake: &FakeBackend) -> Vec<Vec<i32>> {
 }
 
 #[test]
+fn short_windows_scroll_the_torrent_header_and_keep_selected_downloads_in_reach() {
+    for size in [(670., 332.), (390., 360.), (940., 375.)] {
+        let fake = FakeBackend::new();
+        let route = Route::browse(BrowseQuery {
+            torrent: sample_hash().into(),
+            file: "ab".repeat(32),
+            subset: MemberFilter::All,
+            ..Default::default()
+        });
+        let mut rt = boot_runtime(&fake, route, size, None);
+        assert!(fake.reply_next_library(Ok(window(sample_hash(), &[3, 17, 42, 51, 70]))));
+        let _ = rt.frame(0.032);
+        // The deep-linked file is last, below the variable-height header.
+        let linked = rt.find("slot-0").expect("linked row").1;
+        assert!(
+            linked > rt.find("download-toolbar").expect("download controls").1 && linked < size.1
+        );
+        rt.update(|_, tx| tx.scroll_into_view("select-42"));
+        rt.settle_all();
+        let _ = rt.frame(0.048);
+        let y = |key| rt.find(key).expect(key).1;
+        let toolbar = y("download-toolbar");
+        let check = y("select-42");
+        assert!(
+            toolbar > y("browse-scope") && toolbar + 48. <= check,
+            "{size:?}"
+        );
+        assert!(check + 44. <= y("members-pager"), "{size:?}");
+        rt.click("select-42");
+        rt.click("download-selected");
+        assert_eq!(submitted(&fake), [vec![42]]);
+    }
+}
+
+#[test]
 fn review_and_submit_sparse_files_across_windows_without_losing_original_indices() {
     for width in [320., 960., 1440.] {
         let fake = FakeBackend::new();

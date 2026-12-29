@@ -25,13 +25,15 @@ pub struct Browse;
 impl View for Browse {
     fn element(&self, s: &UiState, cx: &mut Cx<UiState>, kit: &Kit) -> El {
         let width = super::width(cx);
+        let [top, _, bottom, _] = cx.safe_area();
+        let height = cx.window_size().1 - top - bottom;
         let p = Palette::browse();
         let Some(q) = s.route().library_query() else {
             return el();
         };
         let body = match s.library() {
             LoadState::Ready(page) if s.pane() == Pane::Scans => scans(s, page, kit, p, width),
-            LoadState::Ready(page) => layout(s, q, page, kit, p, width),
+            LoadState::Ready(page) => layout(s, q, page, kit, p, (width, height)),
             LoadState::Idle | LoadState::Loading => super::loading(kit, "Opening library…"),
             LoadState::NotFound(err) | LoadState::Unavailable(err) | LoadState::Error(err) => {
                 let mut actions = row().gap(10.).child(super::retry().key("browse-retry"));
@@ -96,7 +98,14 @@ pub(super) fn inspector_drawer(s: &UiState, cx: &Cx<UiState>, kit: &Kit, layer: 
     drawer.build(kit, cx, layer);
 }
 
-fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette, w: f32) -> El {
+fn layout(
+    s: &UiState,
+    q: &BrowseQuery,
+    page: &BrowsePage,
+    kit: &Kit,
+    p: Palette,
+    (w, h): (f32, f32),
+) -> El {
     let files = q.view == BrowseView::Files;
     let loading_folders = s.browse_update().is_some_and(|update| update.folders);
     let tree = if w >= if files { 860. } else { 1190. } {
@@ -165,8 +174,8 @@ fn layout(s: &UiState, q: &BrowseQuery, page: &BrowsePage, kit: &Kit, p: Palette
         if show_list {
             return body.child(panes);
         }
-        panes =
-            panes.child(contents::pane(s, q, page, kit, p, width, rail == 0.).key("contents-pane"));
+        panes = panes
+            .child(contents::pane(s, q, page, kit, p, (width, h), rail == 0.).key("contents-pane"));
     }
     if side > 0. {
         panes = panes.child(inspector::pane(s, q, page, kit, p, false).w(side));
