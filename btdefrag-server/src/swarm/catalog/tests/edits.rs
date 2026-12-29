@@ -360,6 +360,103 @@ async fn unseen_hardlink_edit_survives_rollback_detach_and_overlapping_root_reco
     Ok(())
 }
 
+async fn recover_registration(
+    catalog: SeedCatalog,
+    db: &OwnDb,
+) -> Result<btdefrag_web_types::ScanStatusSummary> {
+    let (tx, rx) = mpsc::channel(4);
+    let tracker = crate::web::ScanTracker::default();
+    let actor = crate::swarm::command_loop::SeedingLoop::new(
+        catalog,
+        rx,
+        tokio::sync::broadcast::channel(8).0,
+    )
+    .with_scan_recovery(db, tracker.clone())
+    .await?;
+    drop(tx);
+    tokio::time::timeout(std::time::Duration::from_secs(10), actor.run()).await?;
+    let status = tracker.snapshot().unwrap();
+
+    Ok(status)
+}
+
+#[tokio::test]
+async fn interrupted_late_edit_survives_root_replacement_and_detach_until_sibling_returns()
+-> Result<()> {
+    use btdefrag_web_types::ScanRootIssue;
+    let tmp = TempDir::new()?;
+    let base = tmp.path().canonicalize()?;
+    let database = base.join("catalog.db");
+    let open = |db| {
+        SeedCatalog::new(
+            db,
+            SwarmRoutes::default(),
+            [5; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        )
+    };
+    let original = base.join("original");
+    let alias = base.join("alias");
+    let mut catalog = open(OwnDb::connect(&database).await?);
+    let topic = seed(&mut catalog, &original, b"old bytes").await?;
+    fs::hard_link(&original, &alias)?;
+    let path = alias.clone();
+    catalog.file_store = catalog.file_store.clone().with_report(move |sample| {
+        if sample.stage == "staging" {
+            fs::write(&path, b"new longer bytes").unwrap();
+        }
+    });
+    let result = register_edit(&mut catalog, &alias).await?;
+    assert_eq!(result.retry_registration, 1);
+    assert!(!catalog.active_swarms[&topic].current_view().serves(0));
+    // Lose all attempt-local state before the catalog sees the rejection.
+    drop(result);
+    catalog.stop_torrent(&topic).await?;
+    drop(catalog);
+
+    fs::remove_file(&alias)?;
+    fs::write(&alias, b"unrelated replacement")?;
+    let db = OwnDb::connect(&database).await?;
+    let status = recover_registration(open(db.clone()), &db).await?;
+    assert_eq!(status.phase, "error", "{status:?}");
+    let saved = db.unfinished_scans(None, None).await?.runs.remove(0);
+    assert_eq!(saved.recovery_issue, Some(ScanRootIssue::Changed));
+    assert!(saved.registration_pending);
+    let layout = db
+        .get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+        .await?;
+    let name = original.display().to_string();
+    assert!(db.pending_withdrawals(&layout).await?.contains(&name));
+    let removed = [alias.display().to_string()];
+    let mut catalog = open(db.clone());
+    catalog.detach_all(&removed).await?;
+    drop(catalog);
+    drop(db);
+
+    let offline = base.join("offline");
+    fs::rename(&original, &offline)?;
+    let db = OwnDb::connect(&database).await?;
+    let status = recover_registration(open(db.clone()), &db).await?;
+    assert_eq!(status.phase, "error", "{status:?}");
+    assert!(db.pending_withdrawals(&layout).await?.contains(&name));
+    assert_eq!(db.count_have_pieces(&topic).await?, (1, 1));
+    let pending = db.unfinished_scans(None, None).await?.runs.remove(0);
+    assert!(pending.registration_pending && pending.id == saved.id && pending.lease > saved.lease);
+    drop(db);
+
+    fs::rename(&offline, &original)?;
+    let db = OwnDb::connect(&database).await?;
+    let status = recover_registration(open(db.clone()), &db).await?;
+    assert_eq!(status.phase, "done", "{status:?}");
+    assert_eq!(status.files_found, 0);
+    assert!(db.find_file_paths_matching(&removed).await?.is_empty());
+    assert!(db.unfinished_scans(None, None).await?.runs.is_empty());
+    assert!(db.pending_withdrawals(&layout).await?.is_empty());
+    assert_eq!(db.count_have_pieces(&topic).await?, (0, 1));
+    Ok(())
+}
+
 #[tokio::test]
 async fn replacement_after_staging_keeps_only_current_work_for_replay() -> Result<()> {
     use sha2::{Digest, Sha256};
@@ -429,18 +526,7 @@ async fn replacement_after_staging_keeps_only_current_work_for_replay() -> Resul
             catalog.start_torrent(&topic).await?;
             assert!(!catalog.active_swarms[&topic].current_view().serves(0));
         }
-        let (tx, rx) = mpsc::channel(4);
-        let tracker = crate::web::ScanTracker::default();
-        let actor = crate::swarm::command_loop::SeedingLoop::new(
-            catalog,
-            rx,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .with_scan_recovery(&db, tracker.clone())
-        .await?;
-        drop(tx);
-        tokio::time::timeout(std::time::Duration::from_secs(10), actor.run()).await?;
-        let status = tracker.snapshot().unwrap();
+        let status = recover_registration(catalog, &db).await?;
         assert_eq!(status.phase, "done", "{status:?}");
         assert_eq!(status.rates.unwrap().bytes_hashed, changed.len() as u64);
         let file = db.find_by_sha256(&Sha256::digest(changed)).await?.unwrap();
