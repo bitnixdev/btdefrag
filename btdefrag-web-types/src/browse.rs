@@ -30,6 +30,8 @@ pub enum MemberFilter {
     All,
     Shared,
     Unbound,
+    /// Nonempty entries touched by a verified piece of the selected torrent.
+    HasPieces,
     Gaps,
 }
 

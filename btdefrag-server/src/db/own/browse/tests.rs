@@ -259,76 +259,105 @@ async fn each_page_counts_pieces_in_original_layout_including_hidden_padding() -
             &(0..180).filter(|n| n % 3 != 0).collect::<Vec<_>>(),
         )
         .await?;
-        let mut query = BrowseQuery {
-            torrent: hex::encode([version; 20]),
-            ..Default::default()
-        };
-        let mut pages = Vec::new();
-        loop {
-            let page = db.browse(&query).await?.members;
-            pages.push(
-                page.rows
-                    .iter()
-                    .map(|m| (m.index, m.have_pieces, m.total_pieces))
-                    .collect::<Vec<_>>(),
-            );
-            let Some(next) = page.next else {
-                break;
-            };
-            query.members = next;
-        }
-        assert_eq!(
-            pages.iter().flatten().copied().collect::<Vec<_>>(),
-            expected,
-            "layout {version}"
-        );
-        for expected in pages.iter().rev() {
-            let page = db.browse(&query).await?.members;
-            assert_eq!(
-                page.rows
-                    .iter()
-                    .map(|m| (m.index, m.have_pieces, m.total_pieces))
-                    .collect::<Vec<_>>(),
-                *expected
-            );
-            query.members = page.previous.unwrap_or_default();
-        }
-        // A crossing piece contributes to both touched entries but only
-        // once to the selected torrent. Neither padding nor empty files leak.
-        query.subset = MemberFilter::Gaps;
-        let expected = expected
-            .into_iter()
-            .filter(|(_, have, total)| have < total)
-            .map(|(i, _, _)| i)
-            .collect::<Vec<_>>();
-        let mut actual = Vec::new();
-        loop {
-            let page = db.browse(&query).await?;
-            assert_eq!(
-                page.pieces,
-                Some(btdefrag_web_types::BrowsePieces {
-                    have: 120,
-                    total: 180
-                })
-            );
-            actual.extend(page.members.rows.iter().map(|m| m.index));
-            let Some(next) = page.members.next else { break };
-            query.members = next;
-        }
-        assert_eq!(actual, expected, "gaps in layout {version}");
-        while let Some(key) = db.browse(&query).await?.members.previous {
-            query.members = key;
-            let page = db.browse(&query).await?.members;
-            let last = actual
+        // Use the original byte ranges above as the oracle for both filters.
+        // A boundary piece can contribute to two entries, but only once to the total.
+        for subset in [
+            MemberFilter::Matched,
+            MemberFilter::HasPieces,
+            MemberFilter::Gaps,
+        ] {
+            let entries = expected
                 .iter()
-                .position(|&idx| idx == page.rows.last().unwrap().index)
-                .unwrap();
-            assert_eq!(
-                page.rows.iter().map(|m| m.index).collect::<Vec<_>>(),
-                &expected[last + 1 - PAGE..=last]
-            );
+                .copied()
+                .filter(|&(_, have, total)| match subset {
+                    MemberFilter::HasPieces => have > 0,
+                    MemberFilter::Gaps => have < total,
+                    _ => true,
+                })
+                .collect::<Vec<_>>();
+            let mut query = BrowseQuery {
+                torrent: hex::encode([version; 20]),
+                subset,
+                ..Default::default()
+            };
+            let pages: Vec<_> = entries.chunks(PAGE).collect();
+            for reverse in [false, true] {
+                for step in 0..pages.len() {
+                    let index = if reverse {
+                        pages.len() - step - 1
+                    } else {
+                        step
+                    };
+                    let page = db.browse(&query).await?;
+                    assert_eq!(
+                        page.pieces,
+                        Some(btdefrag_web_types::BrowsePieces {
+                            have: 120,
+                            total: 180,
+                        })
+                    );
+                    let window = page.members;
+                    assert_eq!(
+                        window
+                            .rows
+                            .iter()
+                            .map(|m| (m.index, m.have_pieces, m.total_pieces))
+                            .collect::<Vec<_>>(),
+                        pages[index],
+                        "{subset:?} in layout {version}, page {index}, reverse={reverse}"
+                    );
+                    assert_eq!(window.next.is_some(), index + 1 < pages.len());
+                    assert_eq!(window.previous.is_some(), index > 0);
+                    // Retain the last forward cursor to begin the return trip.
+                    if let Some(key) = if reverse {
+                        window.previous
+                    } else {
+                        window.next
+                    } {
+                        query.members = key;
+                    }
+                }
+            }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_verified_piece_finds_both_unbound_entries_beyond_the_first_page() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let hash = [1; 20];
+    register(&db, 1, "sparse", 1).await?;
+    let tail = PAGE as i32;
+    for i in 0..tail {
+        slot(&db, 1, i, 16, None).await?;
+    }
+    slot(&db, 1, tail, 0, None).await?;
+    slot(&db, 1, tail + 1, 24, None).await?;
+    slot(&db, 1, tail + 2, 8, None).await?;
+    let query = BrowseQuery {
+        torrent: hex::encode(hash),
+        q: "entry#0".into(),
+        subset: MemberFilter::HasPieces,
+        ..Default::default()
+    };
+    assert!(db.browse(&query).await?.members.rows.is_empty());
+    db.insert_torrent_pieces(&hash, &vec![[1; 20]; PAGE + 2])
+        .await?;
+    assert!(db.browse(&query).await?.members.rows.is_empty());
+    db.mark_pieces_have(&hash, &[tail + 1]).await?;
+    let page = db.browse(&query).await?;
+    assert_eq!(page.pieces.unwrap().have, 1);
+    assert!(page.members.previous.is_none() && page.members.next.is_none());
+    assert_eq!(
+        page.members
+            .rows
+            .iter()
+            .map(|m| (m.index, m.have_pieces, m.total_pieces))
+            .collect::<Vec<_>>(),
+        [(tail + 1, 1, 2), (tail + 2, 1, 1)]
+    );
+    assert!(page.members.rows.iter().all(|m| m.file.is_none()));
     Ok(())
 }
 

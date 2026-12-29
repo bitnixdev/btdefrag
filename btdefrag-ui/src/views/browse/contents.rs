@@ -30,6 +30,9 @@ fn piece_count(pieces: BrowsePieces, p: Palette) -> El {
     .help("Verified pieces stored for this torrent. Shared boundaries count once.")
 }
 
+// Keep the torrent-wide count in the heading when it would crowd the filters.
+const INLINE_PIECE_COUNT: f32 = 620.;
+
 fn heading(
     t: &BrowseTorrent,
     pieces: Option<BrowsePieces>,
@@ -68,7 +71,7 @@ fn heading(
             BODY,
             p.ink,
         ));
-    if w < 560.
+    if w < INLINE_PIECE_COUNT
         && let Some(pieces) = pieces
     {
         summary = summary.child(piece_count(pieces, p));
@@ -86,6 +89,10 @@ fn heading(
         .child(summary)
 }
 
+fn filters_by_piece(subset: MemberFilter) -> bool {
+    matches!(subset, MemberFilter::HasPieces | MemberFilter::Gaps)
+}
+
 fn tabs(
     q: &BrowseQuery,
     t: &BrowseTorrent,
@@ -96,11 +103,14 @@ fn tabs(
     let mut tabs = row()
         .w_full()
         .px(6.)
-        .h(38.)
+        .min_h(38.)
+        .py(5.)
+        .flex_wrap()
         .gap(3.)
         .items_center()
         .fill(p.stripe)
         .border_sides([1., 0., 1., 0.], p.line);
+    let mut coverage = row().items_center().gap(3.);
     let scoped = !q.folder.is_empty() || !q.q.is_empty() || q.has != FileFilter::Any;
     for (subset, title, help) in [
         (
@@ -124,20 +134,26 @@ fn tabs(
             "Original entries with no linked file",
         ),
         (
+            MemberFilter::HasPieces,
+            "Has pieces",
+            "Files with at least one verified piece in this torrent",
+        ),
+        (
             MemberFilter::Gaps,
             "Gaps",
             "Entries touched by a missing piece in this torrent",
         ),
     ] {
-        if (subset == MemberFilter::Matched && !scoped)
-            || (subset == MemberFilter::Gaps && pieces.is_none() && q.subset != MemberFilter::Gaps)
-        {
+        if subset == MemberFilter::Matched && !scoped {
             continue;
         }
         let selected = q.subset == subset
             || (!scoped && q.subset == MemberFilter::Matched && subset == MemberFilter::All);
         let ink = if selected {
             p.accent
+        } else if subset == MemberFilter::HasPieces && pieces.is_some_and(|counts| counts.have > 0)
+        {
+            p.good
         } else if subset == MemberFilter::Gaps
             && pieces.is_some_and(|counts| counts.have < counts.total)
         {
@@ -161,18 +177,26 @@ fn tabs(
             p,
         )
         .label(title)
+        .a11y_selected(selected)
         .help(help)
         .key(format!("subset-{title}"))
         .child(label(title, STRONG, ink));
         if selected {
             tab = tab.fill(p.selected);
         }
-        if subset == MemberFilter::All && w > 415. {
+        if subset == MemberFilter::All && w > 460. {
             tab = tab.child(label(number(t.files), NUM, ink));
         }
-        tabs = tabs.child(go(tab, Go::Subset(subset)));
+        let tab = go(tab, Go::Subset(subset));
+        if filters_by_piece(subset) {
+            coverage = coverage.child(tab);
+        } else {
+            tabs = tabs.child(tab);
+        }
     }
-    if w >= 560.
+    // Keep complementary filters together if the row wraps on a phone.
+    tabs = tabs.child(coverage);
+    if w >= INLINE_PIECE_COUNT
         && let Some(pieces) = pieces
     {
         tabs = tabs
@@ -215,7 +239,10 @@ pub(super) fn pane(q: &BrowseQuery, page: &BrowsePage, p: Palette, w: f32, compa
         let text = match q.subset {
             MemberFilter::Shared => "No files shared with another torrent",
             MemberFilter::Unbound => "All entries are linked",
-            MemberFilter::Gaps if pieces.is_none() => "No pieces recorded for this torrent",
+            MemberFilter::HasPieces | MemberFilter::Gaps if pieces.is_none() => {
+                "No pieces recorded for this torrent"
+            }
+            MemberFilter::HasPieces => "No files have verified pieces",
             MemberFilter::Gaps => "No entries have missing pieces",
             _ if t.files == 0 => "No file entries in this torrent",
             _ => "No entries match these filters",
@@ -238,14 +265,21 @@ pub(super) fn pane(q: &BrowseQuery, page: &BrowsePage, p: Palette, w: f32, compa
                 .inspector
                 .as_ref()
                 .is_some_and(|i| m.file.as_ref().is_some_and(|f| i.file.id == f.id));
-            list = list.child(member(m, active, t, p, w));
+            list = list.child(member(m, active, t, p, w, q.subset));
         }
         body = body.child(list);
     }
     body.child(pager(&page.members, Window::Members, "entries", p))
 }
 
-fn member(m: &BrowseMember, selected: bool, t: &BrowseTorrent, p: Palette, w: f32) -> El {
+fn member(
+    m: &BrowseMember,
+    selected: bool,
+    t: &BrowseTorrent,
+    p: Palette,
+    w: f32,
+    subset: MemberFilter,
+) -> El {
     let ink = if selected { p.accent } else { p.ink };
     let mut item = col()
         .w_full()
@@ -272,21 +306,42 @@ fn member(m: &BrowseMember, selected: bool, t: &BrowseTorrent, p: Palette, w: f3
             p,
             if w >= 510. { 65. } else { 0. },
         ));
-    let mut line = row().w_full().h(21.).items_center().pl(38.).pr(10.).gap(7.);
+    // Keep exact counts beside the entry, even for unbound files without an inspector.
+    let pieces = PieceRatio::new(m.have_pieces, m.total_pieces);
+    let details = |line: El| {
+        if filters_by_piece(subset) {
+            line.child(el().grow(1.))
+                .child(label(format!("{pieces} pieces"), NUM, p.dim))
+        } else {
+            line
+        }
+    };
+    let mut line = row().w_full().h(21.).items_center().pl(38.).pr(13.).gap(7.);
     let Some(f) = &m.file else {
         let hash = InfoHashHex::new(&t.info_hash);
         return action(item, p)
             .label(format!("Unbound entry {}", m.path))
-            .help("Open torrent details")
+            .help(if filters_by_piece(subset) {
+                format!("{pieces} pieces verified. Open torrent details")
+            } else {
+                "Open torrent details".to_owned()
+            })
             .child(title)
-            .child(line.child(label("Unbound", STRONG, p.warn)).child(clipped(
-                "No file linked",
-                CAPTION,
-                p.dim,
-            )))
+            .child(details(
+                line.child(label("Unbound", STRONG, p.warn)).child(clipped(
+                    "No file linked",
+                    CAPTION,
+                    p.dim,
+                )),
+            ))
             .on_press(move |s: &mut UiState, tx: &mut Tx| {
                 s.open_torrent(hash.clone(), tx);
             });
+    };
+    let w = if filters_by_piece(subset) {
+        w - 100.
+    } else {
+        w
     };
     let inspect = Go::File(f.sha256.clone());
     item = item.child(go(
@@ -367,5 +422,5 @@ fn member(m: &BrowseMember, selected: bool, t: &BrowseTorrent, p: Palette, w: f3
             ));
         }
     }
-    item.child(line)
+    item.child(details(line))
 }

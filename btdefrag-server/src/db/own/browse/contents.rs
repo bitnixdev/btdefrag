@@ -60,10 +60,15 @@ pub(super) async fn members(
         MemberFilter::Unbound => {
             sql.push(" AND m.id IS NULL");
         }
-        MemberFilter::Gaps if have == total || length <= 0 => {
-            sql.push(" AND 0");
+        MemberFilter::HasPieces | MemberFilter::Gaps => {
+            let verified = q.subset == MemberFilter::HasPieces;
+            let matching = if verified { have } else { total - have };
+            if matching == 0 || length <= 0 {
+                sql.push(" AND 0");
+            } else {
+                overlapping_pieces(&mut sql, &hash, length, version, cursor, verified)?;
+            }
         }
-        MemberFilter::Gaps => gaps(&mut sql, &hash, length, version, cursor)?,
     }
     sql.push(" ORDER BY f.file_index")
         .push(cursor.order())
@@ -111,12 +116,13 @@ pub(super) async fn members(
 
 // Work only on the selected manifest. Calculate offsets before applying the
 // cursor or hiding padding so a piece crossing two slots flags both of them.
-fn gaps(
+fn overlapping_pieces(
     sql: &mut QueryBuilder<'_, Sqlite>,
     hash: &[u8],
     length: i64,
     version: TorrentVersion,
     cursor: Cursor<'_>,
+    verified: bool,
 ) -> Result<()> {
     sql.push(
         " AND f.file_index IN (
@@ -140,7 +146,9 @@ fn gaps(
     cursor.seek_id(sql, "file_index")?;
     sql.push(" AND EXISTS(SELECT 1 FROM torrent_pieces p WHERE p.info_hash=")
         .push_bind(hash.to_owned())
-        .push(" AND p.have=0 AND p.piece_index BETWEEN start/")
+        .push(" AND p.have=")
+        .push_bind(verified)
+        .push(" AND p.piece_index BETWEEN start/")
         .push_bind(length)
         .push(" AND (start+size-1)/")
         .push_bind(length)

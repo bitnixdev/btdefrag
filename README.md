@@ -60,7 +60,7 @@ btdefrag files
 btdefrag torrents
 ```
 
-The web UI opens **Browse** at `/`. Pick a disk folder, then a matching torrent. Select an original file entry to see all its tracked copies and source torrents. **Also in** follows the same content into another release, even when the names differ. **Pause** and **Resume** apply to that content across every source. Open **Gaps** for entries with missing pieces or **Details** for seeding controls.
+The web UI opens **Browse** at `/`. Pick a disk folder, then a matching torrent. Select an original file entry to see all its tracked copies and source torrents. **Also in** follows the same content into another release, even when the names differ. **Pause** and **Resume** apply to that content across every source. Choose **Has pieces** for files with at least one verified piece, **Gaps** for entries with missing pieces or **Details** for seeding controls.
 
 - **Filter torrent names** narrows the result list. Combine it with torrent state, shared files, multiple paths or paused files. **Unmatched** opens files with no source. Use **All files** to browse disk paths directly.
 - Search a torrent name, original entry or disk path within the selected folder. In file results, search looks at disk paths. Text search is literal and ASCII case-insensitive. Press Enter for one or two characters.

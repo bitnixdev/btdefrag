@@ -276,27 +276,80 @@ fn following_a_copy_changes_disk_scope_but_keeps_the_source_and_file() {
 }
 
 #[test]
-fn missing_piece_filter_targets_the_active_torrent_and_keeps_the_search_scope() {
-    for width in [320., 1260., 1440.] {
+fn piece_filters_pin_the_active_torrent_and_only_reset_the_inner_pages() {
+    for width in [320., 390., 1260., 1440.] {
+        for (tab, subset) in [
+            ("Has pieces", MemberFilter::HasPieces),
+            ("Gaps", MemberFilter::Gaps),
+        ] {
+            let fake = FakeBackend::new();
+            let q = BrowseQuery {
+                folder: "/atlas/".into(),
+                q: "iso".into(),
+                torrent: sample_hash().into(),
+                file: "ab".repeat(32),
+                subset: MemberFilter::All,
+                results: ">Set A".into(),
+                members: ">63".into(),
+                paths: ">7".into(),
+                sources: ">9".into(),
+                ..Default::default()
+            };
+            let mut rt = boot(&fake, Route::browse(q.clone()), width);
+            assert!(rt.accessibility_json().to_string().contains("9/10 pieces"));
+            rt.click(&format!("subset-{tab}"));
+            let expected = BrowseQuery {
+                subset,
+                file: String::new(),
+                members: String::new(),
+                sources: String::new(),
+                paths: String::new(),
+                ..q
+            };
+            assert_eq!(latest(&fake), expected);
+            let path = rt.state.route().canonical_path();
+            assert_eq!(Route::parse(&path), Route::browse(expected));
+            if subset == MemberFilter::HasPieces {
+                assert!(path.contains("subset=has_pieces"));
+            }
+            let mut reply = shared(false);
+            let member = &mut Arc::make_mut(&mut reply).members.rows[0];
+            member.have_pieces = 1;
+            member.total_pieces = 234;
+            assert!(fake.reply_next_library(Ok(reply)));
+            let _ = rt.frame(0.064);
+            assert!(rt.accessibility_json().to_string().contains("1/234 pieces"));
+        }
+    }
+}
+
+#[test]
+fn has_pieces_on_the_implicit_selection_can_return_to_files_when_empty() {
+    for (total, message) in [
+        (0, "No pieces recorded for this torrent"),
+        (10, "No files have verified pieces"),
+    ] {
         let fake = FakeBackend::new();
-        let q = BrowseQuery {
-            folder: "/atlas/".into(),
-            torrent: sample_hash().into(),
-            file: "ab".repeat(32),
-            subset: MemberFilter::All,
-            ..Default::default()
-        };
-        let mut rt = boot(&fake, Route::browse(q.clone()), width);
-        assert!(rt.accessibility_json().to_string().contains("9/10 pieces"));
-        rt.click("subset-Gaps");
+        let mut rt = boot(&fake, Route::home(), 1440.);
+        rt.click("subset-Has pieces");
         assert_eq!(
             latest(&fake),
             BrowseQuery {
-                file: String::new(),
-                subset: MemberFilter::Gaps,
-                ..q
+                torrent: sample_hash().into(),
+                subset: MemberFilter::HasPieces,
+                ..Default::default()
             }
         );
+        let mut page = shared(false);
+        let empty = Arc::make_mut(&mut page);
+        empty.pieces = Some(btdefrag_web_types::BrowsePieces { have: 0, total });
+        empty.members = BrowseWindow::default();
+        empty.inspector = None;
+        assert!(fake.reply_next_library(Ok(page)));
+        let _ = rt.frame(0.064);
+        assert!(rt.accessibility_json().to_string().contains(message));
+        rt.click_by_role("button", "Show all files");
+        assert_eq!(latest(&fake).subset, MemberFilter::All);
     }
 }
 

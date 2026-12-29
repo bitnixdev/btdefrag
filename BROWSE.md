@@ -8,7 +8,9 @@ Open `/` to see **All locations**, including torrents without a disk match. The 
 
 Each torrent appears once when any of its files has a location in that subtree. Filter by state and by the file condition. A file must satisfy the folder and condition together. **Matches** shows the qualifying entries, **Files** the entire original manifest, **Shared** entries with other sources and **Unbound** entries without a managed file.
 
-**Gaps** lists nonempty entries that overlap a missing piece in the selected torrent. The piece count covers the entire torrent, including entries outside the current folder. A boundary piece counts once in the total and can flag two files. Padding contributes to offsets and stays out of the list. These counts use the catalog's stored verification state. A torrent with no recorded pieces can still be browsed.
+**Has pieces** (`subset=has_pieces`) shows files with at least one verified piece in the selected torrent. **Gaps** shows files with at least one missing piece. A partially verified file appears in both. Each row shows verified pieces over total pieces for that entry. These filters search the entire torrent before pagination, including entries outside the current folder.
+
+The piece count covers the whole torrent and uses the catalog’s stored verification state. A boundary piece counts once in the total and can match multiple files. Padding contributes to offsets and stays out of the list. **Files** includes empty entries and remains available when no pieces are recorded.
 
 Choose a file to see its SHA-256, recorded paths and original entries. **Also in** opens another torrent and follows the same content. The results stay in their original scope, even when the source is outside it. **Folder** on a disk path takes you to that folder, clears previous filters and keeps the digest selected. Use the browser's Back button to retrace your steps. On narrow screens **Filters** opens the hierarchy.
 
