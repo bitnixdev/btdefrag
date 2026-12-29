@@ -258,7 +258,10 @@ impl ScanTracker {
 
     pub(super) fn record_progress(&self, progress: ScanProgress) {
         let mut guard = self.inner.lock().expect("scan tracker poisoned");
-        let Some(tracked) = guard.as_mut().filter(|t| t.status.active) else {
+        let Some(tracked) = guard
+            .as_mut()
+            .filter(|t| t.status.active && t.status.phase != "paused")
+        else {
             return;
         };
         let status = &mut tracked.status;
@@ -396,6 +399,15 @@ impl ScanTracker {
                 .cloned()
                 .collect();
             status.error = None;
+        }
+    }
+
+    // Keep admission reserved until the catalog finishes restoring its
+    // swarms. Ignore buffered progress from the aborted producer.
+    pub(crate) fn paused_during_startup(&self) {
+        if let Some(t) = self.inner.lock().expect("scan tracker poisoned").as_mut() {
+            t.status.phase = "paused".into();
+            t.status.current_path.clear();
         }
     }
 

@@ -65,6 +65,8 @@ enum ScanRequest {
 
 pub struct SeedingLoop {
     #[cfg(test)]
+    restore_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(test)]
     final_only: bool,
     manifests: manifests::Manifests,
     attachments: attachments::Attachments,
@@ -79,6 +81,8 @@ impl SeedingLoop {
         Self {
             #[cfg(test)]
             final_only: false,
+            #[cfg(test)]
+            restore_gate: None,
             manifests: Default::default(),
             attachments: Default::default(),
             recovery: None,
@@ -100,8 +104,19 @@ impl SeedingLoop {
         let events = self.event_tx.clone();
         let (forward, rx) = mpsc::channel(self.rx.max_capacity());
         let mut incoming = std::mem::replace(&mut self.rx, rx);
+        // Restoration owns the catalog, but pausing only needs the scan lease.
+        let (startup_tx, startup_rx) = mpsc::channel(1);
+        let startup = self.recovery.is_some().then_some(startup_rx);
         let intake = async move {
             while let Some(cmd) = incoming.recv().await {
+                let cmd = if matches!(cmd, Command::PauseScan { .. }) && !startup_tx.is_closed() {
+                    match startup_tx.send(cmd).await {
+                        Ok(()) => continue,
+                        Err(e) => e.0,
+                    }
+                } else {
+                    cmd
+                };
                 if let Command::RegisterMetainfo {
                     ref meta,
                     preferred_topic,
@@ -130,7 +145,7 @@ impl SeedingLoop {
                 }
             }
         };
-        tokio::join!(intake, self.run_catalog());
+        tokio::join!(intake, self.run_catalog(startup));
     }
 
     /// Reserve the shared status before any API can admit another web scan.
@@ -151,27 +166,35 @@ impl SeedingLoop {
     }
 
     async fn resume_seeding(&mut self) {
+        #[cfg(test)]
+        if let Some(gate) = self.restore_gate.take() {
+            let _ = gate.await;
+        }
         if let Err(e) = self.catalog.resume_seeding().await {
             warn!("failed to resume seeding: {e}");
         }
         self.resume_manifest().await;
     }
 
-    async fn run_catalog(mut self) {
+    async fn run_catalog(mut self, mut startup: Option<mpsc::Receiver<Command>>) {
         if let Some((tracker, pending)) = self.recovery.take() {
-            let mut requests = pending.into_iter().enumerate().peekable();
-            while let Some((index, request)) = requests.next() {
+            let mut requests = pending.into_iter().peekable();
+            while let Some(request) = requests.next() {
                 let (progress, rx) = mpsc::channel(64);
                 let events = self.event_tx.clone();
                 self.emit_event();
                 let (result, ()) = tokio::join!(
-                    self.run_scan(ScanRequest::Resume(request), progress, index == 0),
+                    self.run_scan(
+                        ScanRequest::Resume(request),
+                        progress,
+                        startup.take().map(|rx| (rx, &tracker))
+                    ),
                     tracker.clone().follow(rx, events)
                 );
                 if let Err(err) = &result {
                     warn!("scan recovery failed: {err:#}");
                 }
-                if let Some((_, next)) = requests.peek() {
+                if let Some(next) = requests.peek() {
                     tracker.advance(next.label(), next.run_id());
                 } else {
                     match &result {
@@ -234,7 +257,7 @@ impl SeedingLoop {
                     continue;
                 }
             };
-            let result = self.run_scan(request, progress_tx, false).await;
+            let result = self.run_scan(request, progress_tx, None).await;
             if result.is_ok() {
                 self.emit_event();
             }
@@ -247,7 +270,7 @@ impl SeedingLoop {
         &mut self,
         request: ScanRequest,
         progress_tx: mpsc::Sender<ScanProgress>,
-        startup: bool,
+        startup: Option<(mpsc::Receiver<Command>, &ScanTracker)>,
     ) -> anyhow::Result<ScanResult> {
         let (notify, mut lease) = mpsc::channel(1);
         let scan = self.catalog.directory_scan().with_matching(notify);
@@ -271,8 +294,33 @@ impl SeedingLoop {
         });
         // Additions can register while the catalog restores live swarms.
         // Only content changes require serialized withdrawal.
-        if startup {
-            self.resume_seeding().await;
+        if let Some((mut controls, tracker)) = startup {
+            let restore = self.resume_seeding();
+            tokio::pin!(restore);
+            let mut restored = false;
+            loop {
+                tokio::select! {
+                    _ = &mut restore, if !restored => {
+                        // Drain any control that won the race with close.
+                        controls.close();
+                        restored=true;
+                    }
+                    Some(run) = lease.recv() => early.start(run),
+                    command = controls.recv() => {
+                        let Some(Command::PauseScan {id,lease: expected,reply})=command else {
+                            if !restored {restore.await;}
+                            break;
+                        };
+                        if let Ok(run)=lease.try_recv(){early.start(run);}
+                        let result=early.pause(id,expected).await;
+                        if result.is_ok(){
+                            work.abort_all();
+                            tracker.paused_during_startup();
+                        }
+                        let _=reply.send(result);
+                    }
+                }
+            }
         }
         let mut registration = None;
         let mut first_match = true;
@@ -819,6 +867,67 @@ mod tests {
     use crate::swarm::inbound::SwarmRoutes;
     use crate::tracker::TrackerClient;
 
+    #[tokio::test]
+    async fn pause_recovery_while_seed_restoration_owns_catalog() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        std::fs::write(root.join("new"), b"registered during restore")?;
+        let db = OwnDb::connect_in_memory().await?;
+        let run = db.discovery(&[root.display().to_string()], false).await?;
+        let catalog = SeedCatalog::new(
+            db.clone(),
+            SwarmRoutes::default(),
+            [1; 20],
+            None,
+            Arc::new(TrackerClient::new()),
+        );
+        let (tx, rx) = CommandQueue::channel(4);
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let tracker = ScanTracker::default();
+        let mut actor = SeedingLoop::new(catalog, rx, events)
+            .with_scan_recovery(&db, tracker.clone())
+            .await?;
+        let (release, gate) = oneshot::channel();
+        actor.restore_gate = Some(gate);
+        let task = tokio::spawn(actor.run());
+        let limit = std::time::Duration::from_secs(5);
+        let (id, lease) = tokio::time::timeout(limit, async {
+            loop {
+                if let Some(status) = tracker.snapshot()
+                    && status.files_registered == 1
+                {
+                    let pipeline = status.pipeline.unwrap();
+                    break (pipeline.run_id.unwrap(), pipeline.lease.unwrap());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        for expected in [run.lease(), lease] {
+            let (reply, result) = oneshot::channel();
+            tx.send(Command::PauseScan {
+                id,
+                lease: expected,
+                reply,
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                tokio::time::timeout(limit, result).await??.is_ok(),
+                expected == lease
+            );
+        }
+        assert_eq!(tracker.snapshot().unwrap().phase, "paused");
+        assert!(db.interrupted_scans().await?.is_empty());
+        assert!(db.unfinished_scans(None, None).await?.runs[0].paused);
+        release.send(()).unwrap();
+        drop(tx);
+        tokio::time::timeout(limit, task).await??;
+        assert!(!tracker.snapshot().unwrap().active);
+        assert_eq!(db.count_managed_files().await?, 1);
+        Ok(())
+    }
+
     /// Hold a real catalog command at its progress send, not with a slow disk
     /// or a timing-dependent large torrent. Several batches must finish hashing
     /// before the first registration can be acknowledged.
@@ -849,7 +958,7 @@ mod tests {
         );
         let (tx, rx) = CommandQueue::channel(1);
         let (events, _) = tokio::sync::broadcast::channel(8);
-        let actor = tokio::spawn(SeedingLoop::new(catalog, rx, events).run_catalog());
+        let actor = tokio::spawn(SeedingLoop::new(catalog, rx, events).run_catalog(None));
         // Prevent even the first Walking notification until the actor takes AddTorrent.
         let (progress_tx, mut progress) = mpsc::channel(16);
         let gate = progress_tx.reserve_many(16).await.unwrap();
