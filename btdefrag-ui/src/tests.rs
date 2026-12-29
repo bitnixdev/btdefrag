@@ -578,6 +578,12 @@ fn magnet_and_upload_composers_submit_and_navigate() {
     assert!(fake.reply_next_activity(Ok(sample_activity())));
     let _ = rt.frame(0.112);
 
+    assert!(
+        rt.state
+            .toast()
+            .is_some_and(|toast| toast.message() == "Magnet added")
+    );
+
     // Open upload composer; drop rejected file then valid .torrent file.
     rt.click("open-upload-composer");
     let _ = rt.frame(0.128);

@@ -285,7 +285,9 @@ fn notification(notice: &ToastNotice, kit: &Kit, width: f32) -> El {
         "btdefrag-toast",
         label(notice.message(), STRONG, ink)
             .w_full()
-            .wrap_anywhere(),
+            .wrap_anywhere()
+            .max_lines(4)
+            .selectable(true),
     )
     .role(role)
     .width(width)

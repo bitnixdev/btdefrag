@@ -75,6 +75,20 @@ impl Drop for SseSubscription {
     }
 }
 
+// Debug formatting a JS exception includes the entire WASM stack. Keep
+// diagnostics in the browser and show the exception's message in the UI.
+fn browser_message(err: JsValue) -> String {
+    err.dyn_ref::<js_sys::Error>()
+        .map(|error| String::from(error.message()))
+        .or_else(|| err.as_string())
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or_else(|| "The browser could not complete the request.".to_owned())
+}
+
+fn network_error(err: JsValue) -> BackendError {
+    BackendError::Network(browser_message(err))
+}
+
 async fn request_json<T: DeserializeOwned>(method: &str, url: &str) -> Result<T, BackendError> {
     request_json_with_body(method, url, None, None).await
 }
@@ -87,14 +101,12 @@ async fn request_json_with_body<T: DeserializeOwned>(
 ) -> Result<T, BackendError> {
     let window =
         web_sys::window().ok_or_else(|| BackendError::Network("no browser window".to_owned()))?;
-    let headers = Headers::new().map_err(|err| BackendError::Network(format!("{err:?}")))?;
+    let headers = Headers::new().map_err(network_error)?;
     headers
         .set("Accept", "application/json")
-        .map_err(|err| BackendError::Network(format!("{err:?}")))?;
+        .map_err(network_error)?;
     if let Some(ct) = content_type {
-        headers
-            .set("Content-Type", ct)
-            .map_err(|err| BackendError::Network(format!("{err:?}")))?;
+        headers.set("Content-Type", ct).map_err(network_error)?;
     }
 
     let init = RequestInit::new();
@@ -107,17 +119,17 @@ async fn request_json_with_body<T: DeserializeOwned>(
     let promise = window.fetch_with_str_and_init(url, &init);
     let response: Response = JsFuture::from(promise)
         .await
-        .map_err(|err| BackendError::Network(format!("{err:?}")))?
+        .map_err(|_| {
+            BackendError::Network("Couldn’t reach btdefrag. Check your connection.".into())
+        })?
         .dyn_into()
         .map_err(|_| BackendError::Network("unexpected fetch response".to_owned()))?;
 
     let status = response.status();
-    let text_promise = response
-        .text()
-        .map_err(|err| BackendError::Network(format!("{err:?}")))?;
+    let text_promise = response.text().map_err(network_error)?;
     let body_text = JsFuture::from(text_promise)
         .await
-        .map_err(|err| BackendError::Network(format!("{err:?}")))?
+        .map_err(network_error)?
         .as_string()
         .ok_or_else(|| BackendError::Decode("non-string response body".to_owned()))?;
 
@@ -133,7 +145,7 @@ async fn read_browser_file(file: File) -> Result<(String, Vec<u8>), String> {
     let name = file.name();
     let buf = JsFuture::from(file.array_buffer())
         .await
-        .map_err(|err| format!("failed to read {name}: {err:?}"))?;
+        .map_err(|err| format!("Couldn’t read {name}. {}", browser_message(err)))?;
     let bytes = Uint8Array::new(&buf).to_vec();
     Ok((name, bytes))
 }

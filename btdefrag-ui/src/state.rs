@@ -864,6 +864,10 @@ impl UiState {
         self.transport.subscribe_events(sink)
     }
 
+    fn clear_refresh_warning(&mut self) {
+        self.view.toast.take_if(|notice| notice.is_refresh_error());
+    }
+
     pub fn navigate(&mut self, route: Route, push_history: bool, tx: &mut Tx) -> bool {
         if self.route == route && push_history {
             return false;
@@ -871,6 +875,7 @@ impl UiState {
         if push_history {
             let _ = tx.push_url(&route.canonical_path());
         }
+        self.clear_refresh_warning();
         self.view.cancel_scan = None;
         self.view
             .controls
@@ -954,7 +959,7 @@ impl UiState {
                     return false;
                 }
                 self.refresh.scan_response(result.is_ok());
-                self.apply_activity_result(result, initial, tx);
+                self.apply_page(|view| &mut view.activity, result, initial, tx);
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
@@ -973,13 +978,14 @@ impl UiState {
                     tx.instant();
                 }
                 self.refresh.scan_response(result.is_ok());
+                self.clear_refresh_warning();
                 match result {
                     Ok(page) => {
                         self.view.controls.browse.loaded(&page, tx);
                         self.view.library = LoadState::Ready(page);
                     }
                     Err(err) if !initial && self.view.library.ready().is_some() => {
-                        self.view.toast = Some(ToastNotice::new(false, err.to_string()))
+                        self.view.toast = Some(ToastNotice::refresh_error(err.to_string()))
                     }
                     Err(err) => self.view.library = LoadState::from_error(err),
                 }
@@ -997,7 +1003,7 @@ impl UiState {
                 if !self.refresh.finish(epoch) || !matches!(self.route, Route::FileDetail(_)) {
                     return false;
                 }
-                self.apply_file_result(result, initial, tx);
+                self.apply_page(|view| &mut view.file, result, initial, tx);
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
@@ -1012,7 +1018,7 @@ impl UiState {
                 if !self.refresh.finish(epoch) || !matches!(self.route, Route::TorrentDetail(_)) {
                     return false;
                 }
-                self.apply_torrent_result(result, initial, tx);
+                self.apply_page(|view| &mut view.torrent, result, initial, tx);
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
@@ -1027,7 +1033,7 @@ impl UiState {
                 if !self.refresh.finish(epoch) || self.route != Route::Settings {
                     return false;
                 }
-                self.apply_tracker_settings_result(result, initial, tx);
+                self.apply_page(|view| &mut view.tracker_settings, result, initial, tx);
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
@@ -1291,115 +1297,32 @@ impl UiState {
         }
     }
 
-    fn apply_activity_result(
+    fn apply_page<T>(
         &mut self,
-        result: Result<Arc<ActivityViewData>, BackendError>,
+        page: fn(&mut ViewStore) -> &mut LoadState<T>,
+        result: Result<T, BackendError>,
         initial: bool,
         tx: &mut Tx,
     ) {
         if initial {
             tx.instant();
         }
+        self.clear_refresh_warning();
+        let slot = page(&mut self.view);
         match result {
-            Ok(data) => self.view.activity = LoadState::Ready(data),
-            Err(err) => {
-                let keep_existing = matches!(self.view.activity, LoadState::Ready(_))
+            Ok(data) => *slot = LoadState::Ready(data),
+            Err(err)
+                if slot.ready().is_some()
                     && !matches!(
                         err,
                         BackendError::Unavailable(_)
                             | BackendError::NotFound(_)
                             | BackendError::InvalidInput(_)
-                    );
-                if keep_existing {
-                    self.view.toast = Some(ToastNotice::new(false, err.to_string()));
-                } else {
-                    self.view.activity = LoadState::from_error(err);
-                }
+                    ) =>
+            {
+                self.view.toast = Some(ToastNotice::refresh_error(err.to_string()));
             }
-        }
-    }
-
-    fn apply_file_result(
-        &mut self,
-        result: Result<Arc<crate::domain::FileViewData>, BackendError>,
-        initial: bool,
-        tx: &mut Tx,
-    ) {
-        if initial {
-            tx.instant();
-        }
-        match result {
-            Ok(data) => self.view.file = LoadState::Ready(data),
-            Err(err) => {
-                let keep_existing = matches!(self.view.file, LoadState::Ready(_))
-                    && !matches!(
-                        err,
-                        BackendError::Unavailable(_)
-                            | BackendError::NotFound(_)
-                            | BackendError::InvalidInput(_)
-                    );
-                if keep_existing {
-                    self.view.toast = Some(ToastNotice::new(false, err.to_string()));
-                } else {
-                    self.view.file = LoadState::from_error(err);
-                }
-            }
-        }
-    }
-
-    fn apply_torrent_result(
-        &mut self,
-        result: Result<Arc<TorrentDetailViewData>, BackendError>,
-        initial: bool,
-        tx: &mut Tx,
-    ) {
-        if initial {
-            tx.instant();
-        }
-        match result {
-            Ok(data) => self.view.torrent = LoadState::Ready(data),
-            Err(err) => {
-                let keep_existing = matches!(self.view.torrent, LoadState::Ready(_))
-                    && !matches!(
-                        err,
-                        BackendError::Unavailable(_)
-                            | BackendError::NotFound(_)
-                            | BackendError::InvalidInput(_)
-                    );
-                if keep_existing {
-                    self.view.toast = Some(ToastNotice::new(false, err.to_string()));
-                } else {
-                    self.view.torrent = LoadState::from_error(err);
-                }
-            }
-        }
-    }
-
-    fn apply_tracker_settings_result(
-        &mut self,
-        result: Result<Arc<TrackerListSettingsViewData>, BackendError>,
-        initial: bool,
-        tx: &mut Tx,
-    ) {
-        if initial {
-            tx.instant();
-        }
-        match result {
-            Ok(data) => self.view.tracker_settings = LoadState::Ready(data),
-            Err(err) => {
-                let keep_existing = matches!(self.view.tracker_settings, LoadState::Ready(_))
-                    && !matches!(
-                        err,
-                        BackendError::Unavailable(_)
-                            | BackendError::NotFound(_)
-                            | BackendError::InvalidInput(_)
-                    );
-                if keep_existing {
-                    self.view.toast = Some(ToastNotice::new(false, err.to_string()));
-                } else {
-                    self.view.tracker_settings = LoadState::from_error(err);
-                }
-            }
+            Err(err) => *slot = LoadState::from_error(err),
         }
     }
 

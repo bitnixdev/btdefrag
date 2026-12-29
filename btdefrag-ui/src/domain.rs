@@ -724,19 +724,41 @@ impl ActionKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    Success,
+    Error,
+    RefreshError,
+}
+
 /// Global user-facing feedback notice displayed in the toast region.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToastNotice {
-    ok: bool,
+    kind: NoticeKind,
     message: String,
 }
 
 impl ToastNotice {
     pub fn new(ok: bool, message: impl Into<String>) -> Self {
         Self {
-            ok,
+            kind: if ok {
+                NoticeKind::Success
+            } else {
+                NoticeKind::Error
+            },
             message: message.into(),
         }
+    }
+
+    pub(crate) fn refresh_error(message: String) -> Self {
+        Self {
+            kind: NoticeKind::RefreshError,
+            message,
+        }
+    }
+
+    pub(crate) fn is_refresh_error(&self) -> bool {
+        self.kind == NoticeKind::RefreshError
     }
 
     pub fn from_outcome(outcome: ActionOutcome) -> Self {
@@ -744,7 +766,7 @@ impl ToastNotice {
     }
 
     pub fn is_ok(&self) -> bool {
-        self.ok
+        self.kind == NoticeKind::Success
     }
 
     pub fn message(&self) -> &str {

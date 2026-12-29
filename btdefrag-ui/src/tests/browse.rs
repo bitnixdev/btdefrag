@@ -379,6 +379,31 @@ fn pause_and_resume_target_one_file_across_all_sources() {
 }
 
 #[test]
+fn failed_refresh_keeps_the_page_and_only_warns_until_recovery_or_navigation() {
+    for navigate in [false, true] {
+        let fake = FakeBackend::new();
+        let mut rt = boot(&fake, Route::home(), 1280.);
+        fake.emit_data_changed();
+        let _ = rt.frame(0.048);
+        assert!(fake.reply_next_library(Err(BackendError::Network("Offline".into()))));
+        let _ = rt.frame(0.064);
+        assert!(rt.find("member-0").is_some());
+        assert!(rt.state.toast().unwrap().message().contains("Offline"));
+
+        if navigate {
+            rt.click("open-settings");
+        } else {
+            fake.emit_data_changed();
+            let _ = rt.frame(0.080);
+            assert!(fake.reply_next_library(Ok(shared(false))));
+            let _ = rt.frame(0.096);
+        }
+        assert!(rt.state.toast().is_none());
+        clear_event_subscription();
+    }
+}
+
+#[test]
 fn a_changing_scope_rejects_page_keys_and_pause_from_the_old_results() {
     let fake = FakeBackend::new();
     let mut rt = boot(&fake, Route::home(), 1440.);

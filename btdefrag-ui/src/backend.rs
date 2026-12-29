@@ -37,7 +37,7 @@ impl fmt::Display for BackendError {
             Self::NotFound(msg) => f.write_str(msg),
             Self::Unavailable(msg) => f.write_str(msg),
             Self::Http { message, .. } => f.write_str(message),
-            Self::Network(msg) => write!(f, "network error: {msg}"),
+            Self::Network(msg) => f.write_str(msg),
             Self::Decode(msg) => write!(f, "invalid response: {msg}"),
         }
     }
