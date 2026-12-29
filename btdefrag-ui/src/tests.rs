@@ -481,6 +481,79 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
 }
 
 #[test]
+fn activity_filters_distinguish_destinations_and_keep_original_download_actions() {
+    for width in [320., 840., 1280.] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, Route::Activity, (width, 970.), None);
+        let downloads = (1..=403)
+            .map(|i| DownloadSummary {
+                target_path: format!("/srv/copy-{i}/ubuntu.iso"),
+                ..sample_download(
+                    i,
+                    match i {
+                        1 => "downloading",
+                        403 => "pending",
+                        402 => "failed",
+                        _ => "complete",
+                    },
+                )
+            })
+            .collect();
+        assert!(fake.reply_next_activity(Ok(sample_activity_with_downloads(downloads))));
+        let _ = rt.frame(0.032);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("/srv/copy-1") && !tree.contains("/srv/copy-403"));
+        for (scope, count) in [("complete", 400), ("failed", 1), ("active", 2)] {
+            rt.click(&format!("downloads-{scope}"));
+            let _ = rt.frame(0.048);
+            let tree = rt.accessibility_json().to_string();
+            assert!(tree.contains(&format!("Downloads ({count})")));
+            assert!(
+                tree.contains("docs-pack"),
+                "download filters must leave magnets alone"
+            );
+            assert_eq!(tree.contains("/srv/copy-402"), scope == "failed");
+        }
+        rt.click("search-filter");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("COPY-403".into()),
+            mods: Default::default(),
+        });
+        let _ = rt.frame(0.064);
+        assert!(rt.find("cancel-download-403").is_some());
+        assert!(rt.find("cancel-download-1").is_none());
+        assert_eq!(fake.pending_count(), 0);
+        rt.click("cancel-download-403");
+        assert!(matches!(fake.history().last(),
+            Some(FakeRequest::Action { action: ActionKind::CancelDownload(id), .. })
+            if *id == DownloadId::new(403)
+        ));
+        clear_event_subscription();
+    }
+}
+
+#[test]
+fn incomplete_transfers_never_round_to_empty_or_complete() {
+    for total in [100_000, 1_000_000_000, 1_i64 << 52] {
+        for (have, expected) in [
+            (0, "0.0%"),
+            (1, "<0.1%"),
+            (total - 1, ">99.9%"),
+            (total, "100.0%"),
+        ] {
+            let download = crate::domain::DownloadItem::from(DownloadSummary {
+                target_size: total,
+                bytes_verified: have,
+                progress_pct: 0.,
+                ..sample_download(12, "downloading")
+            });
+            assert_eq!(ProgressRatio::new(have, total).percent_text(), expected);
+            assert_eq!(download.progress_text(), expected);
+        }
+    }
+}
+
+#[test]
 fn activity_limits_search_to_downloads_and_pending_magnets() {
     for width in [390., 1280.] {
         let fake = FakeBackend::new();

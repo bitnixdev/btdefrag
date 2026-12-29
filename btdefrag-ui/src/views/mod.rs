@@ -11,8 +11,9 @@ use rune::{Color, Cx, El, Tx, col, el, icon, row};
 use rune_kit_core::{Kit, Loader, Progress, Toast, ToastRegion, root};
 
 use crate::domain::{DownloadStatus, Route, ToastNotice};
-use crate::state::{LoadState, UiState};
+use crate::state::{LoadState, Matches, UiState};
 use crate::style::*;
+use std::sync::Arc;
 
 pub use activity::ActivityView;
 pub use browse::Browse;
@@ -85,6 +86,37 @@ fn columns(width: f32, main: El, aside: El) -> El {
     )
 }
 
+/// Keep row identities and actions tied to the same immutable snapshot, even
+/// when a search changes the positions or a refresh replaces the collection.
+fn snapshot_rows<D: 'static, T: 'static>(
+    data: &Arc<D>,
+    positions: &Matches,
+    height: f32,
+    rows: fn(&D) -> &[T],
+    key: impl Fn(usize, &T) -> String + 'static,
+    render: impl Fn(&UiState, &D, usize, &T) -> El + 'static,
+) -> El {
+    let keys = Arc::clone(data);
+    let snapshot = Arc::clone(data);
+    let key_positions = positions.clone();
+    let row_positions = positions.clone();
+    col()
+        .w_full()
+        .growth(rune::GrowthSpec::default())
+        .virtual_rows(
+            positions.len(rows(data).len()),
+            height,
+            move |_: &UiState, i| {
+                let idx = key_positions.position(i);
+                key(idx, &rows(&keys)[idx]).into()
+            },
+            move |state, i| {
+                let idx = row_positions.position(i);
+                render(state, &snapshot, idx, &rows(&snapshot)[idx])
+            },
+        )
+}
+
 fn list_heading(title: &str, total: usize) -> El {
     let p = Palette::browse();
     section(title, total, p)
@@ -128,18 +160,19 @@ fn status(title: impl Into<String>, ink: Color) -> El {
         .child(label(title, STRONG, ink))
 }
 
-fn download_status(state: DownloadStatus) -> El {
+fn download_ink(state: DownloadStatus) -> Color {
     let p = Palette::browse();
-    status(
-        state.label(),
-        match state {
-            DownloadStatus::Downloading => p.accent,
-            DownloadStatus::Complete => p.good,
-            DownloadStatus::Failed => p.bad,
-            DownloadStatus::Cancelled => p.warn,
-            DownloadStatus::Pending | DownloadStatus::Unknown => p.dim,
-        },
-    )
+    match state {
+        DownloadStatus::Downloading => p.accent,
+        DownloadStatus::Complete => p.good,
+        DownloadStatus::Failed => p.bad,
+        DownloadStatus::Cancelled => p.warn,
+        DownloadStatus::Pending | DownloadStatus::Unknown => p.dim,
+    }
+}
+
+fn download_status(state: DownloadStatus) -> El {
+    status(state.label(), download_ink(state))
 }
 
 fn fact(name: &str, value: impl ToString) -> El {
@@ -151,12 +184,10 @@ fn fact(name: &str, value: impl ToString) -> El {
         .child(label(value.to_string(), NUM, p.ink))
 }
 
-fn progress(kit: &Kit, fraction: f32, summary: &str, name: String) -> El {
-    let p = Palette::browse();
+fn progress(kit: &Kit, fraction: f32, summary: &str, name: String, ink: Color) -> El {
     Progress::new(Some(fraction))
-        .height(5.)
-        .color(p.accent)
-        .track_color(p.line)
+        .color(ink)
+        .track_color(Palette::browse().line)
         .value_text(summary.to_owned())
         .build(kit)
         .label(name)

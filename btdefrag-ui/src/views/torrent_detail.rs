@@ -3,9 +3,6 @@ use crate::domain::{
     ActionKind, ContributingFileItem, DownloadingFileItem, FileHash, FileIndex, InactiveFileItem,
     TorrentDetailViewData, TorrentStatus,
 };
-use crate::state::Matches;
-use rune::GrowthSpec;
-use std::sync::Arc;
 
 #[derive(Default)]
 pub struct TorrentDetailView;
@@ -139,27 +136,15 @@ fn file_rows<T: 'static>(
     index: fn(&T) -> FileIndex,
     render: impl Fn(&UiState, &TorrentDetailViewData, &T) -> El + 'static,
 ) -> El {
-    let keys = Arc::clone(data);
-    let rows = Arc::clone(data);
-    let len = matches.len(files(data).len());
-    let key_positions = matches.clone();
-    let row_positions = matches.clone();
-    col()
-        .w_full()
-        .key(section)
-        .growth(GrowthSpec::default())
-        .virtual_rows(
-            len,
-            height,
-            move |_: &UiState, i| {
-                format!(
-                    "{section}-{}",
-                    index(&files(&keys)[key_positions.position(i)])
-                )
-                .into()
-            },
-            move |state, i| render(state, &rows, &files(&rows)[row_positions.position(i)]),
-        )
+    snapshot_rows(
+        data,
+        matches,
+        height,
+        files,
+        move |_, file| format!("{section}-{}", index(file)),
+        move |state, torrent, _, file| render(state, torrent, file),
+    )
+    .key(section)
 }
 
 fn jump(title: &str, key: &'static str, target: &'static str, focus: &'static str) -> El {
@@ -443,6 +428,7 @@ fn downloading(kit: &Kit, state: &UiState, file: &DownloadingFileItem) -> El {
                 file.progress.fraction(),
                 &summary,
                 format!("Download progress for {}", file.path_in_torrent),
+                download_ink(file.status),
             )
             .key(format!("download-progress-{}", file.file_index)),
         )

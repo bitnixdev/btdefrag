@@ -161,29 +161,9 @@ fn tabs(
         } else {
             p.dim
         };
-        let mut tab = action(
-            row()
-                .items_center()
-                .px(if w < 350. {
-                    4.
-                } else if w < 420. {
-                    6.
-                } else {
-                    9.
-                })
-                .h(26.)
-                .gap(6.)
-                .radius(4.),
-            p,
-        )
-        .label(title)
-        .a11y_selected(selected)
-        .help(help)
-        .key(format!("subset-{title}"))
-        .child(label(title, STRONG, ink));
-        if selected {
-            tab = tab.fill(p.selected);
-        }
+        let mut tab = filter_tab(title, selected, ink, w, p)
+            .help(help)
+            .key(format!("subset-{title}"));
         if subset == MemberFilter::All && w > 460. {
             tab = tab.child(label(number(t.files), NUM, ink));
         }

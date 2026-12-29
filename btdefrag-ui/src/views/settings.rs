@@ -1,7 +1,5 @@
 use super::*;
 use crate::domain::{ActionKey, TrackerListSettingsViewData, TrackerListSourceItem};
-use rune::GrowthSpec;
-use std::sync::Arc;
 
 #[derive(Default)]
 pub struct SettingsView;
@@ -215,7 +213,7 @@ pub(super) fn endpoint(kit: &Kit, url: &str, idx: usize) -> El {
 
 fn resolved(kit: &Kit, state: &UiState, data: &Arc<TrackerListSettingsViewData>) -> El {
     let p = Palette::browse();
-    let positions = state.trackers().active.clone();
+    let positions = &state.trackers().active;
     let visible = positions.len(data.trackers.len());
     let mut list = col().w_full().child(list_heading(
         "Active public trackers",
@@ -238,21 +236,15 @@ fn resolved(kit: &Kit, state: &UiState, data: &Arc<TrackerListSettingsViewData>)
         }));
     }
     let kit = kit.clone();
-    let snapshot = Arc::clone(data);
-    let keys = positions.clone();
     list.child(
-        col()
-            .w_full()
-            .key("active-trackers")
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                visible,
-                35.,
-                move |_: &UiState, i| format!("active-tracker-{}", keys.position(i)).into(),
-                move |_: &UiState, i| {
-                    let idx = positions.position(i);
-                    endpoint(&kit, &snapshot.trackers[idx], idx)
-                },
-            ),
+        snapshot_rows(
+            data,
+            positions,
+            35.,
+            |d| &d.trackers,
+            |idx, _| format!("active-tracker-{idx}"),
+            move |_, _, idx, url| endpoint(&kit, url, idx),
+        )
+        .key("active-trackers"),
     )
 }

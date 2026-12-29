@@ -136,6 +136,12 @@ pub(crate) static BROWSE_KIT: LazyLock<Kit> = LazyLock::new(|| {
         },
         PaletteFocus::Accent,
     );
+    kit.metrics.progress = Some(rune_kit_core::ProgressMetrics {
+        height: 5.,
+        border_width: 0.,
+        track_radius: 2.,
+        fill_radius: 2.,
+    });
     kit.c.border_base = p.line;
     kit.c.text_faint = p.dim;
     kit.c.icon_muted = p.dim;
@@ -324,6 +330,31 @@ pub(crate) static PEOPLE: Icon = Icon {
     view: 18.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6.5" cy="5.5" r="3"/><path d="M1.5 15a5 5 0 0110 0M12 3a3 3 0 010 5.5M13 10.5q3.5 1 3.5 4.5"/></g>"#,
 };
+
+pub(crate) fn filter_tab(title: &str, selected: bool, ink: Color, w: f32, p: Palette) -> El {
+    let mut tab = action(
+        row()
+            .items_center()
+            .px(if w < 350. {
+                4.
+            } else if w < 420. {
+                6.
+            } else {
+                9.
+            })
+            .h(26.)
+            .gap(6.)
+            .radius(4.),
+        p,
+    )
+    .label(title)
+    .a11y_selected(selected)
+    .child(label(title, STRONG, ink));
+    if selected {
+        tab = tab.fill(p.selected);
+    }
+    tab
+}
 
 pub(crate) fn button(title: &str, p: Palette) -> El {
     button_with_ink(title, p.accent, p)

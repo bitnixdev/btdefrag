@@ -272,6 +272,18 @@ impl fmt::Display for PieceRatio {
     }
 }
 
+fn download_percent(pct: f64, verified: i64, total: i64) -> String {
+    if verified > 0 && verified < total {
+        if pct < 0.1 {
+            return "<0.1%".into();
+        }
+        if pct > 99.9 {
+            return ">99.9%".into();
+        }
+    }
+    format!("{:.1}%", pct.clamp(0., 100.))
+}
+
 /// Verified-byte download progress ratio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgressRatio {
@@ -293,7 +305,15 @@ impl ProgressRatio {
     }
 
     pub fn percent_text(&self) -> String {
-        format!("{:.1}%", self.fraction() as f64 * 100.0)
+        download_percent(
+            if self.total > 0 {
+                self.verified as f64 / self.total as f64 * 100.
+            } else {
+                0.
+            },
+            self.verified,
+            self.total,
+        )
     }
 
     pub fn summary(&self) -> String {
@@ -1137,12 +1157,19 @@ impl DownloadItem {
             .unwrap_or(&self.target_path)
     }
 
+    pub fn directory(&self) -> Option<&str> {
+        self.target_path
+            .trim_end_matches(['/', '\\'])
+            .strip_suffix(self.display_name())
+            .filter(|dir| !dir.is_empty())
+    }
+
     pub fn progress_fraction(&self) -> f32 {
         (self.progress_pct / 100.0).clamp(0.0, 1.0) as f32
     }
 
     pub fn progress_text(&self) -> String {
-        format!("{:.1}%", self.progress_pct.clamp(0.0, 100.0))
+        download_percent(self.progress_pct, self.bytes_verified.0, self.bytes_total.0)
     }
 
     pub fn progress_summary(&self) -> String {

@@ -1,5 +1,6 @@
 use super::*;
-use crate::domain::{ActivityViewData, DownloadItem, TorrentStatus};
+use crate::domain::{ActivityViewData, DownloadItem, TorrentStatus, TorrentSummaryItem};
+use crate::state::DownloadFilter;
 
 mod composer;
 
@@ -32,7 +33,11 @@ impl View for ActivityView {
             LoadState::Ready(data) => {
                 let mut aside = col()
                     .w_full()
-                    .child(band("Directory scans"))
+                    .child(
+                        band("Directory scans")
+                            .key("activity-scans")
+                            .focusable(true),
+                    )
                     .child(scans::status(kit, state, data.scan.as_ref()));
                 if !data.unfinished_scans.runs.is_empty() || state.later_scans() {
                     aside = aside.child(scans::unfinished(
@@ -42,7 +47,7 @@ impl View for ActivityView {
                     ));
                 }
                 main = main
-                    .child(downloads(kit, state, data))
+                    .child(downloads(kit, state, data, w))
                     .child(magnets(state, data));
                 return columns(w, main, aside);
             }
@@ -51,18 +56,66 @@ impl View for ActivityView {
     }
 }
 
-fn downloads(kit: &Kit, state: &UiState, data: &ActivityViewData) -> El {
-    let visible: Vec<_> = data
-        .downloads
-        .iter()
-        .filter(|d| d.matches_query(state.search_query()))
-        .collect();
-    let mut list = col()
-        .key("downloads-section")
-        .w_full()
-        .child(band(format!("Downloads ({})", visible.len())));
-    if visible.is_empty() {
+fn download_filters(state: &UiState, w: f32) -> El {
+    let p = Palette::browse();
+    let mut tabs = row().items_center().gap(3.);
+    for (filter, title) in [
+        (DownloadFilter::All, "All"),
+        (DownloadFilter::Active, "Active"),
+        (DownloadFilter::Failed, "Failed"),
+        (DownloadFilter::Complete, "Complete"),
+    ] {
+        let selected = filter == state.download_filter();
+        let ink = if selected { p.accent } else { p.dim };
+        tabs = tabs.child(
+            filter_tab(title, selected, ink, w, p)
+                .key(format!("downloads-{}", title.to_ascii_lowercase()))
+                .on_press(move |s: &mut UiState, tx: &mut Tx| s.filter_downloads(filter, tx)),
+        );
+    }
+    tabs
+}
+
+fn downloads(kit: &Kit, state: &UiState, data: &Arc<ActivityViewData>, w: f32) -> El {
+    let p = Palette::browse();
+    let filter = state.download_filter();
+    let query = state.search_query().trim();
+    let matches = if query.is_empty() && filter == DownloadFilter::All {
+        Matches::default()
+    } else {
+        Matches::in_rows(&data.downloads, |d| {
+            filter.includes(d.status) && d.matches_query(query)
+        })
+    };
+    let visible = matches.len(data.downloads.len());
+    let mut header = list_heading("Downloads", visible).child(el().grow(1.));
+    let has_scans = data.scan.is_some() || !data.unfinished_scans.runs.is_empty();
+    let show_filters = !data.downloads.is_empty() || filter != DownloadFilter::All;
+    let inline = w >= 520. || (w >= 410. && !has_scans);
+    if show_filters && inline {
+        header = header.child(download_filters(state, w));
+    }
+    if w < TWO_PANES && has_scans {
+        header = header.child(button("View scans", p).key("jump-to-scans").on_press(
+            |_: &mut UiState, tx: &mut Tx| {
+                tx.scroll_key_to("activity-scans", 0.);
+                tx.focus("activity-scans", tx.focus_visible());
+            },
+        ));
+    }
+    let mut list = col().key("downloads-section").w_full().child(header);
+    if show_filters && !inline {
         list = list.child(
+            download_filters(state, w)
+                .w_full()
+                .px(9.)
+                .py(4.)
+                .fill(p.stripe)
+                .border_sides([0., 0., 1., 0.], p.line),
+        );
+    }
+    if visible == 0 {
+        return list.child(
             empty(if data.downloads.is_empty() {
                 "No downloads"
             } else {
@@ -71,7 +124,18 @@ fn downloads(kit: &Kit, state: &UiState, data: &ActivityViewData) -> El {
             .key("downloads-empty"),
         );
     }
-    list.children(visible.into_iter().map(|d| download(kit, state, d)))
+    let kit = kit.clone();
+    list.child(
+        snapshot_rows(
+            data,
+            &matches,
+            if w < 560. { 105. } else { 86. },
+            |d| &d.downloads,
+            |_, d| format!("download-{}", d.download_id),
+            move |s, _, _, d| download(&kit, s, d),
+        )
+        .key("download-rows"),
+    )
 }
 
 fn download(kit: &Kit, state: &UiState, d: &DownloadItem) -> El {
@@ -80,52 +144,83 @@ fn download(kit: &Kit, state: &UiState, d: &DownloadItem) -> El {
     let name = files::file_link(d.display_name(), d.sha256.as_ref())
         .key(format!("download-file-{}", d.download_id))
         .help(&d.target_path);
+    let mut target = flex().gap(3.).child(name);
+    if let Some(dir) = d.directory() {
+        target = target.child(
+            label(dir, CAPTION, p.dim)
+                .w_full()
+                .wrap_anywhere()
+                .selectable(true),
+        );
+    }
+    let mut header = row()
+        .w_full()
+        .items_center()
+        .gap(8.)
+        .child(icon(&FILE, 16.).color(p.dim))
+        .child(target)
+        .child(
+            actions::copy(kit, "destination", &d.target_path, p)
+                .key(format!("copy-destination-{}", d.download_id)),
+        );
+    if d.status.is_active() || d.status == DownloadStatus::Failed {
+        header = header.child(actions::cancel_download(
+            state,
+            d.download_id,
+            true,
+            "download",
+        ));
+    }
+    let stats = row()
+        .items_center()
+        .gap(6.)
+        .child(icon(&RELATED, 14.).color(p.dim))
+        .child(label(count(d.source_count, "source"), CAPTION, p.dim))
+        .child(icon(&PEOPLE, 15.).color(p.dim).ml(4.))
+        .child(label(count(d.peers_connected, "peer"), CAPTION, p.dim));
     item()
         .key(format!("download-row-{}", d.download_id))
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.)
-                .child(icon(&FILE, 16.).color(p.dim))
-                .child(flex().child(name))
-                .child(actions::cancel_download(
-                    state,
-                    d.download_id,
-                    d.status.is_active() || d.status == DownloadStatus::Failed,
-                    "download",
-                )),
-        )
+        .py(9.)
+        .child(header)
         .child(
             line()
-                .child(download_status(d.status))
-                .child(label(&summary, NUM, p.dim).wrap())
-                .child(fact("Sources", d.source_count))
-                .child(fact("Peers", d.peers_connected)),
+                .justify_between()
+                .child(
+                    row()
+                        .items_center()
+                        .gap(9.)
+                        .flex_wrap()
+                        .max_w_full()
+                        .child(download_status(d.status))
+                        .child(label(&summary, NUM, p.dim).wrap()),
+                )
+                .child(stats),
         )
         .child(
             progress(
                 kit,
                 d.progress_fraction(),
                 &summary,
-                format!("Download progress for {}", d.display_name()),
+                format!("Download progress for {}", d.target_path),
+                download_ink(d.status),
             )
             .key(format!("download-bar-{}", d.download_id)),
         )
 }
 
-fn magnets(state: &UiState, data: &ActivityViewData) -> El {
-    let p = Palette::browse();
-    let visible: Vec<_> = data
-        .pending
-        .iter()
-        .filter(|t| t.matches_query(state.search_query()))
-        .collect();
-    let mut list = col()
+fn magnets(state: &UiState, data: &Arc<ActivityViewData>) -> El {
+    let query = state.search_query().trim();
+    let matches = if query.is_empty() {
+        Matches::default()
+    } else {
+        Matches::in_rows(&data.pending, |m| m.matches_query(query))
+    };
+    let visible = matches.len(data.pending.len());
+    let list = col()
         .key("pending-magnets")
         .w_full()
-        .child(band(format!("Magnets ({})", visible.len())));
-    if visible.is_empty() {
+        .child(list_heading("Magnets", visible));
+    if visible == 0 {
         return list.child(
             empty(if data.pending.is_empty() {
                 "No pending magnets"
@@ -135,29 +230,42 @@ fn magnets(state: &UiState, data: &ActivityViewData) -> El {
             .key("magnets-empty"),
         );
     }
-    for magnet in visible {
-        let hash = &magnet.info_hash;
-        let link = files::link(&magnet.name, Route::TorrentDetail(hash.clone()))
-            .key(format!("torrent-link-{}", hash.full()));
-        let mut entry = item().key(format!("torrent-row-{}", hash.full())).child(
+    list.child(
+        snapshot_rows(
+            data,
+            &matches,
+            68.,
+            |d| &d.pending,
+            |_, m| format!("magnet-{}", m.info_hash.full()),
+            |s, _, _, m| magnet(s, m),
+        )
+        .key("magnet-rows"),
+    )
+}
+
+fn magnet(state: &UiState, magnet: &TorrentSummaryItem) -> El {
+    let p = Palette::browse();
+    let hash = &magnet.info_hash;
+    let link = files::link(&magnet.name, Route::TorrentDetail(hash.clone()))
+        .key(format!("torrent-link-{}", hash.full()));
+    let mut details = line().child(status(magnet.status.label(), p.swarm(magnet.status)));
+    if let Some(detail) = &magnet.status_detail {
+        details = details.child(label(detail, BODY, p.dim).max_w_full().wrap_anywhere());
+    }
+    item()
+        .key(format!("torrent-row-{}", hash.full()))
+        .py(9.)
+        .child(
             row()
                 .w_full()
                 .items_center()
                 .gap(8.)
                 .child(icon(&RELATED, 16.).color(p.dim))
-                .child(flex().child(link))
+                .child(flex().gap(5.).child(link).child(details))
                 .child(actions::cancel_magnet(
                     state,
                     hash,
                     magnet.status == TorrentStatus::Failed,
                 )),
-        );
-        let mut details = line().child(status(magnet.status.label(), p.swarm(magnet.status)));
-        if let Some(detail) = &magnet.status_detail {
-            details = details.child(label(detail, BODY, p.dim).wrap_anywhere());
-        }
-        entry = entry.child(details);
-        list = list.child(entry);
-    }
-    list
+        )
 }

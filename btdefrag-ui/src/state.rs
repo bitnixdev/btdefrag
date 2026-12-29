@@ -13,7 +13,7 @@ use crate::domain::{
 mod browse;
 mod filters;
 pub(crate) use browse::{BrowseAction, Pane, Window};
-pub(crate) use filters::Matches;
+pub(crate) use filters::{DownloadFilter, Matches};
 
 const DOWNLOAD_POLL_SECS: f64 = 1.5;
 
@@ -72,6 +72,7 @@ pub struct WorkspaceControls {
     browse: browse::BrowseControls,
     manifest: filters::Manifest,
     trackers: filters::Trackers,
+    download_filter: DownloadFilter,
     pub search: TextEdit,
     pub composer: AddComposer,
     composer_gen: u64,

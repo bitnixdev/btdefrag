@@ -44,6 +44,7 @@ pub(super) fn status(kit: &Kit, state: &UiState, scan: Option<&ScanStatusItem>) 
                 fraction,
                 &summary,
                 format!("Scan progress for {}", scan.path),
+                ink,
             )
             .key("scan-progress-bar"),
         );

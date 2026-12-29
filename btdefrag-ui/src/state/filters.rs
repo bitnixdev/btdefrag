@@ -7,7 +7,7 @@ use super::*;
 pub(crate) struct Matches(Option<Arc<[usize]>>);
 
 impl Matches {
-    fn in_rows<T>(rows: &[T], keep: impl Fn(&T) -> bool) -> Self {
+    pub(crate) fn in_rows<T>(rows: &[T], keep: impl Fn(&T) -> bool) -> Self {
         Self(Some(
             rows.iter()
                 .enumerate()
@@ -109,5 +109,37 @@ impl UiState {
         }
         tx.scroll_to_instant("page-scroll", 0., 0.);
         tx.scroll_to_instant("page-aside", 0., 0.);
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DownloadFilter {
+    #[default]
+    All,
+    Active,
+    Failed,
+    Complete,
+}
+
+impl DownloadFilter {
+    pub(crate) fn includes(self, status: crate::domain::DownloadStatus) -> bool {
+        use crate::domain::DownloadStatus;
+        match self {
+            Self::All => true,
+            Self::Active => status.is_active(),
+            Self::Failed => status == DownloadStatus::Failed,
+            Self::Complete => status == DownloadStatus::Complete,
+        }
+    }
+}
+
+impl UiState {
+    pub(crate) fn download_filter(&self) -> DownloadFilter {
+        self.view.controls.download_filter
+    }
+
+    pub(crate) fn filter_downloads(&mut self, filter: DownloadFilter, tx: &mut Tx) {
+        self.view.controls.download_filter = filter;
+        tx.scroll_to_instant("page-scroll", 0., 0.);
     }
 }
