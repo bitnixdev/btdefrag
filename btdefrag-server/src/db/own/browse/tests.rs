@@ -212,7 +212,7 @@ async fn each_page_counts_pieces_in_original_layout_including_hidden_padding() -
         register(&db, version, "layout", version.into()).await?;
         let mut expected = Vec::new();
         let mut offset = 0;
-        for index in 0..139 {
+        for index in 0..210 {
             let padding = version == 3 && index % 2 == 1;
             let size = if padding {
                 (16 - offset % 16) % 16
@@ -292,6 +292,41 @@ async fn each_page_counts_pieces_in_original_layout_including_hidden_padding() -
                 *expected
             );
             query.members = page.previous.unwrap_or_default();
+        }
+        // A crossing piece contributes to both touched entries but only
+        // once to the selected torrent. Neither padding nor empty files leak.
+        query.subset = MemberFilter::Gaps;
+        let expected = expected
+            .into_iter()
+            .filter(|(_, have, total)| have < total)
+            .map(|(i, _, _)| i)
+            .collect::<Vec<_>>();
+        let mut actual = Vec::new();
+        loop {
+            let page = db.browse(&query).await?;
+            assert_eq!(
+                page.pieces,
+                Some(btdefrag_web_types::BrowsePieces {
+                    have: 120,
+                    total: 180
+                })
+            );
+            actual.extend(page.members.rows.iter().map(|m| m.index));
+            let Some(next) = page.members.next else { break };
+            query.members = next;
+        }
+        assert_eq!(actual, expected, "gaps in layout {version}");
+        while let Some(key) = db.browse(&query).await?.members.previous {
+            query.members = key;
+            let page = db.browse(&query).await?.members;
+            let last = actual
+                .iter()
+                .position(|&idx| idx == page.rows.last().unwrap().index)
+                .unwrap();
+            assert_eq!(
+                page.rows.iter().map(|m| m.index).collect::<Vec<_>>(),
+                &expected[last + 1 - PAGE..=last]
+            );
         }
     }
     Ok(())

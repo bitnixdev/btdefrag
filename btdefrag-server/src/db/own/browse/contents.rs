@@ -1,7 +1,7 @@
 use anyhow::Result;
 use btdefrag_web_types::{
-    BrowseInspector, BrowseMember, BrowseQuery, BrowseTorrent, BrowseWindow, FileTorrentRef,
-    LocationSnapshot, LocationState, MemberFilter, SourceLink,
+    BrowseInspector, BrowseMember, BrowsePieces, BrowseQuery, BrowseTorrent, BrowseWindow,
+    FileTorrentRef, LocationSnapshot, LocationState, MemberFilter, SourceLink,
 };
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, types::Json};
 
@@ -13,8 +13,21 @@ pub(super) async fn members(
     q: &BrowseQuery,
     active: &BrowseTorrent,
     scope: &results::Scope<'_>,
-) -> Result<BrowseWindow<BrowseMember>> {
+) -> Result<(BrowseWindow<BrowseMember>, BrowsePieces)> {
     let hash = hex::decode(&active.info_hash)?;
+    let (length, meta, have, total) = sqlx::query_as::<_, (i64, i32, i64, i64)>(
+        "SELECT t.piece_length, t.meta_version, coalesce(sum(p.have=1),0), count(p.piece_index)
+         FROM torrents t LEFT JOIN torrent_pieces p ON p.info_hash=t.info_hash
+         WHERE t.info_hash=? GROUP BY t.info_hash",
+    )
+    .bind(&hash)
+    .fetch_one(&mut *db)
+    .await?;
+    let version = TorrentVersion::from_db_int(meta);
+    let progress = BrowsePieces {
+        have: have as u64,
+        total: total as u64,
+    };
     let anchor;
     let mut cursor = Cursor(&q.members);
     // Following an inline source link may land far inside a large manifest.
@@ -28,7 +41,7 @@ pub(super) async fn members(
         cursor=Cursor(&anchor);
     }
     let mut sql=QueryBuilder::<Sqlite>::new(format!("SELECT f.file_index,f.path,f.size,f.disk_path,
-        t.piece_length,t.meta_version,{},(SELECT l.path FROM file_locations l WHERE l.file_id=m.id ORDER BY l.id LIMIT 1) as location,
+        {},(SELECT l.path FROM file_locations l WHERE l.file_id=m.id ORDER BY l.id LIMIT 1) as location,
         (SELECT json_group_array(json_array(lower(hex(other.info_hash)),other.name))
          FROM (SELECT DISTINCT x.info_hash,u.name FROM torrent_memberships x JOIN torrents u ON u.info_hash=x.info_hash
                WHERE x.file_id=m.id AND x.info_hash<>f.info_hash ORDER BY x.info_hash LIMIT 2) other) AS links
@@ -47,6 +60,10 @@ pub(super) async fn members(
         MemberFilter::Unbound => {
             sql.push(" AND m.id IS NULL");
         }
+        MemberFilter::Gaps if have == total || length <= 0 => {
+            sql.push(" AND 0");
+        }
+        MemberFilter::Gaps => gaps(&mut sql, &hash, length, version, cursor)?,
     }
     sql.push(" ORDER BY f.file_index")
         .push(cursor.order())
@@ -63,14 +80,7 @@ pub(super) async fn members(
         let index = row.try_get("file_index")?;
         let size = row.try_get("size")?;
         let (have_pieces, total_pieces) = pieces
-            .count(
-                db,
-                &hash,
-                index,
-                size,
-                row.try_get("piece_length")?,
-                TorrentVersion::from_db_int(row.try_get("meta_version")?),
-            )
+            .count(db, &hash, index, size, length, version)
             .await?;
         let Json(links) = row.try_get::<Json<Vec<(String, String)>>, _>("links")?;
         rows.push((
@@ -96,7 +106,50 @@ pub(super) async fn members(
     if cursor.reverse() {
         rows.reverse();
     }
-    Ok(cursor.window(rows, PAGE))
+    Ok((cursor.window(rows, PAGE), progress))
+}
+
+// Work only on the selected manifest. Calculate offsets before applying the
+// cursor or hiding padding so a piece crossing two slots flags both of them.
+fn gaps(
+    sql: &mut QueryBuilder<'_, Sqlite>,
+    hash: &[u8],
+    length: i64,
+    version: TorrentVersion,
+    cursor: Cursor<'_>,
+) -> Result<()> {
+    sql.push(
+        " AND f.file_index IN (
+        WITH spans AS (
+            SELECT file_index, is_padding, size, coalesce(sum(",
+    );
+    if version.implicit_alignment(length).is_some() {
+        sql.push("(1+(size-1)/")
+            .push_bind(length)
+            .push(")*")
+            .push_bind(length);
+    } else {
+        sql.push("size");
+    }
+    sql.push(
+        ") OVER (ORDER BY file_index ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS start
+            FROM torrent_files WHERE size>0 AND info_hash=",
+    )
+    .push_bind(hash.to_owned())
+    .push(") SELECT file_index FROM spans WHERE is_padding=0");
+    cursor.seek_id(sql, "file_index")?;
+    sql.push(" AND EXISTS(SELECT 1 FROM torrent_pieces p WHERE p.info_hash=")
+        .push_bind(hash.to_owned())
+        .push(" AND p.have=0 AND p.piece_index BETWEEN start/")
+        .push_bind(length)
+        .push(" AND (start+size-1)/")
+        .push_bind(length)
+        .push(") ORDER BY file_index")
+        .push(cursor.order())
+        .push(" LIMIT ")
+        .push_bind((PAGE + 1) as i64)
+        .push(")");
+    Ok(())
 }
 
 pub(super) async fn inspect(

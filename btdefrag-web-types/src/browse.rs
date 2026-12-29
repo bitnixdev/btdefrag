@@ -30,6 +30,7 @@ pub enum MemberFilter {
     All,
     Shared,
     Unbound,
+    Gaps,
 }
 
 /// Opaque page tokens belong to their own list and filter set. An explicit
@@ -102,6 +103,10 @@ pub struct BrowsePage {
     pub torrents: BrowseWindow<BrowseTorrent>,
     pub files: BrowseWindow<BrowseFile>,
     pub active: Option<BrowseTorrent>,
+    /// Stored piece availability across the entire active torrent. A piece
+    /// may overlap more than one entry, so the row counts cannot be summed.
+    #[serde(default)]
+    pub pieces: Option<BrowsePieces>,
     pub members: BrowseWindow<BrowseMember>,
     pub inspector: Option<BrowseInspector>,
     /// Whole-library totals. Filtered lists can be paged without recounting them.
@@ -111,6 +116,12 @@ pub struct BrowsePage {
     pub copies: i64,
     pub paused: i64,
     pub unmatched: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowsePieces {
+    pub have: u64,
+    pub total: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

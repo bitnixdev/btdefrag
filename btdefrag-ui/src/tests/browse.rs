@@ -59,6 +59,7 @@ fn shared(paused: bool) -> Arc<BrowsePage> {
             ..Default::default()
         },
         active: Some(torrent),
+        pieces: Some(btdefrag_web_types::BrowsePieces { have: 9, total: 10 }),
         members: BrowseWindow {
             rows: vec![BrowseMember {
                 index: 0,
@@ -272,6 +273,31 @@ fn following_a_copy_changes_disk_scope_but_keeps_the_source_and_file() {
             ..Default::default()
         }
     );
+}
+
+#[test]
+fn missing_piece_filter_targets_the_active_torrent_and_keeps_the_search_scope() {
+    for width in [320., 1260., 1440.] {
+        let fake = FakeBackend::new();
+        let q = BrowseQuery {
+            folder: "/atlas/".into(),
+            torrent: sample_hash().into(),
+            file: "ab".repeat(32),
+            subset: MemberFilter::All,
+            ..Default::default()
+        };
+        let mut rt = boot(&fake, Route::browse(q.clone()), width);
+        assert!(rt.accessibility_json().to_string().contains("9/10 pieces"));
+        rt.click("subset-Gaps");
+        assert_eq!(
+            latest(&fake),
+            BrowseQuery {
+                file: String::new(),
+                subset: MemberFilter::Gaps,
+                ..q
+            }
+        );
+    }
 }
 
 #[test]

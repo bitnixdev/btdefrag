@@ -127,7 +127,9 @@ impl OwnDb {
                     results::source(&mut tx, &q.torrent).await?
                 };
                 if let Some(active) = &page.active {
-                    page.members = contents::members(&mut tx, q, active, &scope).await?;
+                    let (members, pieces) = contents::members(&mut tx, q, active, &scope).await?;
+                    page.members = members;
+                    page.pieces = Some(pieces);
                     selected = page.members.rows.iter().find_map(|m| m.file.as_ref());
                 }
             }

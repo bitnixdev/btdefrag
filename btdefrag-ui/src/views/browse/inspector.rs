@@ -164,14 +164,27 @@ pub(super) fn pane(
         })
         .or(f.path.as_deref())
         .unwrap_or(&f.sha256);
+    let mut sources = section("SOURCE TORRENTS", f.sources as usize, p)
+        .help("Distinct torrents. Each original entry has its own piece coverage.");
+    if !i.sources.rows.is_empty() && i.sources.next.is_none() && i.sources.previous.is_none() {
+        let active = i
+            .sources
+            .rows
+            .iter()
+            .filter(|source| source.state == "seeding")
+            .map(|source| &source.info_hash)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        sources =
+            sources
+                .child(el().grow(1.))
+                .child(label(format!("{active} seeding"), CAPTION, p.dim));
+    }
     let mut list = flex()
         .w_full()
         .key(format!("inspector-{}", f.sha256))
         .scroll(Default::default())
-        .child(
-            section("SOURCE TORRENTS", f.sources as usize, p)
-                .help("Distinct torrents. Each original entry has its own piece coverage."),
-        )
+        .child(sources)
         .child(separator(p));
     if i.sources.rows.is_empty() {
         list = list.child(label("No source torrent", BODY, p.dim).px(14.).py(14.));
