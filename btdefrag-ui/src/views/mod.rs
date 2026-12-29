@@ -199,17 +199,19 @@ fn notice(title: &str, detail: &str, ink: Color) -> El {
         .child(label(detail, BODY, p.ink).w_full().wrap_anywhere())
 }
 
+fn retry_notice(title: &str, detail: &str, ink: Color) -> El {
+    let retry = button("Retry", Palette::browse())
+        .key("retry-page")
+        .on_press(|s: &mut UiState, tx: &mut Tx| {
+            s.navigate(s.route().clone(), false, tx);
+        });
+    notice(title, detail, ink)
+        .role("alert")
+        .child(row().child(retry))
+}
+
 fn error(title: &str, detail: &str) -> El {
-    let p = Palette::browse();
-    scroll().child(
-        notice(title, detail, p.bad).role("alert").child(
-            row().child(button("Retry", p).key("retry-page").on_press(
-                |s: &mut UiState, tx: &mut Tx| {
-                    s.navigate(s.route().clone(), false, tx);
-                },
-            )),
-        ),
-    )
+    scroll().child(retry_notice(title, detail, Palette::browse().bad))
 }
 
 pub struct NotFoundView {

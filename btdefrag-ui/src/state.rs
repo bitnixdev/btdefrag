@@ -50,7 +50,7 @@ pub enum AddComposer {
     Closed,
     Magnet {
         uri: TextEdit,
-        output_dir: TextEdit,
+        output_dir: Box<TextEdit>,
     },
     Upload {
         data_dir: TextEdit,
@@ -89,7 +89,7 @@ impl WorkspaceControls {
             self.bump_composer_gen();
             self.composer = AddComposer::Magnet {
                 uri: TextEdit::default(),
-                output_dir: TextEdit::default(),
+                output_dir: Box::default(),
             };
         }
     }
@@ -938,7 +938,7 @@ impl UiState {
                 }
                 if let Ok(Some(scan)) = result
                     && scan.active
-                    && self.replace_scan(scan)
+                    && self.replace_scan(*scan)
                 {
                     return true;
                 }

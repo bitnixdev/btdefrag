@@ -493,6 +493,41 @@ fn activity_limits_search_to_downloads_and_pending_magnets() {
 }
 
 #[test]
+fn retry_activity_keeps_the_open_magnet_draft_and_history() {
+    for width in [320., 840., 1280.] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(
+            &fake,
+            Route::Activity,
+            (width, 760.),
+            Some("http://localhost:3000/activity"),
+        );
+        rt.click("open-magnet-composer");
+        let uri = format!("magnet:?xt=urn:btih:{}", sample_hash());
+        rt.update(|s, _| {
+            s.magnet_uri_edit_mut().unwrap().text.clone_from(&uri);
+            s.magnet_output_dir_edit_mut().unwrap().text = "/disk/incoming".into();
+        });
+        assert!(fake.reply_next_activity(Err(BackendError::Unavailable("Offline".into()))));
+        let _ = rt.frame(0.032);
+        assert!(rt.accessibility_json().to_string().contains("Offline"));
+        rt.click("retry-page");
+        assert_eq!(fake.pending_count(), 1);
+        assert!(fake.reply_next_activity(Ok(sample_activity())));
+        let _ = rt.frame(0.064);
+        assert!(rt.take_history_requests().is_empty());
+        assert!(rt.find("downloads-section").is_some());
+        assert!(rt.find("retry-page").is_none());
+        assert!(matches!(
+            rt.state.composer(),
+            AddComposer::Magnet { uri: edit, output_dir }
+            if edit.text == uri && output_dir.text == "/disk/incoming"
+        ));
+        clear_event_subscription();
+    }
+}
+
+#[test]
 fn magnet_and_upload_composers_submit_and_navigate() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(

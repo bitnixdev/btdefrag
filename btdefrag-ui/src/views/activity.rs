@@ -26,9 +26,9 @@ impl View for ActivityView {
         }
         let body = match state.activity() {
             LoadState::Idle | LoadState::Loading => loading(kit, "Loading activity…").py(24.),
-            LoadState::Unavailable(msg) => notice("Daemon unavailable", msg, p.warn).role("alert"),
-            LoadState::NotFound(msg) => notice("Not found", msg, p.warn).role("alert"),
-            LoadState::Error(msg) => notice("Failed to load activity", msg, p.bad).role("alert"),
+            LoadState::Unavailable(msg) => retry_notice("Daemon unavailable", msg, p.warn),
+            LoadState::NotFound(msg) => retry_notice("Not found", msg, p.warn),
+            LoadState::Error(msg) => retry_notice("Failed to load activity", msg, p.bad),
             LoadState::Ready(data) => {
                 let mut aside = col()
                     .w_full()

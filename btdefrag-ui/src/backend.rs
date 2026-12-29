@@ -48,7 +48,7 @@ impl fmt::Display for BackendError {
 pub enum BackendReply {
     Scan {
         epoch: u64,
-        result: Result<Option<btdefrag_web_types::ScanStatusSummary>, BackendError>,
+        result: Result<Option<Box<btdefrag_web_types::ScanStatusSummary>>, BackendError>,
     },
     Activity {
         epoch: u64,
@@ -282,7 +282,10 @@ impl FakeBackend {
         let FakeRequest::Scan { epoch } = request else {
             unreachable!()
         };
-        reply(BackendReply::Scan { epoch, result });
+        reply(BackendReply::Scan {
+            epoch,
+            result: result.map(|scan| scan.map(Box::new)),
+        });
         true
     }
 
