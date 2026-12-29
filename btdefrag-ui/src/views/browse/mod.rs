@@ -196,22 +196,6 @@ fn message(title: &str, p: Palette) -> El {
         .child(label(title, NAME, p.dim).wrap())
 }
 
-fn number(n: i64) -> String {
-    let digits = n.to_string();
-    let mut result = String::with_capacity(digits.len() + 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i != 0 && (digits.len() - i).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(c);
-    }
-    result
-}
-
-fn count(n: i64, noun: &str) -> String {
-    format!("{} {noun}{}", number(n), if n == 1 { "" } else { "s" })
-}
-
 fn filename(path: &str) -> &str {
     path.trim_end_matches('/')
         .rsplit('/')
@@ -258,7 +242,7 @@ fn pager<T>(window: &BrowseWindow<T>, which: Window, noun: &str, p: Palette) -> 
 }
 
 fn coverage(have: u64, total: u64, p: Palette, width: f32) -> El {
-    let meter = super::piece_meter(PieceRatio::new(have, total), width, p);
+    let meter = piece_meter(PieceRatio::new(have, total), width, p);
     if total == 0 {
         meter
     } else {

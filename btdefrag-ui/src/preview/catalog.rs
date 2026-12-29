@@ -15,14 +15,6 @@ use crate::domain::{ByteSize, FileHash, FileViewData, InfoHashHex, TorrentRefIte
 
 pub(super) const PAGE: usize = 64;
 
-pub(super) fn number(n: usize) -> String {
-    if n < 1000 {
-        n.to_string()
-    } else {
-        format!("{},{:03}", number(n / 1000), n % 1000)
-    }
-}
-
 pub(super) fn directory(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }

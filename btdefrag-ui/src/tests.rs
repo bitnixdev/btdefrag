@@ -427,6 +427,8 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
                 FileTorrentRef {
                     file_index: 2,
                     path_in_torrent: "copy.iso".into(),
+                    have_pieces: 1,
+                    total_pieces: 50,
                     ..membership.clone()
                 },
                 FileTorrentRef {
@@ -438,10 +440,16 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
         };
         let detail = FileDetailSnapshot {
             file,
-            locations: vec![LocationSnapshot {
-                path: "/srv/linux.iso".into(),
-                state: LocationState::Present(2048),
-            }],
+            locations: vec![
+                LocationSnapshot {
+                    path: "/srv/linux.iso".into(),
+                    state: LocationState::Present(2048),
+                },
+                LocationSnapshot {
+                    path: "/srv/backup/linux.iso".into(),
+                    state: LocationState::Present(1),
+                },
+            ],
         };
         assert!(fake.reply_next_file(Ok(Arc::new(detail.into()))));
         let _ = rt.frame(0.080);
@@ -449,8 +457,14 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
         for expected in [
             &hash,
             "Full size",
-            "Swarms (2)",
+            "Source torrents (2)",
+            "2 seeding",
+            "Disk paths (2)",
+            "1 full size",
+            "1 byte on disk",
+            "<1%",
             "9/10",
+            "1/50 pieces",
             "copy.iso",
             "Release B",
             other_hash(),

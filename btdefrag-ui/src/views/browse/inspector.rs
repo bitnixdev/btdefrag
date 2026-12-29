@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain::{ActionKind, FileId};
+use crate::domain::{ActionKind, FileId, TorrentRefItem};
 use crate::views::files::{copy_hash, file_status, location};
 use btdefrag_web_types::{BrowseFile, FileTorrentRef};
 
@@ -139,22 +139,17 @@ pub(super) fn pane(
         })
         .or(f.path.as_deref())
         .unwrap_or(&f.sha256);
-    let mut sources = section("SOURCE TORRENTS", f.sources as usize, p)
-        .help("Distinct torrents. Each original entry has its own piece coverage.");
-    if !i.sources.rows.is_empty() && i.sources.next.is_none() && i.sources.previous.is_none() {
-        let active = i
-            .sources
+    // A window only knows its own rows. Never present a page subtotal as a file total.
+    let active = (i.sources.next.is_none() && i.sources.previous.is_none()).then(|| {
+        i.sources
             .rows
             .iter()
             .filter(|source| source.state == "seeding")
             .map(|source| &source.info_hash)
             .collect::<std::collections::HashSet<_>>()
-            .len();
-        sources =
-            sources
-                .child(el().grow(1.))
-                .child(label(format!("{active} seeding"), CAPTION, p.dim));
-    }
+            .len()
+    });
+    let sources = source_heading(f.sources as usize, active, p);
     let mut list = flex()
         .w_full()
         .key(format!("inspector-{}", f.sha256))
@@ -172,20 +167,14 @@ pub(super) fn pane(
         list = list.child(entry(source, &f.sha256, current, p));
     }
     list = list.child(pager(&i.sources, Window::Sources, "sources", p));
-    let mut header = section("DISK PATHS", f.locations as usize, p)
-        .help("Size on disk is independent of piece verification.");
-    if i.paths.previous.is_none() && i.paths.next.is_none() {
-        let full = i
-            .paths
+    let full = (i.paths.previous.is_none() && i.paths.next.is_none()).then(|| {
+        i.paths
             .rows
             .iter()
             .filter(|loc| PathSize::at(loc, f.size) == PathSize::Full)
-            .count();
-        header =
-            header
-                .child(el().grow(1.))
-                .child(label(format!("{full} full size"), CAPTION, p.dim));
-    }
+            .count()
+    });
+    let header = path_heading(f.locations as usize, full, p);
     list = list.child(header).child(separator(p));
     for loc in &i.paths.rows {
         list = list.child(location(loc, f.size, p, s.route()));
@@ -197,70 +186,11 @@ pub(super) fn pane(
 }
 
 fn entry(source: &FileTorrentRef, sha: &str, current: bool, p: Palette) -> El {
-    let color = p.swarm(TorrentStatus::parse(&source.state));
-    let title = row()
-        .w_full()
-        .items_center()
-        .gap(6.)
-        .child(dot(color))
-        .child(
-            clipped(&source.name, NAME, if current { p.ink } else { p.accent }).truncate_middle(),
-        )
-        .child(label(
-            TorrentMetaVersion::parse(&source.meta_version).label(),
-            SMALL,
-            p.dim,
-        ))
-        .child(el().grow(1.))
-        .child(if current {
-            label("CURRENT", SMALL, p.dim)
-        } else {
-            icon(&NEXT, 15.).color(p.accent)
-        });
-    let mut item = col()
-        .w_full()
-        .px(13.)
-        .py(10.)
-        .gap(6.)
-        .border_sides([0., 0., 1., 0.], p.line)
+    let member = TorrentRefItem::from(source.clone());
+    let item = source_entry(&member, source_title(&member, current, p), p)
         .key(format!("source-{}-{}", source.info_hash, source.file_index))
         .help(&source.info_hash)
-        .child(title)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(7.)
-                .child(label(&source.state, STRONG, color))
-                .child(clipped(
-                    format!(
-                        "{} · {} uploaded",
-                        count(source.peer_count, "peer"),
-                        ByteSize::new(source.uploaded)
-                    ),
-                    CAPTION,
-                    p.dim,
-                )),
-        )
-        .child(
-            label(&source.path_in_torrent, NUM, p.dim)
-                .w_full()
-                .wrap_anywhere(),
-        );
-    if source.total_pieces > 0 {
-        item = item.child(
-            row()
-                .w_full()
-                .gap(8.)
-                .items_center()
-                .child(coverage(source.have_pieces, source.total_pieces, p, 60.))
-                .child(clipped(
-                    format!("{}/{} pieces", source.have_pieces, source.total_pieces),
-                    NUM,
-                    p.dim,
-                )),
-        );
-    }
+        .child(source_slot(&member, false, p));
     if current {
         item.fill(p.stripe)
     } else {

@@ -104,14 +104,11 @@ pub(super) fn copy(s: &Preview, f: &FileViewData, p: Palette, kit: &Kit) -> El {
 }
 
 pub(super) fn paths(s: &Preview, f: &FileViewData, p: Palette) -> El {
-    let mut list = col().w_full().child(separator(p)).child(
-        section("DISK PATHS", f.locations.len(), p)
-            .child(el().grow(1.0))
-            .child(label(format!("{} full size", f.full()), CAPTION, p.dim))
-            .help(
-                "Full size means the observed length matches. See each torrent for piece coverage.",
-            ),
-    );
+    let mut list = col().w_full().child(separator(p)).child(path_heading(
+        f.locations.len(),
+        Some(f.full()),
+        p,
+    ));
     let highlight = s
         .nav
         .filters
@@ -181,64 +178,23 @@ pub(super) fn paths(s: &Preview, f: &FileViewData, p: Palette) -> El {
 
 pub(super) fn torrents(s: &Preview, f: &FileViewData, p: Palette) -> El {
     let (active, total) = f.views();
-    let mut list = col().w_full().child(separator(p)).child(
-        section("SOURCE TORRENTS", total, p)
-            .child(el().grow(1.0))
-            .child(label(format!("{active} seeding"), CAPTION, p.dim)),
-    );
+    let mut list = col()
+        .w_full()
+        .child(separator(p))
+        .child(source_heading(total, Some(active), p));
     if total == 0 {
         return list.child(label("No linked torrent", BODY, p.dim).px(14.0).py(9.0));
     }
     for r in f.swarms() {
         let here = r.info_hash == s.focus.base;
-        let mut name = row()
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .child(dot(p.swarm(r.status)))
-            .child(clipped(&r.name, NAME, if here { p.ink } else { p.accent }))
-            .child(label(r.meta_version.label(), SMALL, p.dim))
-            .child(el().grow(1.0));
-        name = if here {
-            name.child(label("CURRENT", SMALL, p.dim))
-        } else {
-            name.child(icon(&NEXT, 15.0).color(p.accent))
-        };
-        let mut entry = col()
-            .w_full()
-            .px(14.0)
-            .py(10.0)
-            .gap(6.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-            .child(name)
-            .child(
-                row()
-                    .items_center()
-                    .gap(7.0)
-                    .child(label(r.status.label(), CAPTION, p.swarm(r.status)))
-                    .child(label(
-                        format!("{} peers · {} uploaded", r.peer_count, r.uploaded),
-                        CAPTION,
-                        p.dim,
-                    )),
-            );
+        let mut entry = source_entry(r, source_title(r, here, p), p);
         for link in f
             .file
             .torrents
             .iter()
             .filter(|l| l.info_hash == r.info_hash)
         {
-            let pieces = link.pieces;
-            let ink = if pieces.is_complete() { p.good } else { p.warn };
-            let mut bar = row().w_full().items_center().gap(8.0);
-            if pieces.is_complete() || pieces.is_partial() {
-                bar = bar
-                    .child(meter(pieces.fraction(), ink, p, 60.0))
-                    .child(label(piece_percent(pieces), NUM, ink));
-            }
-            entry = entry
-                .child(clipped(&link.path_in_torrent, NUM, p.dim))
-                .child(bar.child(label(format!("{pieces} pieces"), NUM, p.dim)));
+            entry = entry.child(source_slot(link, false, p));
         }
         if here {
             entry = entry.fill(p.stripe);

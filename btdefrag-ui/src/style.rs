@@ -1,4 +1,6 @@
+mod source;
 mod toolbar;
+pub(crate) use source::*;
 pub(crate) use toolbar::*;
 
 use rune::{Color, Cursor, El, Icon, TextEdit, TextStyle, col, el, row, text};
@@ -38,6 +40,7 @@ impl PathSize {
             Self::Unavailable => "Unavailable".into(),
             Self::Oversized => "Oversize".into(),
             Self::Empty => "Empty".into(),
+            Self::Short(0) => "<1%".into(),
             Self::Short(n) => format!("{n}%"),
             Self::Full => "Full size".into(),
         }
@@ -204,6 +207,24 @@ pub(crate) fn overlap(shared: i64, union: i64) -> String {
     }
 }
 
+pub(crate) fn piece_meter(ratio: PieceRatio, width: f32, p: Palette) -> El {
+    if !ratio.is_partial() && !ratio.is_complete() {
+        return label("—", NUM, p.dim).help("No piece count for this entry");
+    }
+    let ink = if ratio.is_complete() {
+        p.good
+    } else if ratio.has_any() {
+        p.warn
+    } else {
+        p.bad
+    };
+    let mut gauge = row().gap(6.).items_center();
+    if width > 0. {
+        gauge = gauge.child(meter(ratio.fraction(), ink, p, width));
+    }
+    gauge.child(label(piece_percent(ratio), NUM, ink))
+}
+
 pub(crate) fn meter(fraction: f32, color: Color, p: Palette, width: f32) -> El {
     row().w(width).h(5.0).radius(1.5).fill(p.line).child(
         el().w((width * fraction.clamp(0.0, 1.0)).round())
@@ -318,13 +339,32 @@ pub(crate) fn separator(p: Palette) -> El {
     el().w_full().h(1.0).fill(p.line)
 }
 
+pub(crate) fn number(n: impl ToString) -> String {
+    let digits = n.to_string();
+    let mut result = String::with_capacity(digits.len() + 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) && !result.ends_with('-') {
+            result.push(',');
+        }
+        result.push(c);
+    }
+    result
+}
+
+pub(crate) fn count(n: impl Into<i128>, noun: &str) -> String {
+    let n = n.into();
+    format!("{} {noun}{}", number(n), if n == 1 { "" } else { "s" })
+}
+
 pub(crate) fn section(title: &str, n: usize, p: Palette) -> El {
-    row()
-        .w_full()
-        .items_center()
-        .h(33.0)
-        .px(14.0)
-        .gap(7.0)
-        .child(label(title, SMALL, p.dim))
-        .child(label(n.to_string(), NUM, p.dim))
+    let n = number(n);
+    row().w_full().items_center().h(33.).px(14.).gap(7.).child(
+        row()
+            .items_center()
+            .gap(7.)
+            .role("heading")
+            .label(format!("{title} ({n})"))
+            .child(label(title.to_ascii_uppercase(), SMALL, p.dim))
+            .child(label(n, NUM, p.dim)),
+    )
 }

@@ -10,7 +10,7 @@ mod torrent_detail;
 use rune::{Color, Cx, El, Tx, col, el, icon, row};
 use rune_kit_core::{Kit, Loader, Progress, Toast, ToastRegion, root};
 
-use crate::domain::{DownloadStatus, PieceRatio, Route, ToastNotice};
+use crate::domain::{DownloadStatus, Route, ToastNotice};
 use crate::state::{LoadState, UiState};
 use crate::style::*;
 
@@ -153,24 +153,6 @@ fn progress(kit: &Kit, fraction: f32, summary: &str, name: String) -> El {
         .value_text(summary.to_owned())
         .build(kit)
         .label(name)
-}
-
-fn piece_meter(ratio: PieceRatio, width: f32, p: Palette) -> El {
-    if !ratio.is_partial() && !ratio.is_complete() {
-        return label("—", NUM, p.dim).help("No piece count for this entry");
-    }
-    let ink = if ratio.is_complete() {
-        p.good
-    } else if ratio.has_any() {
-        p.warn
-    } else {
-        p.bad
-    };
-    let mut gauge = row().gap(6.).items_center();
-    if width > 0. {
-        gauge = gauge.child(meter(ratio.fraction(), ink, p, width));
-    }
-    gauge.child(label(piece_percent(ratio), NUM, ink))
 }
 
 fn empty(message: &str) -> El {

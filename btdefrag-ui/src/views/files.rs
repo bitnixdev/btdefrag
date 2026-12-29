@@ -1,6 +1,6 @@
 //! Content identity and physical copies are independent of per-source piece coverage.
 use super::*;
-use crate::domain::{ByteSize, FileHash, FileViewData, TorrentRefItem};
+use crate::domain::{ByteSize, FileHash, FileViewData, TorrentRefItem, TorrentStatus};
 use crate::state::BrowseAction;
 use btdefrag_web_types::{BrowseQuery, BrowseView, LocationSnapshot, LocationState};
 use std::collections::HashMap;
@@ -75,9 +75,9 @@ pub(super) fn location(loc: &LocationSnapshot, expected: i64, p: Palette, route:
         if matches!(route, Route::FileDetail(_))
             && matches!(size, PathSize::Short(_) | PathSize::Oversized)
         {
-            meta = meta
-                .flex_wrap()
-                .child(label(format!("{bytes} bytes on disk"), NUM, p.dim).selectable(true));
+            meta = meta.flex_wrap().child(
+                label(format!("{} on disk", count(bytes, "byte")), NUM, p.dim).selectable(true),
+            );
         } else {
             meta = meta.child(
                 clipped(
@@ -85,7 +85,7 @@ pub(super) fn location(loc: &LocationSnapshot, expected: i64, p: Palette, route:
                     CAPTION,
                     p.dim,
                 )
-                .help(format!("{bytes} bytes on disk")),
+                .help(format!("{} on disk", count(bytes, "byte"))),
             );
         }
     }
@@ -179,7 +179,14 @@ fn detail(kit: &Kit, state: &UiState, data: &FileViewData, width: f32) -> El {
             NUM,
             p.ink,
         ));
-    let mut header = item().gap(10.).py(14.).child(summary).child(
+    let actions = || actions::file_actions(state, f.id, f.paused, None);
+    let mut header = item().fill(p.chrome).gap(8.).py(13.);
+    header = if width >= 620. {
+        header.child(summary.child(el().grow(1.)).child(actions()))
+    } else {
+        header.child(summary)
+    };
+    header = header.child(
         label(
             f.display_name(),
             if width < 450. { TITLE } else { HEADING },
@@ -196,29 +203,42 @@ fn detail(kit: &Kit, state: &UiState, data: &FileViewData, width: f32) -> El {
                 .items_center()
                 .child(label("SHA-256", SMALL, p.dim))
                 .child(
-                    flex().child(
-                        label(hash.full(), NUM, p.dim)
-                            .w_full()
-                            .wrap_anywhere()
-                            .selectable(true),
-                    ),
+                    label(hash.full(), NUM, p.dim)
+                        .min_w(0.)
+                        .shrink()
+                        .wrap_anywhere()
+                        .selectable(true),
                 )
                 .child(copy_hash(kit, hash.full(), p).key("copy-sha256")),
         );
     }
+    if width < 620. {
+        header = header.child(actions());
+    }
+    let full = data
+        .locations
+        .iter()
+        .filter(|loc| PathSize::at(loc, data.size) == PathSize::Full)
+        .count();
     let mut main = col()
         .w_full()
-        .child(header.child(actions::file_actions(state, f.id, f.paused, None)))
-        .child(band(format!("Locations ({})", data.locations.len())));
+        .child(header)
+        .child(path_heading(data.locations.len(), Some(full), p))
+        .child(separator(p));
     if data.locations.is_empty() {
         main = main.child(empty("No tracked paths").key("locations-empty"));
     }
     for loc in &data.locations {
         main = main.child(location(loc, data.size, p, state.route()));
     }
+    let active = groups
+        .iter()
+        .filter(|g| g[0].status == TorrentStatus::Seeding)
+        .count();
     let mut sources = col()
         .w_full()
-        .child(band(format!("Swarms ({})", groups.len())));
+        .child(source_heading(groups.len(), Some(active), p))
+        .child(separator(p));
     if groups.is_empty() {
         sources = sources.child(empty("No torrent references this file.").key("swarms-empty"));
     }
@@ -231,49 +251,21 @@ fn detail(kit: &Kit, state: &UiState, data: &FileViewData, width: f32) -> El {
 fn swarm(members: &[&TorrentRefItem], p: Palette) -> El {
     let source = members[0];
     let hash = &source.info_hash;
-    let mut stats = line().child(status(source.status.label(), p.swarm(source.status)));
-    if source.meta_version.is_known() {
-        stats = stats.child(label(source.meta_version.label(), STRONG, p.dim));
-    }
-    let mut block = item()
+    let route = Route::TorrentDetail(hash.clone());
+    let title = action(source_title(source, false, p), p)
+        .key(format!("swarm-link-{}", hash.full()))
+        .label(source.accessible_label())
+        .href(route.canonical_path())
+        .on_press(move |s: &mut UiState, tx: &mut Tx| {
+            s.navigate(route.clone(), true, tx);
+        });
+    source_entry(source, title, p)
         .key(format!("swarm-{}", hash.full()))
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.)
-                .child(icon(&RELATED, 15.).color(p.dim))
-                .child(
-                    flex().child(
-                        link(&source.name, Route::TorrentDetail(hash.clone()))
-                            .key(format!("swarm-link-{}", hash.full())),
-                    ),
-                ),
-        )
-        .child(
-            stats
-                .child(fact("Peers", source.peer_count))
-                .child(fact("Torrent uploaded", source.uploaded)),
-        )
         .child(
             label(hash.full(), NUM, p.dim)
                 .w_full()
                 .wrap_anywhere()
                 .selectable(true),
-        );
-    for member in members {
-        block = block
-            .child(
-                label(&member.path_in_torrent, BODY, p.ink)
-                    .w_full()
-                    .wrap_anywhere(),
-            )
-            .child(
-                line()
-                    .child(label(format!("File #{}", member.file_index), NUM, p.dim))
-                    .child(piece_meter(member.pieces, 60., p))
-                    .child(label(format!("{} pieces", member.pieces), NUM, p.dim)),
-            );
-    }
-    block
+        )
+        .children(members.iter().map(|member| source_slot(member, true, p)))
 }

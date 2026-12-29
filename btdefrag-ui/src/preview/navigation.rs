@@ -3,7 +3,7 @@ use rune_kit_core::Kit;
 
 use super::{
     Design,
-    catalog::{CONDITIONS, FileChoice, PAGE, STATES, directory, number},
+    catalog::{CONDITIONS, FileChoice, PAGE, STATES, directory},
     model::{Focus, Preview, count},
     navigator::Panel,
     style::*,
