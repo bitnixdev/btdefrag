@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 pub use activity::ActivityView;
 pub use browse::Browse;
-pub use files::FileDetailView;
 pub use settings::SettingsView;
 pub use torrent_detail::TorrentDetailView;
 
@@ -34,7 +33,6 @@ impl View for PageShell {
         let p = Palette::browse();
         let page: &dyn View = match state.route() {
             Route::Browse(_) => &Browse,
-            Route::FileDetail(_) => &FileDetailView,
             Route::Activity => &ActivityView,
             Route::TorrentDetail(_) => &TorrentDetailView,
             Route::Settings => &SettingsView,

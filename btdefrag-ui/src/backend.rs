@@ -60,11 +60,6 @@ pub enum BackendReply {
         initial: bool,
         result: Result<Arc<btdefrag_web_types::BrowsePage>, BackendError>,
     },
-    File {
-        epoch: u64,
-        initial: bool,
-        result: Result<Arc<crate::domain::FileViewData>, BackendError>,
-    },
     Torrent {
         epoch: u64,
         initial: bool,
@@ -123,13 +118,6 @@ pub trait Backend: Send + Sync + 'static {
         initial: bool,
         reply: BackendSink,
     );
-    fn fetch_file(
-        &self,
-        hash: crate::domain::FileHash,
-        epoch: u64,
-        initial: bool,
-        reply: BackendSink,
-    );
     fn fetch_activity(
         &self,
         scan_after: Option<i64>,
@@ -169,14 +157,6 @@ impl Backend for IdleBackend {
         _reply: BackendSink,
     ) {
     }
-    fn fetch_file(
-        &self,
-        _hash: crate::domain::FileHash,
-        _epoch: u64,
-        _initial: bool,
-        _reply: BackendSink,
-    ) {
-    }
     fn fetch_torrent(&self, _hash: InfoHashHex, _epoch: u64, _initial: bool, _reply: BackendSink) {}
     fn fetch_tracker_settings(&self, _epoch: u64, _initial: bool, _reply: BackendSink) {}
     fn execute_action(&self, _action: ActionKind, _action_id: u64, _reply: BackendSink) {}
@@ -196,11 +176,6 @@ pub enum FakeRequest {
     Library {
         scan_after: Option<i64>,
         query: Box<btdefrag_web_types::BrowseQuery>,
-        epoch: u64,
-        initial: bool,
-    },
-    File {
-        hash: crate::domain::FileHash,
         epoch: u64,
         initial: bool,
     },
@@ -359,33 +334,6 @@ impl FakeBackend {
             false
         }
     }
-    pub fn reply_next_file(
-        &self,
-        result: Result<Arc<crate::domain::FileViewData>, BackendError>,
-    ) -> bool {
-        let found = {
-            let mut inner = self.inner.lock().unwrap();
-            let pos = inner
-                .pending
-                .iter()
-                .position(|p| matches!(p.request, FakeRequest::File { .. }));
-            pos.map(|idx| inner.pending.remove(idx))
-        };
-        let Some(PendingRequest { request, reply }) = found else {
-            return false;
-        };
-        if let FakeRequest::File { epoch, initial, .. } = request {
-            reply(BackendReply::File {
-                epoch,
-                initial,
-                result,
-            });
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn reply_next_torrent(
         &self,
         result: Result<Arc<TorrentDetailViewData>, BackendError>,
@@ -617,26 +565,6 @@ impl Backend for FakeBackend {
             reply,
         });
     }
-    fn fetch_file(
-        &self,
-        hash: crate::domain::FileHash,
-        epoch: u64,
-        initial: bool,
-        reply: BackendSink,
-    ) {
-        let req = FakeRequest::File {
-            hash,
-            epoch,
-            initial,
-        };
-        let mut inner = self.inner.lock().unwrap();
-        inner.history.push(req.clone());
-        inner.pending.push(PendingRequest {
-            request: req,
-            reply,
-        });
-    }
-
     fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink) {
         let req = FakeRequest::Torrent {
             hash,

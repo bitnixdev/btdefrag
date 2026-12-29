@@ -73,6 +73,7 @@ pub enum AddComposer {
 pub struct WorkspaceControls {
     browse: browse::BrowseControls,
     selection: selection::Selection,
+    manage_file: Option<FileId>,
     manifest: filters::Manifest,
     trackers: filters::Trackers,
     download_filter: DownloadFilter,
@@ -292,7 +293,6 @@ impl ActionTracker {
 pub struct ViewStore {
     activity: LoadState<Arc<ActivityViewData>>,
     library: LoadState<Arc<btdefrag_web_types::BrowsePage>>,
-    file: LoadState<Arc<crate::domain::FileViewData>>,
     torrent: LoadState<Arc<TorrentDetailViewData>>,
     tracker_settings: LoadState<Arc<TrackerListSettingsViewData>>,
     cancel_scan: Option<(i64, i64)>,
@@ -306,7 +306,6 @@ impl Default for ViewStore {
         Self {
             activity: LoadState::Idle,
             library: LoadState::Idle,
-            file: LoadState::Idle,
             torrent: LoadState::Idle,
             tracker_settings: LoadState::Idle,
             cancel_scan: None,
@@ -425,7 +424,6 @@ impl Transport {
                 initial,
                 sink,
             ),
-            Route::FileDetail(hash) => self.backend.fetch_file(hash.clone(), epoch, initial, sink),
             Route::TorrentDetail(hash) => {
                 self.backend
                     .fetch_torrent(hash.clone(), epoch, initial, sink)
@@ -474,10 +472,6 @@ impl UiState {
 
     pub fn activity(&self) -> &LoadState<Arc<ActivityViewData>> {
         &self.view.activity
-    }
-
-    pub fn file(&self) -> &LoadState<Arc<crate::domain::FileViewData>> {
-        &self.view.file
     }
 
     pub fn torrent(&self) -> &LoadState<Arc<TorrentDetailViewData>> {
@@ -875,10 +869,16 @@ impl UiState {
         }
         self.clear_refresh_warning();
         self.view.cancel_scan = None;
+        let active = self
+            .view
+            .library
+            .ready()
+            .and_then(|page| page.active.as_ref())
+            .map(|t| t.info_hash.as_str());
         self.view
             .controls
             .browse
-            .transition(&self.route, &route, tx);
+            .transition(&self.route, &route, active, tx);
         if self.route.library_query().is_none() {
             self.view.library = LoadState::Idle;
         }
@@ -888,6 +888,7 @@ impl UiState {
             self.view.controls.selection.reset_inspector();
         }
         if self.route != route {
+            self.view.controls.manage_file = None;
             self.view.controls.manifest = Default::default();
             self.view.controls.trackers = Default::default();
         }
@@ -999,21 +1000,6 @@ impl UiState {
                         .show(ToastNotice::refresh_error(err.to_string()), tx),
                     Err(err) => self.view.library = LoadState::from_error(err),
                 }
-                self.sync_download_poll(tx);
-                if self.refresh.take_pending() {
-                    self.request_refresh(false);
-                }
-                true
-            }
-            BackendReply::File {
-                epoch,
-                initial,
-                result,
-            } => {
-                if !self.refresh.finish(epoch) || !matches!(self.route, Route::FileDetail(_)) {
-                    return false;
-                }
-                self.apply_page(|view| &mut view.file, result, initial, tx);
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
@@ -1321,7 +1307,6 @@ impl UiState {
                     .browse
                     .load(query, self.view.library.ready().is_none());
             }
-            Route::FileDetail(_) => self.view.file = LoadState::Loading,
             Route::TorrentDetail(_) => self.view.torrent = LoadState::Loading,
             Route::Settings => self.view.tracker_settings = LoadState::Loading,
             Route::NotFound(_) => {}
@@ -1375,7 +1360,6 @@ impl UiState {
 
     fn active_has_downloads(&self) -> bool {
         match self.route {
-            Route::FileDetail(_) => false,
             Route::Browse(_) | Route::Activity => self.transfers_visible() || self.scan_visible(),
             Route::TorrentDetail(_) => self
                 .view

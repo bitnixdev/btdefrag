@@ -256,26 +256,6 @@ impl Backend for HttpBackend {
         });
     }
 
-    fn fetch_file(
-        &self,
-        hash: crate::domain::FileHash,
-        epoch: u64,
-        initial: bool,
-        reply: BackendSink,
-    ) {
-        spawn_local(async move {
-            let result =
-                request_json::<btdefrag_web_types::FileDetailSnapshot>("GET", &hash.api_path())
-                    .await
-                    .map(|data| std::sync::Arc::new(crate::domain::FileViewData::from(data)));
-            reply(BackendReply::File {
-                epoch,
-                initial,
-                result,
-            });
-        });
-    }
-
     fn fetch_torrent(&self, hash: InfoHashHex, epoch: u64, initial: bool, reply: BackendSink) {
         let url = hash.api_path();
         spawn_local(async move {

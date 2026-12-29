@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use btdefrag_web_types::{
     ActionOutcome, ActivitySnapshot, ContributingFileDetail, DownloadSummary,
-    DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ManagedFileSummary,
-    ScanStatusSummary, TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot,
-    TrackerListSourceStatus,
+    DownloadingFileDetail, FileTorrentRef, InactiveFileDetail, ScanStatusSummary,
+    TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsSnapshot, TrackerListSourceStatus,
 };
 use rune::{FileHandle, HistoryAction, HistoryRequest, Runtime};
 use serde_json::Value;
@@ -365,13 +364,13 @@ fn published_downloads_link_by_hash() {
     let _ = rt.frame(0.048);
     assert_eq!(
         rt.state.route().canonical_path(),
-        format!("/files/{}", "ab".repeat(32))
+        format!("/?view=files&file={}", "ab".repeat(32))
     );
 }
 
 #[test]
 fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage() {
-    use btdefrag_web_types::{FileDetailSnapshot, LocationSnapshot, LocationState};
+    use btdefrag_web_types::{LocationSnapshot, LocationState};
     let hash = "ab".repeat(32);
     assert_eq!(Route::parse("/files"), Route::parse("/?view=files"));
     assert_eq!(Route::parse("/torrents"), Route::home());
@@ -379,7 +378,8 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
         Route::parse(&format!("/files/{}", sample_hash())),
         Route::NotFound(_)
     ));
-    let path = format!("/files/{hash}");
+    let path = format!("/?view=files&file={hash}");
+    assert_eq!(Route::parse(&format!("/files/{hash}")), Route::parse(&path));
     assert_eq!(
         Route::parse(&format!("/files/{}", hash.to_uppercase())).canonical_path(),
         path
@@ -398,10 +398,6 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
         assert!(dump.contains("linux.iso") && !dump.contains("File #8"));
         rt.click_by_role("button", "Inspect /linux.iso");
         let _ = rt.frame(0.052);
-        assert!(fake.reply_next_library(Ok(library_page("/linux.iso", hash.clone(), None))));
-        let _ = rt.frame(0.056);
-        rt.click("file-details");
-        let _ = rt.frame(0.064);
         assert_eq!(rt.state.route().canonical_path(), path);
         let membership = FileTorrentRef {
             info_hash: sample_hash().into(),
@@ -416,42 +412,36 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
             peer_count: 3,
             uploaded: 1024,
         };
-        let file = ManagedFileSummary {
-            id: 7,
-            sha256: hash.clone(),
-            size: 2048,
-            paused: false,
-            paths: vec!["/srv/linux.iso".into()],
-            torrents: vec![
-                membership.clone(),
-                FileTorrentRef {
-                    file_index: 2,
-                    path_in_torrent: "copy.iso".into(),
-                    have_pieces: 1,
-                    total_pieces: 50,
-                    ..membership.clone()
-                },
-                FileTorrentRef {
-                    info_hash: other_hash().into(),
-                    name: "Release B".into(),
-                    ..membership
-                },
-            ],
-        };
-        let detail = FileDetailSnapshot {
-            file,
-            locations: vec![
-                LocationSnapshot {
-                    path: "/srv/linux.iso".into(),
-                    state: LocationState::Present(2048),
-                },
-                LocationSnapshot {
-                    path: "/srv/backup/linux.iso".into(),
-                    state: LocationState::Present(1),
-                },
-            ],
-        };
-        assert!(fake.reply_next_file(Ok(Arc::new(detail.into()))));
+        let mut page = library_page("/srv/linux.iso", hash.clone(), None);
+        let inspector = Arc::make_mut(&mut page).inspector.as_mut().unwrap();
+        inspector.file.locations = 2;
+        inspector.file.sources = 2;
+        inspector.sources.rows = vec![
+            membership.clone(),
+            FileTorrentRef {
+                file_index: 2,
+                path_in_torrent: "copy.iso".into(),
+                have_pieces: 1,
+                total_pieces: 50,
+                ..membership.clone()
+            },
+            FileTorrentRef {
+                info_hash: other_hash().into(),
+                name: "Release B".into(),
+                ..membership
+            },
+        ];
+        inspector.paths.rows = vec![
+            LocationSnapshot {
+                path: "/srv/linux.iso".into(),
+                state: LocationState::Present(2048),
+            },
+            LocationSnapshot {
+                path: "/srv/backup/linux.iso".into(),
+                state: LocationState::Present(1),
+            },
+        ];
+        assert!(fake.reply_next_library(Ok(page)));
         let _ = rt.frame(0.080);
         let dump = rt.accessibility_json().to_string();
         for expected in [
@@ -471,12 +461,12 @@ fn file_navigation_preserves_content_identity_and_distinguishes_swarm_coverage()
         ] {
             assert!(dump.contains(expected), "{expected}");
         }
-        rt.click(&format!("swarm-link-{}", sample_hash()));
+        rt.click(&format!("source-{}-1", sample_hash()));
         let _ = rt.frame(0.096);
-        assert_eq!(
-            rt.state.route().canonical_path(),
-            format!("/torrents/{}", sample_hash())
-        );
+        let query = rt.state.route().library_query().unwrap();
+        assert_eq!(query.torrent, sample_hash());
+        assert_eq!(query.file, hash);
+        assert_eq!(query.subset, btdefrag_web_types::MemberFilter::All);
     }
 }
 
@@ -1140,30 +1130,19 @@ fn url_navigation_and_back_forward_history() {
 fn all_four_mutations_disable_pending_buttons_and_show_status_or_alert_toasts() {
     let fake = FakeBackend::new();
     let hash = "ab".repeat(32);
-    let detail: Arc<crate::domain::FileViewData> = Arc::new(
-        btdefrag_web_types::FileDetailSnapshot {
-            file: ManagedFileSummary {
-                id: 7,
-                sha256: hash.clone(),
-                size: 2048,
-                paused: false,
-                paths: vec!["/data/test".into()],
-                torrents: Vec::new(),
-            },
-            locations: Vec::new(),
-        }
-        .into(),
-    );
+    let detail = library_page("/data/test", hash.clone(), None);
     let mut rt = boot_runtime(
         &fake,
         Route::parse(&format!("/files/{hash}")),
         (1280.0, 1200.0),
         None,
     );
-    assert!(fake.reply_next_file(Ok(detail.clone())));
+    assert!(fake.reply_next_library(Ok(detail.clone())));
     let _ = rt.frame(0.032);
 
-    // 1. Detach file from details -> pending disabled button -> success status toast + refresh.
+    // 1. Open file actions inside Browse. Detach disables while pending.
+    rt.click("manage-file");
+    let _ = rt.frame(0.040);
     rt.click("detach-file-7");
     let _ = rt.frame(0.048);
     assert_eq!(fake.pending_count(), 1);
@@ -1204,10 +1183,10 @@ fn all_four_mutations_disable_pending_buttons_and_show_status_or_alert_toasts() 
     );
     assert!(tree.to_string().contains("detached 1 file(s)"));
     assert_eq!(fake.pending_count(), 1, "ok action should trigger refresh");
-    assert!(fake.reply_next_file(Ok(detail.clone())));
+    assert!(fake.reply_next_library(Ok(detail.clone())));
     let _ = rt.frame(0.080);
 
-    // 2. Unregister file from details -> pending disabled -> error alert toast.
+    // 2. Unregister file from the inspector -> pending disabled -> error alert toast.
     rt.click("unregister-file-7");
     let _ = rt.frame(0.096);
     assert!(matches!(

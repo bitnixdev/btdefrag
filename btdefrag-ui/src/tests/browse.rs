@@ -552,9 +552,21 @@ fn shared_navigation_restores_the_selected_file_after_detail_and_settings_errors
     for width in [320., 390., 768., 1280.] {
         let fake = FakeBackend::new();
         let mut rt = boot(&fake, Route::browse(q.clone()), width);
-        rt.click("file-details");
-        assert!(fake.reply_next_file(Err(BackendError::NotFound("File removed".into()))));
+        rt.click("manage-file");
+        let _ = rt.frame(0.040);
+        assert_eq!(rt.state.route(), &Route::browse(q.clone()));
+        assert!(rt.find("file-actions").is_some());
+        fake.emit_data_changed();
+        let _ = rt.frame(0.044);
+        let mut removed = shared(false);
+        Arc::make_mut(&mut removed).inspector = None;
+        assert!(fake.reply_next_library(Ok(removed)));
         let _ = rt.frame(0.048);
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("File no longer available")
+        );
         rt.click("open-settings");
         assert!(fake.reply_next_tracker_settings(Err(BackendError::Unavailable("Offline".into()))));
         let _ = rt.frame(0.064);
@@ -810,4 +822,25 @@ fn browse_announces_loading_and_retries_the_exact_selection() {
         assert!(rt.find("browse-retry").is_none());
         clear_event_subscription();
     }
+}
+
+#[test]
+fn opening_the_first_result_keeps_the_file_list_mounted_and_detach_scoped() {
+    let fake = FakeBackend::new();
+    let mut rt = boot(&fake, Route::home(), 1440.);
+    rt.click("member-0");
+    let _ = rt.frame(0.048);
+    assert_eq!(latest(&fake).torrent, sample_hash());
+    assert!(rt.find("member-0").is_some());
+    assert!(rt.find("members-loading").is_none());
+    assert!(fake.reply_next_library(Ok(shared(false))));
+    let _ = rt.frame(0.064);
+    rt.click("manage-file");
+    let _ = rt.frame(0.080);
+    assert_eq!(fake.pending_count(), 0);
+    assert!(rt.find("detach-file-7").is_some());
+    rt.click("detach-torrent-file-7");
+    assert!(matches!(fake.history().last(),Some(FakeRequest::Action{
+        action:ActionKind::DetachTorrentFile{hash,file_id},..
+    }) if hash.full()==sample_hash() && *file_id==FileId::new(7)));
 }

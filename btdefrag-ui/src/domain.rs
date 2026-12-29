@@ -124,11 +124,12 @@ impl FileHash {
     pub fn full(&self) -> &str {
         &self.0
     }
-    pub fn detail_path(&self) -> String {
-        format!("/files/{}", self.0)
-    }
-    pub fn api_path(&self) -> String {
-        format!("/api/files/{}", self.0)
+    pub fn browse(&self) -> Route {
+        Route::browse(btdefrag_web_types::BrowseQuery {
+            view: btdefrag_web_types::BrowseView::Files,
+            file: self.full().to_owned(),
+            ..Default::default()
+        })
     }
 }
 
@@ -480,7 +481,6 @@ impl DownloadStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     Browse(Box<btdefrag_web_types::BrowseQuery>),
-    FileDetail(FileHash),
     Activity,
     TorrentDetail(InfoHashHex),
     Settings,
@@ -510,7 +510,7 @@ impl Route {
             return Self::browse(query);
         }
         if let Some(hash) = normalized.strip_prefix("/files/").and_then(FileHash::parse) {
-            return Self::FileDetail(hash);
+            return hash.browse();
         }
         if normalized == "/activity" {
             return Self::Activity;
@@ -565,7 +565,6 @@ impl Route {
     pub fn canonical_path(&self) -> String {
         match self {
             Self::Browse(q) => Self::library_path("/", q),
-            Self::FileDetail(hash) => hash.detail_path(),
             Self::Activity => "/activity".to_owned(),
             Self::TorrentDetail(hash) => hash.detail_path(),
             Self::Settings => "/settings".to_owned(),

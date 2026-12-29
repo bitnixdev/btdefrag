@@ -122,7 +122,7 @@ pub(super) fn bar(s: &UiState, kit: &Kit, p: Palette, w: f32) -> El {
     let browse = nav_tab(
         "Browse",
         &BROWSE,
-        library || matches!(s.route(), Route::FileDetail(_) | Route::TorrentDetail(_)),
+        library || matches!(s.route(), Route::TorrentDetail(_)),
         w,
         p,
     )

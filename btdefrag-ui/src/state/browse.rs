@@ -209,7 +209,13 @@ pub(super) struct BrowseControls {
 }
 
 impl BrowseControls {
-    pub(super) fn transition(&mut self, old: &Route, new: &Route, tx: &mut Tx) {
+    pub(super) fn transition(
+        &mut self,
+        old: &Route,
+        new: &Route,
+        active: Option<&str>,
+        tx: &mut Tx,
+    ) {
         self.debounce = None;
         self.typing = false;
         self.replacing_search = false;
@@ -226,10 +232,15 @@ impl BrowseControls {
                 || q.has != next.has
                 || q.state != next.state
         });
+        // Pinning the implicitly displayed torrent for a link to a file
+        // must leave the current page mounted at its original scroll offset.
+        let changed_torrent = prev.is_none_or(|q| {
+            q.torrent != next.torrent
+                && !active.is_some_and(|hash| hash.eq_ignore_ascii_case(&next.torrent))
+        });
         let reset_members = reset_list
-            || prev.is_none_or(|q| {
-                q.torrent != next.torrent || q.subset != next.subset || q.members != next.members
-            });
+            || changed_torrent
+            || prev.is_none_or(|q| q.subset != next.subset || q.members != next.members);
         if reset_list {
             tx.scroll_to_instant("browse-results", 0., 0.);
         }
@@ -245,8 +256,7 @@ impl BrowseControls {
             tx.scroll_to_instant("browse-members", 0., 0.);
         }
         self.reveal_member = reset_members && !next.file.is_empty();
-        self.reveal_result = reset_list
-            || prev.is_none_or(|q| q.torrent != next.torrent && next.subset == MemberFilter::All);
+        self.reveal_result = reset_list || (changed_torrent && next.subset == MemberFilter::All);
         self.pane = Self::destination(next);
     }
 
@@ -313,6 +323,23 @@ impl BrowseControls {
 }
 
 impl UiState {
+    pub(crate) fn managing_file(&self, id: super::FileId) -> bool {
+        self.view.controls.manage_file == Some(id)
+    }
+
+    pub(crate) fn toggle_file_options(&mut self, id: super::FileId, tx: &mut Tx) {
+        if self.browse_update().is_none() {
+            self.view.controls.manage_file = (!self.managing_file(id)).then_some(id);
+            if let Some(i) = self
+                .library()
+                .ready()
+                .and_then(|page| page.inspector.as_ref())
+            {
+                tx.scroll_to_instant(format!("inspector-{}", i.file.sha256), 0., 0.);
+            }
+        }
+    }
+
     pub(crate) fn browse_route(&self) -> Route {
         Route::browse(self.view.controls.browse.last.clone())
     }

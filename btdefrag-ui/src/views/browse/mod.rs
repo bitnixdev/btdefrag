@@ -10,9 +10,7 @@ mod selection;
 pub(super) use header::input;
 
 use super::View;
-use crate::domain::{
-    ByteSize, FileHash, InfoHashHex, PieceRatio, Route, TorrentMetaVersion, TorrentStatus,
-};
+use crate::domain::{ByteSize, InfoHashHex, PieceRatio, TorrentMetaVersion, TorrentStatus};
 use crate::state::{BrowseAction as Go, LoadState, Pane, UiState, Window};
 use crate::style::*;
 use btdefrag_web_types::{
