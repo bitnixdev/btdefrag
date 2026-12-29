@@ -50,9 +50,15 @@ impl From<&std::fs::Metadata> for Stamp {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct EditPaths {
+    pub(crate) guarded: std::collections::HashSet<String>,
+    displaced: std::collections::HashSet<String>,
+}
+
 #[derive(Clone, Copy)]
-enum EditSource {
-    Receipt,
+enum EditSource<'a> {
+    Receipt(&'a std::collections::HashSet<String>),
     Attachment,
 }
 
@@ -415,15 +421,13 @@ impl FileStore {
         Ok(guarded)
     }
 
-    pub(crate) async fn edit_paths(
-        &self,
-        files: &[PreparedFile],
-    ) -> Result<std::collections::HashSet<String>> {
+    pub(crate) async fn edit_paths(&self, files: &[PreparedFile]) -> Result<EditPaths> {
         let mut paths = std::collections::HashSet::new();
+        let mut displaced = std::collections::HashSet::new();
         for file in files {
             paths.insert(file.path.clone());
             if let Some(claim) = &file.claim {
-                paths.extend(claim.displaced_paths(&self.db).await?);
+                displaced.extend(claim.displaced_paths(&self.db).await?);
             }
             paths.extend(
                 self.db
@@ -431,7 +435,11 @@ impl FileStore {
                     .await?,
             );
         }
-        Ok(paths)
+        paths.extend(displaced.iter().cloned());
+        Ok(EditPaths {
+            guarded: paths,
+            displaced,
+        })
     }
 
     /// One durable boundary for receipt consumption, identity changes, binding
@@ -440,9 +448,9 @@ impl FileStore {
     pub(crate) async fn commit_edits(
         &self,
         files: Vec<PreparedFile>,
-        guarded: &std::collections::HashSet<String>,
+        paths: &EditPaths,
     ) -> Result<(Vec<Result<Registration>>, Vec<[u8; 20]>)> {
-        self.commit_guarded(files, guarded, EditSource::Receipt)
+        self.commit_guarded(files, &paths.guarded, EditSource::Receipt(&paths.displaced))
             .await
     }
 
@@ -459,11 +467,11 @@ impl FileStore {
         &self,
         files: Vec<PreparedFile>,
         guarded: &std::collections::HashSet<String>,
-        source: EditSource,
+        source: EditSource<'_>,
     ) -> Result<(Vec<Result<Registration>>, Vec<[u8; 20]>)> {
         let timing_page = timing::Page::new(
             match source {
-                EditSource::Receipt => "edits",
+                EditSource::Receipt(_) => "edits",
                 EditSource::Attachment => "attachment",
             },
             files.len(),
@@ -473,18 +481,43 @@ impl FileStore {
                 .min(),
         );
         let paths = guarded.iter().cloned().collect::<Vec<_>>();
+        // A different inode at the scanned name says nothing about
+        // the old siblings. Give those bindings a chance to prove their
+        // original content, without allowing ordinary edits to self-certify.
+        let remaining = match source {
+            EditSource::Receipt(displaced) if !displaced.is_empty() => {
+                let claim = files
+                    .first()
+                    .and_then(|f| f.claim.as_ref())
+                    .context("missing displaced claim")?;
+                let siblings = displaced.iter().cloned().collect::<Vec<_>>();
+                Some(self.db.verify_remaining(&siblings, claim.run_id).await?)
+            }
+            _ => None,
+        };
         let proofs = self.db.verify_alternates(&paths).await?;
         let mut conn = self.db.scan_writer().await?;
         let (mut tx, write) = timing_page.begin(&mut conn).await?;
         let mut edited = Vec::new();
+        let mut displaced = std::collections::HashSet::new();
         for file in &files {
             match (source, &file.claim) {
-                (EditSource::Receipt, Some(claim)) => {
-                    edited.extend(claim.consume_edit(&mut tx).await?)
+                (EditSource::Receipt(_), Some(claim)) => {
+                    anyhow::ensure!(
+                        Some(claim.run_id) == files[0].claim.as_ref().map(|c| c.run_id),
+                        "mixed scan runs"
+                    );
+                    displaced.extend(claim.consume_edit(&mut tx).await?)
                 }
                 (EditSource::Attachment, None) => {}
                 _ => anyhow::bail!("edit claim does not match registration source"),
             }
+        }
+        if let EditSource::Receipt(expected) = source {
+            anyhow::ensure!(
+                &displaced == expected,
+                "displaced hardlinks changed during scan edit"
+            );
         }
         // A rejected edit must not consume its receipt or leave old piece
         // credit behind an apparently successful registration.
@@ -509,6 +542,16 @@ impl FileStore {
             "hardlink set changed during scan edit"
         );
         let mut topics = OwnDb::invalidate_edits_in(&mut tx, &edited, &proofs).await?;
+        if let Some(remaining) = remaining {
+            // Other files in this same page may already have replaced
+            // a displaced binding. Their ordinary edit takes precedence.
+            for path in &edited {
+                displaced.remove(path);
+            }
+            let siblings = displaced.into_iter().collect::<Vec<_>>();
+            topics.extend(OwnDb::invalidate_edits_in(&mut tx, &siblings, &remaining).await?);
+            edited.extend(siblings);
+        }
         let changed = edited.iter().collect::<std::collections::HashSet<_>>();
         let revalidated = paths
             .into_iter()

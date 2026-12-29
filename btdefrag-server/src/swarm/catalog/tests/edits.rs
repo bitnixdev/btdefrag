@@ -802,6 +802,86 @@ async fn removed_only_replay_name_settles_siblings_after_restart() -> Result<()>
 }
 
 #[tokio::test]
+async fn displaced_copy_requires_fresh_proof_and_survives_outage() -> Result<()> {
+    for offline in [false, true] {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().canonicalize()?;
+        let db_path = root.join("catalog.db");
+        let open = |db| {
+            SeedCatalog::new(
+                db,
+                SwarmRoutes::default(),
+                [2; 20],
+                None,
+                Arc::new(TrackerClient::new()),
+            )
+        };
+        let mut catalog = open(OwnDb::connect(&db_path).await?);
+        let original = root.join("original");
+        let topic = seed(&mut catalog, &original, b"old bytes").await?;
+        let scan = root.join("scan");
+        fs::create_dir(&scan)?;
+        let link = scan.join("alias");
+        fs::hard_link(&original, &link)?;
+        fs::write(&link, b"longer changed bytes")?;
+        let roots = [scan.display().to_string()];
+        catalog.db.execute_raw("CREATE TRIGGER hold_edit BEFORE UPDATE OF have ON torrent_pieces WHEN NEW.have=0 BEGIN SELECT RAISE(ABORT,'hold receipt'); END").await?;
+        let failed = register_roots(&mut catalog, &roots)
+            .await
+            .err()
+            .expect("invalidation fault");
+        assert!(format!("{failed:#}").contains("hold receipt"));
+        catalog.db.execute_raw("DROP TRIGGER hold_edit").await?;
+        catalog.stop_torrent(&topic).await?;
+        drop(catalog);
+        fs::remove_file(&link)?;
+        fs::write(&link, b"unrelated replacement")?;
+        let hidden = root.join("offline");
+        if offline {
+            fs::rename(&original, &hidden)?;
+            let db = OwnDb::connect(&db_path).await?;
+            let status = recover_registration(open(db.clone()), &db).await?;
+            assert_eq!(
+                status.phase, "error",
+                "lost unavailable binding: {status:?}"
+            );
+            assert_eq!(db.count_have_pieces(&topic).await?, (1, 1));
+            assert!(db.unfinished_scans(None, None).await?.runs[0].registration_pending);
+            assert!(
+                db.find_file_paths_matching(&[link.display().to_string()])
+                    .await?
+                    .is_empty()
+            );
+            fs::rename(&hidden, &original)?;
+        }
+        fs::write(&original, b"old bytes")?;
+        let db = OwnDb::connect(&db_path).await?;
+        let mut catalog = open(db.clone());
+        catalog.start_torrent(&topic).await?;
+        let live = catalog.active_swarms[&topic].subscribe();
+        assert!(!live.borrow().serves(0));
+        let result = register_roots(&mut catalog, &roots).await?;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result.reconciled().await?;
+        assert_eq!(
+            db.count_have_pieces(&topic).await?,
+            (1, 1),
+            "restored copy lost credit"
+        );
+        assert_eq!(
+            db.get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+                .await?
+                .files[0]
+                .disk_path,
+            original
+        );
+        assert!(live.borrow().serves(0));
+        assert!(db.interrupted_scans().await?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn replay_through_replaced_link_keeps_each_previous_inode_withdrawn() -> Result<()> {
     let tmp = TempDir::new()?;
     let database = tmp.path().join("index.db");

@@ -259,7 +259,7 @@ impl SeedCatalog {
         files: Vec<crate::storage::file_store::PreparedFile>,
     ) -> Result<Vec<Result<crate::storage::file_store::Registration>>> {
         let guarded = self.file_store.edit_paths(&files).await?;
-        self.live.withdraw(&guarded);
+        self.live.withdraw(&guarded.guarded);
         // On failure keep the gate closed. The old paths no longer prove
         // anything about the bytes on disk, even when the transaction rolls back.
         let (rows, topics) = self.file_store.commit_edits(files, &guarded).await?;

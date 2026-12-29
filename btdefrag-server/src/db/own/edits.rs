@@ -275,7 +275,7 @@ impl OwnDb {
         self.verify_copies(paths, None).await
     }
 
-    pub(super) async fn verify_remaining(
+    pub(crate) async fn verify_remaining(
         &self,
         paths: &[String],
         run: i64,

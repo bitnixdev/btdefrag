@@ -24,7 +24,7 @@ pub(crate) struct Observation {
 
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct Claim {
-    pub(super) run_id: i64,
+    pub(crate) run_id: i64,
     pub(super) lease: i64,
     pub(super) path: String,
     pub(super) generation: i64,
