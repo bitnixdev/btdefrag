@@ -1253,6 +1253,88 @@ async fn pause_and_stop_win_between_copy_proof_and_edit_publication() -> Result<
 }
 
 #[tokio::test]
+async fn resume_rejects_revoked_location_or_membership_with_unchanged_layout() -> Result<()> {
+    #[derive(Debug, Clone, Copy)]
+    enum Removal {
+        Verified,
+        Reregistered,
+        Requested,
+        Scoped,
+    }
+    use Removal::*;
+    for removal in [Verified, Reregistered, Requested, Scoped] {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().canonicalize()?;
+        let original = root.join("original");
+        let alternate = root.join("alternate");
+        let mut catalog = test_catalog().await;
+        let db = catalog.db.clone();
+        let data = b"old bytes";
+        let first = seed(&mut catalog, &original, data).await?;
+        let second = seed_view(&mut catalog, &original, data, b"other").await?;
+        fs::write(&alternate, data)?;
+        catalog.register_file(&alternate).await?;
+        let path = original.display().to_string();
+        catalog.stop_file(&path).await?;
+        fs::write(&original, b"bad bytes")?;
+        let plan = db.plan_resume_file(&path).await?;
+        assert_eq!(plan.verified_path, alternate.display().to_string());
+        let updates = [first, second].map(|info_hash| crate::db::own::ResumeTorrentUpdate {
+            info_hash,
+            snapshot_paths: vec![(0, String::new())],
+            scoped_pieces: Some(vec![0]),
+            verified_pieces: vec![0],
+            merkle_leaves: None,
+        });
+        // Both slots stay blank while paused. Neither the disk stamp
+        // nor the layout snapshot can detect these changes.
+        match removal {
+            Verified | Reregistered => {
+                assert!(db.unregister_file_by_path(&plan.verified_path).await?);
+                if matches!(removal, Reregistered) {
+                    catalog.register_file(&alternate).await?;
+                }
+            }
+            Requested => assert!(db.unregister_file_by_path(&path).await?),
+            Scoped => {
+                catalog
+                    .detach_paths(&first, std::slice::from_ref(&plan.verified_path))
+                    .await?;
+            }
+        }
+        assert_eq!(fs::read(&alternate)?, data);
+        let result = db
+            .commit_resume_file(&plan, &updates, |_, indices, _| Ok(indices))
+            .await;
+        assert!(result.is_err(), "stale resume committed: {removal:?}");
+        for topic in [first, second] {
+            assert_eq!(db.count_have_pieces(&topic).await?, (0, 1));
+            assert!(!catalog.active_swarms.contains_key(&topic));
+            assert!(
+                db.get_torrent_layout(&topic, TorrentVersion::V1Only, 16384)
+                    .await?
+                    .files[0]
+                    .disk_path
+                    .as_os_str()
+                    .is_empty()
+            );
+        }
+        assert!(db.is_torrent_file_paused(&second, 0).await?);
+        if matches!(removal, Verified) {
+            assert!(catalog.resume_file(&path).await.is_err());
+            catalog.register_file(&alternate).await?;
+        }
+        catalog.resume_file(&plan.verified_path).await?;
+        assert!(catalog.active_swarms[&second].current_view().serves(0));
+        assert_eq!(
+            catalog.active_swarms.contains_key(&first),
+            !matches!(removal, Scoped)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn resume_rejects_same_size_overwrite_after_alternate_verification() -> Result<()> {
     let tmp = TempDir::new()?;
     let root = tmp.path().canonicalize()?;

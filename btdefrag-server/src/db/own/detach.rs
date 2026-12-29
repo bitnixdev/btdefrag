@@ -213,10 +213,38 @@ pub(crate) enum UnregisterTarget<'a> {
 /// Read-only verification plan produced before acquiring a SQLite write lock
 /// to resume a paused managed file.
 pub(crate) struct ResumePlan {
-    pub(crate) file_id: i64,
+    file_id: i64,
+    requested: (i64, String),
+    verified_id: i64,
+    membership_ids: Vec<i64>,
     pub(crate) verified_path: String,
     evidence: Evidence,
     pub(crate) torrents: BTreeMap<Topic, Vec<i32>>,
+}
+
+// Paused slots have blank disk paths even after a detach. Compare
+// membership row identities as well as topic/slot assignments so a
+// removed and recreated binding cannot inherit an earlier proof.
+async fn resume_memberships<'a>(
+    db: impl sqlx::sqlite::SqliteExecutor<'a>,
+    file_id: i64,
+) -> Result<(Vec<i64>, BTreeMap<Topic, Vec<i32>>)> {
+    let rows = sqlx::query_as::<_, (i64, Vec<u8>, i32)>(
+        "SELECT id,info_hash,file_index FROM torrent_memberships WHERE file_id=? ORDER BY id",
+    )
+    .bind(file_id)
+    .fetch_all(db)
+    .await?;
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut topics = BTreeMap::<Topic, Vec<i32>>::new();
+    for (id, hash, index) in rows {
+        let topic = hash
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("stored torrent identity has wrong length"))?;
+        ids.push(id);
+        topics.entry(topic).or_default().push(index);
+    }
+    Ok((ids, topics))
 }
 
 /// Pre-verified piece availability update for one torrent during `resume_file`.
@@ -464,8 +492,8 @@ impl OwnDb {
     /// write lock, returning the verified location and affected memberships.
     pub(crate) async fn plan_resume_file(&self, disk_path: &str) -> Result<ResumePlan> {
         ensure!(!disk_path.is_empty(), "resume requires a nonempty path");
-        let (file_id, size, digest) = sqlx::query_as::<_, (i64, i64, Vec<u8>)>(
-            "SELECT mf.id, mf.size, mf.content_sha256
+        let (requested_id, file_id, size, digest) = sqlx::query_as::<_, (i64, i64, i64, Vec<u8>)>(
+            "SELECT fl.id,mf.id, mf.size, mf.content_sha256
              FROM file_locations fl
              JOIN managed_files mf ON mf.id = fl.file_id
              WHERE fl.path = ?1",
@@ -475,8 +503,8 @@ impl OwnDb {
         .await?
         .ok_or_else(|| anyhow::anyhow!("no managed file found at path: {disk_path}"))?;
 
-        let candidates = sqlx::query_as::<_, (String, i64, i64)>(
-            "SELECT path, inode, device FROM file_locations
+        let candidates = sqlx::query_as::<_, (i64, String, i64, i64)>(
+            "SELECT id,path, inode, device FROM file_locations
              WHERE file_id = ?1
              ORDER BY CASE WHEN path = ?2 THEN 0 ELSE 1 END, verified_at DESC, id ASC",
         )
@@ -486,7 +514,7 @@ impl OwnDb {
         .await?;
 
         let mut verified = None;
-        for (path, inode, device) in candidates {
+        for (location_id, path, inode, device) in candidates {
             // Keep the stamp from the digest read, not a later stat
             // that could already describe a same-size overwrite.
             let candidate = (path, size, inode, device, digest.clone());
@@ -497,39 +525,28 @@ impl OwnDb {
             .await?;
             match proof {
                 Ok(Some(evidence)) => {
-                    verified = Some((path, evidence));
+                    verified = Some((location_id, path, evidence));
                     break;
                 }
                 Ok(None) => continue,
                 Err(error) => log::debug!("resume copy unavailable at {path}: {error:#}"),
             }
         }
-        let (verified_path, evidence) = verified.ok_or_else(|| {
+        let (verified_id, verified_path, evidence) = verified.ok_or_else(|| {
             crate::swarm::catalog::CatalogError::conflict(format!(
                 "managed file at {disk_path} is missing or modified on disk; rescan before resuming"
             ))
         })?;
 
-        let memberships = sqlx::query_as::<_, (Vec<u8>, i32)>(
-            "SELECT info_hash, file_index FROM torrent_memberships WHERE file_id = ?1",
-        )
-        .bind(file_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut by_torrent: BTreeMap<Topic, Vec<i32>> = BTreeMap::new();
-        for (hash_raw, index) in memberships {
-            let hash: Topic = hash_raw
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("stored torrent identity has wrong length"))?;
-            by_torrent.entry(hash).or_default().push(index);
-        }
-
+        let (membership_ids, torrents) = resume_memberships(&self.pool, file_id).await?;
         Ok(ResumePlan {
             file_id,
+            requested: (requested_id, disk_path.to_owned()),
+            verified_id,
             verified_path,
             evidence,
-            torrents: by_torrent,
+            membership_ids,
+            torrents,
         })
     }
 
@@ -548,6 +565,25 @@ impl OwnDb {
     ) -> Result<BTreeMap<Topic, T>> {
         let mut writer = self.scan_writer().await?;
         let mut tx = writer.begin().await?;
+        // A location can be untracked without changing the disk at all.
+        // Check both the user's selection and the copy we intend to bind.
+        let current = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM file_locations WHERE file_id=?1 AND id=?2 AND path=?3)
+             AND EXISTS(SELECT 1 FROM file_locations WHERE file_id=?1 AND id=?4 AND path=?5)",
+        )
+        .bind(plan.file_id)
+        .bind(plan.requested.0)
+        .bind(&plan.requested.1)
+        .bind(plan.verified_id)
+        .bind(&plan.verified_path)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(current, "file location changed during resume; retry");
+        let (ids, topics) = resume_memberships(&mut *tx, plan.file_id).await?;
+        ensure!(
+            ids == plan.membership_ids && topics == plan.torrents,
+            "file memberships changed during resume; retry"
+        );
         let meta = tokio::fs::symlink_metadata(&plan.verified_path)
             .await
             .with_context(|| {

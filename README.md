@@ -19,7 +19,7 @@ cargo build --workspace --locked --release
 ./target/release/btdefrag-server
 ```
 
-Resuming a paused file checks its content and rechecks the verified copy before restoring piece credit. If that copy changes during resume, the file stays paused. Resuming a file does not restart a torrent you explicitly stopped.
+Resuming a paused file checks its content and rechecks the verified copy before restoring piece credit. If that copy changes, a selected location is removed, or torrent memberships change during resume, the server rejects the outdated result. Resuming a file does not restart a torrent you explicitly stopped.
 
 **Pause scan** stops discovery, hashing and registration at a committed boundary. It does not pause file sharing or undo completed changes. An in-flight read may finish, but the old scan cannot publish more work after pause. Paused scans stay paused across restart; use **Resume scan**, not a new request for the same roots. Pause is available during registration, not final torrent reconciliation. The HTTP equivalent is `POST /api/scans/{id}/pause?lease={lease}` with the active pipeline lease.
 
