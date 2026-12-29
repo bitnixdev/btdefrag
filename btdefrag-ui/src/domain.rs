@@ -229,6 +229,27 @@ impl fmt::Display for ByteSize {
     }
 }
 
+pub(crate) fn number(n: impl ToString) -> String {
+    let digits = n.to_string();
+    let mut result = String::with_capacity(digits.len() + 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) && !result.ends_with('-') {
+            result.push(',');
+        }
+        result.push(c);
+    }
+    result
+}
+
+pub(crate) fn count(n: impl Into<i128>, noun: &str) -> String {
+    let n = n.into();
+    format!("{} {noun}{}", number(n), if n == 1 { "" } else { "s" })
+}
+
+fn quantity(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", number(n), if n == 1 { one } else { many })
+}
+
 /// Piece completion ratio (`have/total`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PieceRatio {
@@ -826,16 +847,40 @@ pub struct ScanStatusItem {
     pub error: Option<String>,
 }
 
+pub struct ScanStage {
+    pub title: &'static str,
+    pub detail: String,
+    pub state: StageState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageState {
+    Complete,
+    Running,
+    Waiting,
+    Quiet,
+}
+
 impl ScanStatusItem {
-    pub fn stages(&self) -> Vec<(&'static str, String)> {
+    pub fn stages(&self) -> Vec<ScanStage> {
         let Some(p) = self.pipeline.as_ref().filter(|_| self.active) else {
             return Vec::new();
         };
-        let with_age = |detail: String, ms: u64| {
-            if ms >= 5000 {
-                format!("{detail} · no output for {}s", ms / 1000)
+        let stage = |title, mut detail: String, complete, running, idle_ms| {
+            let state = if complete {
+                StageState::Complete
+            } else if idle_ms >= 5000 {
+                detail.push_str(&format!(" · no output for {}s", idle_ms / 1000));
+                StageState::Quiet
+            } else if running {
+                StageState::Running
             } else {
-                detail
+                StageState::Waiting
+            };
+            ScanStage {
+                title,
+                detail,
+                state,
             }
         };
         let discovery = if p.discovery_complete {
@@ -845,7 +890,7 @@ impl ScanStatusItem {
         } else {
             "Searching"
         };
-        let mut discovery = format!("{discovery} · {} found", self.files_found);
+        let mut discovery = format!("{discovery} · {} found", number(self.files_found));
         if !p.discovery_complete
             && let Some(step) = p.discovery_step
         {
@@ -866,7 +911,11 @@ impl ScanStatusItem {
         } else if pending == 0 && !p.discovery_complete {
             "Waiting for files".to_owned()
         } else {
-            format!("{} active · {pending} unfinished", p.active_jobs)
+            format!(
+                "{} active · {} unfinished",
+                number(p.active_jobs),
+                number(pending)
+            )
         };
         if p.preparation_bytes > 0 {
             preparation.push_str(&format!(" · {}", ByteSize::new(p.preparation_bytes as i64)));
@@ -885,9 +934,9 @@ impl ScanStatusItem {
         let mut registration = if p.registration_complete {
             "Complete".to_owned()
         } else if p.pending_edits && p.edits.is_none() {
-            format!("{} pending · edits queued", p.pending_registration)
+            format!("{} pending · edits queued", number(p.pending_registration))
         } else if p.pending_registration > 0 {
-            format!("{} pending", p.pending_registration)
+            format!("{} pending", number(p.pending_registration))
         } else if p.preparation_complete {
             "Finishing".to_owned()
         } else {
@@ -921,7 +970,9 @@ impl ScanStatusItem {
                 EditStep::Applying => " · catalog applying edits",
             });
         }
-        let matching = if self.phase == "reconciling" {
+        let matching = if p.reconciliation_complete {
+            "Complete".to_owned()
+        } else if self.phase == "reconciling" {
             use btdefrag_web_types::MatchStep;
             let mut detail = "Checking torrent matches".to_owned();
             if let Some(m) = p.matching {
@@ -933,8 +984,8 @@ impl ScanStatusItem {
                     MatchStep::Revalidating => "Rechecking changed candidates".into(),
                     MatchStep::Publishing => "Saving match results".into(),
                     MatchStep::Memberships => format!(
-                        "Reconciling file links · {} batches checked",
-                        m.membership_pages
+                        "Reconciling file links · {} checked",
+                        quantity(m.membership_pages, "batch", "batches")
                     ),
                     MatchStep::VerificationQueue => "Loading verification queue".into(),
                     MatchStep::Verifying => "Verifying pieces".into(),
@@ -946,10 +997,13 @@ impl ScanStatusItem {
                     detail.push_str(&format!(" · match attempt {}", m.attempt));
                 }
                 if m.checks > 0 {
-                    detail.push_str(&format!(" · {} checks finished", m.checks));
+                    detail.push_str(&format!(" · {} finished", count(m.checks, "check")));
                 }
                 if m.retries > 0 {
-                    detail.push_str(&format!(" · {} verification retries", m.retries));
+                    detail.push_str(&format!(
+                        " · {}",
+                        quantity(m.retries, "verification retry", "verification retries")
+                    ));
                 }
                 if p.last_progress_ms_ago >= 5000 {
                     detail.push_str(&format!(
@@ -960,36 +1014,80 @@ impl ScanStatusItem {
             }
             format!("{detail} · {}s total", p.reconciliation_ms / 1000)
         } else if p.early_pages > 0 {
-            format!("{} early batches checked", p.early_pages)
+            format!(
+                "{} checked",
+                quantity(p.early_pages, "early batch", "early batches")
+            )
         } else {
             "Waiting for matches".to_owned()
         };
         vec![
-            ("Discovery", with_age(discovery, p.discovery_idle_ms)),
-            ("Hashing", with_age(preparation, p.preparation_idle_ms)),
-            (
-                "Registration",
-                with_age(registration, p.registration_idle_ms),
+            stage(
+                "Discovery",
+                discovery,
+                p.discovery_complete,
+                true,
+                p.discovery_idle_ms,
             ),
-            ("Reconciliation", matching),
+            stage(
+                "Hashing",
+                preparation,
+                p.preparation_complete,
+                p.active_jobs > 0 || pending > 0,
+                p.preparation_idle_ms,
+            ),
+            stage(
+                "Registration",
+                registration,
+                p.registration_complete,
+                p.pending_registration > 0
+                    || p.pending_edits
+                    || p.additions.is_some()
+                    || p.edits.is_some()
+                    || p.preparation_complete,
+                p.registration_idle_ms,
+            ),
+            stage(
+                "Reconciliation",
+                matching,
+                p.reconciliation_complete,
+                self.phase == "reconciling",
+                0,
+            ),
         ]
     }
 
     pub fn failure_line(&self) -> Option<String> {
         let f = self.pipeline.as_ref()?.failures?;
         let reasons = [
-            (f.discovery, "discovery"),
-            (f.exhausted_reads, "read retry limit"),
-            (f.preparation, "other preparation"),
-            (f.registration, "registration"),
-            (f.reconciliation, "reconciliation"),
+            (f.discovery, "discovery failure", "discovery failures"),
+            (
+                f.exhausted_reads,
+                "file at read retry limit",
+                "files at read retry limit",
+            ),
+            (
+                f.preparation,
+                "other preparation failure",
+                "other preparation failures",
+            ),
+            (
+                f.registration,
+                "registration failure",
+                "registration failures",
+            ),
+            (
+                f.reconciliation,
+                "reconciliation failure",
+                "reconciliation failures",
+            ),
         ];
         let counts = reasons
             .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, label)| format!("{label}: {n}"))
+            .filter(|(n, _, _)| *n > 0)
+            .map(|(n, one, many)| quantity(n, one, many))
             .collect::<Vec<_>>();
-        (!counts.is_empty()).then(|| format!("Failed · {}", counts.join(" · ")))
+        (!counts.is_empty()).then(|| counts.join(" · "))
     }
 
     pub fn activity_line(&self) -> Option<String> {
@@ -1009,12 +1107,13 @@ impl ScanStatusItem {
         }
         if p.retries > 0 || p.pending_retries > 0 {
             line.push_str(&format!(
-                " · {} retries, {} waiting",
-                p.retries, p.pending_retries
+                " · {}, {} waiting",
+                quantity(p.retries, "retry", "retries"),
+                number(p.pending_retries)
             ));
         }
         if p.errors > 0 && self.active {
-            line.push_str(&format!(" · {} errors", p.errors));
+            line.push_str(&format!(" · {}", count(p.errors, "error")));
         }
         Some(line)
     }
@@ -1029,7 +1128,7 @@ impl ScanStatusItem {
             return None;
         }
         if self.phase == "registering" && self.files_found > 0 {
-            let done = self.files_registered + self.files_skipped;
+            let done = self.files_registered.saturating_add(self.files_skipped);
             Some((done as f64 / self.files_found as f64).clamp(0.0, 1.0) as f32)
         } else if self.phase == "reconciling" || self.phase == "done" {
             Some(1.0)
@@ -1045,7 +1144,7 @@ impl ScanStatusItem {
         }
         let seconds = rates.elapsed_ms as f64 / 1000.0;
         let mib = rates.bytes_hashed as f64 / 1048576.0 / seconds;
-        let files = (self.files_registered + self.files_skipped) as f64 / seconds;
+        let files = (self.files_registered.saturating_add(self.files_skipped)) as f64 / seconds;
         let remaining = ByteSize::new(rates.bytes_remaining as i64);
         let mut line = format!("{mib:.1} MiB/s · {files:.1} files/s · {remaining} remaining");
         if self
@@ -1083,31 +1182,46 @@ impl ScanStatusItem {
         if let Some(ref err) = self.error {
             return err.clone();
         }
-        let processed = self.files_registered + self.files_skipped;
+        let processed = self.files_registered.saturating_add(self.files_skipped);
         match self.phase.as_str() {
             "cancelled" => "Checkpoint discarded. Registered files were kept.".into(),
             "paused" => "Progress saved. File sharing is unchanged.".into(),
             "walking" => format!("Scanning {}", self.path),
             "registering" => format!(
-                "{processed}/{} files ({} new, {} unchanged)",
-                self.files_found, self.files_registered, self.files_skipped
+                "{}/{} files{} · {} new · {} unchanged",
+                number(processed),
+                number(self.files_found),
+                if self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(|p| !p.discovery_complete)
+                {
+                    " so far"
+                } else {
+                    ""
+                },
+                number(self.files_registered),
+                number(self.files_skipped)
             ),
             "reconciling" => format!(
-                "Checking {} scanned file(s) against registered torrents",
-                self.files_found
+                "Checking {} against registered torrents",
+                count(self.files_found, "scanned file")
             ),
             "done" => {
                 let mut base = format!(
                     "{} found \u{00b7} {} newly indexed \u{00b7} {} unchanged",
-                    self.files_found, self.files_registered, self.files_skipped
+                    number(self.files_found),
+                    number(self.files_registered),
+                    number(self.files_skipped)
                 );
-                if !self.errors.is_empty() {
-                    base.push_str(&format!(
-                        " \u{00b7} {} error(s)",
-                        self.pipeline
-                            .as_ref()
-                            .map_or(self.errors.len() as u64, |p| p.errors)
-                    ));
+                let errors = self
+                    .pipeline
+                    .as_ref()
+                    .map_or(self.errors.len() as u64, |p| {
+                        p.errors.max(self.errors.len() as u64)
+                    });
+                if errors > 0 {
+                    base.push_str(&format!(" · {}", count(errors, "error")));
                 }
                 base
             }
@@ -1158,10 +1272,17 @@ impl DownloadItem {
     }
 
     pub fn directory(&self) -> Option<&str> {
-        self.target_path
+        let dir = self
+            .target_path
             .trim_end_matches(['/', '\\'])
             .strip_suffix(self.display_name())
-            .filter(|dir| !dir.is_empty())
+            .filter(|dir| !dir.is_empty())?;
+        let trimmed = dir.trim_end_matches(['/', '\\']);
+        Some(if trimmed.is_empty() || trimmed.ends_with(':') {
+            dir
+        } else {
+            trimmed
+        })
     }
 
     pub fn progress_fraction(&self) -> f32 {

@@ -48,6 +48,7 @@ impl PathSize {
 }
 
 use crate::domain::{PieceRatio, TorrentStatus};
+pub(crate) use crate::domain::{count, number};
 
 pub(crate) const WORDMARK: TextStyle = TextStyle::new(17.0, 700.0);
 pub(crate) const HEADING: TextStyle = TextStyle::new(22.0, 680.0);
@@ -380,23 +381,6 @@ pub(crate) fn button_with_ink(title: &str, ink: Color, p: Palette) -> El {
 
 pub(crate) fn separator(p: Palette) -> El {
     el().w_full().h(1.0).fill(p.line)
-}
-
-pub(crate) fn number(n: impl ToString) -> String {
-    let digits = n.to_string();
-    let mut result = String::with_capacity(digits.len() + 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) && !result.ends_with('-') {
-            result.push(',');
-        }
-        result.push(c);
-    }
-    result
-}
-
-pub(crate) fn count(n: impl Into<i128>, noun: &str) -> String {
-    let n = n.into();
-    format!("{} {noun}{}", number(n), if n == 1 { "" } else { "s" })
 }
 
 pub(crate) fn section(title: &str, n: usize, p: Palette) -> El {

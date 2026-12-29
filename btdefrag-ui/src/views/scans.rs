@@ -1,10 +1,57 @@
 //! Scan progress and saved checkpoints appear in both Browse and Activity.
 use super::*;
-use crate::domain::{ActionKind, ScanStatusItem};
+use crate::domain::{ActionKind, ScanStage, ScanStatusItem, StageState};
 use btdefrag_web_types::{ScanRootIssue, ScanRun, ScanRunPage};
 
 fn note(text: impl Into<String>, color: Color) -> El {
     label(text, BODY, color).w_full().wrap_anywhere()
+}
+
+fn directory(path: &str, p: Palette) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(8.)
+        .child(icon(&FOLDER, 16.).color(p.dim))
+        .child(
+            flex().child(
+                label(path, NAME, p.ink)
+                    .w_full()
+                    .wrap_anywhere()
+                    .selectable(true),
+            ),
+        )
+}
+
+fn stage_row(stage: ScanStage) -> El {
+    let p = Palette::browse();
+    let ink = match stage.state {
+        StageState::Complete => p.good,
+        StageState::Running => p.accent,
+        StageState::Waiting => p.dim,
+        StageState::Quiet => p.warn,
+    };
+    let heading = row()
+        .w(108.)
+        .items_center()
+        .gap(6.)
+        .child(dot(ink))
+        .child(label(stage.title, STRONG, p.ink));
+    item().key(format!("scan-{}", stage.title)).py(8.).child(
+        row()
+            .w_full()
+            .gap(6.)
+            .flex_wrap()
+            .child(heading)
+            .child(flex().min_w(200.).child(note(
+                stage.detail,
+                if stage.state == StageState::Quiet {
+                    p.warn
+                } else {
+                    p.dim
+                },
+            ))),
+    )
 }
 
 pub(super) fn status(kit: &Kit, state: &UiState, scan: Option<&ScanStatusItem>) -> El {
@@ -12,7 +59,7 @@ pub(super) fn status(kit: &Kit, state: &UiState, scan: Option<&ScanStatusItem>) 
     let Some(scan) = scan else {
         return empty("No recent scan");
     };
-    let ink = if scan.error.is_some() {
+    let ink = if scan.error.is_some() || scan.phase == "error" {
         p.bad
     } else if scan.active {
         p.accent
@@ -23,18 +70,17 @@ pub(super) fn status(kit: &Kit, state: &UiState, scan: Option<&ScanStatusItem>) 
     };
     let summary = scan.summary_line();
     let mut block = item()
-        .key("scan-status-card")
-        .child(super::status(scan.phase_label(), ink))
         .child(
-            label(&scan.path, NUM, p.ink)
-                .w_full()
-                .wrap_anywhere()
-                .selectable(true),
+            directory(&scan.path, p)
+                .child(actions::copy(kit, "scan path", &scan.path, p).key("copy-scan-path")),
         )
-        .child(note(
+        .child(super::status(scan.phase_label(), ink));
+    if scan.error.is_some() || (scan.phase != "walking" && summary != scan.path) {
+        block = block.child(note(
             &summary,
             if scan.error.is_some() { p.bad } else { p.dim },
         ));
+    }
     if scan.active
         && let Some(fraction) = scan.progress_fraction()
     {
@@ -49,15 +95,6 @@ pub(super) fn status(kit: &Kit, state: &UiState, scan: Option<&ScanStatusItem>) 
             .key("scan-progress-bar"),
         );
     }
-    for (stage, detail) in scan.stages() {
-        block = block.child(
-            col()
-                .w_full()
-                .gap(3.)
-                .child(label(stage, STRONG, p.ink))
-                .child(note(detail, p.dim)),
-        );
-    }
     if let Some(detail) = scan.activity_line() {
         block = block.child(note(detail, p.dim));
     }
@@ -66,16 +103,23 @@ pub(super) fn status(kit: &Kit, state: &UiState, scan: Option<&ScanStatusItem>) 
     }
     if scan.active && !scan.current_path.is_empty() {
         block = block.child(
-            clipped(&scan.current_path, NUM, p.dim)
+            row()
                 .w_full()
-                .truncate_middle(),
+                .items_center()
+                .gap(6.)
+                .child(icon(&FILE, 15.).color(p.dim))
+                .child(
+                    flex().child(
+                        clipped(&scan.current_path, NUM, p.dim)
+                            .w_full()
+                            .truncate_middle(),
+                    ),
+                )
+                .child(
+                    actions::copy(kit, "current path", &scan.current_path, p)
+                        .key("copy-scan-current"),
+                ),
         );
-    }
-    if let Some(failure) = scan.failure_line() {
-        block = block.child(note(failure, p.warn));
-    }
-    for err in scan.errors.iter().take(5) {
-        block = block.child(note(err, p.warn));
     }
     if scan.active
         && scan.phase == "registering"
@@ -97,7 +141,43 @@ pub(super) fn status(kit: &Kit, state: &UiState, scan: Option<&ScanStatusItem>) 
         .key(format!("pause-scan-{id}"));
         block = block.child(controls(state, id, lease, pending, line().child(button)));
     }
-    block
+    let mut list = col()
+        .w_full()
+        .key("scan-status-card")
+        .child(block)
+        .children(scan.stages().into_iter().map(stage_row));
+    let failure = scan.failure_line();
+    if failure.is_some() || !scan.errors.is_empty() {
+        let mut warnings = item().py(8.);
+        if let Some(detail) = failure {
+            warnings = warnings.child(note(detail, p.warn));
+        }
+        let (visible, more) = scan.errors.split_at(scan.errors.len().min(3));
+        let message = |err: &String| note(err, p.warn).selectable(true);
+        warnings = warnings.children(visible.iter().map(message));
+        if !more.is_empty() {
+            let expanded = state.showing_scan_errors();
+            let title = if expanded {
+                "Hide additional messages".to_owned()
+            } else {
+                count(more.len() as u64, "more message")
+            };
+            warnings = warnings.child(
+                rune_kit_core::Collapsible::new(&title, expanded)
+                    .key("scan-errors")
+                    .ghost()
+                    .arrow_start()
+                    .arrow_always()
+                    .arrow_color(p.accent)
+                    .title_with(move |_, _| label(title, STRONG, p.accent))
+                    .on_toggle(UiState::toggle_scan_errors)
+                    .child(col().w_full().gap(7.).children(more.iter().map(message)))
+                    .build(kit),
+            );
+        }
+        list = list.child(warnings);
+    }
+    list
 }
 
 fn controls(state: &UiState, id: i64, lease: i64, busy: bool, buttons: El) -> El {
@@ -172,15 +252,17 @@ pub(super) fn unfinished(state: &UiState, active: bool, page: &ScanRunPage) -> E
 fn checkpoint(state: &UiState, active: bool, run: &ScanRun) -> El {
     let p = Palette::browse();
     let (id, lease) = (run.id, run.lease);
-    let mut title = format!("Scan {id}");
-    if run.paused {
-        title.push_str(" · Paused");
-    }
+    let mut meta = line()
+        .child(label(format!("Scan {id}"), STRONG, p.ink))
+        .child(super::status(
+            if run.paused { "Paused" } else { "Saved" },
+            if run.paused { p.idle } else { p.dim },
+        ));
     if run.root_count > 1 {
-        title.push_str(&format!(" · {} roots", run.root_count));
+        meta = meta.child(label(count(run.root_count, "root"), CAPTION, p.dim));
     }
     if run.include_dotfiles {
-        title.push_str(" · includes hidden files");
+        meta = meta.child(label("Includes hidden files", CAPTION, p.dim));
     }
     let stages = [
         (run.discovery_pending, "discovery"),
@@ -193,17 +275,12 @@ fn checkpoint(state: &UiState, active: bool, run: &ScanRun) -> El {
     let detail = if stages.is_empty() {
         "Scan checkpoint saved".to_owned()
     } else {
-        format!("Pending: {}", stages.join(", "))
+        format!("Pending · {}", stages.join(", "))
     };
     let mut block = item()
         .key(format!("checkpoint-{id}"))
-        .child(label(title, NAME, p.ink).w_full().wrap())
-        .child(
-            label(&run.first_root, NUM, p.dim)
-                .w_full()
-                .wrap_anywhere()
-                .selectable(true),
-        )
+        .child(directory(&run.first_root, p))
+        .child(meta)
         .child(note(detail, p.dim));
     if let Some(issue) = run.recovery_issue {
         let message = match issue {

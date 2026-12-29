@@ -73,6 +73,7 @@ pub struct WorkspaceControls {
     manifest: filters::Manifest,
     trackers: filters::Trackers,
     download_filter: DownloadFilter,
+    show_scan_errors: bool,
     pub search: TextEdit,
     pub composer: AddComposer,
     composer_gen: u64,
@@ -510,6 +511,14 @@ impl UiState {
 
     pub fn composer(&self) -> &AddComposer {
         &self.view.controls.composer
+    }
+
+    pub(crate) fn showing_scan_errors(&self) -> bool {
+        self.view.controls.show_scan_errors
+    }
+
+    pub(crate) fn toggle_scan_errors(&mut self) {
+        self.view.controls.show_scan_errors = !self.view.controls.show_scan_errors;
     }
 
     pub(crate) fn confirming_scan(&self, id: i64, lease: i64) -> bool {

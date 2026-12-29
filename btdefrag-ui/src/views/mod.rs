@@ -124,17 +124,21 @@ fn list_heading(title: &str, total: usize) -> El {
         .border_sides([0., 0., 1., 0.], p.line)
 }
 
-fn band(title: impl Into<String>) -> El {
+fn band(title: &str) -> El {
     let p = Palette::browse();
     row()
         .w_full()
         .items_center()
         .gap(8.)
         .px(14.)
-        .min_h(38.)
-        .fill(p.chrome)
+        .min_h(33.)
+        .fill(p.stripe)
         .border_sides([0., 0., 1., 0.], p.line)
-        .child(label(title, NAME, p.ink).role("heading"))
+        .child(
+            label(title.to_ascii_uppercase(), SMALL, p.dim)
+                .role("heading")
+                .label(title),
+        )
 }
 
 fn item() -> El {
@@ -280,11 +284,11 @@ impl<V: View> View for WithToast<V> {
         let body = self.inner.element(state, cx, kit);
         let mut layer = Vec::new();
         if let Some(notice) = state.toast() {
-            let [top, right, _, _] = cx.safe_area();
+            let [_, right, bottom, _] = cx.safe_area();
             let toast = notification(notice, kit, (width(cx) - 24.).clamp(0., 340.));
             layer.push(
                 ToastRegion::new()
-                    .pin(None, Some(top + 12.), Some(right + 12.), None)
+                    .pin(None, None, Some(right + 12.), Some(bottom + 12.))
                     .toast(toast)
                     .build(kit)
                     .key("toast-region"),

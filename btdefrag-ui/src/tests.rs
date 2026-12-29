@@ -1917,6 +1917,97 @@ fn settings_route_renders_and_manages_tracker_list_urls() {
 }
 
 #[test]
+fn finished_scans_reveal_every_reported_message_and_keep_the_full_error_count() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::Activity, (390., 1040.), None);
+    let mut activity = empty_activity();
+    Arc::make_mut(&mut activity).scan = Some(
+        ScanStatusSummary {
+            active: false,
+            phase: "done".into(),
+            path: "/srv".into(),
+            files_found: 10_000,
+            files_registered: 8_000,
+            files_skipped: 1_500,
+            current_path: String::new(),
+            pipeline: Some(btdefrag_web_types::ScanPipeline {
+                errors: 500,
+                ..Default::default()
+            }),
+            errors: (1..=20)
+                .map(|i| format!("Cannot read /srv/img-{i}.iso"))
+                .collect(),
+            error: None,
+            rates: None,
+        }
+        .into(),
+    );
+    assert!(fake.reply_next_activity(Ok(activity)));
+    let _ = rt.frame(0.032);
+    let tree = rt.accessibility_json().to_string();
+    assert!(
+        tree.contains("500 errors") && tree.contains("img-1.iso") && !tree.contains("img-20.iso")
+    );
+    rt.click_by_role("button", "17 more messages");
+    let _ = rt.frame(0.064);
+    let tree = rt.accessibility_json().to_string();
+    assert!((1..=20).all(|i| tree.contains(&format!("img-{i}.iso"))));
+    assert_eq!(fake.pending_count(), 0);
+    clear_event_subscription();
+}
+
+#[test]
+fn scans_only_show_a_fraction_while_the_total_is_known_and_registration_is_open() {
+    for (discovered, registered) in [(false, false), (true, false), (true, true)] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, Route::Activity, (320., 1080.), None);
+        let mut activity = empty_activity();
+        Arc::make_mut(&mut activity).scan = Some(
+            ScanStatusSummary {
+                active: true,
+                phase: "registering".into(),
+                path: "/srv/iso".into(),
+                files_found: 12_345,
+                files_registered: 2_345,
+                files_skipped: 1_000,
+                current_path: "/srv/iso/partial.img".into(),
+                pipeline: Some(btdefrag_web_types::ScanPipeline {
+                    run_id: Some(42),
+                    lease: Some(4),
+                    errors: 1,
+                    retries: 1,
+                    pending_retries: 1,
+                    discovery_complete: discovered,
+                    registration_complete: registered,
+                    ..Default::default()
+                }),
+                errors: vec!["Cannot read /srv/iso/unavailable".into()],
+                error: None,
+                rates: None,
+            }
+            .into(),
+        );
+        assert!(fake.reply_next_activity(Ok(activity)));
+        let _ = rt.frame(0.032);
+        let tree = rt.accessibility_json().to_string();
+        assert_eq!(
+            rt.find("scan-progress-bar").is_some(),
+            discovered && !registered
+        );
+        assert_eq!(rt.find("pause-scan-42").is_some(), !registered);
+        assert!(
+            tree.contains("3,345/12,345 files")
+                && tree.contains("1 retry")
+                && !tree.contains("1 retries")
+        );
+        assert!(tree.contains("1 error") && !tree.contains("1 errors"));
+        assert!(tree.contains("Cannot read /srv/iso/unavailable"));
+        assert!(rt.find("jump-to-scans").is_some());
+        clear_event_subscription();
+    }
+}
+
+#[test]
 fn scan_composer_dispatches_scan_and_renders_progress() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(&fake, Route::Activity, (1280.0, 1400.0), None);
@@ -2053,7 +2144,7 @@ fn scan_invalidations_and_timers_do_not_reload_collections_or_lose_mutations() {
         updated.files_found = 12345;
         assert!(fake.reply_next_scan(Ok(Some(updated))));
         let _ = rt.frame(0.096);
-        assert!(rt.accessibility_json().to_string().contains("12345 found"));
+        assert!(rt.accessibility_json().to_string().contains("12,345 found"));
         assert_eq!(fake.pending_count(), 0);
         let _ = rt.frame(3.);
         assert!(matches!(
@@ -2099,7 +2190,7 @@ fn verification_progress_distinguishes_attempts_from_completed_checks() {
         ..Default::default()
     });
     let stages = item.stages();
-    let text = &stages.last().unwrap().1;
+    let text = &stages.last().unwrap().detail;
     for expected in [
         "Retrying verification",
         "match attempt 2",
@@ -2183,17 +2274,19 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
         let _ = rt.frame(0.048);
         let tree = rt.accessibility_json().to_string();
         for output in [
-            "Scan 31 · 2 roots",
+            "Scan 31",
+            "2 roots",
+            "Includes hidden files",
             "/offline/media",
-            "Pending: discovery, verification",
+            "Pending · discovery, verification",
             "Restore the original mount",
-            "Searching · 10500 found · reading directory",
+            "Searching · 10,500 found · reading directory",
             "12 active · 300 unfinished · 1.0 GiB",
             "64.0 MiB · oldest 92s",
             "additions waiting for database writer",
             "edits waiting for catalog",
             "3 waiting for hash capacity · oldest job 15s",
-            "Failed · discovery: 1 · read retry limit: 2 · registration: 3",
+            "1 discovery failure · 2 files at read retry limit · 3 registration failures",
             "no output for 79s",
             "29 early batches checked",
             "2:02:23 elapsed",
@@ -2381,11 +2474,8 @@ fn resume_checkpoint_sends_only_the_displayed_id_and_lease() {
         let _ = rt.frame(0.041);
         rt.click("show-scans");
         let _ = rt.frame(0.048);
-        assert!(
-            rt.accessibility_json()
-                .to_string()
-                .contains("Scan 19 · Paused")
-        );
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Scan 19") && tree.contains("Paused") && tree.contains("3 roots"));
         assert!(
             rt.accessibility_json()
                 .to_string()
