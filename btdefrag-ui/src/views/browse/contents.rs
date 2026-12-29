@@ -30,9 +30,6 @@ fn piece_count(pieces: BrowsePieces, p: Palette) -> El {
     .help("Verified pieces stored for this torrent. Shared boundaries count once.")
 }
 
-// Keep the torrent-wide count in the heading when it would crowd the filters.
-const INLINE_PIECE_COUNT: f32 = 620.;
-
 fn heading(
     t: &BrowseTorrent,
     pieces: Option<BrowsePieces>,
@@ -71,9 +68,7 @@ fn heading(
             BODY,
             p.ink,
         ));
-    if w < INLINE_PIECE_COUNT
-        && let Some(pieces) = pieces
-    {
+    if let Some(pieces) = pieces {
         summary = summary.child(piece_count(pieces, p));
     }
     if w > 540. {
@@ -91,6 +86,32 @@ fn heading(
 
 pub(super) fn filters_by_piece(subset: MemberFilter) -> bool {
     matches!(subset, MemberFilter::HasPieces | MemberFilter::Gaps)
+}
+
+fn file_filter(s: &UiState, kit: &Kit) -> El {
+    let edit = s.within_edit();
+    let mut input = search_field(edit, kit)
+        .label("Filter torrent files")
+        .placeholder("Filter files")
+        .on_edit(UiState::within_edit_mut)
+        .on_change(UiState::edited_within)
+        .on_submit(UiState::search_within);
+    if !edit.text.is_empty() {
+        input = input
+            .clear_button()
+            .clear_button_label("Clear torrent filter")
+            .on_action(|s: &mut UiState, tx: &mut Tx| {
+                *s.within_edit_mut() = Default::default();
+                s.search_within(tx);
+            });
+    }
+    col().w(148.).grow(1.).child(
+        input
+            .build(kit)
+            .key("torrent-filter")
+            .help("Filter this torrent by filename, disk path or SHA-256")
+            .help_above(),
+    )
 }
 
 fn tabs(
@@ -165,15 +186,7 @@ fn tabs(
         }
     }
     // Keep complementary filters together if the row wraps on a phone.
-    tabs = tabs.child(coverage);
-    if w >= INLINE_PIECE_COUNT
-        && let Some(pieces) = pieces
-    {
-        tabs = tabs
-            .child(el().grow(1.))
-            .child(piece_count(pieces, p).mr(8.));
-    }
-    tabs
+    tabs.child(coverage)
 }
 
 pub(super) fn pane(
@@ -212,7 +225,11 @@ pub(super) fn pane(
             .wrap(),
         );
     }
-    body = body.child(tabs(q, t, pieces, p, w));
+    let mut filters = tabs(q, t, pieces, p, w);
+    if t.files > 0 || !q.within.is_empty() {
+        filters = filters.child(file_filter(s, kit));
+    }
+    body = body.child(filters);
     if s.browse_update().is_some_and(|u| u.members) {
         return body.child(
             pane_message("Loading files…", p)
@@ -226,6 +243,7 @@ pub(super) fn pane(
     }
     if page.members.rows.is_empty() {
         let text = match q.subset {
+            _ if !q.within.is_empty() => "No files match this search",
             MemberFilter::Shared => "No files shared with another torrent",
             MemberFilter::Unbound => "All entries are linked",
             MemberFilter::HasPieces | MemberFilter::Gaps if pieces.is_none() => {
@@ -237,7 +255,12 @@ pub(super) fn pane(
             _ => "No entries match these filters",
         };
         let mut notice = pane_message(text, p);
-        if t.files > 0 {
+        if !q.within.is_empty() {
+            notice = notice.child(go(
+                button("Clear file search", p),
+                Go::Within(String::new()),
+            ));
+        } else if t.files > 0 {
             notice = notice.child(go(
                 button("Show all files", p),
                 Go::Subset(MemberFilter::All),

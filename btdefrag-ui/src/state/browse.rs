@@ -32,6 +32,7 @@ pub(crate) enum BrowseAction {
     State(String),
     Condition(FileFilter),
     Search(String, String),
+    Within(String),
     Torrent(String),
     File(String),
     Source { torrent: String, file: String },
@@ -56,13 +57,18 @@ impl BrowseAction {
         };
         let clear_torrent = |q: &mut BrowseQuery| {
             q.torrent.clear();
+            q.within.clear();
+            q.info = false;
             q.subset = MemberFilter::Matched;
             q.members.clear();
             clear_file(q);
         };
         if matches!(
             self,
-            File(_) | Subset(_) | Page(Window::Members | Window::Sources | Window::Paths, _)
+            File(_)
+                | Within(_)
+                | Subset(_)
+                | Page(Window::Members | Window::Sources | Window::Paths, _)
         ) && let Some(hash) = active()
         {
             q.torrent.clone_from(hash);
@@ -92,9 +98,17 @@ impl BrowseAction {
                     clear_file(&mut q);
                 }
                 q.torrent = torrent;
+                q.within.clear();
+                q.info = false;
                 q.file = file;
                 q.members.clear();
                 q.subset = MemberFilter::All;
+                return q;
+            }
+            Within(term) => {
+                clear_file(&mut q);
+                q.members.clear();
+                q.within = term;
                 return q;
             }
             Subset(subset) => {
@@ -194,6 +208,12 @@ pub(crate) struct BrowseUpdate {
     pub members: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchScope {
+    Library,
+    Members,
+}
+
 #[derive(Default)]
 pub(super) struct BrowseControls {
     last: BrowseQuery,
@@ -201,9 +221,10 @@ pub(super) struct BrowseControls {
     updating: Option<BrowseUpdate>,
     query: TextEdit,
     name: TextEdit,
-    debounce: Option<f64>,
-    typing: bool,
-    replacing_search: bool,
+    within: TextEdit,
+    debounce: Option<(f64, SearchScope)>,
+    typing: Option<SearchScope>,
+    replacing_search: Option<SearchScope>,
     reveal_member: bool,
     reveal_result: bool,
 }
@@ -217,8 +238,8 @@ impl BrowseControls {
         tx: &mut Tx,
     ) {
         self.debounce = None;
-        self.typing = false;
-        self.replacing_search = false;
+        self.typing = None;
+        self.replacing_search = None;
         let Some(next) = new.library_query() else {
             return;
         };
@@ -240,7 +261,9 @@ impl BrowseControls {
         });
         let reset_members = reset_list
             || changed_torrent
-            || prev.is_none_or(|q| q.subset != next.subset || q.members != next.members);
+            || prev.is_none_or(|q| {
+                q.subset != next.subset || q.members != next.members || q.within != next.within
+            });
         if reset_list {
             tx.scroll_to_instant("browse-results", 0., 0.);
         }
@@ -278,7 +301,11 @@ impl BrowseControls {
         }
         self.updating.get_or_insert_default();
         self.last.clone_from(q);
-        for (edit, value) in [(&mut self.query, &q.q), (&mut self.name, &q.name)] {
+        for (edit, value) in [
+            (&mut self.query, &q.q),
+            (&mut self.name, &q.name),
+            (&mut self.within, &q.within),
+        ] {
             if edit.text != *value {
                 *edit = TextEdit::default();
                 edit.text.clone_from(value);
@@ -381,7 +408,9 @@ impl UiState {
         self.view.controls.selection.reset_inspector();
         let pane = match &action {
             File(_) | Page(Window::Paths | Window::Sources, _) => Pane::Inspector,
-            Torrent(_) | Subset(_) | Source { .. } | Page(Window::Members, _) => Pane::Contents,
+            Torrent(_) | Within(_) | Subset(_) | Source { .. } | Page(Window::Members, _) => {
+                Pane::Contents
+            }
             Page(Window::Folders, _) => self.pane(),
             Folder(_) if self.pane() == Pane::Folders => Pane::Folders,
             _ => Pane::Results,
@@ -392,7 +421,8 @@ impl UiState {
             if matches!(self.view.library, super::LoadState::Ready(_)) {
                 controls.query.text.clone_from(&controls.last.q);
                 controls.name.text.clone_from(&controls.last.name);
-                controls.typing = false;
+                controls.within.text.clone_from(&controls.last.within);
+                controls.typing = None;
                 controls.debounce = None;
             } else {
                 self.navigate(self.route.clone(), false, tx);
@@ -414,8 +444,20 @@ impl UiState {
         &mut self.view.controls.browse.name
     }
 
+    pub(crate) fn within_edit(&self) -> &TextEdit {
+        &self.view.controls.browse.within
+    }
+    pub(crate) fn within_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.view.controls.browse.within
+    }
+
+    pub(crate) fn edited_within(&mut self, tx: &mut Tx) {
+        self.view.controls.browse.typing = Some(SearchScope::Members);
+        tx.request_poll();
+    }
+
     pub(crate) fn edited_search(&mut self, tx: &mut Tx) {
-        self.view.controls.browse.typing = true;
+        self.view.controls.browse.typing = Some(SearchScope::Library);
         tx.request_poll();
     }
 
@@ -424,53 +466,68 @@ impl UiState {
             return false;
         }
         let b = &mut self.view.controls.browse;
-        if std::mem::take(&mut b.typing) {
+        if let Some(scope) = b.typing.take() {
             // An explicit Enter still runs short, unindexed substring searches.
             let term = b.query.text.trim();
-            b.debounce = (term.is_empty() || term.chars().count() >= 3).then_some(now + 0.32);
+            b.debounce =
+                (scope == SearchScope::Members || term.is_empty() || term.chars().count() >= 3)
+                    .then_some((now + 0.32, scope));
         }
-        let Some(due) = b.debounce else {
+        let Some((due, scope)) = b.debounce else {
             return false;
         };
         if due > now {
             tx.wake_after(Duration::from_secs_f64(due - now));
             return false;
         }
-        self.submit_search(true, tx)
+        self.submit_search(scope, true, tx)
     }
 
     pub fn search_library(&mut self, tx: &mut Tx) {
-        self.submit_search(false, tx);
+        self.submit_search(SearchScope::Library, false, tx);
     }
 
-    fn submit_search(&mut self, typing: bool, tx: &mut Tx) -> bool {
+    pub(crate) fn search_within(&mut self, tx: &mut Tx) {
+        self.submit_search(SearchScope::Members, false, tx);
+    }
+
+    fn submit_search(&mut self, scope: SearchScope, typing: bool, tx: &mut Tx) -> bool {
         let Some(q) = self.route.library_query() else {
             return false;
         };
         let b = &mut self.view.controls.browse;
-        b.typing = false;
+        b.typing = None;
         b.debounce = None;
-        let term = b.query.text.clone();
-        let name = b.name.text.clone();
-        if term == q.q && name == q.name {
-            // Enter commits even an already debounced query. A later edit
-            // starts a new history entry, preserving this search for Back.
-            if !typing {
-                b.replacing_search = false;
+        let action = match scope {
+            SearchScope::Members if b.within.text.trim() != q.within => {
+                BrowseAction::Within(b.within.text.trim().to_owned())
             }
-            return false;
-        }
-        if typing && (term.starts_with('/') && term.ends_with('/') || invalid_digest_prefix(&term))
-        {
-            return false;
-        }
-        let next = Route::browse(BrowseAction::Search(term, name).apply(q.clone(), None));
-        let replace = b.replacing_search;
+            SearchScope::Library if b.query.text != q.q || b.name.text != q.name => {
+                let term = &b.query.text;
+                if typing
+                    && (term.starts_with('/') && term.ends_with('/') || invalid_digest_prefix(term))
+                {
+                    return false;
+                }
+                BrowseAction::Search(term.clone(), b.name.text.clone())
+            }
+            _ => {
+                // Enter commits even an already debounced query. The next
+                // edit starts a new history entry, preserving this one for Back.
+                if !typing {
+                    b.replacing_search = None;
+                }
+                return false;
+            }
+        };
+        let replace = b.replacing_search == Some(scope);
+        let next =
+            Route::browse(action.apply(q.clone(), self.library().ready().map(AsRef::as_ref)));
         if replace {
             let _ = tx.replace_url(&next.canonical_path());
         }
         let changed = self.navigate(next, !replace, tx);
-        self.view.controls.browse.replacing_search = typing;
+        self.view.controls.browse.replacing_search = typing.then_some(scope);
         changed
     }
 }

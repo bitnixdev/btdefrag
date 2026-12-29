@@ -178,6 +178,7 @@ fn deep_links_and_each_window_round_trip_without_losing_filter_boundaries() {
                 }
             );
             assert_eq!(next.torrent.is_empty(), window == Window::Results);
+            assert_eq!(next.within.is_empty(), window == Window::Results);
             assert_eq!(
                 next.file.is_empty(),
                 matches!(window, Window::Members | Window::Results)
@@ -210,6 +211,7 @@ fn deep_links_and_each_window_round_trip_without_losing_filter_boundaries() {
             assert!(
                 [
                     next.torrent,
+                    next.within,
                     next.file,
                     next.results,
                     next.members,
@@ -220,6 +222,7 @@ fn deep_links_and_each_window_round_trip_without_losing_filter_boundaries() {
                 .all(String::is_empty)
             );
             assert_eq!(next.subset, MemberFilter::Matched);
+            assert!(!next.info);
             if next.has == FileFilter::Unmatched {
                 assert_eq!(next.view, BrowseView::Files);
                 assert!(next.name.is_empty() && next.state.is_empty());

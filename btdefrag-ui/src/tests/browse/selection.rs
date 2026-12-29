@@ -244,3 +244,73 @@ fn every_subset_round_trips_by_index_through_an_event_refresh() {
         }
     }
 }
+
+#[test]
+fn narrow_one_manifest_without_moving_the_library_or_discarding_hidden_checks() {
+    for width in [320., 960., 1440.] {
+        let fake = FakeBackend::new();
+        let q = BrowseQuery {
+            name: "Set A".into(),
+            q: "disk".into(),
+            results: ">page".into(),
+            folder: "/disk/".into(),
+            torrent: sample_hash().into(),
+            subset: MemberFilter::Unbound,
+            members: ">13".into(),
+            ..Default::default()
+        };
+        let route = Route::browse(q.clone());
+        let url = format!("http://localhost:3000{}", route.canonical_path());
+        let mut rt = boot_runtime(&fake, route, (width, 770.), Some(&url));
+        assert!(fake.reply_next_library(Ok(window(sample_hash(), &[17, 42]))));
+        let _ = rt.frame(0.032);
+        assert!(rt.find("torrent-filter").is_some());
+        rt.click("select-17");
+        let _ = rt.frame(0.048);
+        rt.update(|s, tx| {
+            s.within_edit_mut().text = "42".into();
+            s.edited_within(tx);
+        });
+        let _ = rt.frame(0.06);
+        assert_eq!(latest(&fake), q);
+        let _ = rt.frame(0.5);
+        let expected = BrowseQuery {
+            within: "42".into(),
+            members: String::new(),
+            ..q
+        };
+        assert_eq!(latest(&fake), expected);
+        assert_eq!(
+            Route::parse(&rt.state.route().canonical_path()),
+            Route::browse(expected.clone())
+        );
+        assert!(rt.find("member-17").is_none());
+        assert!(fake.reply_next_library(Ok(window(sample_hash(), &[42]))));
+        let _ = rt.frame(0.54);
+        rt.click("select-42");
+        let _ = rt.frame(0.56);
+        assert_eq!(rt.state.selection().indices(), [17, 42]);
+        rt.click("subset-Has pieces");
+        let _ = rt.frame(0.58);
+        assert_eq!(latest(&fake).within, "42");
+        assert!(fake.reply_next_library(Ok(window(sample_hash(), &[42]))));
+        let _ = rt.frame(0.6);
+        rt.update(|s, tx| {
+            s.within_edit_mut().text.clear();
+            s.search_within(tx);
+        });
+        assert_eq!(
+            latest(&fake),
+            BrowseQuery {
+                within: String::new(),
+                subset: MemberFilter::HasPieces,
+                ..expected
+            }
+        );
+        assert!(fake.reply_next_library(Ok(window(sample_hash(), &[42]))));
+        let _ = rt.frame(0.64);
+        rt.click("download-selected");
+        let _ = rt.frame(0.68);
+        assert_eq!(submitted(&fake), [vec![17, 42]]);
+    }
+}
