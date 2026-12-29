@@ -1189,6 +1189,108 @@ async fn failed_withdrawal_keeps_old_database_atomic_but_closes_the_live_alias()
 }
 
 #[tokio::test]
+async fn resume_checks_every_contributor_but_keeps_independent_pieces() -> Result<()> {
+    use crate::storage::file_store::RegisterResult;
+    const P: usize = 16384;
+    // Piece 0 belongs to the paused file, piece 1 spans all three,
+    // and piece 2 belongs to the last file.
+    let sizes = [P + 4096, 3072, P + 9216];
+    let mut raw = b"d4:infod5:filesl".to_vec();
+    let mut bytes = Vec::new();
+    for (index, size) in sizes.into_iter().enumerate() {
+        raw.extend(format!("d6:lengthi{size}e4:pathl1:{index}ee").as_bytes());
+        bytes.extend(vec![1 + index as u8; size]);
+    }
+    raw.extend(b"e4:name1:x12:piece lengthi16384e6:pieces60:");
+    for piece in bytes.chunks(P) {
+        raw.extend(sha1_hash(piece));
+    }
+    raw.extend(b"ee");
+    let tmp = TempDir::new()?;
+    let root = tmp.path().canonicalize()?;
+    let mut catalog = test_catalog().await;
+    let db = catalog.db.clone();
+    let meta = Metainfo::parse(&raw)?;
+    let topic = meta.info_hash;
+    catalog.register_metainfo(meta, None, None, None).await?;
+    for (index, size) in sizes.into_iter().enumerate() {
+        let name = index.to_string();
+        let path = root.join(&name);
+        fs::write(&path, vec![1 + index as u8; size])?;
+        let id = match catalog.register_file(&path).await? {
+            RegisterResult::Registered(id) | RegisterResult::AlreadyKnown(id) => id,
+        };
+        db.replace_torrent_file_binding(
+            &topic,
+            index as i32,
+            id,
+            &path.display().to_string(),
+            &name,
+        )
+        .await?;
+    }
+    db.mark_pieces_have(&topic, &[0, 1, 2]).await?;
+    catalog.start_torrent(&topic).await?;
+    let selected = root.join("0");
+    let path = selected.display().to_string();
+    catalog.stop_file(&path).await?;
+    let row = db.get_torrent_info(&topic).await?.unwrap();
+    let hidden = root.join("offline");
+    for index in [1, 2] {
+        let sibling = root.join(index.to_string());
+        let plan = db.plan_resume_file(&path).await?;
+        let layout = db
+            .get_torrent_layout(&topic, row.meta_version, row.piece_length)
+            .await?;
+        let snapshot_paths = layout
+            .files
+            .iter()
+            .map(|file| (file.file_index, file.disk_path.display().to_string()))
+            .collect();
+        let layout = layout.with_disk_path(0, selected.clone())?;
+        let scope = vec![0, 1];
+        let neighbors = plan
+            .neighbors(&layout, row.piece_length, Some(&scope))
+            .await?;
+        assert_eq!(neighbors.len(), 2);
+        let (verified_pieces, merkle_leaves) = catalog
+            .compute_verified_pieces_in_scope(&topic, &row, &layout, Some(&scope))
+            .await?;
+        assert_eq!(verified_pieces, scope);
+        let update = crate::db::own::ResumeTorrentUpdate {
+            info_hash: topic,
+            snapshot_paths,
+            neighbors,
+            scoped_pieces: Some(scope),
+            verified_pieces,
+            merkle_leaves,
+        };
+        fs::rename(&sibling, &hidden)?;
+        let result = db
+            .commit_resume_file(&plan, &[update], |_, indices, _| Ok(indices))
+            .await;
+        assert!(result.is_err(), "missing sibling {index} accepted");
+        assert_eq!(db.get_have_piece_indices(&topic).await?, vec![2]);
+        assert!(db.is_torrent_file_paused(&topic, 0).await?);
+        fs::rename(&hidden, &sibling)?;
+    }
+    // Missing before measurement: no proof of piece 1 to publish.
+    // The first and last files still supply their independent pieces.
+    let middle = root.join("1");
+    fs::rename(&middle, &hidden)?;
+    catalog.resume_file(&path).await?;
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 2]);
+    let view = catalog.active_swarms[&topic].current_view();
+    assert!(view.serves(0) && !view.serves(1) && view.serves(2));
+    fs::rename(&hidden, &middle)?;
+    catalog.stop_file(&path).await?;
+    catalog.resume_file(&path).await?;
+    assert_eq!(db.get_have_piece_indices(&topic).await?, vec![0, 1, 2]);
+    assert!(catalog.active_swarms[&topic].current_view().serves(1));
+    Ok(())
+}
+
+#[tokio::test]
 async fn pause_and_stop_win_between_copy_proof_and_edit_publication() -> Result<()> {
     for pause in [false, true] {
         for remaining in [false, true] {
