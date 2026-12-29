@@ -247,6 +247,45 @@ fn failed_selection_survives_refresh_but_a_newly_linked_file_drops_out() {
 }
 
 #[test]
+fn cancelling_the_last_transfer_on_a_later_page_keeps_the_filter_and_closes_the_drawer() {
+    let fake = FakeBackend::new();
+    let mut q = BrowseQuery {
+        torrent: sample_hash().into(),
+        members: ">88".into(),
+        subset: MemberFilter::Downloading,
+        within: "bin".into(),
+        ..Default::default()
+    };
+    let mut rt = boot_runtime(&fake, Route::browse(q.clone()), (390., 720.), None);
+    let mut data = window(sample_hash(), &[]);
+    let p = Arc::make_mut(&mut data);
+    p.inspector = None;
+    p.members.rows.retain(|m| m.index == 90);
+    p.members.next = None;
+    p.members.previous = Some("<90".into());
+    assert!(fake.reply_next_library(Ok(data.clone())));
+    let _ = rt.frame(0.032);
+    rt.click("member-90");
+    let _ = rt.frame(0.032);
+    rt.settle_all();
+    rt.click("cancel-entry-31");
+    assert!(fake.reply_next_action(Ok(ActionOutcome {
+        ok: true,
+        message: "Cancelled".into()
+    })));
+    let _ = rt.frame(0.032);
+    Arc::make_mut(&mut data).members = Default::default();
+    assert!(fake.reply_next_library(Ok(data)));
+    let _ = rt.frame(0.032);
+    assert!(rt.find("inspector-pane").is_none());
+    assert!(rt.state.pane() == Pane::Contents);
+    assert!(rt.find("members-empty").is_some());
+    rt.click("first-entries");
+    q.members.clear();
+    assert_eq!(latest(&fake), q);
+}
+
+#[test]
 fn file_groups_in_details_filter_browse_and_retain_hidden_checks() {
     use btdefrag_web_types::BrowseAvailability;
     for (title, subset, index) in [

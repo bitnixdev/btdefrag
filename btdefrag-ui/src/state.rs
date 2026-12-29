@@ -972,8 +972,7 @@ impl UiState {
                 self.clear_refresh_warning();
                 match result {
                     Ok(page) => {
-                        self.view.controls.selection.reconcile(&page);
-                        self.close_empty_review();
+                        self.reconcile_selection(&page);
                         self.view.controls.browse.loaded(&page, tx);
                         self.view.library = LoadState::Ready(page);
                     }

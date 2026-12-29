@@ -307,6 +307,7 @@ pub(super) fn pane(
     }
     if page.members.rows.is_empty() {
         let text = match q.subset {
+            _ if !q.members.is_empty() => "No matching files left on this page",
             _ if !q.within.is_empty() => "No files match this search",
             MemberFilter::Available => "No files available for download",
             MemberFilter::Downloading => "No downloads in progress",
@@ -322,7 +323,12 @@ pub(super) fn pane(
             _ => "No entries match these filters",
         };
         let mut notice = pane_message(text, p);
-        if !q.within.is_empty() {
+        if !q.members.is_empty() {
+            notice = notice.child(go(
+                button("First page", p).key("first-entries"),
+                Go::Page(Window::Members, String::new()),
+            ));
+        } else if !q.within.is_empty() {
             notice = notice.child(go(
                 button("Clear file search", p),
                 Go::Within(String::new()),

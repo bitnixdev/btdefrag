@@ -1,6 +1,6 @@
 //! Transient download choices belong to one torrent, independent of which
 //! members are visible and which file is open in the inspector.
-use super::{ActionKind, InfoHashHex, UiState};
+use super::{ActionKind, InfoHashHex, Pane, UiState};
 use btdefrag_web_types::{BrowseMember, BrowsePage};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,7 +22,7 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    pub(super) fn reconcile(&mut self, page: &BrowsePage) {
+    fn reconcile(&mut self, page: &BrowsePage) {
         let torrent = page.active.as_ref().map(|t| InfoHashHex::new(&t.info_hash));
         if torrent != self.torrent {
             *self = Self {
@@ -143,20 +143,39 @@ impl UiState {
             return;
         }
         self.view.controls.selection.inspection = Inspection::Entry(index);
-        self.show_pane(super::Pane::Inspector);
+        self.show_pane(Pane::Inspector);
     }
 
     pub(crate) fn review_selection(&mut self, hash: &str) {
         if !self.selection_busy(hash) && self.selection().len() > 0 {
             self.view.controls.selection.inspection = Inspection::Review;
-            self.show_pane(super::Pane::Inspector);
+            self.show_pane(Pane::Inspector);
+        }
+    }
+
+    pub(super) fn reconcile_selection(&mut self, page: &BrowsePage) {
+        let selection = &mut self.view.controls.selection;
+        let inspecting = !matches!(selection.inspection, Inspection::Default);
+        selection.reconcile(page);
+        // A cancelled or completed transfer can fall out of the current
+        // filter. Never leave an empty drawer covering the remaining files.
+        if inspecting && matches!(selection.inspection, Inspection::Default) {
+            self.return_to_files();
+        } else {
+            self.close_empty_review();
         }
     }
 
     pub(super) fn close_empty_review(&mut self) {
         if self.selection().reviewing() && self.selection().len() == 0 {
             self.view.controls.selection.reset_inspector();
-            self.show_pane(super::Pane::Contents);
+            self.return_to_files();
+        }
+    }
+
+    fn return_to_files(&mut self) {
+        if self.pane() == Pane::Inspector {
+            self.show_pane(Pane::Contents);
         }
     }
 
