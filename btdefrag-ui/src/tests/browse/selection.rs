@@ -26,6 +26,7 @@ fn window(hash: &str, indices: &[i32]) -> Arc<BrowsePage> {
         .iter()
         .map(|&index| BrowseMember {
             index,
+            kind: Default::default(),
             path: format!("dir-{index}/same.bin"),
             size: i64::from(index),
             file: None,
@@ -88,6 +89,39 @@ fn submitted(fake: &FakeBackend) -> Vec<Vec<i32>> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn only_regular_empty_files_are_downloadable() {
+    use btdefrag_web_types::BrowseEntryKind;
+
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::home(), (1240., 860.), None);
+    let mut page = window(sample_hash(), &[3, 17, 42]);
+    let rows = &mut Arc::make_mut(&mut page).members.rows;
+    for m in &mut rows[..3] {
+        m.size = 0;
+        m.total_pieces = 0;
+    }
+    rows[1].kind = BrowseEntryKind::Symlink;
+    rows[2].kind = BrowseEntryKind::Unknown;
+    assert!(fake.reply_next_library(Ok(page)));
+    let _ = rt.frame(0.032);
+    rt.click("select-page");
+    assert_eq!(rt.state.selection().indices(), [3]);
+    for (i, reason) in [
+        (17, "Downloads skip symbolic links"),
+        (42, "Register the torrent again"),
+    ] {
+        assert!(rt.find(&format!("select-{i}")).is_none());
+        rt.click(&format!("member-{i}"));
+        assert!(rt.find("download-entry").is_none());
+        assert!(a11y_value(&rt).to_string().contains(reason));
+        rt.update(|s, _| s.download_files(sample_hash(), Some(i)));
+        assert!(submitted(&fake).is_empty());
+    }
+    rt.click("download-selected");
+    assert_eq!(submitted(&fake), [vec![3]]);
 }
 
 #[test]

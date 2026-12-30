@@ -1,7 +1,7 @@
 //! Transient download choices belong to one torrent, independent of which
 //! members are visible and which file is open in the inspector.
 use super::{ActionKind, InfoHashHex, Pane, UiState};
-use btdefrag_web_types::{BrowseMember, BrowsePage};
+use btdefrag_web_types::{BrowseEntryKind, BrowseMember, BrowsePage};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -95,7 +95,10 @@ impl Selection {
     }
 
     pub(crate) fn eligible(&self, m: &BrowseMember) -> bool {
-        m.file.is_none() && m.download.is_none() && !self.started.contains(&m.index)
+        m.kind == BrowseEntryKind::File
+            && m.file.is_none()
+            && m.download.is_none()
+            && !self.started.contains(&m.index)
     }
 
     pub(crate) fn checked(&self, index: i32) -> bool {

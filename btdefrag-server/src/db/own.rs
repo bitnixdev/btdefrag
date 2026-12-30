@@ -198,7 +198,9 @@ impl OwnDb {
             .await
             .context("failed to run database migrations")?;
 
-        Ok(Self::new(pool))
+        let db = Self::new(pool);
+        db.classify_empty_entries().await?;
+        Ok(db)
     }
 
     pub(crate) fn new(pool: SqlitePool) -> Self {
@@ -1732,7 +1734,8 @@ impl OwnDb {
     ) -> Result<Vec<(i32, String)>> {
         Ok(sqlx::query_as(
             "SELECT file_index, path FROM torrent_files
-             WHERE info_hash=? AND is_padding=0 AND file_index IN (SELECT value FROM json_each(?))
+             WHERE info_hash=? AND is_padding=0 AND (size>0 OR is_symlink=0)
+               AND file_index IN (SELECT value FROM json_each(?))
              ORDER BY file_index",
         )
         .bind(hash.as_slice())
@@ -2008,10 +2011,10 @@ impl OwnDb {
     /// Store the complete download layout without changing any local bindings or credit.
     async fn persist_layout(conn: &mut sqlx::SqliteConnection, t: &Metainfo) -> Result<()> {
         let hash = t.info_hash.as_slice();
-        // Five parameters per file, under SQLite's traditional 999 bind limit.
-        for batch in t.file_metas.chunks(190) {
+        // Six parameters per file, under SQLite's traditional 999 bind limit.
+        for batch in t.file_metas.chunks(160) {
             let mut query = QueryBuilder::new(
-                "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding) ",
+                "INSERT INTO torrent_files (info_hash,file_index,path,size,is_padding,is_symlink) ",
             );
             query
                 .push_values(batch, |mut row, f| {
@@ -2019,9 +2022,11 @@ impl OwnDb {
                         .push_bind(f.file_index)
                         .push_bind(&f.path)
                         .push_bind(f.size)
-                        .push_bind(f.is_padding());
+                        .push_bind(f.is_padding())
+                        .push_bind(f.is_symlink());
                 })
-                .push(" ON CONFLICT(info_hash,file_index) DO NOTHING");
+                .push(" ON CONFLICT(info_hash,file_index) DO UPDATE SET is_symlink=excluded.is_symlink
+                    WHERE torrent_files.is_symlink IS NULL AND torrent_files.size=0");
             query.build().execute(&mut *conn).await?;
         }
         for (index, root, layer) in t.rooted_files() {

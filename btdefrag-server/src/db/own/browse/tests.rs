@@ -2,6 +2,69 @@ use super::*;
 use btdefrag_web_types::MemberFilter;
 
 #[tokio::test]
+async fn regular_empty_files_and_symlinks_stay_distinct_across_catalog_upgrades() -> Result<()> {
+    use btdefrag_web_types::BrowseEntryKind::{File, Symlink, Unknown};
+
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("catalog.db");
+    let db = OwnDb::connect(&path).await?;
+    let meta = crate::torrent::Metainfo::restore(
+        b"d5:filesld6:lengthi0e4:pathl1:aeed6:lengthi5e4:pathl1:bee\
+        d4:attr1:l4:pathl1:ce12:symlink pathl1:aeee4:name11:Link sample\
+        12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrste",
+        vec![],
+        vec![],
+    )?;
+    let hash = meta.info_hash;
+    db.register_manifest(&meta, &[1; 20], None, None).await?;
+    let mut q = BrowseQuery {
+        info: true,
+        ..Default::default()
+    };
+    let registered = db.browse(&q).await?;
+    let kinds = |page: &BrowsePage| page.members.rows.iter().map(|m| m.kind).collect::<Vec<_>>();
+    assert_eq!(kinds(&registered), [File, File, Symlink]);
+    assert_eq!(registered.availability.unwrap().available, 2);
+    // Simulate an old layout without file attributes. Nonempty rows are
+    // already unambiguous, but neither zero-byte slot is safe to offer yet.
+    sqlx::query("UPDATE torrent_files SET is_symlink=NULL")
+        .execute(&db.pool)
+        .await?;
+    let pending = db.browse(&q).await?;
+    assert_eq!(kinds(&pending), [Unknown, File, Unknown]);
+    assert_eq!(pending.availability.unwrap().available, 1);
+    assert_eq!(
+        db.download_paths(&hash, &[0, 1, 2]).await?,
+        [(1, "b".into())]
+    );
+    db.pool.close().await;
+    let upgraded = OwnDb::connect(&path).await?;
+    assert_eq!(upgraded.browse(&q).await?, registered);
+    // A damaged legacy entry must not stop other catalogs from opening.
+    sqlx::query("UPDATE torrent_files SET is_symlink=NULL WHERE size=0")
+        .execute(&upgraded.pool)
+        .await?;
+    sqlx::query("UPDATE torrents SET tracker_urls='invalid'")
+        .execute(&upgraded.pool)
+        .await?;
+    upgraded.pool.close().await;
+    let repaired = OwnDb::connect(&path).await?;
+    assert_eq!(repaired.browse(&q).await?, pending);
+    repaired
+        .register_manifest(&meta, &[1; 20], None, None)
+        .await?;
+    assert_eq!(repaired.browse(&q).await?, registered);
+    q.subset = MemberFilter::Available;
+    let files = repaired.browse(&q).await?.members.rows;
+    assert_eq!(files.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(
+        repaired.download_paths(&hash, &[0, 1, 2]).await?,
+        [(0, "a".into()), (1, "b".into())]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unbound_and_empty_sources_are_browsable_before_the_first_disk_scan() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     register(&db, 0, "Empty release", 1).await?;

@@ -107,6 +107,7 @@ fn sample_torrent(downloading: bool) -> Arc<btdefrag_web_types::BrowsePage> {
     p.members.rows[0].path = "iso/linux.iso".into();
     p.members.rows.push(BrowseMember {
         index: 1,
+        kind: Default::default(),
         path: "iso/sha256.txt".into(),
         size: 1000,
         file: None,

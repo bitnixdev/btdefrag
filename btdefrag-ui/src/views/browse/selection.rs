@@ -2,9 +2,20 @@
 use super::*;
 use crate::domain::{DownloadId, DownloadStatus};
 use crate::views::actions;
-use btdefrag_web_types::{BrowseMember, BrowseTorrent};
+use btdefrag_web_types::{BrowseEntryKind, BrowseMember, BrowseTorrent};
 use rune::Color;
 use rune_kit_core::Checkbox;
+
+fn restriction(kind: BrowseEntryKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        BrowseEntryKind::File => None,
+        BrowseEntryKind::Symlink => Some(("Symbolic link", "Downloads skip symbolic links.")),
+        BrowseEntryKind::Unknown => Some((
+            "Type unknown",
+            "Register the torrent again to restore this entry’s file type.",
+        )),
+    }
+}
 
 pub(super) struct Choices<'a> {
     state: &'a UiState,
@@ -205,6 +216,8 @@ impl<'a> Choices<'a> {
                     CAPTION,
                     p.dim,
                 ));
+        } else if let Some((title, _)) = restriction(m.kind) {
+            line = line.child(label(title, STRONG, p.dim));
         } else if selection.eligible(m) {
             line = line.child(label("Unbound", STRONG, p.warn)).child(clipped(
                 "No file linked",
@@ -343,6 +356,8 @@ impl<'a> Choices<'a> {
                             .child(label("FILE", SMALL, p.dim))
                             .child(if let Some(d) = &m.download {
                                 label(DownloadStatus::parse(&d.state).label(), STRONG, p.accent)
+                            } else if let Some((title, _)) = restriction(m.kind) {
+                                label(title, STRONG, p.dim)
                             } else {
                                 label("Unbound", STRONG, p.warn)
                             })
@@ -429,6 +444,8 @@ impl<'a> Choices<'a> {
                     !self.busy,
                     "entry",
                 ));
+        } else if let Some((_, reason)) = restriction(m.kind) {
+            body = body.child(label(reason, BODY, p.dim).w_full().wrap());
         } else if self.state.selection().eligible(m) {
             body = body
                 .child(

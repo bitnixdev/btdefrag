@@ -1,8 +1,8 @@
 use anyhow::Result;
 use btdefrag_web_types::{
-    BrowseAvailability, BrowseDownload, BrowseInspector, BrowseMember, BrowsePieces, BrowseQuery,
-    BrowseTorrent, BrowseWindow, FileTorrentRef, LocationSnapshot, LocationState, MemberFilter,
-    SourceLink,
+    BrowseAvailability, BrowseDownload, BrowseEntryKind, BrowseInspector, BrowseMember,
+    BrowsePieces, BrowseQuery, BrowseTorrent, BrowseWindow, FileTorrentRef, LocationSnapshot,
+    LocationState, MemberFilter, SourceLink,
 };
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, types::Json};
 
@@ -24,7 +24,7 @@ pub(super) async fn availability(
             linked AS (SELECT file_index FROM torrent_memberships WHERE info_hash=?1)
          SELECT count(*) FILTER (WHERE file_index IN linked),
                 count(*) FILTER (WHERE file_index IN transfers),
-                count(*) FILTER (WHERE file_index NOT IN linked AND file_index NOT IN transfers)
+                count(*) FILTER (WHERE (size>0 OR is_symlink=0) AND file_index NOT IN linked AND file_index NOT IN transfers)
          FROM torrent_files WHERE info_hash=?1 AND is_padding=0"
     ))
     .bind(hex::decode(&active.info_hash)?)
@@ -69,7 +69,7 @@ pub(super) async fn members(
         anchor=format!(">{}",index-1);
         cursor=Cursor(&anchor);
     }
-    let mut sql=QueryBuilder::<Sqlite>::new(format!("SELECT f.file_index,f.path,f.size,f.disk_path,
+    let mut sql=QueryBuilder::<Sqlite>::new(format!("SELECT f.file_index,f.path,f.size,f.disk_path,f.is_symlink,
         (SELECT json_object('id', d.id, 'state', d.state, 'target_path', d.target_path, 'target_size', d.target_size,
               'bytes_downloaded', d.bytes_downloaded, 'bytes_verified', d.bytes_verified)
          FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
@@ -108,7 +108,7 @@ pub(super) async fn members(
         }
         MemberFilter::Available | MemberFilter::Downloading => {
             sql.push(if q.subset == MemberFilter::Available {
-                " AND m.id IS NULL AND f.file_index NOT IN ("
+                " AND m.id IS NULL AND (f.size>0 OR f.is_symlink=0) AND f.file_index NOT IN ("
             } else {
                 " AND f.file_index IN ("
             })
@@ -158,6 +158,11 @@ pub(super) async fn members(
                 index,
                 path: row.try_get("path")?,
                 size,
+                kind: match (size, row.try_get::<Option<bool>, _>("is_symlink")?) {
+                    (0, Some(true)) => BrowseEntryKind::Symlink,
+                    (0, None) => BrowseEntryKind::Unknown,
+                    _ => BrowseEntryKind::File,
+                },
                 disk_path: row.try_get("disk_path")?,
                 download: row
                     .try_get::<Option<Json<BrowseDownload>>, _>("download")?

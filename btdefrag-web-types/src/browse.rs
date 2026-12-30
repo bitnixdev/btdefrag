@@ -190,9 +190,21 @@ pub struct BrowseFile {
     pub path: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowseEntryKind {
+    #[default]
+    File,
+    Symlink,
+    /// The original metadata for a legacy empty entry could not be verified.
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseMember {
     pub index: i32,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub kind: BrowseEntryKind,
     pub path: String,
     pub size: i64,
     pub disk_path: Option<String>,

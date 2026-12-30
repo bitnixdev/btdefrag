@@ -73,6 +73,60 @@ impl Registration<'_> {
 }
 
 impl OwnDb {
+    /// An old zero-length slot might be a regular empty file or a symbolic link.
+    /// Reuse the verified layout once per affected torrent, outside Browse reads
+    /// and outside a write transaction. Missing metadata stays unselectable.
+    pub(super) async fn classify_empty_entries(&self) -> Result<()> {
+        let hashes = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT DISTINCT f.info_hash FROM torrent_files f
+             WHERE f.size=0 AND f.is_padding=0 AND f.is_symlink IS NULL
+               AND EXISTS (SELECT 1 FROM torrents t WHERE t.info_hash=f.info_hash
+                           AND t.info_dict IS NOT NULL)",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for bytes in hashes {
+            let Ok(hash) = <[u8; 20]>::try_from(bytes) else {
+                log::warn!("cannot restore file types for an invalid torrent identity");
+                continue;
+            };
+            let links = match self.symbolic_links(hash).await {
+                Ok(links) => links,
+                // Preserve database errors. A malformed legacy manifest should
+                // only prevent selection of its own unclassified entries.
+                Err(e) if e.is::<sqlx::Error>() => return Err(e),
+                Err(_) => {
+                    log::warn!("cannot verify file types for torrent {}", hex::encode(hash));
+                    continue;
+                }
+            };
+            sqlx::query(
+                "UPDATE torrent_files SET is_symlink=file_index IN (SELECT value FROM json_each(?))
+                 WHERE info_hash=? AND size=0 AND is_padding=0 AND is_symlink IS NULL",
+            )
+            .bind(Json(links))
+            .bind(hash.as_slice())
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn symbolic_links(&self, hash: [u8; 20]) -> Result<Vec<i32>> {
+        let torrent = self
+            .get_torrent_info(&hash)
+            .await?
+            .context("missing torrent")?;
+        let layout = self.download_layout(&hash).await?;
+        let meta = self.restore_manifest(hash, torrent, &layout).await?;
+        Ok(meta
+            .file_metas
+            .iter()
+            .filter(|f| f.is_symlink())
+            .map(|f| f.file_index)
+            .collect())
+    }
+
     /// Publish the authenticated manifest before looking for any local data.
     /// The web download path needs the layout, layers and negotiated topic together.
     pub(crate) async fn register_manifest(

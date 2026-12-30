@@ -65,6 +65,7 @@ pub(super) fn shared(paused: bool) -> Arc<BrowsePage> {
         members: BrowseWindow {
             rows: vec![BrowseMember {
                 index: 0,
+                kind: Default::default(),
                 path: first.path_in_torrent.clone(),
                 size: file.size,
                 disk_path: Some(path.into()),
