@@ -412,7 +412,7 @@ fn shared(
             .border_sides([0.0, 0.0, 1.0, 0.0], p.line);
         if active {
             line = line
-                .fill(p.base.mix(p.good, 0.12))
+                .fill(p.base.mix(p.good, 0.09))
                 .border_sides([0.0, 0.0, 0.0, 3.0], p.good);
         }
         list = list.child(open_file(line, f, p));
@@ -516,7 +516,7 @@ fn unique(
             );
         if f.file.sha256 == s.focus.file {
             item = item
-                .fill(p.base.mix(color, 0.14))
+                .fill(p.base.mix(color, 0.09))
                 .border_sides([0.0, 0.0, 0.0, 3.0], color);
         }
         items = items.child(open_file(item, f, p));

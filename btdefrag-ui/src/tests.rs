@@ -151,6 +151,16 @@ fn boot_runtime(
     rt
 }
 
+#[test]
+fn dark_surfaces_follow_the_app_even_on_a_light_system() {
+    let mut rt = boot_runtime(&FakeBackend::new(), Route::home(), (1280., 800.), None);
+    for (time, dark) in [(0.032, false), (0.048, true), (0.064, false)] {
+        rt.set_system_dark(dark);
+        let _ = rt.frame(time);
+        assert!(rt.surface_dark(), "system dark = {dark}");
+    }
+}
+
 fn a11y_value(rt: &Runtime<UiState>) -> Value {
     serde_json::from_str(&rt.accessibility_json().to_string()).expect("valid accessibility JSON")
 }

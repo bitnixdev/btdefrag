@@ -39,7 +39,6 @@ impl View for PageShell {
             .w_full()
             .h_full()
             .min_h(0.)
-            .fill(p.base)
             .pt(top)
             .pr(right)
             .pb(bottom)
@@ -328,7 +327,8 @@ impl<V: View> View for WithToast<V> {
                     .key("toast-region"),
             );
         }
-        root(body, layer)
+        // Rune matches pop-up surfaces to the outermost opaque fill.
+        root(body, layer).fill(kit.c.page)
     }
 }
 

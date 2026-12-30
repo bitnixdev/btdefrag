@@ -79,19 +79,23 @@ pub(crate) struct Palette {
 impl Palette {
     pub fn browse() -> Self {
         Self {
-            base: Color::srgb(0xffffff),
-            chrome: Color::srgb(0xf1f5fb),
-            stripe: Color::srgb(0xf8fafd),
-            line: Color::srgb(0xdce3ed),
-            ink: Color::srgb(0x162942),
-            dim: Color::srgb(0x536680),
-            accent: Color::srgb(0x174ed4),
-            selected: Color::srgb(0xe0ecff),
-            good: Color::srgb(0x00765e),
-            warn: Color::srgb(0xa65100),
-            bad: Color::srgb(0xc03345),
-            idle: Color::srgb(0x7254a3),
+            base: Color::srgb(0x0f141c),
+            chrome: Color::srgb(0x192230),
+            stripe: Color::srgb(0x141b26),
+            line: Color::srgb(0x303e51),
+            ink: Color::srgb(0xe6edf7),
+            dim: Color::srgb(0xa8b8ce),
+            accent: Color::srgb(0x83b7ff),
+            selected: Color::srgb(0x1c3556),
+            good: Color::srgb(0x56d9ae),
+            warn: Color::srgb(0xffbc70),
+            bad: Color::srgb(0xff929d),
+            idle: Color::srgb(0xc3a6ff),
         }
+    }
+
+    fn hover(self) -> Color {
+        self.selected.mix(self.accent, 0.05)
     }
 
     pub fn path(self, size: PathSize) -> Color {
@@ -151,7 +155,8 @@ pub(crate) static BROWSE_KIT: LazyLock<Kit> = LazyLock::new(|| {
         track_radius: 2.,
         fill_radius: 2.,
     });
-    kit.c.border_base = p.line;
+    // Rune's half-point field outlines need more contrast than full-width dividers.
+    kit.c.border_base = p.line.mix(p.dim, 0.25);
     kit.c.text_faint = p.dim;
     kit.c.icon_muted = p.dim;
     kit
@@ -209,7 +214,7 @@ pub(crate) fn action(e: El, p: Palette) -> El {
     e.cursor(Cursor::Pointer)
         .focusable(true)
         .focus_ring(1.5, -1.0, p.accent)
-        .hover_fill(p.selected.mix(p.accent, 0.08))
+        .hover_fill(p.hover())
 }
 
 pub(crate) fn dot(color: Color) -> El {
@@ -423,6 +428,14 @@ pub(crate) fn button(title: &str, p: Palette) -> El {
     button_with_ink(title, p.accent, p)
 }
 
+pub(crate) fn primary_button(button: El, p: Palette) -> El {
+    button
+        .fill(p.accent)
+        .border(1., p.accent)
+        .hover_fill(p.accent.mix(p.ink, 0.18))
+        .focus_ring(2., 2., p.accent)
+}
+
 pub(crate) fn button_with_ink(title: &str, ink: Color, p: Palette) -> El {
     action(
         row()
@@ -461,6 +474,22 @@ pub(crate) fn section(title: &str, n: usize, p: Palette) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dark_controls_keep_text_legible() {
+        let kit = &BROWSE_KIT;
+        assert!(kit.dark);
+        let shortfalls = kit.text_short_of_floor();
+        assert!(shortfalls.is_empty(), "{shortfalls:?}");
+
+        let p = Palette::browse();
+        for bg in [p.base, p.chrome, p.stripe, p.selected, p.hover()] {
+            for fg in [p.ink, p.dim, p.accent, p.good, p.warn, p.bad, p.idle] {
+                let contrast = (fg.luminance() + 0.05) / (bg.luminance() + 0.05);
+                assert!(contrast >= 4.5, "{} on {}: {contrast}", fg.hex(), bg.hex());
+            }
+        }
+    }
 
     #[test]
     fn only_empty_and_complete_piece_sets_reach_the_ends_of_a_meter() {

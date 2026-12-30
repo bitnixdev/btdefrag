@@ -378,12 +378,10 @@ pub(super) fn view(
     };
     let mut confirm = row().h(32.).px(14.).radius(5.).items_center();
     let tint = if check.is_ok() {
-        confirm = action(confirm, p)
+        confirm = primary_button(action(confirm, p), p)
             .key("apply-move")
             .label("Move in sample")
-            .on_press(Preview::simulate)
-            .fill(p.accent)
-            .hover_fill(p.accent.mix(p.ink, 0.14));
+            .on_press(Preview::simulate);
         p.base
     } else {
         confirm = confirm.fill(p.line);
