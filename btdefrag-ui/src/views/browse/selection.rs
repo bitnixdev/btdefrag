@@ -226,6 +226,8 @@ impl<'a> Choices<'a> {
                 ));
         } else if let Some((title, _)) = restriction(m.kind) {
             line = line.child(label(title, STRONG, p.dim));
+        } else if m.file.is_some() {
+            line = line.child(label("Empty file", CAPTION, p.dim));
         } else if selection.eligible(m) {
             line = line.child(label("Unbound", STRONG, p.warn)).child(clipped(
                 "No file linked",
@@ -366,6 +368,8 @@ impl<'a> Choices<'a> {
                                 label(DownloadStatus::parse(&d.state).label(), STRONG, p.accent)
                             } else if let Some((title, _)) = restriction(m.kind) {
                                 label(title, STRONG, p.dim)
+                            } else if m.file.is_some() {
+                                label("Linked", STRONG, p.accent)
                             } else {
                                 label("Unbound", STRONG, p.warn)
                             })
@@ -455,6 +459,8 @@ impl<'a> Choices<'a> {
                 ));
         } else if let Some((_, reason)) = restriction(m.kind) {
             body = body.child(label(reason, BODY, p.dim).w_full().wrap());
+        } else if m.file.is_some() {
+            body = body.child(label("Empty file", BODY, p.dim));
         } else if self.state.selection().eligible(m) {
             body = body
                 .child(

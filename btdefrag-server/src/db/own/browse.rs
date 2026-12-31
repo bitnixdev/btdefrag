@@ -98,7 +98,8 @@ impl OwnDb {
     pub(crate) async fn browse(&self, q: &BrowseQuery) -> Result<BrowsePage> {
         let mut tx = self.pool.begin().await?;
         let (shared, copies, paused, unmatched) = sqlx::query_as::<_, (i64, i64, i64, i64)>(
-            "SELECT (SELECT count(*) FROM browse_links WHERE sources>1),
+            "SELECT (SELECT count(*) FROM browse_links WHERE sources>1
+                     AND file_id NOT IN (SELECT id FROM managed_files WHERE size=0)),
                     (SELECT count(*) FROM browse_links WHERE locations>1),
                     (SELECT count(*) FROM managed_files WHERE paused=1),
                     (SELECT count(*) FROM browse_links WHERE sources=0)",
@@ -157,7 +158,7 @@ impl OwnDb {
                     if q.info {
                         page.availability = Some(contents::availability(&mut tx, active).await?);
                     }
-                    selected = page.members.rows.iter().find_map(|m| m.file.as_ref());
+                    selected = page.members.rows.iter().find_map(|m| m.content_file());
                 }
             }
             BrowseView::Files => {
@@ -321,7 +322,8 @@ async fn children(
         // Do not expand a large branch just to decorate its label. The
         // extra row bounds each probe even for a single file in many torrents.
         let mut counts=QueryBuilder::new("SELECT count(*),count(DISTINCT info_hash),count(DISTINCT file_id)
-            FROM (SELECT x.info_hash,l.file_id FROM file_locations l LEFT JOIN torrent_memberships x ON x.file_id=l.file_id WHERE ");
+            FROM (SELECT x.info_hash,l.file_id FROM file_locations l LEFT JOIN torrent_memberships x ON ");
+        counts.push(results::LOCATION_MEMBERSHIP).push(" WHERE ");
         path_range(&mut counts, "l.path", &directory);
         counts.push(" LIMIT 257)");
         let (n, torrents, files) = counts

@@ -91,7 +91,7 @@ impl Selection {
         page.members
             .rows
             .iter()
-            .find(|m| m.index == index && (m.file.is_none() || m.download.is_some()))
+            .find(|m| m.index == index && (m.content_file().is_none() || m.download.is_some()))
     }
 
     pub(crate) fn eligible(&self, m: &BrowseMember) -> bool {
@@ -136,11 +136,9 @@ impl UiState {
         if self.browse_update().is_some()
             || !self.library().ready().is_some_and(|page| {
                 page.active.as_ref().is_some_and(|t| t.info_hash == hash)
-                    && page
-                        .members
-                        .rows
-                        .iter()
-                        .any(|m| m.index == index && (m.file.is_none() || m.download.is_some()))
+                    && page.members.rows.iter().any(|m| {
+                        m.index == index && (m.content_file().is_none() || m.download.is_some())
+                    })
             })
         {
             return;

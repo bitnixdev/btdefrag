@@ -230,6 +230,14 @@ pub struct BrowseMember {
     pub also_in: Vec<SourceLink>,
 }
 
+impl BrowseMember {
+    /// A zero-byte entry can have a real binding, but the empty digest
+    /// identifies neither its path nor another copy of this entry.
+    pub fn content_file(&self) -> Option<&BrowseFile> {
+        self.file.as_ref().filter(|_| self.size > 0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowseDownload {
     pub id: i64,

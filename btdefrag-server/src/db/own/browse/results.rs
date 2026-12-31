@@ -43,7 +43,14 @@ pub(super) async fn source(db: &mut SqliteConnection, hash: &str) -> Result<Opti
 
 pub(super) const FACTS: &str = "m.id,m.content_sha256,m.size AS file_size,m.paused,
     (SELECT locations FROM browse_links WHERE file_id=m.id) AS locations,
-    (SELECT sources FROM browse_links WHERE file_id=m.id) AS sources";
+    CASE WHEN m.size=0 THEN 0 ELSE (SELECT sources FROM browse_links WHERE file_id=m.id) END AS sources";
+
+// Many distinct empty paths share a managed file. Only the path bound
+// to this particular slot can locate it in a folder or a search result.
+pub(super) const LOCATION_MEMBERSHIP: &str = "x.file_id=l.file_id AND (
+    l.file_id NOT IN (SELECT id FROM managed_files WHERE size=0)
+    OR EXISTS(SELECT 1 FROM torrent_files f WHERE f.info_hash=x.info_hash
+              AND f.file_index=x.file_index AND f.disk_path=l.path))";
 
 pub(super) fn file(row: &SqliteRow) -> Result<BrowseFile> {
     Ok(BrowseFile {
@@ -271,6 +278,21 @@ impl<'a> Scope<'a> {
         }
     }
 
+    // Title filters normally apply to the entire content group. An empty
+    // path must itself be bound to the requested source, even when choosing
+    // the first matching alias for a result page.
+    fn empty_path_title(&self, sql: &mut Sql, path: &'static str) {
+        if self.q.name.is_empty() && self.q.state.is_empty() {
+            return;
+        }
+        sql.push(" AND (m.size>0 OR EXISTS(SELECT 1 FROM torrent_files f
+                  JOIN torrents t ON t.info_hash=f.info_hash
+                  JOIN torrent_memberships x ON x.info_hash=f.info_hash AND x.file_index=f.file_index
+                  WHERE x.file_id=m.id AND f.disk_path=").push(path);
+        self.titles(sql);
+        sql.push("))");
+    }
+
     fn condition(&self, sql: &mut Sql) {
         let test = match self.q.has {
             FileFilter::Any => return,
@@ -278,7 +300,10 @@ impl<'a> Scope<'a> {
                 sql.push(" AND m.paused=1");
                 return;
             }
-            FileFilter::Shared => "sources>1",
+            FileFilter::Shared => {
+                sql.push(" AND m.size>0");
+                "sources>1"
+            }
             FileFilter::Copies => "locations>1",
             FileFilter::Unmatched => "sources=0",
         };
@@ -299,7 +324,7 @@ impl<'a> Scope<'a> {
         self.condition(sql);
         self.digest_range(sql);
         if self.by_location() {
-            sql.push(" AND EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id");
+            sql.push(" AND EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id AND (f.size>0 OR l.path=f.disk_path)");
             self.location(sql, "l.path");
             sql.push(")");
         }
@@ -308,7 +333,7 @@ impl<'a> Scope<'a> {
                 .push_bind(term.to_owned())
                 .push("))>0 OR instr(lower(f.path),lower(")
                 .push_bind(term.to_owned())
-                .push("))>0 OR EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id");
+                .push("))>0 OR EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id AND (f.size>0 OR l.path=f.disk_path)");
             self.matching_path(sql, "l.path");
             sql.push("))");
         }
@@ -325,7 +350,8 @@ impl<'a> Scope<'a> {
                 return;
             }
         } else if matches!(self.seek, Seek::Folder) {
-            sql.push(" AND t.info_hash IN (SELECT x.info_hash FROM file_locations l CROSS JOIN torrent_memberships x WHERE x.file_id=l.file_id");
+            sql.push(" AND t.info_hash IN (SELECT x.info_hash FROM file_locations l CROSS JOIN torrent_memberships x WHERE ")
+                .push(LOCATION_MEMBERSHIP);
             self.location(sql, "l.path");
             sql.push(")");
             if self.q.has == FileFilter::Any && self.term().is_none() {
@@ -342,7 +368,8 @@ impl<'a> Scope<'a> {
             if let Some(grams) = grams {
                 search_index(sql, "rowid", "browse_entry_text", grams);
             }
-            sql.push(" UNION ALL SELECT x.info_hash FROM file_locations l CROSS JOIN torrent_memberships x WHERE l.file_id=x.file_id");
+            sql.push(" UNION ALL SELECT x.info_hash FROM file_locations l CROSS JOIN torrent_memberships x WHERE ")
+                .push(LOCATION_MEMBERSHIP);
             if let Some(grams) = grams {
                 search_index(sql, "l.id", "browse_location_text", grams);
             }
@@ -422,6 +449,7 @@ impl<'a> Scope<'a> {
                 .push_bind(key.to_owned());
         }
         self.matching_path(&mut sql, "l.path");
+        self.empty_path_title(&mut sql, "l.path");
         self.digest_range(&mut sql);
         self.condition(&mut sql);
         if let Seek::Text(Some(grams)) = &self.seek {
@@ -431,6 +459,7 @@ impl<'a> Scope<'a> {
         // for each candidate visits every alias for every row.
         sql.push(" AND NOT EXISTS(SELECT 1 FROM file_locations earlier WHERE earlier.file_id=m.id AND earlier.path<l.path");
         self.matching_path(&mut sql, "earlier.path");
+        self.empty_path_title(&mut sql, "earlier.path");
         sql.push(")");
         if matches!(self.seek, Seek::Title(_)) {
             sql.push(" AND m.id IN (SELECT tm.file_id FROM torrents t CROSS JOIN torrent_memberships tm WHERE tm.info_hash=t.info_hash");

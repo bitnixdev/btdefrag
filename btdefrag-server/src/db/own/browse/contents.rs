@@ -64,7 +64,7 @@ pub(super) async fn members(
     if q.members.is_empty() && q.within.is_empty() && q.subset==MemberFilter::All && !q.file.is_empty()
         && let Some(index)=sqlx::query_scalar::<_,i32>(
             "SELECT tm.file_index FROM managed_files m JOIN torrent_memberships tm ON tm.file_id=m.id
-             WHERE m.content_sha256=? AND tm.info_hash=? ORDER BY tm.file_index LIMIT 1")
+             WHERE m.size>0 AND m.content_sha256=? AND tm.info_hash=? ORDER BY tm.file_index LIMIT 1")
              .bind(hex::decode(&q.file)?).bind(&hash).fetch_optional(&mut *db).await?
         && index >= PAGE as i32 {
         anchor=format!(">{}",index-1);
@@ -76,10 +76,10 @@ pub(super) async fn members(
          FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
          WHERE ds.info_hash=f.info_hash AND ds.file_index=f.file_index
            AND d.state IN ('pending','downloading') ORDER BY d.id DESC LIMIT 1) AS download,
-        {},(SELECT l.path FROM file_locations l WHERE l.file_id=m.id ORDER BY l.id LIMIT 1) as location,
+        {},(SELECT l.path FROM file_locations l WHERE f.size>0 AND l.file_id=m.id ORDER BY l.id LIMIT 1) as location,
         (SELECT json_group_array(json_array(lower(hex(other.info_hash)),other.name))
          FROM (SELECT DISTINCT x.info_hash,u.name FROM torrent_memberships x JOIN torrents u ON u.info_hash=x.info_hash
-               WHERE x.file_id=m.id AND x.info_hash<>f.info_hash ORDER BY x.info_hash LIMIT 2) other) AS links
+               WHERE f.size>0 AND x.file_id=m.id AND x.info_hash<>f.info_hash ORDER BY x.info_hash LIMIT 2) other) AS links
         FROM torrent_files f JOIN torrents t ON t.info_hash=f.info_hash
         LEFT JOIN torrent_memberships tm ON tm.info_hash=f.info_hash AND tm.file_index=f.file_index
         LEFT JOIN managed_files m ON m.id=tm.file_id
@@ -91,7 +91,7 @@ pub(super) async fn members(
             .push_bind(q.within.clone())
             .push("))>0 OR (m.id IS NOT NULL AND (instr(hex(m.content_sha256),upper(")
             .push_bind(q.within.clone())
-            .push("))>0 OR EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id AND instr(lower(l.path),lower(")
+            .push("))>0 OR EXISTS(SELECT 1 FROM file_locations l WHERE l.file_id=m.id AND (f.size>0 OR l.path=f.disk_path) AND instr(lower(l.path),lower(")
             .push_bind(q.within.clone())
             .push("))>0))))");
     }
@@ -99,7 +99,7 @@ pub(super) async fn members(
         MemberFilter::Matched => scope.member(&mut sql),
         MemberFilter::All => {}
         MemberFilter::Shared => {
-            sql.push(" AND EXISTS(SELECT 1 FROM torrent_memberships x WHERE x.file_id=m.id AND x.info_hash<>f.info_hash)");
+            sql.push(" AND f.size>0 AND EXISTS(SELECT 1 FROM torrent_memberships x WHERE x.file_id=m.id AND x.info_hash<>f.info_hash)");
         }
         MemberFilter::Unbound => {
             sql.push(" AND m.id IS NULL");
@@ -248,8 +248,15 @@ pub(super) async fn inspect(
         FROM managed_files m WHERE m.content_sha256=?",results::FACTS))
         .bind(hex::decode(digest)?).fetch_optional(&mut *db).await? else {return Ok(None);};
     let file = results::file(&row)?;
+    if file.size == 0 && q.view == btdefrag_web_types::BrowseView::Torrents {
+        return Ok(None);
+    }
     let paths = paths(db, file.id, Cursor(&q.paths)).await?;
-    let sources = sources(db, file.id, Cursor(&q.sources)).await?;
+    let sources = if file.size == 0 {
+        BrowseWindow::default()
+    } else {
+        sources(db, file.id, Cursor(&q.sources)).await?
+    };
     Ok(Some(BrowseInspector {
         file,
         paths,

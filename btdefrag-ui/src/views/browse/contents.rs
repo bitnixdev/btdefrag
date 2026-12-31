@@ -379,7 +379,7 @@ pub(super) fn pane(
             } else {
                 page.inspector
                     .as_ref()
-                    .is_some_and(|i| m.file.as_ref().is_some_and(|f| i.file.id == f.id))
+                    .is_some_and(|i| m.content_file().is_some_and(|f| i.file.id == f.id))
             };
             list = list.child(member(m, active, &choices, p, w, q.subset));
         }
@@ -409,8 +409,7 @@ fn member(
     }
     // A file can already have a location while another copy is downloading.
     let Some(f) = m
-        .file
-        .as_ref()
+        .content_file()
         .filter(|_| subset != MemberFilter::Downloading || m.download.is_none())
     else {
         return choices.entry(m, item, subset, p, w, ink);

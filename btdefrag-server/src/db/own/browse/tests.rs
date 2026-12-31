@@ -65,6 +65,63 @@ async fn regular_empty_files_and_symlinks_stay_distinct_across_catalog_upgrades(
 }
 
 #[tokio::test]
+async fn empty_aliases_do_not_cross_link_existing_memberships() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let empty = db.upsert_managed_file(&[7; 32], 0).await?;
+    for (n, name, path) in [(1, "A", "/a/log.txt"), (2, "B", "/b/unrelated.txt")] {
+        register(&db, n, name, 1).await?;
+        db.upsert_file_location(empty, path, n.into(), 1).await?;
+        slot(&db, n, 0, 0, Some(empty)).await?;
+        db.update_torrent_file_disk_path(&[n; 20], 0, path).await?;
+    }
+    let mut q = BrowseQuery::default();
+    let page = db.browse(&q).await?;
+    assert_eq!(page.shared, 0);
+    assert!(page.inspector.is_none());
+    let entry = &page.members.rows[0];
+    assert!(entry.file.is_some());
+    assert!(entry.also_in.is_empty());
+    assert_eq!(
+        page.folders
+            .rows
+            .iter()
+            .map(|f| f.torrents)
+            .collect::<Vec<_>>(),
+        [Some(1), Some(1)]
+    );
+    q.subset = MemberFilter::Shared;
+    assert!(db.browse(&q).await?.members.rows.is_empty());
+    q.subset = MemberFilter::Linked;
+    q.within = "unrelated".into();
+    assert!(db.browse(&q).await?.members.rows.is_empty());
+    q.within.clear();
+    q.has = FileFilter::Shared;
+    assert!(db.browse(&q).await?.torrents.rows.is_empty());
+    q.has = FileFilter::Any;
+    q.folder = "/b/".into();
+    let filtered = db.browse(&q).await?;
+    assert_eq!(filtered.torrents.rows.len(), 1);
+    assert_eq!(filtered.torrents.rows[0].name, "B");
+    assert_eq!(filtered.members.rows.len(), 1);
+    q.folder.clear();
+    q.q = "unrelated".into();
+    assert_eq!(db.browse(&q).await?.torrents.rows, filtered.torrents.rows);
+    q.q.clear();
+    q.view = BrowseView::Files;
+    q.name = "B".into();
+    let files = db.browse(&q).await?;
+    assert_eq!(
+        files.files.rows[0].path.as_deref(),
+        Some("/b/unrelated.txt")
+    );
+    let inspector = files.inspector.unwrap();
+    assert_eq!(inspector.paths.rows.len(), 2);
+    assert_eq!(inspector.file.sources, 0);
+    assert!(inspector.sources.rows.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn unbound_and_empty_sources_are_browsable_before_the_first_disk_scan() -> Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     register(&db, 0, "Empty release", 1).await?;

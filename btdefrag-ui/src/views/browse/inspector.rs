@@ -50,7 +50,11 @@ fn identity(s: &UiState, f: &BrowseFile, path: &str, p: Palette, kit: &Kit) -> E
         .items_center()
         .gap(7.)
         .child(label("FILE", SMALL, p.dim))
-        .child(file_status(f.paused, f.sources, p))
+        .child(if f.size == 0 && !f.paused {
+            label("Empty file", CAPTION, p.dim)
+        } else {
+            file_status(f.paused, f.sources, p)
+        })
         .child(el().grow(1.))
         .child(manage)
         .child(pause(s, f, p));
@@ -275,8 +279,10 @@ pub(super) fn pane(
         });
         list = list.child(options(s, f, current, p));
     }
-    list = list.child(sources).child(separator(p));
-    if i.sources.rows.is_empty() {
+    if f.size > 0 {
+        list = list.child(sources).child(separator(p));
+    }
+    if f.size > 0 && i.sources.rows.is_empty() {
         list = list.child(label("No source torrent", BODY, p.dim).px(14.).py(14.));
     }
     // Keep every original slot and its coverage, including repeated content

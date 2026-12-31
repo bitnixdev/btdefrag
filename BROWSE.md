@@ -20,6 +20,8 @@ Check available files to download them together. **Select page** affects availab
 
 Choose a file to see its SHA-256, recorded paths and original entries. **Also in** opens another torrent and follows the same content. The results stay in their original scope, even when the source is outside it. **Folder** on a disk path takes you to that folder, clears previous filters and keeps the digest selected. Use the browser's Back button to retrace your steps. On narrow screens **Filters** opens the hierarchy.
 
+All empty files have the same digest. Browse opens a zero-byte entry by its original index and leaves it out of **Shared** and **Also in**. A named file in the supplied data directory or a selected download can still bind that entry. Folder and path searches follow only its recorded path.
+
 The numbers next to states and file conditions are whole-library totals. Folder counts include descendants and count distinct torrents or files, independent of the filters. Large branches omit counts. Adding sibling counts can double-count a source. File rows group copies by digest and show the first matching location. The inspector shows the recorded paths separately and checks their current lengths. Size and availability of verified pieces can differ.
 
 ## Try the Rune preview

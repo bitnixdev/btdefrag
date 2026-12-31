@@ -126,6 +126,40 @@ fn submitted(fake: &FakeBackend) -> Vec<Vec<i32>> {
 }
 
 #[test]
+fn linked_empty_files_inspect_the_entry_without_following_the_shared_digest() {
+    let fake = FakeBackend::new();
+    let mut rt = boot_runtime(&fake, Route::home(), (1240., 860.), None);
+    let mut page = shared(false);
+    let p = Arc::make_mut(&mut page);
+    p.inspector = None;
+    let m = &mut p.members.rows[0];
+    m.size = 0;
+    m.total_pieces = 0;
+    m.have_pieces = 0;
+    m.path = "logs/a.log".into();
+    let f = m.file.as_mut().unwrap();
+    f.size = 0;
+    f.locations = 464;
+    let mut other = m.clone();
+    other.index = 1;
+    other.path = "logs/b.log".into();
+    p.members.rows.push(other);
+    assert!(fake.reply_next_library(Ok(page)));
+    let _ = rt.frame(0.032);
+    assert!(rt.find("show-paths").is_none());
+    assert!(rt.find("disk-name").is_none());
+    assert!(rt.find(&format!("also-0-{}", other_hash())).is_none());
+    assert!(rt.find("select-0").is_none());
+    for index in [1, 0] {
+        rt.click(&format!("member-{index}"));
+        let page = rt.state.library().ready().unwrap();
+        assert_eq!(rt.state.selection().entry(page).unwrap().index, index);
+        assert!(rt.find("download-entry").is_none());
+        assert!(a11y_value(&rt).to_string().contains("Empty file"));
+    }
+}
+
+#[test]
 fn only_regular_empty_files_are_downloadable() {
     use btdefrag_web_types::BrowseEntryKind;
 

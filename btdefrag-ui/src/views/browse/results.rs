@@ -232,7 +232,9 @@ fn file(f: &BrowseFile, selected: bool, p: Palette, w: f32) -> El {
         .gap(9.)
         .pl(24.)
         .child(label(count(f.locations, "path"), CAPTION, p.dim))
-        .child(if f.sources == 0 {
+        .child(if f.size == 0 {
+            label("Empty file", CAPTION, p.dim)
+        } else if f.sources == 0 {
             label("Unmatched", STRONG, p.warn)
         } else {
             label(
