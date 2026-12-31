@@ -1,0 +1,75 @@
+// Scheduled BEP 12 rounds with a healthy second tier. Each unit is a
+// half-hour. Zero represents a normal backup refresh within that unit.
+// Explicit BEP 31 retry instructions are modeled separately.
+type Slots = 0..=16;
+
+type Endpoint = 0..=2;
+
+struct Backoff {
+    delay: Slots,
+    remaining: Slots,
+    elapsed: Slots,
+    online: Bool,
+    contacted: Seq<Endpoint>,
+}
+
+impl Backoff {
+    action init() -> Backoff {
+        Self { delay: 1, remaining: 0, elapsed: 0, online: false, contacted: [] }
+    }
+
+    action announce(self, elapsed: Slots, online: Bool) -> Backoff {
+        if elapsed < self.remaining {
+            Self {
+                ..self,
+                remaining: self.remaining - elapsed,
+                elapsed,
+                online,
+                contacted: [2],
+            }
+        } else if online {
+            Self { delay: 1, remaining: 0, elapsed, online, contacted: [0] }
+        } else {
+            Self {
+                delay: if self.delay < 16 { self.delay * 2 } else { 16 },
+                remaining: self.delay,
+                elapsed,
+                online,
+                contacted: [0, 2],
+            }
+        }
+    }
+
+    action next(self) -> Backoff {
+        any elapsed: Slots,
+        online: Bool {
+            self.announce(elapsed, online)
+        }
+    }
+
+    fn bounded(self) -> Bool {
+        self.delay in {1, 2, 4, 8, 16} && self.remaining <= self.delay
+    }
+
+    fn retry_when_due(self, next: Backoff) -> Bool {
+        (next.contacted[0] == 0) == (next.elapsed >= self.remaining)
+    }
+
+    fn recover_or_fail_over(self, next: Backoff) -> Bool {
+        if next.online && next.elapsed >= self.remaining {
+            next.contacted == [0] && next.delay == 1 && next.remaining == 0
+        } else {
+            next.contacted[next.contacted.len() - 1] == 2
+        }
+    }
+}
+
+model bep_0012_backoff {
+    init = Backoff::init;
+    next = Backoff::next;
+    invariants = [Backoff::bounded];
+    step_properties = [
+        Backoff::retry_when_due,
+        Backoff::recover_or_fail_over,
+    ];
+}

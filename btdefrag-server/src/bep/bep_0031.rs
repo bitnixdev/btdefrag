@@ -127,6 +127,11 @@ pub(crate) struct TrackerQuery<'a> {
 }
 
 impl TrackerQuery<'_> {
+    /// Reuse the canonical, credential-sensitive identity for local pacing.
+    pub(crate) fn identity(&self) -> [u8; 32] {
+        self.key
+    }
+
     fn marker(&self) -> String {
         format!("bep31.never.{}", hex::encode(self.key))
     }

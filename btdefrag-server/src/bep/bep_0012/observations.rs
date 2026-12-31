@@ -259,6 +259,47 @@ async fn spock_bep_0012_pace() {
 }
 
 #[tokio::test]
+#[ignore = "requires spock"]
+async fn spock_bep_0012_backoff() {
+    use crate::tracker::TrackerSchedule;
+    use tokio::time::{self, Duration};
+
+    let trackers = Trackers::listen().await;
+    let mut session = trackers.session(&[&[0], &[2]], Discovery::Public);
+    let mut schedule = TrackerSchedule::default();
+    let mut trace = vec![json!({"state":{"contacted":trackers.drain()}})];
+    // Fail through the cap, recover and fail once more to observe the reset.
+    for (elapsed, online) in [
+        (0u64, false),
+        (0, true),
+        (1, false),
+        (1, true),
+        (1, false),
+        (3, true),
+        (1, false),
+        (8, false),
+        (15, true),
+        (1, false),
+        (16, true),
+        (0, false),
+        (0, true),
+        (1, true),
+    ] {
+        time::pause();
+        time::advance(Duration::from_secs((elapsed * 1800).max(5))).await;
+        time::resume();
+        trackers
+            .available
+            .store(4 | u8::from(online), Ordering::SeqCst);
+        let event = session.event();
+        let notice = schedule.next(&mut session, event, 0, 0, None).await;
+        assert!(matches!(notice, Some(Announcement::Response { .. })));
+        trace.push(json!({"action":"announce","args":[elapsed,online],"state":{"contacted":trackers.drain()}}));
+    }
+    conformance::trace_model("bep_0012_backoff", 12, trace);
+}
+
+#[tokio::test]
 async fn silent_udp_tracker_does_not_hold_a_swarm_or_keep_retrying_after_shutdown()
 -> anyhow::Result<()> {
     use crate::db::own::OwnDb;

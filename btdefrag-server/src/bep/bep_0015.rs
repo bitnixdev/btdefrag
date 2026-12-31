@@ -4,7 +4,7 @@
 mod transaction;
 
 use crate::bep::bep_0007::{AnnounceSources, TrackerAddresses};
-use crate::tracker::{AnnounceRequest, AnnounceResponse, Registration};
+use crate::tracker::{AnnounceRequest, AnnounceResponse, Registration, TrackerProblem};
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::collections::VecDeque;
@@ -144,7 +144,10 @@ impl Connections {
                         .await;
                         return Ok(reply);
                     }
-                    Some(Transition::Error(reason)) => bail!("UDP tracker error: {reason}"),
+                    Some(Transition::Error(reason)) => {
+                        return Err(TrackerProblem::Rejected)
+                            .context(format!("UDP tracker error: {reason}"));
+                    }
                 }
             }
             // A sibling source succeeded. This source had the full native

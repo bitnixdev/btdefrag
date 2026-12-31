@@ -127,10 +127,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub(super) fn retry(self, now: Instant) -> Result<Self> {
-        ensure!(
-            self.attempt < 8,
-            "UDP tracker timed out after eight retries"
-        );
+        ensure!(self.attempt < 8, super::TrackerProblem::Timeout);
         Ok(Self {
             attempt: self.attempt + 1,
             ..Self::begin(self.request, self.lease, now)

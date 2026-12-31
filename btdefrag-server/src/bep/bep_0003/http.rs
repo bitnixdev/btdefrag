@@ -9,7 +9,9 @@ use std::net::SocketAddr;
 use crate::bep::bep_0007::{AnnounceSources, TrackerAddresses};
 use crate::bep::bep_0031::{TrackerFailure, TrackerQuery};
 use crate::bep::{bep_0003::bencode::Bencoded, bep_0023::TrackerPeers};
-use crate::tracker::{AnnounceEvent, AnnounceRequest, AnnounceResponse, Registration};
+use crate::tracker::{
+    AnnounceEvent, AnnounceRequest, AnnounceResponse, Registration, TrackerProblem,
+};
 
 impl AnnounceEvent {
     fn as_str(&self) -> Option<&'static str> {
@@ -195,7 +197,7 @@ impl TrackerBody for reqwest::Response {
     async fn tracker_body(mut self) -> Result<Vec<u8>> {
         const LIMIT: usize = 1024 * 1024;
         let length = self.content_length().unwrap_or(0);
-        anyhow::ensure!(length <= LIMIT as u64, "oversized tracker response");
+        anyhow::ensure!(length <= LIMIT as u64, TrackerProblem::InvalidResponse);
         let mut bytes = Vec::with_capacity(length as usize);
         while let Some(chunk) = self
             .chunk()
@@ -205,7 +207,7 @@ impl TrackerBody for reqwest::Response {
         {
             anyhow::ensure!(
                 chunk.len() <= LIMIT - bytes.len(),
-                "oversized tracker response"
+                TrackerProblem::InvalidResponse
             );
             bytes.extend_from_slice(&chunk);
         }
@@ -214,7 +216,7 @@ impl TrackerBody for reqwest::Response {
             return Err(failure.into());
         }
         if !self.status().is_success() {
-            bail!("tracker returned HTTP {}", self.status());
+            bail!(TrackerProblem::Http(self.status().as_u16()));
         }
         Ok(bytes)
     }
@@ -359,10 +361,10 @@ impl AnnounceResponse {
         }
 
         let resp: TrackerResponse =
-            serde_bencode::from_bytes(data).context("failed to parse tracker bencoded response")?;
+            serde_bencode::from_bytes(data).context(TrackerProblem::InvalidResponse)?;
 
         if let Some(ref failure) = resp.failure_reason {
-            bail!("tracker failure: {failure}");
+            return Err(TrackerProblem::Rejected).context(format!("tracker failure: {failure}"));
         }
 
         let advertised = resp.interval.filter(|&delay| delay > 0);

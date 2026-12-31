@@ -10,12 +10,12 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+pub use crate::tracker::sanitize_tracker_url;
 use anyhow::{Context, Result, ensure};
 use log::{info, warn};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 use crate::bep::bep_0009::{Magnet, MetadataIdentity};
 use crate::db::own::{OwnDb, PendingMagnetState, TorrentRow, TorrentState};
@@ -416,21 +416,6 @@ fn display_name_for(magnet: &Magnet, fallback_hex: &str) -> String {
         .find(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| fallback_hex.to_owned())
-}
-
-/// Strip userinfo, path passkeys, query strings, and fragments from a tracker URL
-/// so credentials/passkeys are never exposed in API or UI responses.
-pub fn sanitize_tracker_url(raw: &str) -> Option<String> {
-    let mut url = Url::parse(raw).ok()?;
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    let host = url.host_str()?;
-    Some(match url.port() {
-        Some(port) => format!("{}://{host}:{port}", url.scheme()),
-        None => format!("{}://{host}", url.scheme()),
-    })
 }
 
 /// Extract display-safe tracker URLs from a magnet URI.

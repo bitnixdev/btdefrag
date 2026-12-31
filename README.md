@@ -88,6 +88,12 @@ For the web UI at `http://[::1]:3000/`, run a Nix build (`nix build .#btdefrag-s
 
 Run `btdefrag-server --help` and `btdefrag --help` for all flags and subcommands.
 
+### Reading server logs
+
+One failed announce round can cover several tracker tiers. The warning shows a swarm hash prefix, event, failure count, next attempt and up to five endpoints with causes and timings. Set `RUST_LOG=info,btdefrag_server::tracker=debug` to see successful failovers and additional failures. Logs omit tracker credentials, paths, queries and free-form rejection text.
+
+During scheduled announces, a failed endpoint waits 30 minutes, then 1, 2, 4 and at most 8 hours between attempts. A successful response clears its delay. Other tiers keep their own schedules. Restarting the swarm clears temporary delays. Explicit BEP 31 retry instructions take precedence, including permanent refusals that survive restart when retry storage is enabled.
+
 ### Explore the sample library
 
 Run `nix run .#btdefrag-ui-preview` and open [Browse](http://127.0.0.1:8080/?preview=browse). Set `PORT` to choose another port. The preview uses the Browse toolbar across all three views and runs entirely on sample data. Pause and Resume affect one sample file across torrents until reload.

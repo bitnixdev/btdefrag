@@ -1,5 +1,5 @@
 //! BEP 7 tracker announces from eligible listener addresses and compact IPv6 lists.
-use crate::tracker::AnnounceResponse;
+use crate::tracker::{AnnounceResponse, TrackerProblem};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -114,8 +114,8 @@ impl TrackerAddresses {
         // A host/port tuple accepts raw IPv6 literals without ambiguous colons.
         let addresses = tokio::net::lookup_host((host, port))
             .await
-            .context("DNS resolution failed for tracker")?;
-        Self::first_per_family(addresses).context("tracker has no resolvable addresses")
+            .context(TrackerProblem::Dns)?;
+        Self::first_per_family(addresses).context(TrackerProblem::Dns)
     }
 
     fn destination(&self, source: IpAddr) -> Option<SocketAddr> {
@@ -154,7 +154,7 @@ impl TrackerAddresses {
                 (Ok(a), Err(_)) => Ok(a),
                 (Err(_), b) => b,
             })
-            .context("tracker address family unavailable on peer listener")?
+            .context(TrackerProblem::AddressFamily)?
     }
 }
 

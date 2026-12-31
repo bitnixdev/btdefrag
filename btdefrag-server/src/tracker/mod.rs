@@ -1,5 +1,9 @@
 //! Shared announce data and transport selection.
 pub mod extra;
+mod failures;
+pub(crate) use failures::TrackerProblem;
+pub use failures::sanitize_tracker_url;
+use failures::{Cooldowns, FailedRound};
 
 pub use extra::{
     DEFAULT_REFRESH_INTERVAL, ExtraTrackerSnapshot, ExtraTrackerSourceStatus, ExtraTrackers,
@@ -572,7 +576,8 @@ impl TrackerSession {
         left: u64,
     ) -> futures::stream::BoxStream<'static, Contact> {
         use futures::StreamExt;
-        let mut combined = self.contacts(event, uploaded, downloaded, left, 0);
+        let mut combined =
+            self.contacts(event, uploaded, downloaded, left, 0, Cooldowns::default());
         if self.cache_enabled() && (!event.registered_only() || self.cache.is_some()) {
             combined = futures::stream::select(
                 combined,
@@ -597,6 +602,7 @@ impl TrackerSession {
         downloaded: u64,
         left: u64,
         start: usize,
+        cooldowns: Cooldowns,
     ) -> futures::stream::BoxStream<'static, Contact> {
         use futures::StreamExt;
         let access = self.access.clone();
@@ -618,6 +624,7 @@ impl TrackerSession {
             // A concurrent private session already tried the alternatives.
             let current_only = changed_elsewhere || event.registered_only();
             let mut earliest = RetryAt::Never;
+            let mut failures = FailedRound::default();
             for (tier, original) in round.candidates(endpoints, current_only) {
                 // Reject conflicting metainfo parameters before DNS lookup or
                 // expiring the private peer scope for this candidate.
@@ -630,7 +637,7 @@ impl TrackerSession {
                 }
                 for tracker_url in targets {
                     let query = client.retries.announce(&tracker_url, info_hash);
-                    if let Some(at) = query.deferred().await {
+                    if let Some(at) = cooldowns.deferred(&query).await {
                         earliest = earliest.min(at);
                         continue;
                     }
@@ -643,25 +650,29 @@ impl TrackerSession {
                     if event == AnnounceEvent::Started {
                         yield Contact::Registering(registration.clone());
                     }
+                    let started = tokio::time::Instant::now();
                     match client.announce(&request, round.is_private(), &query, &registration).await {
                         Ok(response) => {
+                            cooldowns.reset(&query);
+                            failures.report(info_hash, event, Some(tier), earliest);
                             yield Contact::Accepted { tier, original, url: request.tracker_url, response };
                             return;
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            let elapsed = started.elapsed();
+                            let retry = cooldowns.failed(&query).await;
+                            earliest = earliest.min(retry);
+                            failures.record(tier, &request.tracker_url, &error, retry, elapsed);
                             // A closing swarm may collect this reply but must
                             // never continue into another candidate.
                             if event == AnnounceEvent::Started {
                                 yield Contact::Registering(Registration::default());
                             }
-                            let retry = query.deferred().await
-                                .unwrap_or_else(|| RetryAt::after(DEFAULT_INTERVAL));
-                            earliest = earliest.min(retry);
-                            log::warn!("tracker announce (tier {tier}) failed");
                         }
                     }
                 }
             }
+            failures.report(info_hash, event, None, earliest);
             yield Contact::Wait(earliest);
         }
         .boxed()
@@ -780,6 +791,7 @@ enum ExtraOutcome {
 #[derive(Default)]
 pub(crate) struct TrackerSchedule {
     completed: bool,
+    cooldowns: Cooldowns,
     tiers: Schedule,
     cache: Schedule,
     extra: ExtraSchedule,
@@ -858,7 +870,7 @@ impl TrackerSchedule {
             let tiers_busy = self.tiers.pending.is_some()
                 || (self.tiers.deadline.is_none() && session.list.depth() > 0);
             let result = tokio::select! {
-                value = self.tiers.next(session, session.list.depth(), |start| session.contacts(event, uploaded, downloaded, left, start)) => value,
+                value = self.tiers.next(session, session.list.depth(), |start| session.contacts(event, uploaded, downloaded, left, start, self.cooldowns.clone())) => value,
                 value = self.cache.next(session, 0, |_| session.cache_contacts(event, uploaded, downloaded, left)), if session.cache_enabled() => value,
                 value = self.extra.next(session, event, uploaded, downloaded, left, tiers_busy), if session.extra_enabled() => value,
             };
