@@ -201,8 +201,18 @@ pub(super) async fn resolve(
         reads: failures,
     };
     let job = match scope {
-        Scope::Admitted(_, id) => format!("attempt={id}"),
-        Scope::Attachment(_) => "scope=attachment".to_owned(),
+        Scope::Admitted { id, topic, .. } => {
+            format!(
+                "scope=manifest attempt={id} swarm={}",
+                hex::encode(&topic[..6])
+            )
+        }
+        Scope::Attachment { id, topic, .. } => {
+            format!(
+                "scope=attachment attempt={id} swarm={}",
+                hex::encode(&topic[..6])
+            )
+        }
         Scope::Current => "scope=current".to_owned(),
     };
     let matching = search_pages(db, proof, targets, workers, capacity, scope, &progress);
@@ -236,7 +246,7 @@ async fn search_pages(
         return Ok(HashMap::new());
     };
     let start = range;
-    let mut prefix = if matches!(scope, Scope::Admitted(..))
+    let mut prefix = if matches!(scope, Scope::Admitted { .. })
         && search.targets[0].proof.fixed_coverage()
         && !failures.incomplete()
     {

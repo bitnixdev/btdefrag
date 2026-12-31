@@ -16,8 +16,16 @@ pub(crate) struct Candidate {
 #[derive(Clone, Copy)]
 pub(crate) enum Scope {
     Current,
-    Admitted(Option<i64>, i64),
-    Attachment(Option<i64>),
+    Admitted {
+        last: Option<i64>,
+        id: i64,
+        topic: [u8; 20],
+    },
+    Attachment {
+        last: Option<i64>,
+        id: i64,
+        topic: [u8; 20],
+    },
 }
 
 impl Scope {
@@ -27,7 +35,7 @@ impl Scope {
     pub(super) fn ceiling(self) -> Option<i64> {
         match self {
             Self::Current => None,
-            Self::Admitted(last, _) | Self::Attachment(last) => last,
+            Self::Admitted { last, .. } | Self::Attachment { last, .. } => last,
         }
     }
 }
@@ -54,7 +62,7 @@ impl OwnDb {
                     .fetch_one(&self.pool)
                     .await?
             }
-            Scope::Admitted(last, _) | Scope::Attachment(last) => last,
+            _ => scope.ceiling(),
         };
         Ok(last.map(|last_location| Range {
             after: (min_size, i64::MIN, i64::MIN),
@@ -67,7 +75,7 @@ impl OwnDb {
 
 impl Scope {
     pub(crate) async fn checkpoint(self, db: &OwnDb) -> Result<Option<String>> {
-        let Self::Admitted(_, id) = self else {
+        let Self::Admitted { id, .. } = self else {
             return Ok(None);
         };
         Ok(
@@ -79,7 +87,7 @@ impl Scope {
     }
 
     pub(crate) async fn save(self, db: &OwnDb, data: String) -> Result<()> {
-        let Self::Admitted(_, id) = self else {
+        let Self::Admitted { id, .. } = self else {
             anyhow::bail!("no manifest attempt")
         };
         let mut writer = db.scan_writer().await?;

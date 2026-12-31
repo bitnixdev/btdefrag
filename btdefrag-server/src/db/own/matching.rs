@@ -667,7 +667,11 @@ impl CheckedBindings {
 
 impl Attempt {
     pub(crate) fn attachment_scope(&self) -> super::candidates::Scope {
-        super::candidates::Scope::Attachment(self.last_location)
+        super::candidates::Scope::Attachment {
+            last: self.last_location,
+            id: self.id,
+            topic: self.topic,
+        }
     }
 
     pub(crate) async fn cancel_attachment(&self, db: &OwnDb) -> Result<()> {
@@ -683,7 +687,11 @@ impl Attempt {
     }
 
     pub(crate) fn candidates(&self) -> super::candidates::Scope {
-        super::candidates::Scope::Admitted(self.last_location, self.id)
+        super::candidates::Scope::Admitted {
+            last: self.last_location,
+            id: self.id,
+            topic: self.topic,
+        }
     }
 
     pub(crate) async fn check(

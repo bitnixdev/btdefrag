@@ -90,7 +90,7 @@ Run `btdefrag-server --help` and `btdefrag --help` for all flags and subcommands
 
 ### Reading server logs
 
-While a non-exact match runs, the server samples its progress every 30 seconds. Look for `attempt`, `phase`, `pages` and `checked`. In the probe phase, `active_workers=0` can mean a wait for capacity. A worker holding the same `location_ids` can still be making progress. Compare `read_bytes` (including cached reads) with `index_hash_bytes` (including overlapping pieces). A warning reports how long the sample has stayed unchanged. The server keeps the original operation running.
+The server samples `matching.non_exact` every 30 seconds. This search can run alongside a directory scan and continue after registration finishes. Use `swarm` and `attempt` to follow a single torrent import or recovery (`scope=manifest`) or attachment (`scope=attachment`). Compare `phase`, `pages` and `checked` across samples. In the probe phase, `active_workers=0` can mean a wait for capacity. A worker holding the same `location_ids` can still be making progress. Compare `read_bytes` (including cached reads) with `index_hash_bytes` (including overlapping pieces). A warning reports how long the sample has stayed unchanged. The server keeps the original operation running.
 
 Slow peer count and settings writes show `admission_ms` waiting behind other writers, `pool_ms` waiting for a connection and `execution_ms` in SQLite, including lock waits and commit.
 
