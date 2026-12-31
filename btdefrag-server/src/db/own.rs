@@ -1024,6 +1024,7 @@ impl OwnDb {
              LEFT JOIN torrent_memberships tm
                  ON tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index
              WHERE tm.id IS NULL
+               AND tf.size > 0
                AND NOT EXISTS(SELECT 1 FROM manifest_matches m WHERE m.info_hash=tf.info_hash AND m.recoverable=1)
                AND mf.paused = 0
                AND COALESCE(tf.disk_path, '') = ''
@@ -2739,6 +2740,7 @@ impl OwnDb {
         for (file_index, path, size, stored_disk_path, is_padding) in rows {
             let disk_path = match stored_disk_path.filter(|p| !p.is_empty()) {
                 Some(p) => p,
+                None if size == 0 => String::new(),
                 None => {
                     // Fallback: look up via live unpaused memberships
                     let membership_path = sqlx::query_scalar::<_, String>(

@@ -1,4 +1,42 @@
 use super::*;
+
+#[tokio::test]
+async fn empty_entries_require_their_own_path_even_when_empty_copies_exist() -> Result<()> {
+    let mut catalog = test_catalog().await;
+    let dir = TempDir::new()?;
+    let root = dir.path().canonicalize()?;
+    for name in ["unrelated", "another"] {
+        let path = root.join(name);
+        std::fs::write(&path, [])?;
+        catalog.register_file(&path).await?;
+    }
+    std::fs::write(root.join("a"), [])?;
+    let meta = Metainfo::restore(
+        b"d5:filesld6:lengthi0e4:pathl1:aeed6:lengthi0e4:pathl1:bee\
+        d6:lengthi5e4:pathl1:ceee4:name7:Example12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrste",
+        vec![],
+        vec![],
+    )?;
+    let hash = meta.info_hash;
+    catalog
+        .register_metainfo(meta, None, root.to_str(), None)
+        .await?;
+    let layout = catalog
+        .db
+        .get_torrent_layout(&hash, TorrentVersion::V1Only, 16384)
+        .await?;
+    assert_eq!(layout.files[0].disk_path, root.join("a"));
+    assert!(layout.files[1].disk_path.as_os_str().is_empty());
+    assert!(catalog.db.find_unresolved_torrent_files().await?.is_empty());
+    assert_eq!(catalog.reconcile_memberships().await?, 0);
+    let available = catalog.db.get_torrent_inactive_files(&hash).await?;
+    assert_eq!(
+        available.iter().map(|f| f.file_index).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn exact_probes_yield_between_aliases_and_stop_at_the_first_complete_copy() -> Result<()> {
     use crate::storage::resolve::CandidateReads;

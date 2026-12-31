@@ -1433,10 +1433,12 @@ impl SeedCatalog {
                     }
                 }
             } else {
-                warn!(
-                    "unresolved torrent file {:?} (size={}) — no matching managed file",
-                    fm.path, fm.size
-                );
+                if fm.size > 0 {
+                    warn!(
+                        "unresolved torrent file {:?} (size={}) — no matching managed file",
+                        fm.path, fm.size
+                    );
+                }
                 String::new()
             };
 

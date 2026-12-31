@@ -216,7 +216,7 @@ impl ManifestSearch {
             let current_offset = running_offset;
             running_offset += fm.size;
             file_offsets.push(current_offset);
-            if fm.is_padding() || fm.is_symlink() {
+            if fm.size == 0 || fm.is_padding() || fm.is_symlink() {
                 continue;
             }
             let matched = self
@@ -311,7 +311,9 @@ impl ManagedCandidates {
         file_size: i64,
         hinted: Option<(&crate::db::own::hints::SeedCandidates, &str)>,
     ) -> Result<Option<(i64, String, MatchOutcome)>> {
-        if proof.is_synthetic(file_index) {
+        // Empty files have no distinguishing bytes. Only an explicit path
+        // can bind one, never an arbitrary alias of the empty digest.
+        if file_size == 0 || proof.is_synthetic(file_index) {
             return Ok(None);
         }
         let Some(range) = self
