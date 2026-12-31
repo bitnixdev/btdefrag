@@ -10,6 +10,54 @@ use checkpoint::Prefix;
 use futures::{StreamExt, stream};
 use std::cmp::Reverse;
 use std::path::Path;
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct Activity {
+    phase: &'static str,
+    pages: usize,
+    paths: usize,
+    checked: usize,
+    active: usize,
+    winners: usize,
+    replay: bool,
+}
+
+// The observer samples the async cursor and the blocking probes together.
+// No path, proof, or progress channel is retained for individual candidates.
+#[derive(Clone)]
+struct Progress {
+    activity: Arc<Mutex<Activity>>,
+    reads: Arc<CandidateReads>,
+}
+
+impl Progress {
+    fn update(&self, change: impl FnOnce(&mut Activity)) {
+        change(&mut self.activity.lock().unwrap());
+    }
+
+    fn working<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.update(|a| a.active += 1);
+        let result = work();
+        self.update(|a| a.active -= 1);
+        result
+    }
+
+    fn sample(&self, targets: usize) -> String {
+        let a = self.activity.lock().unwrap();
+        format!(
+            "phase={} targets={targets} pages={} paths={} checked={} active_workers={} read_bytes={} matches={} replay={}",
+            a.phase,
+            a.pages,
+            a.paths,
+            a.checked,
+            a.active,
+            self.reads.bytes(),
+            a.winners,
+            a.replay
+        )
+    }
+}
 
 struct Search {
     index: PieceIndex,
@@ -57,10 +105,11 @@ impl Search {
     ) -> (Arc<Candidate>, Vec<(i32, MatchOutcome)>) {
         let path = Path::new(&candidate.path);
         let mut matches = Vec::new();
-        let hits = self.index.try_match_candidate_sync(
+        let hits = self.index.match_reporting(
             path,
             candidate.size,
             candidate.v2_pieces_root.as_deref(),
+            failures,
         );
         let Some(hits) = failures.checked(path, hits) else {
             return (candidate, matches);
@@ -73,7 +122,7 @@ impl Search {
             let Some(outcome) = failures.checked(
                 path,
                 t.proof
-                    .try_verify_path_sync(t.file_index, t.file_offset, t.file_size, path),
+                    .verify_reporting(t.file_index, t.file_offset, t.file_size, path, failures),
             ) else {
                 continue;
             };
@@ -112,12 +161,40 @@ pub(super) async fn resolve(
     scope: crate::db::own::candidates::Scope,
     failures: Arc<CandidateReads>,
 ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
+    let progress = Progress {
+        activity: Arc::new(Mutex::new(Activity {
+            phase: "index",
+            ..Activity::default()
+        })),
+        reads: failures,
+    };
+    let matching = search_pages(db, proof, targets, workers, capacity, scope, &progress);
+    crate::storage::scan::observe_progress("matching.non_exact", matching, || {
+        progress.sample(targets.len())
+    })
+    .await
+}
+
+async fn search_pages(
+    db: &OwnDb,
+    proof: &Arc<CandidateProof>,
+    targets: &[(i32, i64, i64)],
+    workers: usize,
+    capacity: &crate::storage::capacity::IngestCapacity,
+    scope: crate::db::own::candidates::Scope,
+    progress: &Progress,
+) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
+    let failures = &progress.reads;
     let specs = targets.to_vec();
     let proof = proof.clone();
-    let Some((search, min, max)) = capacity.probe(move || Search::build(proof, specs)).await?
+    let build = progress.clone();
+    let Some((search, min, max)) = capacity
+        .probe(move || build.working(|| Search::build(proof, specs)))
+        .await?
     else {
         return Ok(HashMap::new());
     };
+    progress.update(|a| a.phase = "range");
     let Some(mut range) = db.candidate_range(min, max, scope).await? else {
         return Ok(HashMap::new());
     };
@@ -132,10 +209,14 @@ pub(super) async fn resolve(
     };
     let search = Arc::new(search);
     let mut winners = HashMap::<i32, Winner>::new();
-    let mut checked = 0usize;
     loop {
-        let page = range.page(db).await?;
         let replay = prefix.as_ref().is_some_and(Prefix::replaying);
+        progress.update(|a| {
+            a.phase = "page";
+            a.replay = replay;
+            a.winners = winners.len();
+        });
+        let page = range.page(db).await?;
         let Some(last) = page.last() else {
             if replay {
                 prefix = Some(Prefix::new(&search, None));
@@ -150,6 +231,11 @@ pub(super) async fn resolve(
         // Exact sizes were already checked. A size exact for one target
         // might still be a truncated copy of another.
         let page: Vec<_> = page.into_iter().map(Arc::new).collect();
+        progress.update(|a| {
+            a.phase = "stat";
+            a.pages += 1;
+            a.paths += page.len();
+        });
         let before = if prefix.is_some() {
             checkpoint::stamp(&page).await?
         } else {
@@ -162,16 +248,16 @@ pub(super) async fn resolve(
             })
             .cloned()
             .collect::<Vec<_>>();
+        progress.update(|a| a.phase = "probe");
         let mut work = stream::iter(candidates)
             .map(|candidate| {
                 let search = search.clone();
-                let failures = failures.clone();
-                capacity.probe(move || search.check(candidate, &failures))
+                let probe = progress.clone();
+                capacity.probe(move || probe.working(|| search.check(candidate, &probe.reads)))
             })
             .buffer_unordered(workers);
         while let Some(result) = work.next().await {
             let (source, hits) = result?;
-            checked += 1;
             for (index, outcome) in hits {
                 let next = Winner {
                     source: source.clone(),
@@ -184,14 +270,19 @@ pub(super) async fn resolve(
                     winners.insert(index, next);
                 }
             }
+            progress.update(|a| {
+                a.checked += 1;
+                a.winners = winners.len();
+            });
         }
         drop(work);
-        if let Some(progress) = &mut prefix {
+        if let Some(checkpoint) = &mut prefix {
+            progress.update(|a| a.phase = "recheck");
             let valid = if let Some(stamp) = before
                 && !failures.incomplete()
                 && checkpoint::stamp(&page).await? == Some(stamp)
             {
-                progress.accept(cursor, stamp, &winners)
+                checkpoint.accept(cursor, stamp, &winners)
             } else {
                 false
             };
@@ -207,13 +298,15 @@ pub(super) async fn resolve(
                     range = start;
                 }
             } else if !replay {
-                scope.save(db, progress.saved(cursor, &winners)?).await?;
+                progress.update(|a| a.phase = "checkpoint");
+                scope.save(db, checkpoint.saved(cursor, &winners)?).await?;
             }
         }
     }
+    progress.update(|a| a.phase = "done");
     log::debug!(
-        "ingest non_exact targets={} checked={checked} workers={workers}",
-        search.targets.len()
+        "ingest non_exact workers={workers} {}",
+        progress.sample(search.targets.len())
     );
     Ok(winners
         .into_iter()

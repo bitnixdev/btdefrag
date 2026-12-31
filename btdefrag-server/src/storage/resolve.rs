@@ -95,11 +95,35 @@ fn zero_merkle_slice(len: usize, piece_length: u64, file_size: u64) -> [u8; 32] 
 #[derive(Default)]
 pub(crate) struct CandidateReads {
     checks: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
     retryable: std::sync::atomic::AtomicUsize,
     permanent: std::sync::atomic::AtomicUsize,
 }
 
 impl CandidateReads {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn opened(&self, path: &Path) -> std::io::Result<impl Read + Seek + '_> {
+        struct Measured<'a>(std::fs::File, &'a CandidateReads);
+        impl Read for Measured<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1
+                    .bytes
+                    .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl Seek for Measured<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        Ok(Measured(std::fs::File::open(path)?, self))
+    }
+
     /// Count completed probes and proof checks, including unsuccessful reads.
     /// Multiple checks may be needed for the same disk path.
     pub(crate) fn checks(&self) -> u64 {
@@ -465,6 +489,23 @@ impl CandidateProof {
         file_size: i64,
         disk_path: &Path,
     ) -> std::io::Result<MatchOutcome> {
+        self.verify_reporting(
+            file_index,
+            file_offset,
+            file_size,
+            disk_path,
+            &CandidateReads::default(),
+        )
+    }
+
+    pub(crate) fn verify_reporting(
+        &self,
+        file_index: i32,
+        file_offset: i64,
+        file_size: i64,
+        disk_path: &Path,
+        reads: &CandidateReads,
+    ) -> std::io::Result<MatchOutcome> {
         if self.is_synthetic(file_index) {
             return Ok(MatchOutcome::Mismatch);
         }
@@ -475,7 +516,14 @@ impl CandidateProof {
         let Ok(disk_size) = i64::try_from(meta.len()) else {
             return Ok(MatchOutcome::Mismatch);
         };
-        self.verify_extent(file_index, file_offset, file_size, disk_path, disk_size)
+        self.verify_extent(
+            file_index,
+            file_offset,
+            file_size,
+            disk_path,
+            disk_size,
+            reads,
+        )
     }
 
     // A short file is a valid candidate. A short read *within* its observed
@@ -487,6 +535,7 @@ impl CandidateProof {
         file_size: i64,
         disk_path: &Path,
         disk_size: i64,
+        reads: &CandidateReads,
     ) -> std::io::Result<MatchOutcome> {
         if file_size == 0 {
             return Ok(if disk_size == 0 {
@@ -521,7 +570,7 @@ impl CandidateProof {
             } else {
                 0
             };
-            let mut file = std::fs::File::open(disk_path)?;
+            let mut file = reads.opened(disk_path)?;
             let mut verified = 0u32;
             let mut verified_nonzero = 0u32;
             for local_idx in 0..count {
@@ -568,7 +617,7 @@ impl CandidateProof {
         if piece_result.is_none() && !self.v1_hashes.is_empty() {
             let contained = self.contained_pieces(file_offset, file_size);
             if !contained.is_empty() {
-                let mut file = std::fs::File::open(disk_path)?;
+                let mut file = reads.opened(disk_path)?;
                 let total = contained.len() as u32;
                 let covered_bytes: u64 = contained.iter().map(|&(_, _, len)| len as u64).sum();
                 let covers_entire_file = covered_bytes == file_size as u64;
@@ -608,7 +657,7 @@ impl CandidateProof {
                 if piece_len == 0 || piece_len > MAX_PIECE as usize {
                     return Ok(MatchOutcome::Mismatch);
                 }
-                let mut file = std::fs::File::open(disk_path)?;
+                let mut file = reads.opened(disk_path)?;
                 let mut leaves = Vec::with_capacity(tree.piece_count() as usize);
                 let mut remaining = file_size as usize;
                 let mut any_nonzero = false;
@@ -641,7 +690,7 @@ impl CandidateProof {
                     .filter(|(idx, _, _)| tree.authenticated_leaf(*idx).is_some())
                     .collect();
                 if !auth_contained.is_empty() {
-                    let mut file = std::fs::File::open(disk_path)?;
+                    let mut file = reads.opened(disk_path)?;
                     let mut verified = 0u32;
                     let mut verified_nonzero = 0u32;
                     for (piece_idx, read_offset, len) in auth_contained {
@@ -676,8 +725,8 @@ impl CandidateProof {
 
         // 4. BEP 47 per-file SHA-1 attribute hint (if present).
         if let Some(&expected_sha1) = self.sha1_hints.get(&file_index) {
-            let hint_matches =
-                exact_size && file_sha1(disk_path, disk_size as u64)? == expected_sha1;
+            let hint_matches = exact_size
+                && file_sha1(reads.opened(disk_path)?, disk_size as u64)? == expected_sha1;
             match piece_result {
                 Some((verified, verified_nonzero, total, _)) => {
                     if verified == total && total > 0 && hint_matches {
@@ -1129,9 +1178,19 @@ impl PieceIndex {
         disk_size: i64,
         v2_root: Option<&[u8]>,
     ) -> std::io::Result<Vec<usize>> {
+        self.match_reporting(disk_path, disk_size, v2_root, &CandidateReads::default())
+    }
+
+    pub(crate) fn match_reporting(
+        &self,
+        disk_path: &Path,
+        disk_size: i64,
+        v2_root: Option<&[u8]>,
+        reads: &CandidateReads,
+    ) -> std::io::Result<Vec<usize>> {
         let start = std::time::Instant::now();
         let mut cost = CandidateCost::default();
-        let result = self.measure_candidate(disk_path, disk_size, v2_root, &mut cost);
+        let result = self.measure_candidate(disk_path, disk_size, v2_root, &mut cost, reads);
         log::debug!(
             "ingest candidate size={disk_size} {cost:?} hits={:?} elapsed_us={}",
             result.as_ref().ok().map(Vec::len),
@@ -1146,6 +1205,7 @@ impl PieceIndex {
         disk_size: i64,
         v2_root: Option<&[u8]>,
         cost: &mut CandidateCost,
+        reads: &CandidateReads,
     ) -> std::io::Result<Vec<usize>> {
         let mut hits = BTreeSet::new();
 
@@ -1195,7 +1255,7 @@ impl PieceIndex {
             return Ok(hits.into_iter().collect());
         }
 
-        let mut file = std::fs::File::open(disk_path)?;
+        let mut file = reads.opened(disk_path)?;
 
         // V2 / Hybrid full-piece scan (always offset 0 aligned).
         for (&piece_len, bucket) in &self.v2_buckets {
@@ -1428,9 +1488,8 @@ impl PieceIndex {
     }
 }
 
-fn file_sha1(path: &Path, expected: u64) -> std::io::Result<[u8; 20]> {
+fn file_sha1(mut file: impl Read, expected: u64) -> std::io::Result<[u8; 20]> {
     let mut bytes = 0;
-    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha1::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -1498,7 +1557,7 @@ mod tests {
             // Same physical bytes after a stat of the original full file.
             assert_eq!(
                 proof
-                    .verify_extent(0, 0, 32768, &path, 32768)
+                    .verify_extent(0, 0, 32768, &path, 32768, &CandidateReads::default())
                     .unwrap_err()
                     .kind(),
                 ErrorKind::UnexpectedEof
@@ -1507,7 +1566,7 @@ mod tests {
         let hint =
             CandidateProof::v1(16384, 32768, vec![]).with_sha1_hint(0, Sha1::digest(&data).into());
         assert_eq!(
-            hint.verify_extent(0, 0, 32768, &path, 32768)
+            hint.verify_extent(0, 0, 32768, &path, 32768, &CandidateReads::default())
                 .unwrap_err()
                 .kind(),
             ErrorKind::ResourceBusy
@@ -2322,7 +2381,9 @@ mod tests {
 
         for (expected_tid, path, size) in files {
             let mut cost = CandidateCost::default();
-            let hits = index.measure_candidate(&path, size, None, &mut cost)?;
+            let reads = CandidateReads::default();
+            let hits = index.measure_candidate(&path, size, None, &mut cost, &reads)?;
+            assert_eq!(reads.bytes(), cost.read);
             assert_eq!(cost.full_piece_lengths, 1);
             assert_eq!(cost.alignments, 3);
             assert!(cost.hashed > cost.read, "{cost:?}");

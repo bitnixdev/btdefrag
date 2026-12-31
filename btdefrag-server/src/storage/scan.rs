@@ -29,21 +29,51 @@ enum ScanInput<'a> {
 /// Sample the wait independently of the operation's own progress notifications.
 /// Keep polling the same future: a slow operation is never cancelled or restarted.
 pub(crate) async fn observe_ingest<T>(stage: &'static str, work: impl Future<Output = T>) -> T {
+    observe_progress(stage, work, String::new).await
+}
+
+/// Compare snapshots of the running operation. A heartbeat alone does not
+/// establish that any work was done during the last interval.
+pub(crate) async fn observe_progress<T>(
+    stage: &'static str,
+    work: impl Future<Output = T>,
+    sample: impl Fn() -> String,
+) -> T {
     let start = tokio::time::Instant::now();
+    let mut last_change = start;
+    let mut previous = sample();
     tokio::pin!(work);
     loop {
         match tokio::time::timeout(Duration::from_secs(30), &mut work).await {
             Ok(result) => {
-                log::debug!(
-                    "ingest stage={stage} elapsed_ms={}",
-                    start.elapsed().as_millis()
-                );
+                if !previous.is_empty() && start.elapsed() >= Duration::from_secs(30) {
+                    let current = sample();
+                    info!(
+                        "ingest finished stage={stage} elapsed_s={} {current}",
+                        start.elapsed().as_secs()
+                    );
+                } else {
+                    log::debug!(
+                        "ingest stage={stage} elapsed_ms={}",
+                        start.elapsed().as_millis()
+                    );
+                }
                 return result;
             }
-            Err(_) => log::warn!(
-                "ingest waiting stage={stage} elapsed_s={}",
-                start.elapsed().as_secs()
-            ),
+            Err(_) => {
+                let current = sample();
+                let elapsed = start.elapsed().as_secs();
+                if current == previous {
+                    log::warn!(
+                        "ingest waiting stage={stage} elapsed_s={elapsed} unchanged_s={} {current}",
+                        last_change.elapsed().as_secs()
+                    );
+                } else {
+                    info!("ingest progress stage={stage} elapsed_s={elapsed} {current}");
+                    previous = current;
+                    last_change = tokio::time::Instant::now();
+                }
+            }
         }
     }
 }
@@ -587,6 +617,28 @@ mod tests {
         }
         tx.send(42).unwrap();
         assert_eq!(task.await.unwrap().unwrap(), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_samples_cover_busy_and_idle_intervals_without_restarting_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let completed = AtomicUsize::new(0);
+        let samples = std::sync::Mutex::new(Vec::new());
+        let work = async {
+            for delay in [10, 55, 6] {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                completed.fetch_add(1, Relaxed);
+            }
+            completed.load(Relaxed)
+        };
+        let result = observe_progress("matching.non_exact", work, || {
+            let n = completed.load(Relaxed);
+            samples.lock().unwrap().push(n);
+            n.to_string()
+        })
+        .await;
+        assert_eq!(result, 3);
+        assert_eq!(*samples.lock().unwrap(), [0, 1, 1, 3]);
     }
 
     #[tokio::test(start_paused = true)]

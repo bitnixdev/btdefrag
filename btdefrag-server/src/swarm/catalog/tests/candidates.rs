@@ -297,7 +297,9 @@ async fn non_exact_pages_preserve_rank_alias_order_and_cross_size_hits() -> Resu
         )
         .await?;
         assert!(reads.checks() >= ordered.len() as u64);
-        assert_eq!(*previous.get_or_insert(reads.checks()), reads.checks());
+        assert!(reads.bytes() > 0);
+        let work = (reads.checks(), reads.bytes());
+        assert_eq!(*previous.get_or_insert(work), work);
         assert_eq!(found.len(), 2);
         assert_eq!(
             found[&0],

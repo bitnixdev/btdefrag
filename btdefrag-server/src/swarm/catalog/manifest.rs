@@ -344,7 +344,7 @@ impl ManagedCandidates {
         // Each search still has at most two candidate buffers (individual
         // pieces can be 64 MiB), even on hosts with many CPUs.
         let workers = self.capacity.concurrency()?.min(2);
-        let matching = candidates::resolve(
+        candidates::resolve(
             &self.db,
             proof,
             targets,
@@ -352,7 +352,7 @@ impl ManagedCandidates {
             &self.capacity,
             self.scope,
             self.failures.clone(),
-        );
-        crate::storage::scan::observe_ingest("matching.non_exact", matching).await
+        )
+        .await
     }
 }
