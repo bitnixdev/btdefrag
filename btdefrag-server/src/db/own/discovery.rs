@@ -428,6 +428,7 @@ impl Discovery {
                     .await?
                     .rows_affected();
         }
+        self.checkpoint_totals(&mut tx, added).await?;
         if let Some(dir) = finished {
             sqlx::query("UPDATE scan_frontier SET complete=1 WHERE run_id=? AND id=?")
                 .bind(self.id)
@@ -439,26 +440,87 @@ impl Discovery {
         Ok(added)
     }
 
+    /// Only rows returned by INSERT count. Overlapping roots, a replayed
+    /// directory and a rolled-back frontier update cannot inflate totals.
+    async fn checkpoint_totals(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        added: Totals,
+    ) -> Result<()> {
+        let Some(latest) = added.latest else {
+            return Ok(());
+        };
+        let result = sqlx::query(
+            "UPDATE scan_runs SET observed_files=observed_files+?1,
+                    observed_bytes=observed_bytes+?2, observed_through=?3
+             WHERE id=?4 AND lease=?5 AND retired=0 AND (observed_through IS NULL OR observed_through<?3)",
+        )
+        .bind(i64::try_from(added.files)?)
+        .bind(i64::try_from(added.bytes)?)
+        .bind(latest)
+        .bind(self.id)
+        .bind(self.lease)
+        .execute(conn)
+        .await?;
+        anyhow::ensure!(result.rows_affected() == 1, "scan totals superseded");
+        Ok(())
+    }
+
+    async fn restored_totals(&self) -> Result<Totals> {
+        // MAX alone is an endpoint seek on scan_observations_page. Combining
+        // it with SUM and COUNT forced a full walk on every restart.
+        let (files, bytes, through, latest, walk_errors) =
+            sqlx::query_as::<_, (i64, i64, Option<i64>, Option<i64>, i64)>(
+                "SELECT observed_files, observed_bytes, observed_through,
+                    (SELECT max(id) FROM scan_observations WHERE run_id=?1),
+                    (SELECT count(*) FROM scan_walk_errors WHERE run_id=?1)
+             FROM scan_runs WHERE id=?1 AND lease=?2 AND retired=0",
+            )
+            .bind(self.id)
+            .bind(self.lease)
+            .fetch_optional(&self.db.pool)
+            .await?
+            .context("scan lease superseded")?;
+        let mut totals = Totals {
+            walk_errors: walk_errors as u64,
+            latest,
+            files: files as u64,
+            bytes: bytes as u64,
+            ..Totals::default()
+        };
+        if latest != through {
+            // Older servers did not keep totals. Read any uncounted prefix
+            // without holding the writer, then check the lease on publication.
+            let (count, size) = sqlx::query_as::<_, (i64, i64)>(
+                "SELECT count(*), coalesce(sum(size),0) FROM scan_observations
+                 WHERE run_id=? AND id>? AND id<=?",
+            )
+            .bind(self.id)
+            .bind(through.unwrap_or(0))
+            .bind(latest)
+            .fetch_one(&self.db.pool)
+            .await?;
+            let added = Totals {
+                files: count as u64,
+                bytes: size as u64,
+                latest,
+                ..Totals::default()
+            };
+            let mut writer = self.db.scan_writer().await?;
+            let mut tx = writer.begin().await?;
+            self.checkpoint_totals(&mut tx, added).await?;
+            tx.commit().await?;
+            totals.files += added.files;
+            totals.bytes += added.bytes;
+        }
+        Ok(totals)
+    }
+
     async fn walk(&self, tx: &watch::Sender<Totals>) -> Result<()> {
         // No jobs are visible until the initial totals are published.
         self.walking(DiscoveryStep::Restoring);
         self.prepare_retries().await?;
-        let (files, bytes, latest, walk_errors): (i64, i64, Option<i64>, i64) = sqlx::query_as(
-            "SELECT count(*), coalesce(sum(size),0), max(id),
-             (SELECT count(*) FROM scan_walk_errors WHERE run_id=?1)
-             FROM scan_observations WHERE run_id=?1",
-        )
-        .bind(self.id)
-        .fetch_one(&self.db.pool)
-        .await?;
-        let mut totals = Totals {
-            walk_errors: walk_errors as u64,
-            pages: 0,
-            latest,
-            complete: false,
-            files: files as u64,
-            bytes: bytes as u64,
-        };
+        let mut totals = self.restored_totals().await?;
         tx.send_replace(totals);
         self.walking(DiscoveryStep::Frontier);
         while let Some((dir, path, root)) = sqlx::query_as::<_,(i64,String,bool)>(

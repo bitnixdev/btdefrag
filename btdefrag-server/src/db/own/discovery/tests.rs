@@ -200,6 +200,62 @@ async fn reopen_replays_only_unfinished_directories_and_deduplicates_pages() -> 
 }
 
 #[tokio::test]
+async fn resume_checkpoints_legacy_observations_then_counts_only_new_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let roots = [dir.path().display().to_string()];
+    let db = OwnDb::connect_in_memory().await?;
+    let run = db.discovery(&roots, false).await?;
+    // An interrupted pre-upgrade scan has observations but no checkpoint.
+    sqlx::query(
+        "INSERT INTO scan_observations(run_id,path,device,inode,size,mtime_ns)
+                 VALUES (?1,'first',1,1,7,0),(?1,'second',1,2,0,0)",
+    )
+    .bind(run.id)
+    .execute(&db.pool)
+    .await?;
+    let restored = run.restored_totals().await?;
+    assert_eq!((restored.files, restored.bytes), (2, 7));
+    let file = dir.path().join("fixture");
+    fs::write(&file, [1; 13])?;
+    for paths in [["first", "third"], ["third", "third"], ["fourth", "second"]] {
+        let mut batch = Batch::default();
+        for path in paths {
+            batch.files.push((path.to_owned(), file.metadata()?));
+        }
+        batch.errors.push("offline".into());
+        run.persist(batch, None).await?;
+        let expected = sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT count(*),sum(size),max(id) FROM scan_observations WHERE run_id=?",
+        )
+        .bind(run.id)
+        .fetch_one(&db.pool)
+        .await?;
+        let saved = sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT observed_files,observed_bytes,observed_through FROM scan_runs WHERE id=?",
+        )
+        .bind(run.id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(saved, expected);
+        let totals = run.restored_totals().await?;
+        assert_eq!(
+            (
+                totals.files,
+                totals.bytes,
+                totals.latest,
+                totals.walk_errors
+            ),
+            (expected.0 as u64, expected.1 as u64, Some(expected.2), 1)
+        );
+    }
+    let resumed = db.discovery(&roots, false).await?;
+    assert!(run.restored_totals().await.is_err());
+    let totals = resumed.restored_totals().await?;
+    assert_eq!((totals.files, totals.bytes), (4, 33));
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_directory_checkpoint_keeps_committed_pages_available_for_retry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let paths = [dir.path().display().to_string()];
@@ -236,6 +292,9 @@ async fn failed_directory_checkpoint_keeps_committed_pages_available_for_retry()
         .execute(&db.pool)
         .await?;
     let resumed = db.discovery(&paths, false).await?;
+    let totals = resumed.restored_totals().await?;
+    assert_eq!(totals.files, PAGE as u64);
+    assert_eq!(totals.bytes, (PAGE * size_of::<usize>()) as u64);
     let rows: BTreeMap<_, _> = resumed
         .start()
         .1
