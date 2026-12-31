@@ -96,6 +96,7 @@ fn zero_merkle_slice(len: usize, piece_length: u64, file_size: u64) -> [u8; 32] 
 pub(crate) struct CandidateReads {
     checks: std::sync::atomic::AtomicU64,
     bytes: std::sync::atomic::AtomicU64,
+    index_hash_bytes: std::sync::atomic::AtomicU64,
     retryable: std::sync::atomic::AtomicUsize,
     permanent: std::sync::atomic::AtomicUsize,
 }
@@ -105,7 +106,14 @@ impl CandidateReads {
         self.bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub(crate) fn index_hash_bytes(&self) -> u64 {
+        self.index_hash_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn opened(&self, path: &Path) -> std::io::Result<impl Read + Seek + '_> {
+        use rustix::fs::{Mode, OFlags, open};
+
         struct Measured<'a>(std::fs::File, &'a CandidateReads);
         impl Read for Measured<'_> {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -121,7 +129,19 @@ impl CandidateReads {
                 self.0.seek(pos)
             }
         }
-        Ok(Measured(std::fs::File::open(path)?, self))
+        // A once-regular candidate may now be a FIFO (or a link to one).
+        // Reject replacements on the opened descriptor. Checking the name
+        // before a blocking open would still race a rename.
+        let flags =
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY;
+        let file = std::fs::File::from(open(path, flags, Mode::empty())?);
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "candidate is not a regular file",
+            ));
+        }
+        Ok(Measured(file, self))
     }
 
     /// Count completed probes and proof checks, including unsuccessful reads.
@@ -970,6 +990,17 @@ struct CandidateCost {
     alignments: usize,
 }
 
+impl CandidateCost {
+    // A single read can feed thousands of overlapping piece alignments.
+    // Publish the work during a probe, even if the OS serves it from cache.
+    fn hash_input(&mut self, reads: &CandidateReads, len: usize) {
+        self.hashed += len as u64;
+        reads
+            .index_hash_bytes
+            .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl PieceIndex {
     pub(crate) fn build(targets: &[IndexedTarget]) -> Self {
         let mut v2_roots: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
@@ -1274,7 +1305,7 @@ impl PieceIndex {
                 if is_all_zero(&buf) {
                     continue;
                 }
-                cost.hashed += buf.len() as u64;
+                cost.hash_input(reads, buf.len());
                 let hash = MerkleTree::from_data(&buf, piece_len, piece_len * 2).root();
                 if let Some(entries) = bucket.hashes.get(&hash) {
                     for &(target_id, expected_idx, max_cand) in entries {
@@ -1321,7 +1352,7 @@ impl PieceIndex {
                 } else {
                     piece_len.saturating_add(1)
                 };
-                cost.hashed += slice.len() as u64;
+                cost.hash_input(reads, slice.len());
                 let hash = MerkleTree::from_data(slice, piece_len, logical_file_size).root();
                 if let Some(entries) = bucket.hashes.get(&hash) {
                     for &(target_id, max_cand) in entries {
@@ -1367,7 +1398,7 @@ impl PieceIndex {
                     file.read_exact(&mut buf)?;
                     cost.read += buf.len() as u64;
                     if !is_all_zero(&buf) {
-                        cost.hashed += buf.len() as u64;
+                        cost.hash_input(reads, buf.len());
                         let digest: [u8; 20] = Sha1::digest(&buf).into();
                         if let Some(entries) = ob.hashes.get(&digest) {
                             for &(target_id, expected_offset, max_cand) in entries {
@@ -1420,7 +1451,7 @@ impl PieceIndex {
                         {
                             let slice = &win[rel..rel + plen];
                             if !is_all_zero(slice) {
-                                cost.hashed += slice.len() as u64;
+                                cost.hash_input(reads, slice.len());
                                 let digest: [u8; 20] = Sha1::digest(slice).into();
                                 if let Some(entries) = ob.hashes.get(&digest) {
                                     for &(target_id, expected_offset, max_cand) in entries {
@@ -1472,7 +1503,7 @@ impl PieceIndex {
                 if is_all_zero(slice) {
                     continue;
                 }
-                cost.hashed += slice.len() as u64;
+                cost.hash_input(reads, slice.len());
                 let digest: [u8; 20] = Sha1::digest(slice).into();
                 if let Some(entries) = bucket.hashes.get(&digest) {
                     for &(target_id, max_cand) in entries {
@@ -1513,6 +1544,38 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{RngCore, SeedableRng};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn replaced_candidates_cannot_block_on_a_fifo_or_follow_a_link() -> Result<()> {
+        use rustix::fs::{Mode, OFlags, open};
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("candidate");
+        std::fs::write(&path, b"managed")?;
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&path, &link)?;
+        let reads = CandidateReads::default();
+        assert!(reads.opened(&path).is_ok());
+        assert!(reads.opened(&link).is_err());
+        std::fs::remove_file(&path)?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()?
+                .success()
+        );
+        let fifo = path.clone();
+        let mut probe = tokio::task::spawn_blocking(move || reads.opened(&fifo).is_err());
+        match tokio::time::timeout(std::time::Duration::from_secs(3), &mut probe).await {
+            Ok(rejected) => assert!(rejected?),
+            Err(_) => {
+                // Release a regressed blocking reader before the runtime exits.
+                let _writer = open(&path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty())?;
+                probe.await?;
+                panic!("candidate waited for an unrelated pipe writer");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn short_read_is_not_a_truncated_match_or_a_digest_miss() -> Result<()> {
@@ -2384,6 +2447,7 @@ mod tests {
             let reads = CandidateReads::default();
             let hits = index.measure_candidate(&path, size, None, &mut cost, &reads)?;
             assert_eq!(reads.bytes(), cost.read);
+            assert_eq!(reads.index_hash_bytes(), cost.hashed);
             assert_eq!(cost.full_piece_lengths, 1);
             assert_eq!(cost.alignments, 3);
             assert!(cost.hashed > cost.read, "{cost:?}");

@@ -82,7 +82,8 @@ impl Scope {
         let Self::Admitted(_, id) = self else {
             anyhow::bail!("no manifest attempt")
         };
-        let mut tx = db.begin_scan_batch().await?;
+        let mut writer = db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
         let changed = sqlx::query("UPDATE manifest_matches SET candidate_checkpoint=? WHERE id=?")
             .bind(data)
             .bind(id)

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 roxmltree = "0.21"
+rustix = { version = "1", features = ["fs"] }
 zeroize.workspace = true
 crc = "3"
 hickory-resolver.workspace = true

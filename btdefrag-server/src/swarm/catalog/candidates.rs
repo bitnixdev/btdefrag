@@ -4,7 +4,7 @@ use super::{
     Arc, CandidateProof, HashMap, IndexedTarget, MatchOutcome, OwnDb, PieceIndex, Result,
     max_partial_candidate_size,
 };
-use crate::db::own::candidates::Candidate;
+use crate::db::own::candidates::{Candidate, Scope};
 use crate::storage::resolve::CandidateReads;
 use checkpoint::Prefix;
 use futures::{StreamExt, stream};
@@ -19,12 +19,13 @@ struct Activity {
     paths: usize,
     checked: usize,
     active: usize,
+    locations: std::collections::BTreeSet<i64>,
     winners: usize,
     replay: bool,
 }
 
 // The observer samples the async cursor and the blocking probes together.
-// No path, proof, or progress channel is retained for individual candidates.
+// Keep only the location IDs of active workers, never a path per candidate.
 #[derive(Clone)]
 struct Progress {
     activity: Arc<Mutex<Activity>>,
@@ -36,23 +37,36 @@ impl Progress {
         change(&mut self.activity.lock().unwrap());
     }
 
-    fn working<T>(&self, work: impl FnOnce() -> T) -> T {
-        self.update(|a| a.active += 1);
+    fn working<T>(&self, location: Option<i64>, work: impl FnOnce() -> T) -> T {
+        self.update(|a| {
+            a.active += 1;
+            if let Some(id) = location {
+                a.locations.insert(id);
+            }
+        });
         let result = work();
-        self.update(|a| a.active -= 1);
+        self.update(|a| {
+            a.active -= 1;
+            if let Some(id) = location {
+                a.locations.remove(&id);
+            }
+        });
         result
     }
 
     fn sample(&self, targets: usize) -> String {
         let a = self.activity.lock().unwrap();
         format!(
-            "phase={} targets={targets} pages={} paths={} checked={} active_workers={} read_bytes={} matches={} replay={}",
+            "phase={} targets={targets} pages={} paths={} checked={} active_workers={} location_ids={:?} read_bytes={} index_hash_bytes={} checks={} matches={} replay={}",
             a.phase,
             a.pages,
             a.paths,
             a.checked,
             a.active,
+            a.locations,
             self.reads.bytes(),
+            self.reads.index_hash_bytes(),
+            self.reads.checks(),
             a.winners,
             a.replay
         )
@@ -158,7 +172,7 @@ pub(super) async fn resolve(
     targets: &[(i32, i64, i64)],
     workers: usize,
     capacity: &crate::storage::capacity::IngestCapacity,
-    scope: crate::db::own::candidates::Scope,
+    scope: Scope,
     failures: Arc<CandidateReads>,
 ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
     let progress = Progress {
@@ -168,9 +182,14 @@ pub(super) async fn resolve(
         })),
         reads: failures,
     };
+    let job = match scope {
+        Scope::Admitted(_, id) => format!("attempt={id}"),
+        Scope::Attachment(_) => "scope=attachment".to_owned(),
+        Scope::Current => "scope=current".to_owned(),
+    };
     let matching = search_pages(db, proof, targets, workers, capacity, scope, &progress);
     crate::storage::scan::observe_progress("matching.non_exact", matching, || {
-        progress.sample(targets.len())
+        format!("{job} {}", progress.sample(targets.len()))
     })
     .await
 }
@@ -181,7 +200,7 @@ async fn search_pages(
     targets: &[(i32, i64, i64)],
     workers: usize,
     capacity: &crate::storage::capacity::IngestCapacity,
-    scope: crate::db::own::candidates::Scope,
+    scope: Scope,
     progress: &Progress,
 ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
     let failures = &progress.reads;
@@ -189,7 +208,7 @@ async fn search_pages(
     let proof = proof.clone();
     let build = progress.clone();
     let Some((search, min, max)) = capacity
-        .probe(move || build.working(|| Search::build(proof, specs)))
+        .probe(move || build.working(None, || Search::build(proof, specs)))
         .await?
     else {
         return Ok(HashMap::new());
@@ -199,7 +218,7 @@ async fn search_pages(
         return Ok(HashMap::new());
     };
     let start = range;
-    let mut prefix = if matches!(scope, crate::db::own::candidates::Scope::Admitted(..))
+    let mut prefix = if matches!(scope, Scope::Admitted(..))
         && search.targets[0].proof.fixed_coverage()
         && !failures.incomplete()
     {
@@ -253,7 +272,11 @@ async fn search_pages(
             .map(|candidate| {
                 let search = search.clone();
                 let probe = progress.clone();
-                capacity.probe(move || probe.working(|| search.check(candidate, &probe.reads)))
+                capacity.probe(move || {
+                    probe.working(Some(candidate.location_id), || {
+                        search.check(candidate, &probe.reads)
+                    })
+                })
             })
             .buffer_unordered(workers);
         while let Some(result) = work.next().await {
