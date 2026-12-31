@@ -638,7 +638,7 @@ impl OwnDb {
     /// Count paused managed files.
     pub async fn count_paused_managed_files(&self) -> Result<u64> {
         let count =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM managed_files WHERE paused != 0")
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM managed_files WHERE paused=1")
                 .fetch_one(&self.pool)
                 .await
                 .context("count_paused_managed_files failed")?;
@@ -1007,34 +1007,39 @@ impl OwnDb {
         .context("list file_locations for file_id failed")
     }
 
-    /// Find torrent_files that have no membership record yet, along with
-    /// candidate managed_files matched by size.
-    /// Returns (info_hash, file_index, path_in_torrent, piece_length, file_offset,
-    ///          file_id, file_location_path).
+    /// Compute offsets once per slot in affected torrents, before expanding
+    /// candidates to their disk locations. Bound files and padding still
+    /// contribute to the prefix. Only pure v2 has implicit alignment gaps.
     pub async fn find_unresolved_torrent_files(&self) -> Result<Vec<UnresolvedTorrentFile>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, i64, i64, i64, String, i32)>(
-            "SELECT tf.info_hash, tf.file_index, tf.path AS path_in_torrent, t.piece_length,
-                    COALESCE((SELECT SUM(tf2.size) FROM torrent_files tf2
-                              WHERE tf2.info_hash = tf.info_hash AND tf2.file_index < tf.file_index), 0) AS file_offset,
-                    mf.id AS file_id, fl.path AS disk_path, t.meta_version
-             FROM torrent_files tf
-             JOIN torrents t ON t.info_hash = tf.info_hash
-             JOIN managed_files mf ON mf.size = tf.size
+        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String, i64, i64, i64, String, i32, i64, i64)>(
+            "WITH slots AS MATERIALIZED (
+                 SELECT tf.info_hash, tf.file_index, tf.path, tf.size FROM torrent_files tf
+                 WHERE tf.size>0 AND tf.is_padding=0 AND COALESCE(tf.disk_path,'')=''
+                   AND NOT EXISTS (SELECT 1 FROM torrent_memberships tm
+                                   WHERE tm.info_hash=tf.info_hash AND tm.file_index=tf.file_index)
+                   AND NOT EXISTS (SELECT 1 FROM manifest_matches m
+                                   WHERE m.info_hash=tf.info_hash AND m.recoverable=1)
+                   AND EXISTS (SELECT 1 FROM managed_files mf WHERE mf.size=tf.size AND mf.paused=0)
+                   AND tf.info_hash NOT IN (
+                       SELECT ds.info_hash FROM download_sources ds
+                       JOIN downloads d ON d.id=ds.download_id
+                       WHERE d.state IN ('pending','downloading')
+                   )
+             ), layout AS (
+                 SELECT f.info_hash, f.file_index, t.meta_version, t.piece_length, t.total_size,
+                        COALESCE(SUM(CASE WHEN t.meta_version=2 AND t.piece_length>0 AND f.size>0
+                            THEN (1+(f.size-1)/t.piece_length)*t.piece_length ELSE f.size END)
+                            OVER (PARTITION BY f.info_hash ORDER BY f.file_index
+                                  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS file_offset
+                 FROM torrent_files f JOIN torrents t ON t.info_hash=f.info_hash
+                 WHERE f.info_hash IN (SELECT info_hash FROM slots)
+             )
+             SELECT s.info_hash, s.file_index, s.path, l.piece_length, l.file_offset,
+                    mf.id, fl.path, l.meta_version, s.size, l.total_size
+             FROM slots s JOIN layout l ON l.info_hash=s.info_hash AND l.file_index=s.file_index
+             JOIN managed_files mf ON mf.size=s.size AND mf.paused=0
              JOIN file_locations fl ON fl.file_id = mf.id
-             LEFT JOIN torrent_memberships tm
-                 ON tm.info_hash = tf.info_hash AND tm.file_index = tf.file_index
-             WHERE tm.id IS NULL
-               AND tf.size > 0
-               AND NOT EXISTS(SELECT 1 FROM manifest_matches m WHERE m.info_hash=tf.info_hash AND m.recoverable=1)
-               AND mf.paused = 0
-               AND COALESCE(tf.disk_path, '') = ''
-               AND tf.is_padding = 0
-               AND tf.info_hash NOT IN (
-                   SELECT ds.info_hash FROM download_sources ds
-                   JOIN downloads d ON d.id = ds.download_id
-                   WHERE d.state IN ('pending', 'downloading')
-               )
-             ORDER BY tf.info_hash, tf.file_index",
+             ORDER BY s.info_hash, s.file_index",
         )
         .fetch_all(&self.pool)
         .await
@@ -1052,6 +1057,8 @@ impl OwnDb {
                     file_id,
                     disk_path,
                     meta_version,
+                    size,
+                    total_size,
                 )| {
                     UnresolvedTorrentFile {
                         info_hash,
@@ -1062,6 +1069,8 @@ impl OwnDb {
                         file_id,
                         disk_path,
                         meta_version: TorrentVersion::from_db_int(meta_version),
+                        size,
+                        total_size,
                     }
                 },
             )
@@ -1353,20 +1362,33 @@ impl OwnDb {
         Ok(())
     }
 
-    /// Count how many of the given managed file IDs are paused, in one query.
-    pub async fn count_paused_files(&self, file_ids: &[i64]) -> Result<u64> {
-        if file_ids.is_empty() {
+    /// Intersect the partial index of paused IDs with the scan's existing
+    /// map. Sending every scanned ID back through json_each dwarfs the work
+    /// when only a handful of files are paused.
+    pub(crate) async fn count_paused_files(
+        &self,
+        seen: &std::collections::BTreeMap<i64, String>,
+    ) -> Result<u64> {
+        use futures::TryStreamExt;
+        let (Some((&first, _)), Some((&last, _))) = (seen.first_key_value(), seen.last_key_value())
+        else {
             return Ok(0);
-        }
-        let count = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM managed_files
-             WHERE paused != 0 AND id IN (SELECT value FROM json_each(?1))",
+        };
+        let mut paused = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM managed_files WHERE paused=1 AND id BETWEEN ? AND ?",
         )
-        .bind(sqlx::types::Json(file_ids))
-        .fetch_one(&self.pool)
-        .await
-        .context("count_paused_files failed")?;
-        Ok(count as u64)
+        .bind(first)
+        .bind(last)
+        .fetch(&self.pool);
+        let mut count = 0;
+        while let Some(id) = paused
+            .try_next()
+            .await
+            .context("count_paused_files failed")?
+        {
+            count += u64::from(seen.contains_key(&id));
+        }
+        Ok(count)
     }
 
     /// Cheap stat check for a registered `file_locations.path` belonging to
@@ -2982,6 +3004,8 @@ pub struct UnresolvedTorrentFile {
     pub file_id: i64,
     pub disk_path: String,
     pub meta_version: TorrentVersion,
+    pub size: i64,
+    pub total_size: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -3040,6 +3064,89 @@ pub struct FileTorrentRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn paused_scan_count_is_the_intersection_even_for_sparse_scans() -> Result<()> {
+        let db = OwnDb::connect_in_memory().await?;
+        for id in 1..=6 {
+            db.upsert_managed_file(&[id; 32], 1).await?;
+        }
+        sqlx::query("UPDATE managed_files SET paused=1 WHERE id IN (1,3,6)")
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(db.count_paused_managed_files().await?, 3);
+        for mask in 0u32..64 {
+            let seen = (1..=6)
+                .filter(|id| mask & (1 << (id - 1)) != 0)
+                .map(|id| (id, format!("/seen/{id}")))
+                .collect();
+            let expected = (mask & 0b100101_u32).count_ones();
+            assert_eq!(db.count_paused_files(&seen).await?, u64::from(expected));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unresolved_offsets_follow_the_full_layout_before_expanding_aliases() -> Result<()> {
+        let db = OwnDb::connect_in_memory().await?;
+        let id = db.upsert_managed_file(&[9; 32], 5).await?;
+        for i in 0..3 {
+            db.upsert_file_location(id, &format!("/copy{i}"), i, 1)
+                .await?;
+        }
+        let versions = [
+            TorrentVersion::V1Only,
+            TorrentVersion::V2Only,
+            TorrentVersion::Hybrid,
+        ];
+        for version in versions {
+            let hash = [version.to_db_int() as u8; 20];
+            sqlx::query("INSERT INTO torrents(info_hash,name,piece_length,total_size,meta_version) VALUES(?,'sample',16,25,?)")
+                .bind(hash.as_slice())
+                .bind(version.to_db_int())
+                .execute(&db.pool).await?;
+            let files = [5, 3, 0, 5, 2, 5, 5]
+                .into_iter()
+                .enumerate()
+                .map(|(i, size)| TorrentFile {
+                    file_index: i as i32,
+                    path: format!("file{i}"),
+                    size,
+                    is_padding: i == 4 && version != TorrentVersion::V2Only,
+                    disk_path: if i == 0 {
+                        "/copy0".into()
+                    } else {
+                        String::new()
+                    },
+                })
+                .collect::<Vec<_>>();
+            db.insert_torrent_files(&hash, &files).await?;
+            db.insert_torrent_membership(id, &hash, 5, "file5").await?;
+        }
+        let candidates = db.find_unresolved_torrent_files().await?;
+        assert_eq!(candidates.len(), versions.len() * 2 * 3);
+        for version in versions {
+            let hash = [version.to_db_int() as u8; 20];
+            let layout = db.get_torrent_layout(&hash, version, 16).await?;
+            for slot in [3, 6] {
+                let rows = candidates
+                    .iter()
+                    .filter(|c| c.info_hash == hash && c.file_index == slot);
+                let mut paths = Vec::new();
+                for row in rows {
+                    assert_eq!((row.size, row.total_size), (5, 25));
+                    assert_eq!(
+                        row.file_offset,
+                        layout.files[slot as usize].offset_in_torrent
+                    );
+                    paths.push(row.disk_path.as_str());
+                }
+                paths.sort_unstable();
+                assert_eq!(paths, ["/copy0", "/copy1", "/copy2"]);
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn scan_recheck_compares_filtered_pages_including_aliases_and_tail() -> Result<()> {

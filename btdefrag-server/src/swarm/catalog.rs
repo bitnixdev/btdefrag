@@ -819,7 +819,6 @@ impl SeedCatalog {
         );
 
         let mut proofs: HashMap<Vec<u8>, Arc<CandidateProof>> = HashMap::new();
-        let mut file_sizes: HashMap<Vec<u8>, HashMap<i32, i64>> = HashMap::new();
         let mut best_by_entry: HashMap<
             (Vec<u8>, i32),
             (&crate::db::own::UnresolvedTorrentFile, MatchOutcome),
@@ -836,18 +835,6 @@ impl SeedCatalog {
             {
                 continue;
             }
-            let sizes = match file_sizes.entry(u.info_hash.clone()) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let Ok(rows) = self.db.get_torrent_file_sizes(&u.info_hash).await else {
-                        continue;
-                    };
-                    e.insert(rows.into_iter().collect())
-                }
-            };
-            let Some(&size) = sizes.get(&u.file_index) else {
-                continue;
-            };
             let proof = match proofs.entry(u.info_hash.clone()) {
                 std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -871,14 +858,13 @@ impl SeedCatalog {
                         }
                     }
                     let info_dict = row.and_then(|t| t.info_dict);
-                    let total_size: i64 = sizes.values().copied().sum();
                     let Ok(p) = self
                         .stored()
                         .candidate_proof_for_stored(
                             &hash_arr,
                             u.meta_version,
                             u.piece_length,
-                            total_size,
+                            u.total_size,
                             info_dict.as_deref(),
                         )
                         .await
@@ -896,6 +882,7 @@ impl SeedCatalog {
             let disk_path = PathBuf::from(&u.disk_path);
             let file_index = u.file_index;
             let file_offset = u.file_offset;
+            let size = u.size;
             let outcome = tokio::task::spawn_blocking(move || {
                 proof.try_verify_path_sync(file_index, file_offset, size, &disk_path)
             })

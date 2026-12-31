@@ -741,8 +741,11 @@ impl FileStore {
     }
 
     /// Count how many of the given managed file IDs are paused from sharing.
-    pub async fn count_paused(&self, file_ids: &[i64]) -> Result<u64> {
-        self.db.count_paused_files(file_ids).await
+    pub(crate) async fn count_paused(
+        &self,
+        seen: &std::collections::BTreeMap<i64, String>,
+    ) -> Result<u64> {
+        self.db.count_paused_files(seen).await
     }
 
     /// Check if a path is already registered with matching size and mtime.

@@ -518,9 +518,7 @@ impl DirectoryScan {
         }
 
         let files_found = totals.borrow().files;
-        let ids: Vec<i64> = seen_files_map.keys().copied().collect();
-        let seen_files: Vec<(i64, String)> = seen_files_map.into_iter().collect();
-        match self.file_store.count_paused(&ids).await {
+        match self.file_store.count_paused(&seen_files_map).await {
             Ok(paused_matches) if paused_matches > 0 => {
                 info!(
                     "scan matched {} paused file(s); sharing remains paused until resume-file",
@@ -548,7 +546,7 @@ impl DirectoryScan {
             errors,
             file_paths,
             edited_paths,
-            seen_files,
+            seen_files: seen_files_map.into_iter().collect(),
             pending: discovery,
             retry_registration,
         })
