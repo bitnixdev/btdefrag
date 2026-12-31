@@ -785,7 +785,7 @@ impl Attempt {
             }
             let changed = sqlx::query(
                 "UPDATE torrent_files AS tf
-                SET disk_path=CASE WHEN mf.paused THEN '' ELSE fl.path END
+                SET disk_path=CASE WHEN mf.paused AND tf.size>0 THEN '' ELSE fl.path END
                 FROM json_each(?1) AS b
                 JOIN file_locations fl ON fl.id=json_extract(b.value,'$.location')
                 JOIN managed_files mf ON mf.id=fl.file_id

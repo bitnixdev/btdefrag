@@ -38,6 +38,64 @@ async fn empty_entries_require_their_own_path_even_when_empty_copies_exist() -> 
 }
 
 #[tokio::test]
+async fn empty_bindings_never_migrate_to_another_name_during_file_controls() -> Result<()> {
+    let mut catalog = test_catalog().await;
+    let dir = TempDir::new()?;
+    let root = dir.path().canonicalize()?;
+    let a = root.join("a");
+    let b = root.join("b");
+    let other = root.join("unrelated");
+    for path in [&a, &b, &other] {
+        std::fs::write(path, [])?;
+    }
+    catalog.register_file(&other).await?;
+    let meta = Metainfo::restore(
+        b"d5:filesld6:lengthi0e4:pathl1:aeed6:lengthi0e4:pathl1:bee\
+        d6:lengthi5e4:pathl1:ceee4:name7:Example12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrste",
+        vec![],
+        vec![],
+    )?;
+    let hash = meta.info_hash;
+    catalog
+        .register_metainfo(meta, None, root.to_str(), None)
+        .await?;
+    let db = catalog.db.clone();
+    let layout = || db.get_torrent_layout(&hash, TorrentVersion::V1Only, 16384);
+    catalog.stop_file(a.to_str().unwrap()).await?;
+    assert!(db.is_torrent_file_paused(&hash, 0).await?);
+    assert_eq!(layout().await?.files[0].disk_path, a);
+    std::fs::rename(&other, root.join("away"))?;
+    assert!(catalog.resume_file(other.to_str().unwrap()).await.is_err());
+    std::fs::rename(root.join("away"), &other)?;
+    catalog.resume_file(other.to_str().unwrap()).await?;
+    assert!(!db.is_torrent_file_paused(&hash, 0).await?);
+    let resumed = layout().await?;
+    assert_eq!(resumed.files[0].disk_path, a);
+    assert_eq!(resumed.files[1].disk_path, b);
+
+    let removed = catalog
+        .detach_paths(&hash, &[b.display().to_string()])
+        .await?;
+    assert_eq!(removed.files_detached, 1);
+    let detached = layout().await?;
+    assert_eq!(detached.files[0].disk_path, a);
+    assert!(detached.files[1].disk_path.as_os_str().is_empty());
+    std::fs::write(&a, b"changed")?;
+    db.invalidate_edited_paths(&[a.display().to_string()])
+        .await?;
+    assert_eq!(catalog.reconcile_memberships().await?, 0);
+    assert!(
+        layout()
+            .await?
+            .files
+            .iter()
+            .all(|f| f.disk_path.as_os_str().is_empty())
+    );
+    assert_eq!(db.get_torrent_inactive_files(&hash).await?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn exact_probes_yield_between_aliases_and_stop_at_the_first_complete_copy() -> Result<()> {
     use crate::storage::resolve::CandidateReads;
     use tokio::time::{Duration, timeout};

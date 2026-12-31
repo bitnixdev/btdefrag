@@ -145,6 +145,8 @@ async fn candidates<'a>(
                      WHERE info_hash = ?1 AND file_index = ?2 HAVING COUNT(*) = 1
                  )
                  AND mf.paused = 0
+                 AND (mf.size > 0 OR fl.path = (SELECT disk_path FROM torrent_files
+                       WHERE info_hash = ?1 AND file_index = ?2))
                  AND (?5 OR fl.path NOT IN (SELECT value FROM json_each(?3)))
                  AND NOT EXISTS (SELECT 1 FROM scan_exclusions e WHERE e.run_id=?4
                    AND (fl.path=e.path OR (e.subtree=1 AND instr(fl.path,e.path||'/')=1)))

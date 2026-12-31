@@ -37,7 +37,7 @@ impl AttachmentSearch {
         let mut needs_range: Vec<(i32, i64, i64)> = Vec::new();
 
         for f in db_file_layout.files.iter() {
-            if f.is_padding || proof.is_synthetic(f.file_index) {
+            if f.size == 0 || f.is_padding || proof.is_synthetic(f.file_index) {
                 continue;
             }
             if self

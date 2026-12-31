@@ -79,7 +79,7 @@ impl Copies {
              JOIN managed_files mf ON mf.id=fl.file_id
              WHERE fl.file_id=(SELECT MIN(file_id) FROM torrent_memberships
                       WHERE info_hash=?1 AND file_index=?2 HAVING COUNT(*)=1)
-             AND mf.paused=0
+             AND mf.paused=0 AND mf.size>0
              AND NOT EXISTS (SELECT 1 FROM json_each(?3) p
                   WHERE fl.path=p.value OR instr(fl.path,p.value || '/')=1)
              ORDER BY fl.verified_at DESC, fl.id ASC",
@@ -137,7 +137,7 @@ impl Copies {
              UNION
              SELECT tm.info_hash,tm.file_index FROM torrent_memberships tm
              JOIN torrent_files tf USING(info_hash,file_index)
-             WHERE tm.file_id=?2 AND COALESCE(tf.disk_path,'')=''",
+             WHERE tm.file_id=?2 AND tf.size>0 AND COALESCE(tf.disk_path,'')=''",
         )
         .bind(Json(&self.removed))
         .bind(self.file_id)
@@ -155,7 +155,7 @@ impl Copies {
             let keep_paused_membership = if scope.is_none() {
                 sqlx::query_scalar::<_, i64>(
                     "SELECT 1 FROM managed_files mf
-                     WHERE mf.id = ?1 AND mf.paused != 0
+                     WHERE mf.id = ?1 AND mf.paused != 0 AND mf.size > 0
                        AND EXISTS (
                            SELECT 1 FROM file_locations fl
                            WHERE fl.file_id = mf.id
@@ -222,7 +222,7 @@ pub(crate) struct ResumePlan {
     pub(crate) torrents: BTreeMap<Topic, Vec<i32>>,
 }
 
-// Paused slots have blank disk paths even after a detach. Compare
+// Paused data slots have blank disk paths even after a detach. Compare
 // membership row identities as well as topic/slot assignments so a
 // removed and recreated binding cannot inherit an earlier proof.
 async fn resume_memberships<'a>(
@@ -230,7 +230,9 @@ async fn resume_memberships<'a>(
     file_id: i64,
 ) -> Result<(Vec<i64>, BTreeMap<Topic, Vec<i32>>)> {
     let rows = sqlx::query_as::<_, (i64, Vec<u8>, i32)>(
-        "SELECT id,info_hash,file_index FROM torrent_memberships WHERE file_id=? ORDER BY id",
+        "SELECT tm.id,tm.info_hash,tm.file_index FROM torrent_memberships tm
+         JOIN torrent_files tf USING(info_hash,file_index)
+         WHERE tm.file_id=? AND tf.size>0 ORDER BY tm.id",
     )
     .bind(file_id)
     .fetch_all(db)
@@ -467,8 +469,10 @@ impl OwnDb {
 
     /// Pause sharing for the managed file at `disk_path` (content-level across
     /// all of its locations) without deleting `file_locations` or
-    /// `torrent_memberships`. Clears `torrent_files.disk_path`, invalidates
-    /// affected pieces, and builds replacement views inside one transaction.
+    /// `torrent_memberships`. Clears data paths, invalidates affected pieces,
+    /// and builds replacement views inside one transaction. Empty entries
+    /// carry only a name. Keep it through pause and resume, since the empty
+    /// digest cannot identify which location belongs to which entry.
     pub(crate) async fn pause_file_and_prepare<T>(
         &self,
         disk_path: &str,
@@ -490,10 +494,12 @@ impl OwnDb {
             .await?;
 
         let references = sqlx::query_as::<_, (Vec<u8>, i32)>(
-            "SELECT info_hash, file_index FROM torrent_memberships WHERE file_id = ?1
+            "SELECT tm.info_hash, tm.file_index FROM torrent_memberships tm
+             JOIN torrent_files tf USING(info_hash,file_index)
+             WHERE tm.file_id = ?1 AND tf.size > 0
              UNION
              SELECT info_hash, file_index FROM torrent_files
-             WHERE disk_path IN (SELECT path FROM file_locations WHERE file_id = ?1)",
+             WHERE size > 0 AND disk_path IN (SELECT path FROM file_locations WHERE file_id = ?1)",
         )
         .bind(file_id)
         .fetch_all(&mut *tx)
@@ -557,11 +563,12 @@ impl OwnDb {
 
         let candidates = sqlx::query_as::<_, (i64, String, i64, i64)>(
             "SELECT id,path, inode, device FROM file_locations
-             WHERE file_id = ?1
+             WHERE file_id = ?1 AND (?3 > 0 OR path = ?2)
              ORDER BY CASE WHEN path = ?2 THEN 0 ELSE 1 END, verified_at DESC, id ASC",
         )
         .bind(file_id)
         .bind(disk_path)
+        .bind(size)
         .fetch_all(&self.pool)
         .await?;
 
