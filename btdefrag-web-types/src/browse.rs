@@ -141,7 +141,11 @@ pub struct BrowsePage {
 pub struct BrowseDetails {
     pub piece_length: i64,
     pub staged_pieces: u64,
+    /// Sanitized hosts supplied by the torrent or magnet.
     pub trackers: Vec<String>,
+    /// Global list size, independent of this swarm's access policy and tracker overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_public_trackers: Option<usize>,
     pub status_detail: Option<String>,
 }
 

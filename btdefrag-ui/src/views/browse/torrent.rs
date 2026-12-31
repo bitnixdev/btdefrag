@@ -1,8 +1,10 @@
 //! The torrent is context for the visible files. Its controls share the same
 //! inspector as an original entry, a linked file and the download selection.
 use super::*;
-use crate::domain::ActionKind;
-use crate::views::{actions, empty, fact, item, line, list_heading, notice, settings, status};
+use crate::domain::{ActionKind, Route};
+use crate::views::{
+    actions, empty, fact, files, item, line, list_heading, notice, settings, status,
+};
 use btdefrag_web_types::{BrowseAvailability, BrowseDetails, BrowsePieces, BrowseTorrent};
 
 pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compact: bool) -> El {
@@ -157,9 +159,38 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
     let Some(details) = &page.details else {
         return panel.child(empty("Tracker details unavailable"));
     };
-    panel = panel.child(list_heading("Trackers", details.trackers.len()));
+    let pending = state.is_pending_magnet();
+    if let Some(total) = details.configured_public_trackers {
+        let note = match (total, pending, details.trackers.is_empty()) {
+            (0, _, _) => "Add tracker lists in Settings to use public trackers.",
+            (_, true, false) => {
+                "Magnet trackers run first. Public trackers help if metadata lookup stalls."
+            }
+            (_, true, true) => "Public trackers help find peers for metadata lookup.",
+            (_, false, _) => {
+                "Public swarms also use these trackers. Private torrents use only their own trackers."
+            }
+        };
+        panel = panel.child(
+            item()
+                .child(
+                    files::link(
+                        &format!("Configured public trackers ({})", number(total)),
+                        Route::Settings,
+                    )
+                    .key("configured-public-trackers"),
+                )
+                .child(label(note, BODY, p.dim).w_full().wrap()),
+        );
+    }
+    let source = if pending {
+        "Trackers from magnet"
+    } else {
+        "Trackers from torrent or magnet"
+    };
+    panel = panel.child(list_heading(source, details.trackers.len()));
     if details.trackers.is_empty() {
-        return panel.child(empty("No trackers"));
+        return panel.child(empty("None supplied"));
     }
     panel.children(
         details

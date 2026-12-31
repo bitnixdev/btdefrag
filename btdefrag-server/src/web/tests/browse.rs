@@ -155,7 +155,12 @@ async fn browse_details_resolve_wire_aliases_and_pending_magnets_without_exposin
         )
         .await?;
     }
-    let server = TestServer::start(base_state(db, None).await).await;
+    let mut state = base_state(db, None).await;
+    state.extra_trackers = Some(crate::tracker::ExtraTrackers::static_trackers(vec![
+        "https://public.invalid/secret/announce?passkey=secret".into(),
+        "udp://backup.invalid:443/announce".into(),
+    ]));
+    let server = TestServer::start(state).await;
     for (n, expected) in [
         (0xaa, "on disk"),
         (0xbb, "on disk"),
@@ -175,6 +180,7 @@ async fn browse_details_resolve_wire_aliases_and_pending_magnets_without_exposin
             .text()
             .await?;
         assert!(!raw.contains("secret") && !raw.contains("tracked_files"));
+        assert!(!raw.contains("public.invalid") && !raw.contains("backup.invalid"));
         let page: BrowsePage = serde_json::from_str(&raw)?;
         assert!(page.inspector.is_none());
         assert_eq!(page.torrents.rows.len(), 1);
@@ -186,6 +192,7 @@ async fn browse_details_resolve_wire_aliases_and_pending_magnets_without_exposin
         assert_eq!(active.name, expected);
         let details = page.details.unwrap();
         assert_eq!(details.trackers, ["https://tracker.invalid"]);
+        assert_eq!(details.configured_public_trackers, Some(2));
         if n == 0xcc {
             assert_eq!(active.state, "fetching_metadata");
             assert!(details.status_detail.is_some());

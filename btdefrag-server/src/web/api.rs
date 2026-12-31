@@ -425,6 +425,12 @@ async fn browse_details(
     page: &mut btdefrag_web_types::BrowsePage,
 ) -> Result<(), ApiError> {
     use btdefrag_web_types::{BrowseDetails, BrowsePieces, BrowseTorrent};
+    // Keep the full public list in Settings. It can be large and can overlap
+    // supplied trackers, and only public swarms may contact it after resolution.
+    let configured_public_trackers = state
+        .extra_trackers
+        .as_ref()
+        .map(|registry| registry.snapshot().trackers.len());
     if !requested.is_empty()
         && page
             .active
@@ -453,6 +459,7 @@ async fn browse_details(
             piece_length: 0,
             staged_pieces: 0,
             trackers: pending.trackers,
+            configured_public_trackers,
             status_detail: pending.status_detail,
         });
         return Ok(());
@@ -473,6 +480,7 @@ async fn browse_details(
         piece_length,
         staged_pieces: pieces.staged,
         trackers: visible_trackers(tiers),
+        configured_public_trackers,
         status_detail: None,
     });
     Ok(())

@@ -103,6 +103,7 @@ fn sample_torrent(downloading: bool) -> Arc<btdefrag_web_types::BrowsePage> {
         piece_length: 1024,
         staged_pieces: 2,
         trackers: vec!["https://tracker.example".into()],
+        configured_public_trackers: None,
         status_detail: None,
     });
     p.pieces = Some(BrowsePieces {
@@ -1077,6 +1078,46 @@ fn staged_downloads_count_toward_verified_totals_but_do_not_enable_seeding() {
             details.is_some_and(|n| n > 0)
         );
         assert!(!dump.contains("Start seeding"));
+    }
+}
+
+#[test]
+fn torrent_details_separate_supplied_hosts_from_public_tracker_settings() {
+    for (status, supplied, count, expected) in [
+        ("registered", true, 20, "Private torrents"),
+        ("fetching_metadata", true, 20, "Magnet trackers run first"),
+        ("fetching_metadata", false, 1, "find peers for metadata"),
+        ("registered", false, 0, "Add tracker lists"),
+    ] {
+        let fake = FakeBackend::new();
+        let route = InfoHashHex::new(sample_hash()).browse();
+        let mut rt = boot_runtime(&fake, route, (1280., 1000.), None);
+        let mut page = sample_torrent(false);
+        let data = Arc::make_mut(&mut page);
+        data.active.as_mut().unwrap().state = status.into();
+        let details = data.details.as_mut().unwrap();
+        if !supplied {
+            details.trackers.clear();
+        }
+        details.configured_public_trackers = Some(count);
+        assert!(fake.reply_next_library(Ok(page)));
+        let _ = rt.frame(0.032);
+        let dump = rt.accessibility_json().to_string();
+        assert_eq!(dump.contains("https://tracker.example"), supplied);
+        assert!(
+            dump.contains(expected),
+            "{status} {supplied} {count} missing {expected}"
+        );
+        assert!(dump.contains(&format!("Configured public trackers ({count})")));
+        assert!(dump.contains(if status == "registered" {
+            "Trackers from torrent"
+        } else {
+            "Trackers from magnet"
+        }));
+        rt.click("configured-public-trackers");
+        let _ = rt.frame(0.048);
+        assert_eq!(rt.state.route(), &Route::Settings);
+        clear_event_subscription();
     }
 }
 
