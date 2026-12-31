@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use btdefrag_proto::btdefrag::AddTorrentProgress;
 
 pub use crate::db::own::discovery::PendingScan;
+use crate::storage::resolve::CandidateReads;
 use crate::storage::scan::{ScanProgress, ScanResult};
 use crate::swarm::catalog::{AddTorrentResult, AttachResult, DetachResult, FillFileResult};
 use crate::torrent::Metainfo;
@@ -128,8 +129,7 @@ impl CommandQueue {
             .acquire_owned()
             .await
             .expect("attachment semaphore is never closed");
-        let (tx, rx) = oneshot::channel();
-        (WorkReply { tx, _slot: slot }, rx)
+        WorkReply::channel(slot)
     }
 
     pub async fn manifest_reply(
@@ -141,8 +141,18 @@ impl CommandQueue {
             .acquire_owned()
             .await
             .expect("manifest semaphore is never closed");
-        let (tx, rx) = oneshot::channel();
-        (WorkReply { tx, _slot: slot }, rx)
+        WorkReply::channel(slot)
+    }
+
+    /// Web batches can retry a full queue without holding an open HTTP request.
+    pub(crate) fn try_manifest_reply(
+        &self,
+    ) -> Option<(ManifestReply, oneshot::Receiver<Result<AddTorrentResult>>)> {
+        self.slots
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(WorkReply::channel)
     }
 }
 
@@ -150,14 +160,42 @@ impl CommandQueue {
 /// not free a slot while its admitted search is still running.
 pub struct WorkReply<T> {
     tx: oneshot::Sender<Result<T>>,
+    admitted: Option<oneshot::Sender<Arc<CandidateReads>>>,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 pub type ManifestReply = WorkReply<AddTorrentResult>;
 pub type AttachmentReply = WorkReply<AttachResult>;
 impl<T> WorkReply<T> {
+    fn channel(slot: tokio::sync::OwnedSemaphorePermit) -> (Self, oneshot::Receiver<Result<T>>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                tx,
+                admitted: None,
+                _slot: slot,
+            },
+            rx,
+        )
+    }
+
     pub fn send(self, result: Result<T>) -> Result<(), Result<T>> {
         self.tx.send(result)
+    }
+}
+
+impl ManifestReply {
+    pub(crate) fn with_admission(mut self) -> (Self, oneshot::Receiver<Arc<CandidateReads>>) {
+        let (tx, rx) = oneshot::channel();
+        self.admitted = Some(tx);
+        (self, rx)
+    }
+
+    pub(crate) fn admitted(mut self, reads: Arc<CandidateReads>) -> Self {
+        if let Some(tx) = self.admitted.take() {
+            let _ = tx.send(reads);
+        }
+        self
     }
 }
 

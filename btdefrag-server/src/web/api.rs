@@ -34,6 +34,7 @@ use crate::web::AppState;
 
 use super::events::StateEvent;
 use super::scan::ScanTracker;
+use super::uploads::Uploads;
 
 const DATA_CHANGED_EVENT: &str = "event: data_changed\ndata: {}\n\n";
 
@@ -179,6 +180,22 @@ fn upload_error(
 #[derive(Deserialize)]
 pub(super) struct UploadQuery {
     data_directory: Option<String>,
+    #[serde(default)]
+    background: bool,
+}
+
+async fn data_directory(
+    state: &AppState,
+    requested: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(path) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(path.to_owned()));
+    }
+    Ok(state
+        .db
+        .get_setting("default_download_dir")
+        .await?
+        .filter(|p| !p.trim().is_empty()))
 }
 
 fn require_command_tx(state: &AppState) -> Result<CommandQueue, ApiError> {
@@ -521,12 +538,14 @@ pub(super) async fn activity(
     Query(query): Query<ScanWindow>,
     State(state): State<AppState>,
     Extension(scans): Extension<ScanTracker>,
+    Extension(uploads): Extension<Uploads>,
 ) -> Result<Json<btdefrag_web_types::ActivitySnapshot>, ApiError> {
-    Ok(Json(
-        read_activity(&state, &scans, query.scan_after)
-            .await?
-            .snapshot,
-    ))
+    let mut data = read_activity(&state, &scans, query.scan_after)
+        .await?
+        .snapshot;
+    data.default_download_dir = data_directory(&state, None).await.map_err(ApiError::db)?;
+    data.uploads = uploads.snapshot();
+    Ok(Json(data))
 }
 
 async fn read_activity(
@@ -634,6 +653,8 @@ async fn read_activity(
         .map_err(ApiError::db)?;
     Ok(Activity {
         snapshot: btdefrag_web_types::ActivitySnapshot {
+            default_download_dir: None,
+            uploads: Vec::new(),
             pending: torrents,
             downloads,
             scan,
@@ -673,6 +694,7 @@ pub(super) async fn dashboard(
                 downloads,
                 scan,
                 unfinished_scans,
+                ..
             },
         pending_hashes: shown_pending_wire_hashes,
         resolving_magnets,
@@ -1292,12 +1314,14 @@ pub(super) async fn add_magnet(
         )
     })?;
 
-    let data_dir = req
-        .data_directory
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let data_dir = data_directory(&state, req.data_directory.as_deref())
+        .await
+        .map_err(|_| {
+            magnet_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot read default download directory",
+            )
+        })?;
 
     let outcome = pending_magnets
         .submit(uri, data_dir)
@@ -1358,9 +1382,10 @@ pub(super) async fn cancel_magnet(
 
 pub(super) async fn upload_torrent(
     State(state): State<AppState>,
+    Extension(uploads): Extension<Uploads>,
     Query(query): Query<UploadQuery>,
     body: Bytes,
-) -> Result<Json<UploadTorrentOutcome>, (StatusCode, Json<UploadTorrentOutcome>)> {
+) -> Result<(StatusCode, Json<UploadTorrentOutcome>), (StatusCode, Json<UploadTorrentOutcome>)> {
     if body.is_empty() {
         return Err(upload_error(
             StatusCode::BAD_REQUEST,
@@ -1373,8 +1398,31 @@ pub(super) async fn upload_torrent(
         .clone()
         .ok_or_else(|| upload_error(StatusCode::SERVICE_UNAVAILABLE, "seeding loop unavailable"))?;
 
-    Metainfo::parse(&body)
+    let Metainfo {
+        info_hash, name, ..
+    } = Metainfo::parse(&body)
         .map_err(|e| upload_error(StatusCode::BAD_REQUEST, format!("invalid torrent: {e:#}")))?;
+    let data_directory = data_directory(&state, query.data_directory.as_deref())
+        .await
+        .map_err(|_| {
+            upload_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot read default download directory",
+            )
+        })?;
+    let (reply_tx, mut reply_rx, admitted) = if query.background {
+        let (tx, reply) = command_tx.try_manifest_reply().ok_or_else(|| {
+            upload_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Matching queue full. Retry when a torrent finishes matching.",
+            )
+        })?;
+        let (tx, admitted) = tx.with_admission();
+        (tx, reply, Some(admitted))
+    } else {
+        let (tx, reply) = command_tx.manifest_reply().await;
+        (tx, reply, None)
+    };
 
     let mut temp = tempfile::NamedTempFile::new().map_err(|e| {
         upload_error(
@@ -1395,16 +1443,10 @@ pub(super) async fn upload_torrent(
         )
     })?;
     drop(body);
-    let (reply_tx, reply_rx) = command_tx.manifest_reply().await;
     let torrent_path = temp.path().to_string_lossy().into_owned();
-    let data_directory = query
-        .data_directory
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
 
     let (progress_tx, mut progress_rx) = mpsc::channel(64);
-    let drain = tokio::spawn(async move { while progress_rx.recv().await.is_some() {} });
-    if let Err(send_err) = command_tx
+    command_tx
         .send(Command::AddTorrent {
             torrent_path,
             data_directory,
@@ -1412,31 +1454,61 @@ pub(super) async fn upload_torrent(
             reply: reply_tx,
         })
         .await
+        .map_err(|_| upload_error(StatusCode::SERVICE_UNAVAILABLE, "seeding loop unavailable"))?;
+
+    // Only parsing precedes admission. Keep the temporary file alive through
+    // that step and retain the synchronous response for existing API clients.
+    if let Some(admitted) = admitted
+        && let Ok(reads) = admitted.await
     {
-        drop(send_err);
-        let _ = drain.await;
-        return Err(upload_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "seeding loop unavailable",
+        let info_hash = hex::encode(info_hash);
+        uploads.track(
+            btdefrag_web_types::UploadActivity {
+                name: name.clone(),
+                info_hash: info_hash.clone(),
+                phase: btdefrag_web_types::UploadPhase::Queued,
+                checks: 0,
+            },
+            reads,
+            state.events,
+            progress_rx,
+            reply_rx,
+        );
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(UploadTorrentOutcome {
+                ok: true,
+                message: format!("Saved {name}. Follow matching in Activity."),
+                info_hash: Some(info_hash),
+                name: Some(name),
+                state: Some("queued".into()),
+                pieces_have: None,
+                pieces_total: None,
+            }),
         ));
     }
-
-    let reply = reply_rx.await;
-    let _ = drain.await;
-    drop(temp);
+    let reply = loop {
+        tokio::select! {
+            result = &mut reply_rx => break result,
+            Some(_) = progress_rx.recv() => {}
+        }
+    };
 
     match reply {
         Ok(Ok(r)) => {
             let _ = state.events.send(StateEvent::DataChanged);
-            Ok(Json(UploadTorrentOutcome {
-                ok: true,
-                message: format!("added {}", r.name),
-                info_hash: Some(r.info_hash),
-                name: Some(r.name),
-                state: Some(r.state),
-                pieces_have: Some(r.pieces_have),
-                pieces_total: Some(r.pieces_total),
-            }))
+            Ok((
+                StatusCode::OK,
+                Json(UploadTorrentOutcome {
+                    ok: true,
+                    message: format!("added {}", r.name),
+                    info_hash: Some(r.info_hash),
+                    name: Some(r.name),
+                    state: Some(r.state),
+                    pieces_have: Some(r.pieces_have),
+                    pieces_total: Some(r.pieces_total),
+                }),
+            ))
         }
         Ok(Err(e)) => Err(catalog_upload_error(e)),
         Err(_) => Err(upload_error(

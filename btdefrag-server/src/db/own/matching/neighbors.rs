@@ -6,7 +6,7 @@ use crate::db::own::TorrentState;
 use crate::storage::{
     capacity::IngestCapacity,
     layout::{TorrentFile, TorrentLayout},
-    resolve::{CandidateProof, ReadFailures},
+    resolve::{CandidateProof, CandidateReads},
 };
 use anyhow::{Context, Result, ensure};
 use sqlx::SqliteConnection;
@@ -42,7 +42,7 @@ impl Slot {
              .bind(topic).fetch_all(conn).await?)
     }
 
-    fn stamp(&self, failures: Option<&ReadFailures>) -> Result<Option<(Stamp, ChangeTime)>> {
+    fn stamp(&self, failures: Option<&CandidateReads>) -> Result<Option<(Stamp, ChangeTime)>> {
         if self.disk_path.is_empty() || self.size == 0 {
             return Ok(None);
         }
@@ -79,7 +79,7 @@ fn available(
 }
 
 pub(crate) struct Neighbors {
-    failures: Arc<ReadFailures>,
+    failures: Arc<CandidateReads>,
     slots: Arc<[Slot]>,
     stamps: Vec<Option<(Stamp, ChangeTime)>>,
     hashes: Vec<[u8; 20]>,
@@ -155,7 +155,7 @@ impl Neighbors {
                     })
                     .collect::<Result<_>>()?,
             );
-            let failures = Arc::new(ReadFailures::default());
+            let failures = Arc::new(CandidateReads::default());
             let stamps = slots
                 .iter()
                 .map(|s| s.stamp(allow_missing.then_some(&failures)))
@@ -386,7 +386,7 @@ pub(crate) struct Rechecked {
 // receipt, not publication of healthy ranges, waits for a complete pass.
 pub(crate) struct CheckedCredit {
     state: TorrentState,
-    failures: Arc<ReadFailures>,
+    failures: Arc<CandidateReads>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

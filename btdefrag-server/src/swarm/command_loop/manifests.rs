@@ -190,6 +190,8 @@ impl SeedingLoop {
         }
         match self.catalog.manifest_search(meta, progress).await {
             Ok(search) => {
+                // Both the metadata and its recoverable match receipt are committed.
+                let reply = reply.admitted(search.observe_reads());
                 self.manifests.queued.push_back((
                     search,
                     Request {

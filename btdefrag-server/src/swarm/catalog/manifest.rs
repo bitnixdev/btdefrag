@@ -43,7 +43,7 @@ impl PreparedManifest {
         })
     }
 }
-use crate::storage::resolve::ReadFailures;
+use crate::storage::resolve::CandidateReads;
 
 pub(in crate::swarm) struct ManifestSearch {
     candidates: ManagedCandidates,
@@ -62,7 +62,7 @@ pub(in crate::swarm) struct ResolvedManifest {
 pub(super) struct ManagedCandidates {
     db: OwnDb,
     capacity: IngestCapacity,
-    failures: Arc<ReadFailures>,
+    failures: Arc<CandidateReads>,
     excluded: Option<Arc<scan_match::Excluded>>,
     scope: crate::db::own::candidates::Scope,
 }
@@ -167,6 +167,10 @@ impl SeedCatalog {
 }
 
 impl ManifestSearch {
+    pub(in crate::swarm) fn observe_reads(&self) -> Arc<CandidateReads> {
+        self.candidates.failures.clone()
+    }
+
     pub(in crate::swarm) async fn evaluate(mut self) -> Result<ResolvedManifest> {
         self.candidates.scope = self.attempt.candidates();
         let meta = &self.meta;
@@ -245,7 +249,7 @@ impl ManifestSearch {
         Metainfo,
         Attempt,
         mpsc::Sender<AddTorrentProgress>,
-        Arc<ReadFailures>,
+        Arc<CandidateReads>,
     ) {
         (
             self.meta,

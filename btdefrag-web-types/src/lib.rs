@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 mod browse;
 pub use browse::*;
 
+/// Per-file limit shared by the web picker and the HTTP endpoint.
+pub const MAX_TORRENT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LibraryQuery {
@@ -52,10 +55,34 @@ pub enum LibraryEntry {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActivitySnapshot {
+    #[serde(default)]
+    pub default_download_dir: Option<String>,
+    #[serde(default)]
+    pub uploads: Vec<UploadActivity>,
     pub unfinished_scans: ScanRunPage,
     pub pending: Vec<TorrentSummary>,
     pub downloads: Vec<DownloadSummary>,
     pub scan: Option<ScanStatusSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadActivity {
+    pub info_hash: String,
+    pub name: String,
+    pub phase: UploadPhase,
+    #[serde(default)]
+    pub checks: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadPhase {
+    Queued,
+    Matching,
+    Confirming,
+    Verifying,
+    Complete,
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

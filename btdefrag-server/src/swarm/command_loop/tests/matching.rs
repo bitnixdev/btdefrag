@@ -1186,6 +1186,7 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                 raw[pos + 6] = b'y';
                 std::fs::write(&second, raw)?;
                 let (reply, mut queued) = tx.manifest_reply().await;
+                let (reply, admitted) = reply.with_admission();
                 let (progress_tx, mut later) = mpsc::channel(16);
                 tx.send(Command::AddTorrent {
                     torrent_path: second.display().to_string(),
@@ -1199,6 +1200,10 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                     timeout(LIMIT, later.recv()).await?.unwrap().phase,
                     "parsing"
                 );
+                let reads = timeout(LIMIT, admitted).await??;
+                assert_eq!(reads.checks(), 0);
+                assert!(futures::poll!(&mut queued).is_pending());
+                assert!(later.try_recv().is_err());
                 // Both slots are occupied. An additional producer must wait
                 // outside the command queue while unrelated controls run.
                 let waiting = tx.clone();

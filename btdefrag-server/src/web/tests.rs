@@ -1,6 +1,7 @@
 mod browse;
 mod downloads;
 mod ingest;
+mod uploads;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -1858,6 +1859,9 @@ async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
 
     // Valid magnet returns immediately in fetching_metadata state, surfaces on dashboard + detail,
     // and can be cancelled via DELETE /api/magnets/{hash}.
+    db.set_setting("default_download_dir", "/configured/data")
+        .await
+        .unwrap();
     let magnet_hash = "0123456789abcdef0123456789abcdef01234567";
     let r = post_json(
         &server,
@@ -1875,6 +1879,12 @@ async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
     assert!(body.ok);
     assert_eq!(body.info_hash.as_deref(), Some(magnet_hash));
     assert_eq!(body.state.as_deref(), Some("fetching_metadata"));
+    let pending = db
+        .get_pending_magnet(&hex::decode(magnet_hash).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.data_directory.as_deref(), Some("/configured/data"));
 
     let dash: DashboardSnapshot = read_json(
         server

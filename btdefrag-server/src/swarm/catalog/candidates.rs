@@ -5,7 +5,7 @@ use super::{
     max_partial_candidate_size,
 };
 use crate::db::own::candidates::Candidate;
-use crate::storage::resolve::ReadFailures;
+use crate::storage::resolve::CandidateReads;
 use checkpoint::Prefix;
 use futures::{StreamExt, stream};
 use std::cmp::Reverse;
@@ -53,7 +53,7 @@ impl Search {
     fn check(
         &self,
         candidate: Arc<Candidate>,
-        failures: &ReadFailures,
+        failures: &CandidateReads,
     ) -> (Arc<Candidate>, Vec<(i32, MatchOutcome)>) {
         let path = Path::new(&candidate.path);
         let mut matches = Vec::new();
@@ -110,7 +110,7 @@ pub(super) async fn resolve(
     workers: usize,
     capacity: &crate::storage::capacity::IngestCapacity,
     scope: crate::db::own::candidates::Scope,
-    failures: Arc<ReadFailures>,
+    failures: Arc<CandidateReads>,
 ) -> Result<HashMap<i32, (i64, String, MatchOutcome)>> {
     let specs = targets.to_vec();
     let proof = proof.clone();

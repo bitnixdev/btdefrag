@@ -1,7 +1,7 @@
 use super::*;
 #[tokio::test]
 async fn exact_probes_yield_between_aliases_and_stop_at_the_first_complete_copy() -> Result<()> {
-    use crate::storage::resolve::ReadFailures;
+    use crate::storage::resolve::CandidateReads;
     use tokio::time::{Duration, timeout};
     let catalog = test_catalog().await.with_scan_workers(Some(2));
     let capacity = &catalog.capacity;
@@ -16,7 +16,7 @@ async fn exact_probes_yield_between_aliases_and_stop_at_the_first_complete_copy(
         16384,
         vec![sha1_hash(&[7; 16384])],
     ));
-    let failures = Arc::new(ReadFailures::default());
+    let failures = Arc::new(CandidateReads::default());
     let first = capacity.hash().await?;
     let second = capacity.hash().await?;
     let mut search = Box::pin(proof.select_reporting(
@@ -41,7 +41,8 @@ async fn exact_probes_yield_between_aliases_and_stop_at_the_first_complete_copy(
     let (i, outcome) = timeout(Duration::from_secs(3), search).await??.unwrap();
     assert_eq!(i, 2);
     assert!(outcome.is_complete() && failures.needs_retry());
-    let clean = Arc::new(ReadFailures::default());
+    assert_eq!(failures.checks(), 3);
+    let clean = Arc::new(CandidateReads::default());
     let (i, outcome) = proof
         .select_reporting(
             0,
@@ -55,6 +56,7 @@ async fn exact_probes_yield_between_aliases_and_stop_at_the_first_complete_copy(
         .unwrap();
     assert_eq!(i, 0);
     assert!(outcome.is_complete() && !clean.incomplete());
+    assert_eq!(clean.checks(), 1);
     drop(next);
     Ok(())
 }
@@ -243,7 +245,9 @@ async fn non_exact_pages_preserve_rank_alias_order_and_cross_size_hits() -> Resu
         .await?;
     assert_eq!(ordered.len(), 143);
     let expected = ordered.iter().find(|c| c.size == 3 * piece as i64).unwrap();
+    let mut previous = None;
     for workers in [1, 2, 4] {
+        let reads = Arc::new(crate::storage::resolve::CandidateReads::default());
         let found = super::super::candidates::resolve(
             &catalog.db,
             &proof,
@@ -251,9 +255,11 @@ async fn non_exact_pages_preserve_rank_alias_order_and_cross_size_hits() -> Resu
             workers,
             &catalog.capacity,
             crate::db::own::candidates::Scope::Current,
-            Arc::default(),
+            reads.clone(),
         )
         .await?;
+        assert!(reads.checks() >= ordered.len() as u64);
+        assert_eq!(*previous.get_or_insert(reads.checks()), reads.checks());
         assert_eq!(found.len(), 2);
         assert_eq!(
             found[&0],

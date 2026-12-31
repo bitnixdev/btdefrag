@@ -2,6 +2,7 @@ mod api;
 mod assets;
 pub mod events;
 mod scan;
+mod uploads;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post};
 use axum::{Extension, Router};
+use btdefrag_web_types::MAX_TORRENT_UPLOAD_BYTES;
 
 use crate::db::own::OwnDb;
 use crate::swarm::commands::CommandQueue;
@@ -18,8 +20,6 @@ use crate::tracker::ExtraTrackers;
 
 use self::events::EventTx;
 pub use self::scan::ScanTracker;
-
-const MAX_TORRENT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -95,6 +95,7 @@ pub fn routes_with_scans(state: AppState, scans: ScanTracker) -> Router {
         )
         .fallback(assets::asset)
         .layer(Extension(scans))
+        .layer(Extension(uploads::Uploads::default()))
         .with_state(state)
 }
 

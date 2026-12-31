@@ -31,6 +31,8 @@ fn sample_activity() -> Arc<ActivityViewData> {
 
 fn sample_activity_with_downloads(downloads: Vec<DownloadSummary>) -> Arc<ActivityViewData> {
     ActivityViewData::from_wire(ActivitySnapshot {
+        default_download_dir: None,
+        uploads: vec![],
         unfinished_scans: Default::default(),
         pending: vec![
             serde_json::from_value(serde_json::json!({
@@ -62,6 +64,8 @@ fn sample_download(id: i64, state: &str) -> DownloadSummary {
 
 fn empty_activity() -> Arc<ActivityViewData> {
     ActivityViewData::from_wire(ActivitySnapshot {
+        default_download_dir: None,
+        uploads: vec![],
         unfinished_scans: Default::default(),
         pending: Vec::new(),
         downloads: Vec::new(),
@@ -2042,6 +2046,8 @@ fn scan_composer_dispatches_scan_and_renders_progress() {
     });
 
     let matched_dash = ActivityViewData::from_wire(ActivitySnapshot {
+        default_download_dir: None,
+        uploads: vec![],
         unfinished_scans: Default::default(),
         pending: Vec::new(),
         downloads: Vec::new(),
@@ -2542,6 +2548,8 @@ fn pending_magnet_displays_fetching_state_polls_and_cancels() {
     );
     let magnet_hash = "0123456789abcdef0123456789abcdef01234567";
     let dash = ActivityViewData::from_wire(ActivitySnapshot {
+        default_download_dir: None,
+        uploads: vec![],
         unfinished_scans: Default::default(),
         pending: vec![TorrentSummary {
             info_hash: magnet_hash.to_owned(),

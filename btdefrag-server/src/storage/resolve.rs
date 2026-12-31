@@ -93,13 +93,22 @@ fn zero_merkle_slice(len: usize, piece_length: u64, file_size: u64) -> [u8; 32] 
 /// Bounded accounting shared by exact lookup, the index, and hit verification.
 /// An inaccessible alias must not prevent checking a healthy alternative.
 #[derive(Default)]
-pub(crate) struct ReadFailures {
+pub(crate) struct CandidateReads {
+    checks: std::sync::atomic::AtomicU64,
     retryable: std::sync::atomic::AtomicUsize,
     permanent: std::sync::atomic::AtomicUsize,
 }
 
-impl ReadFailures {
+impl CandidateReads {
+    /// Count completed probes and proof checks, including unsuccessful reads.
+    /// Multiple checks may be needed for the same disk path.
+    pub(crate) fn checks(&self) -> u64 {
+        self.checks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn checked<T>(&self, path: &Path, result: std::io::Result<T>) -> Option<T> {
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match result {
             Ok(value) => Some(value),
             Err(error) => {
@@ -790,7 +799,7 @@ impl CandidateProof {
         file_size: i64,
         paths: Vec<PathBuf>,
         capacity: &crate::storage::capacity::IngestCapacity,
-        failures: Arc<ReadFailures>,
+        failures: Arc<CandidateReads>,
     ) -> Result<Option<(usize, MatchOutcome)>> {
         if self.is_synthetic(file_index) {
             return Ok(None);
@@ -1509,7 +1518,7 @@ mod tests {
                 .kind(),
             ErrorKind::NotFound
         );
-        let failures = ReadFailures::default();
+        let failures = CandidateReads::default();
         assert!(
             failures
                 .checked::<()>(&path, Err(ErrorKind::PermissionDenied.into()))
