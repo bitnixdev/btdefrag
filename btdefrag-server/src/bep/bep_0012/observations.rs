@@ -381,7 +381,20 @@ async fn new_tiers_do_not_advance_a_success_or_reset_a_promoted_tracker() {
             .await
             .is_some()
     );
-    assert_eq!(trackers.drain(), [1, 0, 2]);
+    // The promoted member leads the next round. Adding a tier cannot
+    // wake member 0 three seconds into its cooldown.
+    assert_eq!(trackers.drain(), [1, 2]);
+    time::pause();
+    time::advance(Duration::from_secs(1800)).await;
+    time::resume();
+    trackers.available.store(1, Ordering::SeqCst);
+    assert!(
+        schedule
+            .next(&mut session, AnnounceEvent::None, 0, 0, None)
+            .await
+            .is_some()
+    );
+    assert_eq!(trackers.drain(), [1, 0]);
     let mut private = trackers.session(&[&[0]], Discovery::TrackerOnly);
     private.additional_trackers(additions());
     assert_eq!(private.url_count(), 1);
