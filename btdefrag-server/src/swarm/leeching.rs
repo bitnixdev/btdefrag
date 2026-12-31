@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
 use tokio_util::sync::CancellationToken;
 
-use super::{inbound::IncomingPeer, network::SwarmNetwork};
+use super::{inbound::IncomingPeer, network::SwarmNetwork, peer_counts::PublishedPeers};
 use crate::bep::bep_0003::bitfield::Bitfield;
 use crate::bep::bep_0010::PeerExtensionMap;
 use crate::bep::bep_0011::{Direction, PexState};
@@ -322,6 +322,7 @@ pub struct LeechingSwarm {
     pub verified: VerifiedPieces,
     pub(super) demand: tokio::sync::watch::Sender<HashMap<i64, Bitfield>>,
     pub(super) peer_count: Arc<std::sync::atomic::AtomicUsize>,
+    published_peers: PublishedPeers,
     info_hash: [u8; 20],
     peer_id: [u8; 20],
     trackers: TrackerSession,
@@ -399,6 +400,7 @@ impl LeechingSwarm {
             verified: VerifiedPieces::new(piece_count),
             demand: tokio::sync::watch::channel(HashMap::new()).0,
             peer_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            published_peers: PublishedPeers::default(),
             peer_bitfields: HashMap::new(),
             swarm_event_tx,
             swarm_command_rx,
@@ -1463,12 +1465,12 @@ impl LeechingSwarm {
         let count = self.peers.len();
         self.peer_count
             .store(count, std::sync::atomic::Ordering::Relaxed);
-        let db = self.db.clone();
-        let info_hash = self.info_hash;
-        let peer_count = count as i32;
-        tokio::spawn(async move {
-            let _ = db.update_peer_count(&info_hash, peer_count).await;
-        });
+        if let Some(write) = self
+            .published_peers
+            .sample(&self.db, self.info_hash, count as i32)
+        {
+            tokio::spawn(write);
+        }
     }
 
     fn log_swarm_summary(&self) {
@@ -1518,7 +1520,7 @@ impl LeechingSwarm {
                 .swarm_event_tx
                 .send(SwarmEvent::Offers(Bitfield::empty(self.piece_count)))
                 .await;
-            let _ = self.db.update_peer_count(&self.info_hash, 0).await;
+            self.published_peers.clear(&self.db, &self.info_hash).await;
             return;
         };
         let mut names = 0;

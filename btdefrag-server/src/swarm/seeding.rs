@@ -8,7 +8,7 @@ pub(super) use gates::LiveSeeds;
 mod source;
 pub(super) use source::{ActiveSwarm, SeedSource, Serving};
 
-use super::{inbound::IncomingPeer, network::SwarmNetwork};
+use super::{inbound::IncomingPeer, network::SwarmNetwork, peer_counts::PublishedPeers};
 use log::{debug, info};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -32,41 +32,6 @@ use crate::tracker::{Announcement, TrackerClient, TrackerSchedule, TrackerSessio
 
 const CHOKING_INTERVAL: Duration = Duration::from_secs(10);
 const PEER_CHANNEL_SIZE: usize = 64;
-
-/// Persist at most one sample at a time. A busy database must not build a
-/// backlog of stale counts or block the swarm's ten-second choking round.
-#[derive(Default)]
-struct PublishedPeers(Arc<tokio::sync::Mutex<Option<i32>>>);
-
-impl PublishedPeers {
-    fn sample(
-        &self,
-        db: &OwnDb,
-        hash: [u8; 20],
-        count: i32,
-    ) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
-        let mut last = self.0.clone().try_lock_owned().ok()?;
-        if *last == Some(count) {
-            return None;
-        }
-        let db = db.clone();
-        Some(async move {
-            match db.update_peer_count(&hash, count).await {
-                Ok(()) => *last = Some(count),
-                Err(error) => log::warn!(
-                    "cannot publish peer count for {}: {error:#}",
-                    hex::encode(hash)
-                ),
-            }
-        })
-    }
-
-    async fn clear(&self, db: &OwnDb, hash: &[u8; 20]) {
-        // Order a private tracker's revocation after any outstanding sample.
-        let mut last = self.0.lock().await;
-        *last = db.update_peer_count(hash, 0).await.ok().map(|()| 0);
-    }
-}
 
 /// Handle to send commands to a connected peer.
 struct PeerHandle {
@@ -585,44 +550,5 @@ impl SeedingSwarm {
             .db
             .update_torrent_announce(&self.info_hash, i32::try_from(interval).unwrap_or(i32::MAX))
             .await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn peer_samples_coalesce_retry_and_order_revocation() -> anyhow::Result<()> {
-        let db = OwnDb::connect_in_memory().await?;
-        let hash = [0u8; 20];
-        db.execute_raw(
-            "INSERT INTO torrents(info_hash,name,piece_length,total_size,peer_count)
-                        VALUES(zeroblob(20),'sample',16,25,7)",
-        )
-        .await?;
-        let reports = PublishedPeers::default();
-        let first = reports.sample(&db, hash, 0).unwrap();
-        assert!(reports.sample(&db, hash, 3).is_none());
-        first.await;
-        assert_eq!(db.get_torrent_info(&hash).await?.unwrap().peer_count, 0);
-        assert!(reports.sample(&db, hash, 0).is_none());
-        db.execute_raw(
-            "CREATE TRIGGER offline BEFORE UPDATE OF peer_count ON torrents
-                        BEGIN SELECT RAISE(ABORT,'offline'); END",
-        )
-        .await?;
-        db.update_peer_count(&hash, 0).await?;
-        reports.sample(&db, hash, 3).unwrap().await;
-        db.execute_raw("DROP TRIGGER offline").await?;
-        reports.sample(&db, hash, 3).unwrap().await;
-        assert_eq!(db.get_torrent_info(&hash).await?.unwrap().peer_count, 3);
-        assert!(reports.sample(&db, hash, 3).is_none());
-        let pending = reports.sample(&db, hash, 5).unwrap();
-        tokio::join!(biased; reports.clear(&db, &hash), pending);
-        assert_eq!(db.get_torrent_info(&hash).await?.unwrap().peer_count, 0);
-        assert!(reports.sample(&db, hash, 0).is_none());
-        assert!(reports.sample(&db, hash, 3).is_some());
-        Ok(())
     }
 }

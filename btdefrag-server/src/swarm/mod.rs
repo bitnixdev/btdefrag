@@ -10,6 +10,7 @@ pub mod magnet;
 pub mod multi_source;
 pub mod network;
 pub mod outbound;
+mod peer_counts;
 pub mod pending_magnets;
 mod rendezvous;
 pub mod seeding;
