@@ -22,8 +22,16 @@ impl IngestCapacity {
         Self {
             workers,
             shared: Arc::new(Semaphore::new(workers)),
-            probes: Arc::new(Semaphore::new(workers.saturating_sub(1).clamp(1, 4))),
+            probes: Arc::new(Semaphore::new(Self::probe_limit(workers))),
         }
+    }
+
+    fn probe_limit(workers: usize) -> usize {
+        workers.saturating_sub(1).clamp(1, 4)
+    }
+
+    pub(crate) fn probe_concurrency(&self) -> usize {
+        Self::probe_limit(self.workers)
     }
 
     pub(crate) fn concurrency(&self) -> Result<usize> {

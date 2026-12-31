@@ -2144,9 +2144,49 @@ fn verification_progress_distinguishes_attempts_from_completed_checks() {
         "17 checks finished",
         "3 verification retries",
         "last update 7s ago",
-        "92s total",
+        "1m 32s total",
     ] {
         assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn reconciliation_reports_completed_candidates_and_live_workers_on_new_servers() {
+    let status: ScanStatusSummary = serde_json::from_value(serde_json::json!({
+        "active":true,"phase":"reconciling","path":"/srv","files_found":567585,
+        "files_registered":26580,"files_skipped":0,"current_path":"","errors":[],"error":null
+    }))
+    .unwrap();
+    let mut item = crate::domain::ScanStatusItem::from(status);
+    let mut sample = serde_json::json!({
+        "step":"comparing", "attempt":1, "membership_pages":0,"checks":0,"retries":0
+    });
+    for (fields, expected) in [
+        (serde_json::json!({}), "Comparing candidates"),
+        (
+            serde_json::json!({"candidates_checked":1234,"candidates_total":2000,"active_probes":1}),
+            "1,234 of 2,000 candidates checked · 1 worker",
+        ),
+        (
+            serde_json::json!({"candidates_checked":1235,"active_probes":4}),
+            "1,235 of 2,000 candidates checked · 4 workers",
+        ),
+    ] {
+        sample
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        item.pipeline = Some(btdefrag_web_types::ScanPipeline {
+            matching: Some(serde_json::from_value(sample.clone()).unwrap()),
+            last_progress_ms_ago: 73_391_000,
+            reconciliation_ms: 73_401_000,
+            ..Default::default()
+        });
+        let stages = item.stages();
+        let detail = &stages.last().unwrap().detail;
+        assert!(detail.starts_with(expected), "{detail}");
+        assert!(detail.contains("20h 23m 21s total"), "{detail}");
+        assert!(item.activity_line().unwrap().contains("20h 23m 11s"));
     }
 }
 

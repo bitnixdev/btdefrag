@@ -147,6 +147,7 @@ enum TargetSelection {
 
 pub(in crate::swarm) struct Search {
     capacity: IngestCapacity,
+    activity: crate::storage::scan::MatchActivity,
     dependencies: HashSet<Topic>,
     db: OwnDb,
     candidates: Arc<Vec<ScanCandidate>>,
@@ -388,6 +389,7 @@ impl SeedCatalog {
 
         Ok(Some(Search {
             capacity: self.capacity.clone(),
+            activity: pass.activity.clone(),
             dependencies,
             db: self.db.clone(),
             candidates: Arc::new(candidates),
@@ -492,6 +494,7 @@ impl Search {
         let Self {
             dependencies,
             capacity,
+            activity,
             db,
             candidates,
             metas,
@@ -523,6 +526,9 @@ impl Search {
         let mut layout_errors_reported: std::collections::HashSet<[u8; 20]> =
             std::collections::HashSet::new();
 
+        if !boundary_ties.is_empty() {
+            activity.step(btdefrag_web_types::MatchStep::Boundaries);
+        }
         for (target_id, compare_against_current, tied_cands) in boundary_ties {
             let meta = &metas[target_id];
             if layout_errors_reported.contains(&meta.info_hash) {

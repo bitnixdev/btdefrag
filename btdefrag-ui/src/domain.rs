@@ -249,6 +249,15 @@ fn quantity(n: u64, one: &str, many: &str) -> String {
     format!("{} {}", number(n), if n == 1 { one } else { many })
 }
 
+fn scan_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m {}s", s / 3600, s / 60 % 60, s % 60),
+    }
+}
+
 /// Piece completion ratio (`have/total`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PieceRatio {
@@ -977,7 +986,19 @@ impl ScanStatusItem {
                     MatchStep::Preparing => "Preparing file matches".into(),
                     MatchStep::Snapshot => "Loading candidates".into(),
                     MatchStep::Relocating => "Checking moved files".into(),
+                    MatchStep::Comparing if m.candidates_total > 0 => {
+                        let mut text = format!(
+                            "{} of {} checked",
+                            number(m.candidates_checked),
+                            count(m.candidates_total, "candidate")
+                        );
+                        if m.active_probes > 0 {
+                            text.push_str(&format!(" · {}", count(m.active_probes, "worker")));
+                        }
+                        text
+                    }
                     MatchStep::Comparing => "Comparing candidates".into(),
+                    MatchStep::Boundaries => "Checking shared boundaries".into(),
                     MatchStep::Revalidating => "Rechecking changed candidates".into(),
                     MatchStep::Publishing => "Saving match results".into(),
                     MatchStep::Memberships => format!(
@@ -1002,14 +1023,14 @@ impl ScanStatusItem {
                         quantity(m.retries, "verification retry", "verification retries")
                     ));
                 }
-                if p.last_progress_ms_ago >= 5000 {
+                if p.last_progress_ms_ago >= 5000 && m.step != MatchStep::Comparing {
                     detail.push_str(&format!(
-                        " · last update {}s ago",
-                        p.last_progress_ms_ago / 1000
+                        " · last update {} ago",
+                        scan_duration(p.last_progress_ms_ago)
                     ));
                 }
             }
-            format!("{detail} · {}s total", p.reconciliation_ms / 1000)
+            format!("{detail} · {} total", scan_duration(p.reconciliation_ms))
         } else if p.early_pages > 0 {
             format!(
                 "{} checked",
@@ -1098,8 +1119,8 @@ impl ScanStatusItem {
         );
         if self.active && p.last_progress_ms_ago >= 5000 {
             line.push_str(&format!(
-                " · no counter change for {}s",
-                p.last_progress_ms_ago / 1000
+                " · no counter change for {}",
+                scan_duration(p.last_progress_ms_ago)
             ));
         }
         if p.retries > 0 || p.pending_retries > 0 {

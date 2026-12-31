@@ -47,6 +47,8 @@ Uploads and resolved magnets queue local matching when the server saves their me
 
 The scan panel reports average hashing throughput, file rate, logical bytes remaining and estimated hashing time. Remaining bytes can grow during discovery. Unchanged files and hardlinks that reuse a digest advance logical progress without counting the same bytes again.
 
+Reconciliation compares batches concurrently using up to four shared probe slots, subject to the scan worker limit above. Activity shows the current attempt's candidate count and the number of workers comparing files. Counts advance as batches finish, including cached misses. A single large file can keep one worker busy while others finish later batches. Equal matches retain their original candidate order. Checking shared boundaries and publishing matches follow comparison.
+
 State lives in SQLite under the platform data directory (`btdefrag/btdefrag.db`; override with `--db` / `BTDEFRAG_DB`). Set `BITMAGNET_DB` to a PostgreSQL connection string for Bitmagnet search and alternative lookup.
 
 Use the CLI in another terminal (connects to `http://[::1]:50051`; override with `BTDEFRAG_SERVER`). Both processes must see the same file paths:

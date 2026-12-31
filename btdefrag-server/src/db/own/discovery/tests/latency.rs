@@ -112,7 +112,10 @@ async fn sweep(count: usize, hold: Option<Duration>, contend: bool) -> Result<Sw
     };
     let mut holds = 0;
     let contender = async {
-        while contend {
+        if !contend {
+            return std::future::pending::<Result<()>>().await;
+        }
+        loop {
             // Independent SQLite client: must not join the scan FIFO.
             let writer = db.pool.begin_with("BEGIN IMMEDIATE").await?;
             tokio::time::sleep(Duration::from_millis(3)).await;
@@ -120,7 +123,6 @@ async fn sweep(count: usize, hold: Option<Duration>, contend: bool) -> Result<Sw
             holds += 1;
             tokio::time::sleep(Duration::from_millis(12)).await;
         }
-        std::future::pending::<Result<()>>().await
     };
     let run = async {
         let (result, ()) = tokio::try_join!(

@@ -398,6 +398,7 @@ pub enum MatchStep {
     Snapshot,
     Relocating,
     Comparing,
+    Boundaries,
     Revalidating,
     Publishing,
     Memberships,
@@ -413,6 +414,14 @@ pub enum MatchStep {
 pub struct ScanMatching {
     pub step: MatchStep,
     pub attempt: u8,
+    /// Completed candidate turns in this attempt, counted by path, including cached misses.
+    #[serde(default)]
+    pub candidates_checked: u64,
+    #[serde(default)]
+    pub candidates_total: u64,
+    /// Workers holding a probe permit for this scan, excluding queued work.
+    #[serde(default)]
+    pub active_probes: u8,
     pub membership_pages: u64,
     /// Completed verification turns, not successful torrents or pieces.
     pub checks: u64,

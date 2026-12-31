@@ -569,6 +569,9 @@ impl SeedingLoop {
             pass.activity.update(|p| {
                 p.step = MatchStep::Snapshot;
                 p.attempt = attempt;
+                p.candidates_checked = 0;
+                p.candidates_total = 0;
+                p.active_probes = 0;
             });
             let (mut snapshot, changed) = self
                 .scan_work(self.catalog.scan_snapshot(pass), Some(pass))
@@ -582,7 +585,6 @@ impl SeedingLoop {
             let Some(search) = self.catalog.prepare_snapshot(pass, snapshot)? else {
                 return Ok(());
             };
-            pass.activity.step(MatchStep::Comparing);
             let (evidence, overlap) = self.scan_work(search.evaluate(), Some(pass)).await?;
             if evidence.affected(&overlap.topics) {
                 continue;

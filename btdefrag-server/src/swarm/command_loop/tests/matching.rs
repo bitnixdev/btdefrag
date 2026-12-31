@@ -822,6 +822,10 @@ async fn interrupt_final_binding() -> anyhow::Result<()> {
         .unwrap()
         .evaluate()
         .await?;
+    let progress = pass.activity.sample().1;
+    assert_eq!(progress.candidates_total, 3);
+    assert_eq!(progress.candidates_checked, 3);
+    assert_eq!(progress.active_probes, 0);
     let first = evidence.bindings(&mut pass).next().unwrap();
     let checked = first.check().await?;
     first
