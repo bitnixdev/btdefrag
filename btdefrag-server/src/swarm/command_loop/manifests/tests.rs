@@ -112,6 +112,78 @@ fn metadata(n: u8) -> Result<Metainfo> {
     Metainfo::parse(bytes.as_bytes())
 }
 
+/// Block the first search on progress delivery. Only the next search can
+/// finish, and its import is still subject to removal before publication.
+#[tokio::test]
+async fn searches_overlap_without_overtaking_or_bypassing_removal() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    let catalog = SeedCatalog::new(
+        db,
+        SwarmRoutes::default(),
+        [1; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    )
+    .with_scan_workers(Some(24));
+    let admission = catalog.admission();
+    let (tx, rx) = CommandQueue::channel(4);
+    let (events, _) = broadcast::channel(8);
+    let mut actor = SeedingLoop::new(catalog, rx, events);
+    let directory = tempfile::tempdir()?;
+    let mut clients = VecDeque::new();
+    let mut updates = VecDeque::new();
+    for n in 0..3 {
+        let meta = metadata(n)?;
+        admission.publish(&meta, None).await?;
+        let (reply, client) = tx.manifest_reply().await;
+        let (progress, receiver) = mpsc::channel(if n == 0 { 1 } else { 8 });
+        if n == 0 {
+            progress.try_send(AddTorrentProgress::default())?;
+        }
+        let explicit = (n == 1).then(|| directory.path().display().to_string());
+        actor
+            .schedule_manifest(meta, explicit, progress, reply)
+            .await;
+        clients.push_back(client);
+        updates.push_back(receiver);
+    }
+    for phase in ["resolving", "waiting"] {
+        let update = tokio::time::timeout(Duration::from_secs(3), updates[1].recv()).await?;
+        assert_eq!(update.unwrap().phase, phase);
+    }
+    assert!(futures::poll!(std::pin::pin!(actor.manifests.completed())).is_pending());
+    assert!(updates[2].is_empty());
+    for client in &mut clients {
+        assert!(futures::poll!(client).is_pending());
+    }
+    let (reply, duplicate) = tx.manifest_reply().await;
+    let (progress, _) = mpsc::channel(1);
+    actor
+        .schedule_manifest(metadata(1)?, None, progress, reply)
+        .await;
+    assert!(
+        duplicate
+            .await?
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("already in progress")
+    );
+    actor.manifests.revoke_imports();
+    drop(updates.pop_front());
+    finish_turns(&mut actor).await?;
+    assert_eq!(clients.pop_front().unwrap().await??.name, "00");
+    let turn = actor.manifests.completed().await?;
+    assert!(matches!(turn, Turn::Search(_)));
+    actor.complete_manifest(Ok(turn)).await;
+    let failure = clients.pop_front().unwrap().await?.err().unwrap();
+    assert!(failure.to_string().contains("library changed"));
+    finish_turns(&mut actor).await?;
+    assert_eq!(clients.pop_front().unwrap().await??.name, "02");
+    assert!(!actor.manifests.running());
+    Ok(())
+}
+
 /// Drive real evaluations one completion at a time, replenishing the live
 /// FIFO immediately. Neither a fast disk nor scheduling luck can hide starvation.
 #[tokio::test]
@@ -146,7 +218,7 @@ async fn continuous_live_submissions_alternate_with_recovery() -> Result<()> {
             next += 1;
         }
         assert_eq!(
-            actor.manifests.active.as_ref().unwrap().topic,
+            actor.manifests.active.as_ref().unwrap().request.topic,
             metadata(expected)?.info_hash
         );
         finish_turns(&mut actor).await?;
@@ -207,7 +279,7 @@ async fn retry_restores_managed_bytes_without_occupying_a_worker_or_second_reply
     assert_eq!(actor.manifests.delayed.len(), 1);
     assert!(actor.manifests.delayed[0].0 >= start + RETRY_DELAY);
     assert_eq!(
-        actor.manifests.active.as_ref().unwrap().topic,
+        actor.manifests.active.as_ref().unwrap().request.topic,
         single(8)?.info_hash
     );
     std::fs::rename(&parked, &path)?;
@@ -304,7 +376,7 @@ async fn stale_delayed_token_yields_to_startup_without_claiming_its_replacement(
     actor.manifests.wakeup().await;
     actor.resume_manifest().await;
     assert_eq!(
-        actor.manifests.active.as_ref().unwrap().topic,
+        actor.manifests.active.as_ref().unwrap().request.topic,
         first.info_hash
     );
     drop(tx);

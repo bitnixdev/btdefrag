@@ -79,6 +79,7 @@ pub struct UploadActivity {
 pub enum UploadPhase {
     Queued,
     Matching,
+    Waiting,
     Confirming,
     Verifying,
     Complete,

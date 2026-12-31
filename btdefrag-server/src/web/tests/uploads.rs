@@ -76,6 +76,7 @@ async fn background_upload_acks_only_admitted_work_and_reports_the_eventual_resu
             assert_eq!(submit().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
             for (phase, label) in [
                 ("resolving", UploadPhase::Matching),
+                ("waiting", UploadPhase::Waiting),
                 ("inserting", UploadPhase::Confirming),
                 ("verifying", UploadPhase::Verifying),
             ] {

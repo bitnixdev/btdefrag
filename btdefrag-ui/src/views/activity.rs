@@ -75,6 +75,7 @@ fn uploads(jobs: &[UploadActivity]) -> El {
         let (phase, ink) = match job.phase {
             UploadPhase::Queued => ("Queued for matching", p.dim),
             UploadPhase::Matching => ("Matching local files…", p.accent),
+            UploadPhase::Waiting => ("Waiting to register…", p.dim),
             UploadPhase::Confirming => ("Confirming matches…", p.accent),
             UploadPhase::Verifying => ("Verifying pieces…", p.accent),
             UploadPhase::Complete => ("Added to library", p.good),

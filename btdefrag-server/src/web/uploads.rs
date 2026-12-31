@@ -23,6 +23,7 @@ impl Queue {
     fn update(&mut self, reads: &Arc<CandidateReads>, phase: &str) -> bool {
         let phase = match phase {
             "resolving" => UploadPhase::Matching,
+            "waiting" => UploadPhase::Waiting,
             "inserting" => UploadPhase::Confirming,
             "verifying" => UploadPhase::Verifying,
             _ => return false,

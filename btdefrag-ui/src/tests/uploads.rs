@@ -200,6 +200,7 @@ fn activity_reports_matching_progress_until_uploads_settle_and_links_to_library(
     for (i, phase) in [
         UploadPhase::Queued,
         UploadPhase::Matching,
+        UploadPhase::Waiting,
         UploadPhase::Confirming,
         UploadPhase::Verifying,
         UploadPhase::Complete,
@@ -222,6 +223,7 @@ fn activity_reports_matching_progress_until_uploads_settle_and_links_to_library(
         "Queued for matching",
         "Matching local files",
         "1 check",
+        "Waiting to register",
         "Confirming matches",
         "Verifying pieces",
         "Added to library",
@@ -230,12 +232,12 @@ fn activity_reports_matching_progress_until_uploads_settle_and_links_to_library(
         assert!(tree.contains(text), "missing {text}");
     }
     let _ = rt.frame(2.);
-    Arc::make_mut(&mut activity).uploads.drain(..4);
+    Arc::make_mut(&mut activity).uploads.drain(..5);
     assert!(fake.reply_next_activity(Ok(activity)));
     let _ = rt.frame(2.1);
     let _ = rt.frame(5.);
     assert_eq!(fake.pending_count(), 0);
-    let hash = format!("{:040x}", 4);
+    let hash = format!("{:040x}", 5);
     rt.click(&format!("upload-link-{hash}"));
     let _ = rt.frame(5.016);
     assert_eq!(rt.state.route(), &InfoHashHex::new(hash).browse());

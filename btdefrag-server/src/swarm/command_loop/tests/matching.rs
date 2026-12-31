@@ -1133,7 +1133,10 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
         .max_blocking_threads(1)
         .build()?
         .block_on(async {
-            for explicit in [false, true] {
+            for (explicit, workers) in [false, true]
+                .into_iter()
+                .flat_map(|explicit| [1, 24].map(|workers| (explicit, workers)))
+            {
                 let dir = tempfile::tempdir()?;
                 let root = dir.path().canonicalize()?;
                 let path = root.join("x");
@@ -1154,7 +1157,8 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                     [1; 20],
                     None,
                     Arc::new(TrackerClient::new()),
-                );
+                )
+                .with_scan_workers(Some(workers));
                 catalog.register_file(&path).await?;
                 let (tx, rx) = CommandQueue::channel(2);
                 let (events, _) = tokio::sync::broadcast::channel(8);
@@ -1180,7 +1184,8 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                     assert_eq!(timeout(LIMIT, progress.recv()).await?.unwrap().phase, phase);
                 }
 
-                // A second upload waits behind the first but cannot block removal.
+                // A second upload can search ahead with spare probe capacity.
+                // Publication waits for the first, and neither blocks removal.
                 let second = root.join("y.torrent");
                 let pos = raw.windows(7).position(|s| s == b"name1:x").unwrap();
                 raw[pos + 6] = b'y';
@@ -1203,6 +1208,12 @@ fn removal_and_shutdown_during_blocked_candidate_evaluation() -> anyhow::Result<
                 let reads = timeout(LIMIT, admitted).await??;
                 assert_eq!(reads.checks(), 0);
                 assert!(futures::poll!(&mut queued).is_pending());
+                if workers > 1 {
+                    assert_eq!(
+                        timeout(LIMIT, later.recv()).await?.unwrap().phase,
+                        "resolving"
+                    );
+                }
                 assert!(later.try_recv().is_err());
                 // Both slots are occupied. An additional producer must wait
                 // outside the command queue while unrelated controls run.

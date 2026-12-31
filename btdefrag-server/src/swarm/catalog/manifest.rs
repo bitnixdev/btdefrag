@@ -59,6 +59,20 @@ pub(in crate::swarm) struct ResolvedManifest {
     pub(super) file_offsets: Vec<i64>,
 }
 
+impl ResolvedManifest {
+    pub(in crate::swarm) fn report_waiting(&self) {
+        let meta = &self.search.meta;
+        // A slow progress consumer must not stall the publication queue.
+        let _ = self.search.progress_tx.try_send(AddTorrentProgress {
+            phase: "waiting".into(),
+            pieces_total: meta.piece_count(),
+            info_hash: hex::encode(meta.info_hash),
+            name: meta.name.clone(),
+            ..Default::default()
+        });
+    }
+}
+
 pub(super) struct ManagedCandidates {
     db: OwnDb,
     capacity: IngestCapacity,
@@ -167,6 +181,10 @@ impl SeedCatalog {
 }
 
 impl ManifestSearch {
+    pub(in crate::swarm) fn can_overlap(&self) -> bool {
+        self.candidates.capacity.probe_concurrency() > 1
+    }
+
     pub(in crate::swarm) fn observe_reads(&self) -> Arc<CandidateReads> {
         self.candidates.failures.clone()
     }

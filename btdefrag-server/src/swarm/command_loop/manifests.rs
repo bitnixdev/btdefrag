@@ -33,15 +33,28 @@ struct Request {
     turn: ReadTurn,
 }
 
-/// One evaluation at a time, retaining FIFO among manifests and bounding
-/// queued metadata by the existing command capacity. The actor owns replies
-/// so worker failures cannot strand an admitted caller.
+/// Keep each reply with its own task, even on panic or actor cancellation.
+struct Evaluation {
+    request: Request,
+    work: JoinSet<Result<Turn>>,
+}
+
+impl Evaluation {
+    fn spawn(request: Request, task: impl Future<Output = Result<Turn>> + Send + 'static) -> Self {
+        let mut work = JoinSet::new();
+        work.spawn(task);
+        Self { request, work }
+    }
+}
+
+/// Only the head can import, publish or reply. One additional search can
+/// use spare probe slots without retaining a queue of completed proofs.
 #[derive(Default)]
 pub(super) struct Manifests {
     pub(super) recover_through: Option<i64>,
     queued: VecDeque<(ManifestSearch, Request)>,
-    active: Option<Request>,
-    work: JoinSet<Result<Turn>>,
+    active: Option<Evaluation>,
+    ahead: Option<Evaluation>,
     delayed: VecDeque<(Instant, Attempt)>,
     prefer_delayed: bool,
 }
@@ -74,17 +87,38 @@ impl Manifests {
     }
 
     fn start(&mut self) {
-        if self.active.is_none()
-            && let Some((search, request)) = self.queued.pop_front()
+        if self.active.is_none() {
+            self.active = self.ahead.take().or_else(|| self.next_search());
+        }
+        if self.ahead.is_none()
+            && self
+                .queued
+                .front()
+                .is_some_and(|(search, _)| search.can_overlap())
         {
-            self.active = Some(request);
-            self.work
-                .spawn(async move { search.evaluate().await.map(Turn::Search) });
+            self.ahead = self.next_search();
         }
     }
 
+    fn next_search(&mut self) -> Option<Evaluation> {
+        let (search, request) = self.queued.pop_front()?;
+        let ahead = self.running();
+        Some(Evaluation::spawn(request, async move {
+            let resolved = search.evaluate().await?;
+            if ahead {
+                resolved.report_waiting();
+            }
+            Ok(Turn::Search(resolved))
+        }))
+    }
+
     pub(super) async fn completed(&mut self) -> Result<Turn> {
-        self.work.join_next().await.expect("active manifest task")?
+        let active = self.active.as_mut().expect("active manifest");
+        active
+            .work
+            .join_next()
+            .await
+            .expect("active manifest task")?
     }
 
     // Explicit directories authorize importing even an untracked path.
@@ -94,6 +128,8 @@ impl Manifests {
         for request in self
             .active
             .iter_mut()
+            .chain(&mut self.ahead)
+            .map(|evaluation| &mut evaluation.request)
             .chain(self.queued.iter_mut().map(|(_, r)| r))
         {
             if matches!(request.directory, Ok(Some(_))) {
@@ -144,15 +180,15 @@ impl SeedingLoop {
             match self.catalog.reclaim_match(source).await {
                 Ok(Some((topic, job))) => {
                     self.manifests.prefer_delayed = turn == ReadTurn::Initial;
-                    self.manifests.active = Some(Request {
+                    let request = Request {
                         topic,
                         directory: Ok(None),
                         reply: None,
                         turn,
-                    });
-                    self.manifests
-                        .work
-                        .spawn(async move { job.evaluate().await.map(Turn::Search) });
+                    };
+                    self.manifests.active = Some(Evaluation::spawn(request, async move {
+                        job.evaluate().await.map(Turn::Search)
+                    }));
                     return;
                 }
                 result => {
@@ -179,6 +215,8 @@ impl SeedingLoop {
             .manifests
             .active
             .iter()
+            .chain(&self.manifests.ahead)
+            .map(|evaluation| &evaluation.request)
             .chain(self.manifests.queued.iter().map(|(_, r)| r))
             .any(|r| r.topic == topic)
         {
@@ -215,7 +253,8 @@ impl SeedingLoop {
             .manifests
             .active
             .take()
-            .expect("active manifest request");
+            .expect("active manifest request")
+            .request;
         let result = match (evidence, &request.directory) {
             (_, Err(_)) => Err(request.directory.unwrap_err()),
             (Ok(Turn::Search(evidence)), Ok(directory)) => {
@@ -225,10 +264,9 @@ impl SeedingLoop {
                     .await
                 {
                     Ok(prepared) => {
-                        self.manifests.active = Some(request);
-                        self.manifests
-                            .work
-                            .spawn(async move { prepared.confirm().await.map(Turn::Confirmed) });
+                        self.manifests.active = Some(Evaluation::spawn(request, async move {
+                            prepared.confirm().await.map(Turn::Confirmed)
+                        }));
                         return;
                     }
                     Err(error) => Err(error),
