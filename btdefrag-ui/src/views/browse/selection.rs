@@ -2,9 +2,17 @@
 use super::*;
 use crate::domain::{DownloadId, DownloadStatus};
 use crate::views::actions;
-use btdefrag_web_types::{BrowseEntryKind, BrowseMember, BrowseTorrent};
+use btdefrag_web_types::{BrowseDownload, BrowseEntryKind, BrowseMember, BrowseTorrent};
 use rune::Color;
 use rune_kit_core::Checkbox;
+
+fn download_size(d: &BrowseDownload, m: &BrowseMember) -> i64 {
+    if d.target_size > 0 {
+        d.target_size
+    } else {
+        m.size
+    }
+}
 
 fn restriction(kind: BrowseEntryKind) -> Option<(&'static str, &'static str)> {
     match kind {
@@ -190,6 +198,11 @@ impl<'a> Choices<'a> {
                     .child(icon(&FILE, 16.).color(p.accent)),
             );
         }
+        let width = if w >= 510. { 65. } else { 0. };
+        let progress = match &m.download {
+            Some(d) => download_meter(d.bytes_verified, download_size(d, m), width, p),
+            None => coverage(m.have_pieces, m.total_pieces, p, width),
+        };
         let title = row()
             .w_full()
             .h(31.)
@@ -197,12 +210,7 @@ impl<'a> Choices<'a> {
             .gap(9.)
             .child(clipped(&m.path, NAME, ink).truncate_middle().grow(1.))
             .child(label(ByteSize::new(m.size).to_string(), NUM, p.dim))
-            .child(coverage(
-                m.have_pieces,
-                m.total_pieces,
-                p,
-                if w >= 510. { 65. } else { 0. },
-            ));
+            .child(progress);
         let mut line = row().w_full().h(21.).items_center().gap(7.);
         if let Some(d) = &m.download {
             line = line
@@ -407,7 +415,8 @@ impl<'a> Choices<'a> {
                     .selectable(true),
             );
         if let Some(d) = &m.download {
-            let verified = crate::domain::ProgressRatio::new(d.bytes_verified, d.target_size);
+            let size = download_size(d, m);
+            let verified = crate::domain::ProgressRatio::new(d.bytes_verified, size);
             body = body
                 .child(label("DESTINATION", SMALL, p.dim).mt(6.))
                 .child(
@@ -422,7 +431,7 @@ impl<'a> Choices<'a> {
                             "{} received · {} of {} verified · {}",
                             ByteSize::new(d.bytes_downloaded),
                             ByteSize::new(d.bytes_verified),
-                            ByteSize::new(d.target_size),
+                            ByteSize::new(size),
                             count(i64::from(d.peers_connected), "peer")
                         ),
                         CAPTION,

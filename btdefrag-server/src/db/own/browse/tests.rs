@@ -356,6 +356,7 @@ async fn each_page_counts_pieces_in_original_layout_including_hidden_padding() -
                         page.pieces,
                         Some(btdefrag_web_types::BrowsePieces {
                             have: 120,
+                            staged: 0,
                             total: 180,
                         })
                     );

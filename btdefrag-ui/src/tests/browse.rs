@@ -61,7 +61,11 @@ pub(super) fn shared(paused: bool) -> Arc<BrowsePage> {
             ..Default::default()
         },
         active: Some(torrent),
-        pieces: Some(btdefrag_web_types::BrowsePieces { have: 9, total: 10 }),
+        pieces: Some(btdefrag_web_types::BrowsePieces {
+            have: 9,
+            staged: 0,
+            total: 10,
+        }),
         members: BrowseWindow {
             rows: vec![BrowseMember {
                 index: 0,
@@ -379,7 +383,11 @@ fn has_pieces_on_the_implicit_selection_can_return_to_files_when_empty() {
         );
         let mut page = shared(false);
         let empty = Arc::make_mut(&mut page);
-        empty.pieces = Some(btdefrag_web_types::BrowsePieces { have: 0, total });
+        empty.pieces = Some(btdefrag_web_types::BrowsePieces {
+            have: 0,
+            staged: 0,
+            total,
+        });
         empty.members = BrowseWindow::default();
         empty.inspector = None;
         assert!(fake.reply_next_library(Ok(page)));

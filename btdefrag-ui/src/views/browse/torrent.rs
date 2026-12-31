@@ -119,7 +119,7 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
         controls = controls.child(go(
             button_with_ink("Has pieces", p.good, p)
                 .key("torrent-has-pieces")
-                .help("Show files with at least one verified piece")
+                .help("Show files with at least one piece in the library")
                 .child(icon(&NEXT, 14.).color(p.good)),
             Go::Subset(MemberFilter::HasPieces),
         ));
@@ -129,7 +129,7 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
         if state.is_pending_magnet() {
             panel = panel.child(magnet(state, details, p));
         }
-        if let Some(pieces) = page.pieces
+        if let Some(pieces) = torrent_pieces(page)
             && (pieces.total > 0 || !state.is_pending_magnet())
         {
             panel = panel.child(coverage(t, details, pieces, p));
@@ -210,7 +210,7 @@ fn magnet(state: TorrentStatus, details: &BrowseDetails, p: Palette) -> El {
 }
 
 fn coverage(t: &BrowseTorrent, details: &BrowseDetails, pieces: BrowsePieces, p: Palette) -> El {
-    let ratio = PieceRatio::new(pieces.have, pieces.total);
+    let ratio = PieceRatio::new(pieces.verified(), pieces.total);
     let title = if TorrentStatus::parse(&t.state).is_pending_magnet() {
         "Metadata pieces"
     } else {
@@ -220,16 +220,17 @@ fn coverage(t: &BrowseTorrent, details: &BrowseDetails, pieces: BrowsePieces, p:
         line()
             .child(fact(
                 title,
-                format!(
-                    "{}/{}",
-                    number(pieces.have as i64),
-                    number(pieces.total as i64)
-                ),
+                format!("{}/{}", number(pieces.verified()), number(pieces.total)),
             ))
             .child(piece_meter(ratio, 82., p)),
     );
-    if details.staged_pieces > 0 {
-        body = body.child(fact("Staged pieces", number(details.staged_pieces as i64)));
+    if pieces.staged > 0 {
+        body = body.child(
+            line().child(fact("In library", number(pieces.have))).child(
+                fact("Staged pieces", number(pieces.staged))
+                    .help("Verified pieces held by active downloads, included in the total above"),
+            ),
+        );
     }
     if details.piece_length > 0 {
         body = body.child(fact("Piece size", ByteSize::new(details.piece_length)));

@@ -75,6 +75,8 @@ The web UI opens **Browse** at `/`. Pick a disk folder, then a matching torrent.
 
 **Full size** compares the current length on disk with the catalog. Only piece verification establishes coverage for each source. A piece can span files. Peers and uploaded bytes belong to the torrent.
 
+Download rows measure verified bytes against the target file size. **Verified pieces** counts distinct pieces in the library and those staged by active downloads. **Details** shows the split when staged pieces are present. Seeding controls require pieces in the library.
+
 `GET /api/browse` pages the hierarchy and selected file. `GET /api/activity` supplies transfer and scan status. The older `/api/library` and `/api/dashboard` endpoints remain available. See [Browse](BROWSE.md) for query limits and the SQLite search index's disk and migration costs.
 
 For the web UI at `http://[::1]:3000/`, run a Nix build (`nix build .#btdefrag-server`, which embeds the UI) or pass `--ui-dir` pointing to built UI assets (`nix build .#btdefrag-ui`).

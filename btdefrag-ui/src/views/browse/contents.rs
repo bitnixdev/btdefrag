@@ -18,7 +18,7 @@ fn details(p: Palette, open: bool) -> El {
 }
 
 fn piece_count(pieces: BrowsePieces, p: Palette) -> El {
-    let ink = if pieces.have == pieces.total {
+    let ink = if pieces.verified() == pieces.total {
         p.good
     } else {
         p.warn
@@ -26,13 +26,13 @@ fn piece_count(pieces: BrowsePieces, p: Palette) -> El {
     label(
         format!(
             "{}/{} pieces",
-            number(pieces.have as i64),
+            number(pieces.verified()),
             number(pieces.total as i64)
         ),
         STRONG,
         ink,
     )
-    .help("Verified pieces stored for this torrent. Shared boundaries count once.")
+    .help("Verified pieces in the library and active downloads. Shared boundaries count once.")
 }
 
 fn heading(
@@ -179,12 +179,12 @@ fn tabs(
         (
             MemberFilter::HasPieces,
             "Has pieces",
-            "Files with at least one verified piece in this torrent",
+            "Files with at least one piece in the library for this torrent",
         ),
         (
             MemberFilter::Gaps,
             "Gaps",
-            "Entries touched by a missing piece in this torrent",
+            "Entries missing a piece in the library for this torrent",
         ),
     ] {
         // The inspector opens one of these file groups. Keep only the active
@@ -276,7 +276,7 @@ pub(super) fn pane(
         }
         return body.child(pane_message(title, p).child(label(message, BODY, p.dim).wrap()));
     }
-    let pieces = page.pieces.filter(|c| c.total > 0);
+    let pieces = torrent_pieces(page).filter(|c| c.total > 0);
     let open = q.info && !s.selection().reviewing() && s.selection().entry(page).is_none();
     // On short windows let the title and filters scroll away. Pin the
     // download controls so a selection can be acted on from any row.

@@ -272,6 +272,15 @@ fn pager<T>(window: &BrowseWindow<T>, which: Window, noun: &str, p: Palette) -> 
     bar
 }
 
+fn torrent_pieces(page: &BrowsePage) -> Option<btdefrag_web_types::BrowsePieces> {
+    let mut pieces = page.pieces?;
+    // Older servers only supplied live pieces with the inspector open.
+    if let Some(details) = &page.details {
+        pieces.staged = pieces.staged.max(details.staged_pieces);
+    }
+    Some(pieces)
+}
+
 fn coverage(have: u64, total: u64, p: Palette, width: f32) -> El {
     let meter = piece_meter(PieceRatio::new(have, total), width, p);
     if total == 0 {

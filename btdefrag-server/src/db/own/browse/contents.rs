@@ -55,6 +55,7 @@ pub(super) async fn members(
     let version = TorrentVersion::from_db_int(meta);
     let progress = BrowsePieces {
         have: have as u64,
+        staged: 0,
         total: total as u64,
     };
     let anchor;

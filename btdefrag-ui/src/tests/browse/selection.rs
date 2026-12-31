@@ -69,6 +69,40 @@ fn loaded(fake: &FakeBackend, w: f32) -> Runtime<UiState> {
     rt
 }
 
+#[test]
+fn downloading_rows_measure_verified_bytes_independently_of_stored_pieces() {
+    for w in [390., 1280.] {
+        for (verified, size, text) in [
+            (80, 200, "40.0%"),
+            (259872927, 1468476314, "17.7%"),
+            (1, 100000, "<0.1%"),
+            (99999, 100000, ">99.9%"),
+        ] {
+            let fake = FakeBackend::new();
+            let route = Route::browse(BrowseQuery {
+                torrent: sample_hash().into(),
+                ..Default::default()
+            });
+            let mut rt = boot_runtime(&fake, route, (w, 900.), None);
+            let mut data = window(sample_hash(), &[]);
+            let row = &mut Arc::make_mut(&mut data).members.rows[0];
+            row.have_pieces = 0;
+            row.size = size;
+            let download = row.download.as_mut().unwrap();
+            download.bytes_verified = verified;
+            download.bytes_downloaded = size;
+            download.target_size = size;
+            assert!(fake.reply_next_library(Ok(data)));
+            let _ = rt.frame(0.032);
+            assert!(rt.find("member-90").is_some());
+            assert!(
+                rt.accessibility_json().to_string().contains(text),
+                "{w} {text}"
+            );
+        }
+    }
+}
+
 fn submitted(fake: &FakeBackend) -> Vec<Vec<i32>> {
     fake.history()
         .into_iter()

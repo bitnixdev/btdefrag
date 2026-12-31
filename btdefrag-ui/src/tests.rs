@@ -102,6 +102,7 @@ fn sample_torrent(downloading: bool) -> Arc<btdefrag_web_types::BrowsePage> {
     });
     p.pieces = Some(BrowsePieces {
         have: 10,
+        staged: 2,
         total: 20,
     });
     p.members.rows[0].path = "iso/linux.iso".into();
@@ -865,7 +866,10 @@ fn torrent_sidebar_and_transfer_controls_share_the_browse_list() {
             "linux-iso",
             sample_hash(),
             "Verified pieces",
-            "10/20",
+            "12/20",
+            "60%",
+            "In library",
+            "50.0%",
             "4.0 KiB uploaded",
             "2 peers",
             "Staged pieces",
@@ -938,6 +942,44 @@ fn torrent_sidebar_and_transfer_controls_share_the_browse_list() {
         assert!(rt.find("cancel-entry-42").is_none());
         assert!(rt.find("select-1").is_some());
         clear_event_subscription();
+    }
+}
+
+#[test]
+fn staged_downloads_count_toward_verified_totals_but_do_not_enable_seeding() {
+    for (staged, details, expected) in [
+        (3196, None, "3,196/14,264"),
+        (3196, Some(3196), "3,196/14,264"),
+        (0, Some(3196), "3,196/14,264"), // Legacy servers only supplied details.
+        (0, Some(0), "0/14,264"),
+    ] {
+        let fake = FakeBackend::new();
+        let route = Route::browse(btdefrag_web_types::BrowseQuery {
+            torrent: sample_hash().into(),
+            info: details.is_some(),
+            ..Default::default()
+        });
+        let mut rt = boot_runtime(&fake, route, (1400., 1100.), None);
+        let mut data = sample_torrent(true);
+        let page = Arc::make_mut(&mut data);
+        page.active.as_mut().unwrap().state = "registered".into();
+        page.pieces.as_mut().unwrap().have = 0;
+        page.pieces.as_mut().unwrap().staged = staged;
+        page.pieces.as_mut().unwrap().total = 14264;
+        if let Some(count) = details {
+            page.details.as_mut().unwrap().staged_pieces = count;
+        } else {
+            page.details = None;
+        }
+        assert!(fake.reply_next_library(Ok(data)));
+        let _ = rt.frame(0.032);
+        let dump = rt.accessibility_json().to_string();
+        assert!(dump.contains(&format!("{expected} pieces")));
+        assert_eq!(
+            dump.contains("Staged pieces"),
+            details.is_some_and(|n| n > 0)
+        );
+        assert!(!dump.contains("Start seeding"));
     }
 }
 

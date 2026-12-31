@@ -154,8 +154,18 @@ pub struct BrowseAvailability {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowsePieces {
+    /// Published in the library. Only these count for seed controls and file filters.
     pub have: u64,
+    /// Verified pieces held by live downloads, excluding any in `have`.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub staged: u64,
     pub total: u64,
+}
+
+impl BrowsePieces {
+    pub fn verified(self) -> u64 {
+        self.have.saturating_add(self.staged).min(self.total)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

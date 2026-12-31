@@ -351,6 +351,24 @@ pub(super) async fn browse(
     crate::db::own::OwnDb::validate_browse(&query)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let mut page = state.db.browse(&query).await.map_err(ApiError::db)?;
+    // Keep the torrent heading and inspector in sync even when Details is closed.
+    if let (Some(active), Some(pieces)) = (&page.active, &mut page.pieces)
+        && state.downloads.is_some()
+        && pieces.have < pieces.total
+    {
+        let hash = InfoHash::try_from(active.info_hash.as_str())?;
+        let (published, staged, _) = crate::swarm::downloads::Downloads::with_staged(
+            &state.db,
+            state.downloads.as_ref(),
+            hash.as_slice(),
+            pieces.have as u32,
+            pieces.total as u32,
+        )
+        .await
+        .map_err(ApiError::db)?;
+        pieces.have = u64::from(published);
+        pieces.staged = u64::from(staged);
+    }
     if query.info && query.view == btdefrag_web_types::BrowseView::Torrents {
         browse_details(&state, &query.torrent, &mut page).await?;
     }
@@ -409,6 +427,7 @@ async fn browse_details(
         });
         page.pieces = Some(BrowsePieces {
             have: pending.have_pieces,
+            staged: 0,
             total: pending.total_pieces,
         });
         page.members = Default::default();
@@ -421,7 +440,7 @@ async fn browse_details(
         });
         return Ok(());
     }
-    let (Some(active), Some(pieces)) = (&page.active, &mut page.pieces) else {
+    let (Some(active), Some(pieces)) = (&page.active, page.pieces) else {
         return Ok(());
     };
     let hash = InfoHash::try_from(active.info_hash.as_str())?;
@@ -433,19 +452,9 @@ async fn browse_details(
     else {
         return Ok(());
     };
-    let (published, staged, _) = crate::swarm::downloads::Downloads::with_staged(
-        &state.db,
-        state.downloads.as_ref(),
-        hash.as_slice(),
-        pieces.have as u32,
-        pieces.total as u32,
-    )
-    .await
-    .map_err(ApiError::db)?;
-    pieces.have = u64::from(published);
     page.details = Some(BrowseDetails {
         piece_length,
-        staged_pieces: u64::from(staged),
+        staged_pieces: pieces.staged,
         trackers: visible_trackers(tiers),
         status_detail: None,
     });
