@@ -102,10 +102,9 @@ impl TrackerProblem {
         if error.is::<TrackerFailure>() {
             return Self::Rejected;
         }
-        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
-            if http.is_timeout() {
-                return Self::Timeout;
-            }
+        let http = error.downcast_ref::<reqwest::Error>();
+        if http.is_some_and(reqwest::Error::is_timeout) {
+            return Self::Timeout;
         }
         if let Some(io) = error
             .chain()
@@ -113,10 +112,7 @@ impl TrackerProblem {
         {
             return Self::Io(io.kind());
         }
-        if error
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_connect)
-        {
+        if http.is_some_and(reqwest::Error::is_connect) {
             return Self::Connect;
         }
         Self::Other

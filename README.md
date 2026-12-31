@@ -96,7 +96,7 @@ Slow peer count and settings writes show `admission_ms` waiting behind other wri
 
 One failed announce round can cover several tracker tiers. The warning shows a swarm hash prefix, event, failure count, next attempt and up to five endpoints with causes and timings. Set `RUST_LOG=info,btdefrag_server::tracker=debug` to see successful failovers and additional failures. Logs omit tracker credentials, paths, queries and free-form rejection text.
 
-During scheduled announces, a failed endpoint waits 30 minutes, then 1, 2, 4 and at most 8 hours between attempts. A successful response clears its delay. Other tiers keep their own schedules. Restarting the swarm clears temporary delays. Explicit BEP 31 retry instructions take precedence, including permanent refusals that survive restart when retry storage is enabled.
+During scheduled tier announces, each failed endpoint in that swarm becomes eligible again after 30 minutes, then 1, 2, 4 and at most 8 hours. The next round can still try other endpoints. A successful response clears that endpoint’s delay. Restarting the swarm clears temporary delays. Explicit BEP 31 retry instructions take precedence, including permanent refusals that survive restart when retry storage is enabled.
 
 ### Explore the sample library
 
