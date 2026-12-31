@@ -1571,6 +1571,7 @@ impl From<ManagedFileSummary> for ManagedFileItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivityViewData {
+    pub default_download_dir: Option<String>,
     pub unfinished_scans: btdefrag_web_types::ScanRunPage,
     pub pending: Vec<TorrentSummaryItem>,
     pub downloads: Vec<DownloadItem>,
@@ -1580,6 +1581,9 @@ pub struct ActivityViewData {
 impl ActivityViewData {
     pub fn from_wire(wire: ActivitySnapshot) -> Arc<Self> {
         Arc::new(Self {
+            default_download_dir: wire
+                .default_download_dir
+                .filter(|dir| !dir.trim().is_empty()),
             pending: wire
                 .pending
                 .into_iter()

@@ -703,6 +703,87 @@ fn retry_activity_keeps_the_open_magnet_draft_and_history() {
 }
 
 #[test]
+fn server_directory_fills_every_composer_and_preserves_edits_while_loading() {
+    let default_path = "/srv/media";
+    for (opener, edit) in [
+        (
+            "open-magnet-composer",
+            UiState::magnet_output_dir_edit_mut as fn(&mut UiState) -> Option<&mut rune::TextEdit>,
+        ),
+        ("open-upload-composer", UiState::upload_data_dir_edit_mut),
+        ("open-scan-composer", UiState::scan_path_edit_mut),
+    ] {
+        for (ready, typed) in [(true, false), (false, false), (false, true)] {
+            let fake = FakeBackend::new();
+            let mut rt = boot_runtime(&fake, Route::Activity, (420., 900.), None);
+            let mut data = empty_activity();
+            Arc::make_mut(&mut data).default_download_dir = Some(default_path.into());
+            if ready {
+                assert!(fake.reply_next_activity(Ok(data.clone())));
+                let _ = rt.frame(0.032);
+            }
+            rt.click(opener);
+            let _ = rt.frame(0.048);
+            if typed {
+                rt.update(move |s, _| *edit(s).unwrap() = rune::TextEdit::new("/custom"));
+            }
+            if !ready {
+                assert!(fake.reply_next_activity(Ok(data)));
+            }
+            let _ = rt.frame(0.064);
+            if typed {
+                rt.update(move |s, _| assert_eq!(edit(s).unwrap().text, "/custom"));
+                rt.click("use-default-directory");
+                let _ = rt.frame(0.080);
+            }
+            rt.update(move |s, _| assert_eq!(edit(s).unwrap().text, default_path));
+            assert!(
+                rt.accessibility_json()
+                    .to_string()
+                    .contains("Server default")
+            );
+            if opener == "open-scan-composer" {
+                rt.update(|s, _| {
+                    s.scan_path_edit_mut().unwrap().text.clear();
+                    assert!(s.submit_scan());
+                });
+                assert!(matches!(fake.history().last(), Some(FakeRequest::Action {
+                    action: ActionKind::ScanDirectory {path, ..}, ..
+                }) if path == default_path));
+            }
+            clear_event_subscription();
+        }
+    }
+}
+
+#[test]
+fn magnet_editor_wraps_and_enter_inserts_a_newline_without_submitting() {
+    for width in [320., 1280.] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, Route::Activity, (width, 880.), None);
+        assert!(fake.reply_next_activity(Ok(empty_activity())));
+        let _ = rt.frame(0.032);
+        rt.click("open-magnet-composer");
+        let _ = rt.frame(0.048);
+        for key in [
+            rune::Key::Text("magnet:?xt=urn:btih:".into()),
+            rune::Key::Enter,
+        ] {
+            rt.key(rune::KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+        }
+        let _ = rt.frame(0.064);
+        assert!(
+            matches!(rt.state.composer(), AddComposer::Magnet{uri,..} if uri.text.ends_with('\n'))
+        );
+        assert_eq!(fake.pending_count(), 0);
+        clear_event_subscription();
+    }
+}
+
+#[test]
 fn magnet_and_upload_composers_submit_and_navigate() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(

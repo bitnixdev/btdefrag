@@ -2,32 +2,46 @@ use super::*;
 use crate::domain::{ActionKey, ByteSize};
 use crate::state::AddComposer;
 use rune::{Icon, TextEdit};
-use rune_kit_core::Checkbox;
+use rune_kit_core::{Checkbox, TextArea};
 
-fn field(
+fn directory(
     kit: &Kit,
-    title: &str,
-    hint: &str,
+    state: &UiState,
     key: &str,
     edit: &TextEdit,
     update: fn(&mut UiState) -> Option<&mut TextEdit>,
     submit: fn(&mut UiState) -> bool,
 ) -> El {
-    col()
-        .w_full()
-        .gap(4.)
-        .child(label(title, STRONG, Palette::browse().dim))
-        .child(
-            text_field(edit)
-                .label(title)
-                .placeholder(hint)
-                .on_edit_opt(update)
-                .on_submit(move |s: &mut UiState, _| {
-                    submit(s);
-                })
-                .build(kit)
-                .key(key),
-        )
+    let p = Palette::browse();
+    let (title, hint) = match state.composer() {
+        AddComposer::Scan { .. } => ("Directory path", "/path/to/directory"),
+        _ => (
+            "Data directory",
+            "Folder to match existing files (optional)",
+        ),
+    };
+    let mut heading = line().child(label(title, STRONG, p.dim));
+    if let Some(path) = state.default_directory() {
+        let reset = if edit.text.trim().is_empty() || edit.text.trim() == path {
+            label("Server default", CAPTION, p.accent)
+        } else {
+            button_with_ink("Use default", p.accent, p)
+                .key("use-default-directory")
+                .on_press(UiState::use_default_directory)
+        };
+        heading = heading.child(reset.help(format!("Server default · {path}")));
+    }
+    col().w_full().gap(4.).child(heading).child(
+        text_field(edit)
+            .label(title)
+            .placeholder(state.default_directory().unwrap_or(hint))
+            .on_edit_opt(update)
+            .on_submit(move |s: &mut UiState, _| {
+                submit(s);
+            })
+            .build(kit)
+            .key(key),
+    )
 }
 
 fn panel(title: &str, glyph: &'static Icon, p: Palette) -> El {
@@ -72,19 +86,28 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
                 },
             )
             .key("submit-magnet");
-            let uri = field(
+            let uri = col()
+                .w_full()
+                .gap(4.)
+                .child(label("Magnet URI", STRONG, p.dim))
+                .child(
+                    TextArea::new(uri)
+                        .label("Magnet URI")
+                        .placeholder("magnet:?xt=urn:btih:…")
+                        .width(None)
+                        .auto_grow(3, 6)
+                        .scroll_bar(true)
+                        .return_inserts_newline(true)
+                        .on_edit_opt(UiState::magnet_uri_edit_mut)
+                        .on_submit(|s: &mut UiState, _| {
+                            s.submit_magnet();
+                        })
+                        .build(kit)
+                        .key("magnet-uri-input"),
+                );
+            let directory = directory(
                 kit,
-                "Magnet URI",
-                "magnet:?xt=urn:btih:…",
-                "magnet-uri-input",
-                uri,
-                UiState::magnet_uri_edit_mut,
-                UiState::submit_magnet,
-            );
-            let directory = field(
-                kit,
-                "Data directory (optional)",
-                "Folder to match existing files",
+                state,
                 "magnet-output-dir-input",
                 output_dir,
                 UiState::magnet_output_dir_edit_mut,
@@ -92,14 +115,8 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
             );
             panel("Add magnet link", &RELATED, p)
                 .key("magnet-composer")
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .gap(12.)
-                        .child(flex().min_w(245.).child(uri))
-                        .child(flex().min_w(245.).child(directory)),
-                )
+                .child(uri)
+                .child(directory)
                 .child(footer(submit, "open-magnet-composer"))
         }
         AddComposer::Upload {
@@ -188,10 +205,9 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
             panel("Upload .torrent", &FILE, p)
                 .key("upload-composer")
                 .child(dropzone)
-                .child(field(
+                .child(directory(
                     kit,
-                    "Data directory (optional)",
-                    "Folder to match existing files",
+                    state,
                     "upload-data-dir-input",
                     data_dir,
                     UiState::upload_data_dir_edit_mut,
@@ -212,7 +228,7 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
                 .key("scan-include-dotfiles");
             let submit = actions::submit(
                 if pending { "Starting…" } else { "Start scan" },
-                !pending && !path.text.trim().is_empty(),
+                !pending && (!path.text.trim().is_empty() || state.default_directory().is_some()),
                 |s: &mut UiState| {
                     s.submit_scan();
                 },
@@ -220,7 +236,7 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
             .key("submit-scan");
             panel("Scan directory", &FOLDER, p).key("scan-composer")
                 .child(label("Find complete and partial files. Verify their pieces against v1 and v2 torrents.", BODY, p.dim).w_full().wrap())
-                .child(field(kit, "Directory path", "/path/to/directory", "scan-path-input",
+                .child(directory(kit, state, "scan-path-input",
                     path, UiState::scan_path_edit_mut, UiState::submit_scan))
                 .child(toggle).child(footer(submit, "open-scan-composer"))
         }

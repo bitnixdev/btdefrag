@@ -80,10 +80,37 @@ pub struct WorkspaceControls {
     pub search: TextEdit,
     pub composer: AddComposer,
     composer_gen: u64,
+    default_directory: Option<String>,
     pub tracker_url_input: TextEdit,
 }
 
 impl WorkspaceControls {
+    fn directory(&mut self) -> Option<&mut TextEdit> {
+        match &mut self.composer {
+            AddComposer::Closed => None,
+            AddComposer::Upload { data_dir, .. } => Some(data_dir),
+            AddComposer::Magnet { output_dir, .. } => Some(output_dir),
+            AddComposer::Scan { path, .. } => Some(path),
+        }
+    }
+
+    fn default_path(&self) -> TextEdit {
+        TextEdit::new(self.default_directory.as_deref().unwrap_or_default())
+    }
+
+    fn apply_directory(&mut self, configured: &Option<String>) {
+        if self.default_directory == *configured {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.default_directory, configured.clone());
+        // Activity can arrive after the form is opened. Preserve a typed override.
+        if let Some(edit) = self.directory()
+            && (edit.text.is_empty() || Some(&edit.text) == previous.as_ref())
+        {
+            *edit = TextEdit::new(configured.as_deref().unwrap_or_default());
+        }
+    }
+
     pub fn composer_gen(&self) -> u64 {
         self.composer_gen
     }
@@ -98,7 +125,7 @@ impl WorkspaceControls {
             self.bump_composer_gen();
             self.composer = AddComposer::Magnet {
                 uri: TextEdit::default(),
-                output_dir: Box::default(),
+                output_dir: Box::new(self.default_path()),
             };
         }
     }
@@ -107,7 +134,7 @@ impl WorkspaceControls {
         if !matches!(self.composer, AddComposer::Upload { .. }) {
             self.bump_composer_gen();
             self.composer = AddComposer::Upload {
-                data_dir: TextEdit::default(),
+                data_dir: self.default_path(),
                 file_name: None,
                 file_bytes: None,
                 drag_hover: false,
@@ -119,7 +146,7 @@ impl WorkspaceControls {
         if !matches!(self.composer, AddComposer::Scan { .. }) {
             self.bump_composer_gen();
             self.composer = AddComposer::Scan {
-                path: TextEdit::default(),
+                path: self.default_path(),
                 include_dotfiles: false,
             };
         }
@@ -181,7 +208,7 @@ impl WorkspaceControls {
         } else {
             self.bump_composer_gen();
             self.composer = AddComposer::Upload {
-                data_dir: TextEdit::default(),
+                data_dir: self.default_path(),
                 file_name: Some(name),
                 file_bytes: Some(bytes),
                 drag_hover: false,
@@ -530,6 +557,18 @@ impl UiState {
         self.view.controls.close_composer();
     }
 
+    pub(crate) fn default_directory(&self) -> Option<&str> {
+        self.view.controls.default_directory.as_deref()
+    }
+
+    pub(crate) fn use_default_directory(&mut self) {
+        let controls = &mut self.view.controls;
+        let default = controls.default_path();
+        if let Some(edit) = controls.directory() {
+            *edit = default;
+        }
+    }
+
     pub fn scan_path_edit_mut(&mut self) -> Option<&mut TextEdit> {
         match &mut self.view.controls.composer {
             AddComposer::Scan { path, .. } => Some(path),
@@ -547,24 +586,23 @@ impl UiState {
     }
 
     pub fn submit_scan(&mut self) -> bool {
-        let (path, include_dotfiles) = match &self.view.controls.composer {
+        let (draft, include_dotfiles) = match &self.view.controls.composer {
             AddComposer::Scan {
                 path,
                 include_dotfiles,
-            } => {
-                let trimmed = path.text.trim().to_owned();
-                if trimmed.is_empty() {
-                    return false;
-                }
-                (trimmed, *include_dotfiles)
-            }
+            } => (path.text.trim(), *include_dotfiles),
             _ => return false,
+        };
+        let Some(path) =
+            trimmed_non_empty(draft).or_else(|| self.default_directory().map(str::to_owned))
+        else {
+            return false;
         };
         let context = SubmissionContext {
             composer_gen: self.view.controls.composer_gen(),
             origin_route: self.route.clone(),
             draft: SubmittedDraft::Scan {
-                path: path.clone(),
+                path: draft.to_owned(),
                 include_dotfiles,
             },
         };
@@ -950,6 +988,11 @@ impl UiState {
                     return false;
                 }
                 self.refresh.scan_response(result.is_ok());
+                if let Ok(data) = &result {
+                    self.view
+                        .controls
+                        .apply_directory(&data.default_download_dir);
+                }
                 self.apply_page(|view| &mut view.activity, result, initial, tx);
                 self.sync_download_poll(tx);
                 if self.refresh.take_pending() {
