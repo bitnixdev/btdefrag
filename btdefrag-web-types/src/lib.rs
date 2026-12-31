@@ -6,12 +6,17 @@ pub use browse::*;
 /// Per-file limit shared by the web picker and the HTTP endpoint.
 pub const MAX_TORRENT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LibraryQuery {
+    /// Absolute server directory ending in `/`.
     pub folder: String,
+    /// Search paths or a SHA-256 prefix.
     pub q: String,
+    /// Cursor from next.
     pub after: String,
+    /// Cursor from previous.
     pub before: String,
 }
 
@@ -27,6 +32,8 @@ fn hash_prefix(q: &str) -> Option<&str> {
         .or_else(|| (q.len() >= 8 && q.bytes().all(|b| b.is_ascii_hexdigit())).then_some(q))
 }
 
+/// One page of paths with independent scan progress and checkpoint pagination.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LibraryPage {
     #[serde(default)]
@@ -37,6 +44,7 @@ pub struct LibraryPage {
     pub scan: Option<ScanStatusSummary>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LibraryEntry {
@@ -53,6 +61,8 @@ pub enum LibraryEntry {
     },
 }
 
+/// Current transfers, resolving magnets, upload jobs and scans.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActivitySnapshot {
     #[serde(default)]
@@ -65,6 +75,7 @@ pub struct ActivitySnapshot {
     pub scan: Option<ScanStatusSummary>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadActivity {
     pub info_hash: String,
@@ -74,6 +85,7 @@ pub struct UploadActivity {
     pub checks: u64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UploadPhase {
@@ -86,6 +98,8 @@ pub enum UploadPhase {
     Failed(String),
 }
 
+/// Library totals, torrents, matched files, downloads and scan progress.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
     #[serde(default)]
@@ -98,6 +112,7 @@ pub struct DashboardSnapshot {
     pub scan: Option<ScanStatusSummary>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DashboardStats {
     pub managed_files: u64,
@@ -111,6 +126,7 @@ pub struct DashboardStats {
     pub resolving_magnets: u64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DownloadSummary {
     #[serde(default)]
@@ -126,12 +142,14 @@ pub struct DownloadSummary {
     pub peers_connected: u32,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DownloadProgress {
     pub bytes_verified: i64,
     pub total_bytes: i64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TorrentSummary {
     pub info_hash: String,
@@ -154,6 +172,7 @@ pub struct TorrentSummary {
     pub status_detail: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManagedFileSummary {
     #[serde(default)]
@@ -165,18 +184,22 @@ pub struct ManagedFileSummary {
     pub torrents: Vec<FileTorrentRef>,
 }
 
+/// A managed file with its torrent memberships and observed disk locations.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileDetailSnapshot {
     pub file: ManagedFileSummary,
     pub locations: Vec<LocationSnapshot>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LocationSnapshot {
     pub path: String,
     pub state: LocationState,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocationState {
@@ -185,6 +208,7 @@ pub enum LocationState {
     Unavailable,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileTorrentRef {
     #[serde(default)]
@@ -208,6 +232,8 @@ pub struct FileTorrentRef {
     pub total_pieces: u64,
 }
 
+/// Torrent metadata, piece counts and entries grouped by activity.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TorrentDetailSnapshot {
     pub info_hash: String,
@@ -232,6 +258,7 @@ pub struct TorrentDetailSnapshot {
     pub status_detail: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContributingFileDetail {
     #[serde(default)]
@@ -246,6 +273,7 @@ pub struct ContributingFileDetail {
     pub disk_paths: Vec<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DownloadingFileDetail {
     pub download_id: i64,
@@ -259,6 +287,7 @@ pub struct DownloadingFileDetail {
     pub peers_connected: u32,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InactiveFileDetail {
     pub file_index: i32,
@@ -266,6 +295,8 @@ pub struct InactiveFileDetail {
     pub size: i64,
 }
 
+/// Result of the request. Background work can continue after acceptance.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionOutcome {
     pub ok: bool,
@@ -273,12 +304,16 @@ pub struct ActionOutcome {
 }
 
 /// Original indices in one registered torrent. The server chooses the paths.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadFilesRequest {
+    /// One or more zero-based indices from members.rows. Duplicates are ignored.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1), inner(range(min = 0)), example = [2, 17]))]
     pub file_indices: Vec<i32>,
 }
 
 /// A rejected batch. The same outcome fields remain readable by single-file clients.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadConflict {
     pub ok: bool,
@@ -286,13 +321,22 @@ pub struct DownloadConflict {
     pub unavailable_indices: Vec<i32>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AddMagnetRequest {
+    /// A `magnet:` URI.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(example = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+    )]
     pub uri: String,
+    /// Server directory for this torrent. Omit or leave blank for the configured default.
     #[serde(default, alias = "output_directory")]
     pub data_directory: Option<String>,
 }
 
+/// The info hash identifies the pending magnet or an already tracked torrent.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AddMagnetOutcome {
     pub ok: bool,
@@ -307,6 +351,7 @@ pub struct AddMagnetOutcome {
     pub download_ids: Vec<i64>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UploadTorrentOutcome {
     pub ok: bool,
@@ -318,6 +363,7 @@ pub struct UploadTorrentOutcome {
     pub pieces_total: Option<u32>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackerListSourceStatus {
     pub url: String,
@@ -326,6 +372,8 @@ pub struct TrackerListSourceStatus {
     pub last_fetched_at: Option<String>,
 }
 
+/// Public tracker lists and the latest result for each source.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackerListSettingsSnapshot {
     pub urls: Vec<String>,
@@ -335,18 +383,26 @@ pub struct TrackerListSettingsSnapshot {
     pub last_refreshed_at: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateTrackerListSettingsRequest {
+    /// URLs of public tracker lists. Send an empty array to clear the list.
+    #[cfg_attr(feature = "schema", schemars(example = ["https://example.org/trackers.txt"]))]
     pub urls: Vec<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanDirectoryRequest {
+    /// Existing directory on the server.
+    #[cfg_attr(feature = "schema", schemars(example = "/srv/library"))]
     pub path: String,
+    /// Include hidden entries whose names start with a dot.
     #[serde(default)]
     pub include_dotfiles: bool,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanRates {
     pub bytes_hashed: u64,
@@ -356,12 +412,14 @@ pub struct ScanRates {
 }
 
 /// Unretired checkpoints, not a claim that a worker is currently running.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanRunPage {
     pub runs: Vec<ScanRun>,
     pub next: Option<i64>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanRun {
     #[serde(default)]
@@ -379,6 +437,7 @@ pub struct ScanRun {
     pub recovery_issue: Option<ScanRootIssue>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanRootIssue {
@@ -387,6 +446,7 @@ pub enum ScanRootIssue {
     Incomplete,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveryStep {
@@ -400,6 +460,7 @@ pub enum DiscoveryStep {
     Unknown,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdditionStep {
@@ -409,6 +470,7 @@ pub enum AdditionStep {
     Registering,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditStep {
@@ -418,6 +480,7 @@ pub enum EditStep {
     Applying,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchStep {
@@ -438,6 +501,7 @@ pub enum MatchStep {
     Unknown,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanMatching {
     pub step: MatchStep,
@@ -457,6 +521,7 @@ pub struct ScanMatching {
 }
 
 /// Terminal outcomes for this scan, never pending retry attempts.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanFailures {
     pub discovery: u64,
@@ -478,6 +543,7 @@ impl ScanFailures {
 
 /// Current scan attempt, not cumulative across restarts. Preparation includes
 /// cached identities and terminal failures. Pending counts include in-flight work.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanPipeline {
     pub lease: Option<i64>,
@@ -520,6 +586,7 @@ pub struct ScanPipeline {
     pub errors: u64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanStatusSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -537,6 +604,8 @@ pub struct ScanStatusSummary {
     pub error: Option<String>,
 }
 
+/// The updated settings include per-source errors from the refresh.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackerListSettingsOutcome {
     pub ok: bool,

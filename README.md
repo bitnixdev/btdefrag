@@ -88,6 +88,27 @@ For the web UI at `http://[::1]:3000/`, run a Nix build (`nix build .#btdefrag-s
 
 Run `btdefrag-server --help` and `btdefrag --help` for all flags and subcommands.
 
+### HTTP API
+
+Fetch the OpenAPI 3.1 document at `GET /api/openapi.json`, `GET /api` or `GET /openapi.json`.
+UI pages and API responses advertise it in the `Link` header with `rel="service-desc"`.
+It describes every operation used by the web UI, including raw torrent uploads and the live event stream.
+The API works without a UI bundle.
+
+**No authentication is required.** Anyone who can reach the listener can read the catalog, scan server directories, change tracker settings and control transfers.
+The default listener is loopback only (`[::1]:3000`). Keep it on a trusted interface or put access controls in front of it.
+Set `--web-listen` or `BTDEFRAG_WEB_LISTEN` to change the address. An empty value disables both the API and UI.
+
+```sh
+base='http://[::1]:3000'
+curl -fsS "$base/api/openapi.json" -o openapi.json
+curl -fsS "$base/api/browse?view=files"
+curl -N "$base/api/events?scan_progress=true"
+```
+
+Use a file's `sha256` for `GET /api/files/{id}` and its numeric `id` for mutations such as `POST /api/files/{id}/pause`.
+Download requests use the original torrent entry's `index`. After a `data_changed` event, refetch the current view. For `scan_progress`, refresh `GET /api/scans/status`.
+
 ### Reading server logs
 
 The server samples `matching.non_exact` every 30 seconds. This search can run alongside a directory scan and continue after registration finishes. Use `swarm` and `attempt` to follow a single torrent import or recovery (`scope=manifest`) or attachment (`scope=attachment`). Compare `phase`, `pages` and `checked` across samples. In the probe phase, `active_workers=0` can mean a wait for capacity. A worker holding the same `location_ids` can still be making progress. Compare `read_bytes` (including cached reads) with `index_hash_bytes` (including overlapping pieces). A warning reports how long the sample has stayed unchanged. The server keeps the original operation running.

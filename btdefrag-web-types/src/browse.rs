@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{FileTorrentRef, LocationSnapshot};
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowseView {
@@ -11,6 +12,7 @@ pub enum BrowseView {
     Files,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileFilter {
@@ -22,6 +24,7 @@ pub enum FileFilter {
     Unmatched,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemberFilter {
@@ -40,21 +43,29 @@ pub enum MemberFilter {
 
 /// Opaque page tokens belong to their own list and filter set. An explicit
 /// torrent/file can also be reached via a source link outside the result page.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowseQuery {
+    /// Absolute server directory ending in `/`.
     #[serde(skip_serializing_if = "is_default")]
     pub folder: String,
+    /// Search names, paths or a SHA-256 prefix such as sha256:3a2f.
     #[serde(skip_serializing_if = "is_default")]
     pub q: String,
+    /// Restrict torrent names.
     #[serde(skip_serializing_if = "is_default")]
     pub name: String,
+    /// Filter torrents by discovered, registered, verifying, seeding or stopped.
     #[serde(skip_serializing_if = "is_default")]
     pub state: String,
+    /// Filter by managed file condition.
     #[serde(skip_serializing_if = "is_default")]
     pub has: FileFilter,
+    /// Choose the result list. Defaults to torrents.
     #[serde(skip_serializing_if = "is_default")]
     pub view: BrowseView,
+    /// Select a torrent by its 40-digit hexadecimal wire info hash.
     #[serde(skip_serializing_if = "is_default")]
     pub torrent: String,
     /// Show the active torrent's summary in place of the file inspector.
@@ -63,18 +74,25 @@ pub struct BrowseQuery {
     /// Limit only the active torrent's entries, leaving library results intact.
     #[serde(skip_serializing_if = "is_default")]
     pub within: String,
+    /// Select a file by its 64-digit hexadecimal SHA-256.
     #[serde(skip_serializing_if = "is_default")]
     pub file: String,
+    /// Select entries in the active torrent. Defaults to matched.
     #[serde(skip_serializing_if = "is_default")]
     pub subset: MemberFilter,
+    /// Cursor from folders.
     #[serde(skip_serializing_if = "is_default")]
     pub dirs: String,
+    /// Cursor from torrents or files for the current view.
     #[serde(skip_serializing_if = "is_default")]
     pub results: String,
+    /// Cursor from members.
     #[serde(skip_serializing_if = "is_default")]
     pub members: String,
+    /// Cursor from inspector.sources.
     #[serde(skip_serializing_if = "is_default")]
     pub sources: String,
+    /// Cursor from inspector.paths.
     #[serde(skip_serializing_if = "is_default")]
     pub paths: String,
 }
@@ -89,6 +107,7 @@ impl BrowseQuery {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseWindow<T> {
     pub rows: Vec<T>,
@@ -106,6 +125,8 @@ impl<T> Default for BrowseWindow<T> {
     }
 }
 
+/// Independent result windows and details for the active selection.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BrowsePage {
     pub scan: Option<crate::ScanStatusSummary>,
@@ -137,6 +158,7 @@ pub struct BrowsePage {
     pub unmatched: i64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowseDetails {
     pub piece_length: i64,
@@ -149,6 +171,7 @@ pub struct BrowseDetails {
     pub status_detail: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowseAvailability {
     pub linked: i64,
@@ -156,6 +179,7 @@ pub struct BrowseAvailability {
     pub available: i64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowsePieces {
     /// Published in the library. Only these count for seed controls and file filters.
@@ -172,6 +196,7 @@ impl BrowsePieces {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseFolder {
     pub path: String,
@@ -180,6 +205,7 @@ pub struct BrowseFolder {
     pub files: Option<i64>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseTorrent {
     pub info_hash: String,
@@ -192,6 +218,7 @@ pub struct BrowseTorrent {
     pub peer_count: i64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseFile {
     pub id: i64,
@@ -204,6 +231,7 @@ pub struct BrowseFile {
     pub path: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowseEntryKind {
@@ -214,6 +242,7 @@ pub enum BrowseEntryKind {
     Unknown,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseMember {
     pub index: i32,
@@ -238,6 +267,7 @@ impl BrowseMember {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowseDownload {
     pub id: i64,
@@ -251,12 +281,14 @@ pub struct BrowseDownload {
     pub bytes_verified: i64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SourceLink {
     pub info_hash: String,
     pub name: String,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseInspector {
     pub file: BrowseFile,

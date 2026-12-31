@@ -18,7 +18,8 @@ use btdefrag_web_types::{
 use bytes::Bytes;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::bep::bep_0052::metainfo::TorrentVersion;
@@ -36,7 +37,7 @@ use super::events::StateEvent;
 use super::scan::ScanTracker;
 use super::uploads::Uploads;
 
-const DATA_CHANGED_EVENT: &str = "event: data_changed\ndata: {}\n\n";
+pub(super) const DATA_CHANGED_EVENT: &str = "event: data_changed\ndata: {}\n\n";
 
 /// Validated 20-byte BitTorrent wire info hash decoded from hex.
 struct InfoHash([u8; 20]);
@@ -63,10 +64,17 @@ impl TryFrom<&str> for InfoHash {
     }
 }
 
-/// Typed HTTP error serialized as `ActionOutcome { ok: false, message }`.
 pub(super) enum ApiError {
     Http(StatusCode, String),
     Selection(crate::db::own::SelectionChanged),
+}
+
+/// A stale download selection includes the indices that are no longer available.
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub(super) enum ErrorBody {
+    Selection(btdefrag_web_types::DownloadConflict),
+    Action(ActionOutcome),
 }
 
 impl ApiError {
@@ -98,20 +106,21 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        match self {
-            Self::Http(status, message) => {
-                (status, Json(ActionOutcome { ok: false, message })).into_response()
-            }
+        let (status, body) = match self {
+            Self::Http(status, message) => (
+                status,
+                ErrorBody::Action(ActionOutcome { ok: false, message }),
+            ),
             Self::Selection(err) => (
                 StatusCode::CONFLICT,
-                Json(btdefrag_web_types::DownloadConflict {
+                ErrorBody::Selection(btdefrag_web_types::DownloadConflict {
                     ok: false,
                     message: err.to_string(),
                     unavailable_indices: err.into_indices(),
                 }),
-            )
-                .into_response(),
-        }
+            ),
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -177,9 +186,58 @@ fn upload_error(
     )
 }
 
-#[derive(Deserialize)]
+// Named captures let Axum and the API description use the same parameter types.
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub(super) struct FileDigest {
+    /// Content SHA-256 in hexadecimal. File mutations use the numeric file ID instead.
+    #[schemars(regex(pattern = "^[0-9a-fA-F]{64}$"))]
+    id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub(super) struct RecordId {
+    id: i64,
+}
+
+const WIRE_HASH: &str = "^[0-9a-fA-F]{40}$";
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub(super) struct TorrentPath {
+    /// Wire info hash in hexadecimal.
+    #[schemars(regex(pattern = WIRE_HASH))]
+    hash: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub(super) struct MembershipPath {
+    /// Wire info hash in hexadecimal.
+    #[schemars(regex(pattern = WIRE_HASH))]
+    hash: String,
+    /// Managed file ID.
+    id: i64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub(super) struct EntryPath {
+    /// Wire info hash in hexadecimal.
+    #[schemars(regex(pattern = WIRE_HASH))]
+    hash: String,
+    /// Original zero-based file index in this torrent.
+    #[schemars(range(min = 0))]
+    index: i32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
 pub(super) struct UploadQuery {
+    /// Server directory for this torrent. Omit or leave blank for the configured default.
     data_directory: Option<String>,
+    /// Return 202 when queued. Follow matching in GET /api/activity.
     #[serde(default)]
     background: bool,
 }
@@ -237,8 +295,10 @@ fn file_piece_bounds(
 
 // --- Read handlers ---
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
 pub(super) struct ScanQuery {
+    /// Use the previous page's next value for the next set of checkpoints.
     after: Option<i64>,
 }
 
@@ -274,8 +334,10 @@ fn active_id(status: &Option<btdefrag_web_types::ScanStatusSummary>) -> Option<i
         .run_id
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
 pub(super) struct ScanWindow {
+    /// Cursor from unfinished_scans.next, independent of the library selection.
     scan_after: Option<i64>,
 }
 
@@ -488,7 +550,7 @@ async fn browse_details(
 
 pub(super) async fn file_detail(
     State(state): State<AppState>,
-    Path(raw): Path<String>,
+    Path(FileDigest { id: raw }): Path<FileDigest>,
 ) -> Result<Json<btdefrag_web_types::FileDetailSnapshot>, ApiError> {
     use btdefrag_web_types::{FileDetailSnapshot, LocationSnapshot};
     let mut digest = [0u8; 32];
@@ -528,9 +590,12 @@ pub(super) async fn file_detail(
     }))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, JsonSchema)]
+#[schemars(inline)]
 pub(super) struct DashboardQuery {
+    /// Cursor from unfinished_scans.next.
     scan_after: Option<i64>,
+    /// Omit the matched file list when there are more than 64 matches.
     #[serde(default)]
     compact: bool,
 }
@@ -873,7 +938,7 @@ fn visible_trackers(tiers: Vec<Vec<String>>) -> Vec<String> {
 
 pub(super) async fn torrent_detail(
     State(state): State<AppState>,
-    Path(hash): Path<String>,
+    Path(TorrentPath { hash }): Path<TorrentPath>,
 ) -> Result<Json<TorrentDetailSnapshot>, ApiError> {
     let info_hash = InfoHash::try_from(hash.as_str())?;
     let db = &state.db;
@@ -1011,8 +1076,10 @@ pub(super) async fn torrent_detail(
 
 // --- SSE invalidation stream ---
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
 pub(super) struct EventOptions {
+    /// Emit scan_progress for scan-only changes. Otherwise all events are data_changed.
     #[serde(default)]
     scan_progress: bool,
 }
@@ -1068,7 +1135,7 @@ async fn file_paths(state: &AppState, file_id: i64) -> Result<Vec<String>, ApiEr
 
 pub(super) async fn detach_paths(
     State(state): State<AppState>,
-    Path(id): Path<i64>,
+    Path(RecordId { id }): Path<RecordId>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let command_tx = require_command_tx(&state)?;
     let paths = file_paths(&state, id).await?;
@@ -1098,7 +1165,7 @@ pub(super) async fn detach_paths(
 
 pub(super) async fn detach_file_from_torrent(
     State(state): State<AppState>,
-    Path((hash, file_id)): Path<(String, i64)>,
+    Path(MembershipPath { hash, id: file_id }): Path<MembershipPath>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let command_tx = require_command_tx(&state)?;
     let info_hash = InfoHash::try_from(hash.as_str())?;
@@ -1129,7 +1196,7 @@ pub(super) async fn detach_file_from_torrent(
 
 pub(super) async fn unregister_file(
     State(state): State<AppState>,
-    Path(id): Path<i64>,
+    Path(RecordId { id }): Path<RecordId>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let command_tx = require_command_tx(&state)?;
 
@@ -1157,14 +1224,14 @@ pub(super) async fn unregister_file(
 
 pub(super) async fn download_torrent_file(
     State(state): State<AppState>,
-    Path((hash, file_index)): Path<(String, i32)>,
+    Path(EntryPath { hash, index }): Path<EntryPath>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
-    start_files(state, &hash, vec![file_index]).await
+    start_files(state, &hash, vec![index]).await
 }
 
 pub(super) async fn download_torrent_files(
     State(state): State<AppState>,
-    Path(hash): Path<String>,
+    Path(TorrentPath { hash }): Path<TorrentPath>,
     Json(selection): Json<btdefrag_web_types::DownloadFilesRequest>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     start_files(state, &hash, selection.file_indices).await
@@ -1370,7 +1437,7 @@ pub(super) async fn add_magnet(
 
 pub(super) async fn cancel_magnet(
     State(state): State<AppState>,
-    Path(hash): Path<String>,
+    Path(TorrentPath { hash }): Path<TorrentPath>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let info_hash = InfoHash::try_from(hash.as_str())?;
     let pending_magnets = state
@@ -1528,7 +1595,7 @@ pub(super) async fn upload_torrent(
 
 pub(super) async fn start_torrent(
     State(state): State<AppState>,
-    Path(hash): Path<String>,
+    Path(TorrentPath { hash }): Path<TorrentPath>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let command_tx = require_command_tx(&state)?;
     let info_hash = InfoHash::try_from(hash.as_str())?;
@@ -1554,7 +1621,7 @@ pub(super) async fn start_torrent(
 
 pub(super) async fn stop_torrent(
     State(state): State<AppState>,
-    Path(hash): Path<String>,
+    Path(TorrentPath { hash }): Path<TorrentPath>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let command_tx = require_command_tx(&state)?;
     let info_hash = InfoHash::try_from(hash.as_str())?;
@@ -1580,7 +1647,7 @@ pub(super) async fn stop_torrent(
 
 pub(super) async fn pause_file(
     State(state): State<AppState>,
-    Path(id): Path<i64>,
+    Path(RecordId { id }): Path<RecordId>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let command_tx = require_command_tx(&state)?;
     let disk_path = file_paths(&state, id)
@@ -1615,7 +1682,7 @@ pub(super) async fn pause_file(
 
 pub(super) async fn resume_file(
     State(state): State<AppState>,
-    Path(id): Path<i64>,
+    Path(RecordId { id }): Path<RecordId>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let command_tx = require_command_tx(&state)?;
     let disk_path = file_paths(&state, id)
@@ -1650,7 +1717,7 @@ pub(super) async fn resume_file(
 
 pub(super) async fn cancel_download(
     State(state): State<AppState>,
-    Path(id): Path<i64>,
+    Path(RecordId { id }): Path<RecordId>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let dl_coord = state
         .downloads
@@ -1789,13 +1856,15 @@ pub(super) async fn scan_directory(
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
 pub(super) struct ScanLease {
+    /// Current lease from the scan pipeline or checkpoint.
     lease: i64,
 }
 
 pub(super) async fn pause_scan(
-    Path(id): Path<i64>,
+    Path(RecordId { id }): Path<RecordId>,
     Query(query): Query<ScanLease>,
     State(state): State<AppState>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
@@ -1803,7 +1872,7 @@ pub(super) async fn pause_scan(
 }
 
 pub(super) async fn cancel_scan(
-    Path(id): Path<i64>,
+    Path(RecordId { id }): Path<RecordId>,
     Query(query): Query<ScanLease>,
     State(state): State<AppState>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
@@ -1839,15 +1908,18 @@ async fn stop_scan(
     ))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(inline)]
 pub(super) struct ResumeQuery {
+    /// Current lease from GET /api/scans.
     lease: i64,
+    /// Give exhausted reads a new retry budget after validating the roots.
     #[serde(default)]
     retry_reads: bool,
 }
 
 pub(super) async fn resume_scan(
-    Path(id): Path<i64>,
+    Path(RecordId { id }): Path<RecordId>,
     Query(query): Query<ResumeQuery>,
     State(state): State<AppState>,
     Extension(tracker): Extension<ScanTracker>,

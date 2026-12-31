@@ -142,7 +142,7 @@ struct Args {
     #[arg(long, value_names = ["TORRENT", "OUTPUT"], num_args = 2, action = clap::ArgAction::Set, conflicts_with = "follow_updates")]
     fetch_update: Vec<PathBuf>,
 
-    /// Web UI listen address (empty string to disable)
+    /// Unauthenticated web UI and HTTP API listen address (empty string disables both)
     #[arg(long, default_value = "[::1]:3000", env = "BTDEFRAG_WEB_LISTEN")]
     web_listen: String,
 
@@ -602,7 +602,7 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Spawn web UI if configured
+    // The HTTP API is available even without a UI bundle.
     if !args.web_listen.is_empty() {
         if let Some(ref db) = own_db {
             let web_state = web::AppState {
@@ -621,11 +621,14 @@ async fn main() -> Result<()> {
                 .context("invalid web-listen address")?;
             let listener = tokio::net::TcpListener::bind(web_addr)
                 .await
-                .context("bind web UI")?;
-            info!("web UI listening on http://{}", listener.local_addr()?);
+                .context("bind web UI and HTTP API")?;
+            info!(
+                "web UI and API listening on http://{} (unauthenticated, OpenAPI at /api/openapi.json)",
+                listener.local_addr()?
+            );
             tokio::spawn(async move {
                 if let Err(e) = axum::serve(listener, web_app).await {
-                    log::error!("web UI failed: {e}");
+                    log::error!("web UI and HTTP API failed: {e}");
                 }
             });
         }

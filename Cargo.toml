@@ -20,6 +20,7 @@ hex = "0.4"
 log = "0.4"
 env_logger = "0.11"
 prost = "0.13"
+schemars = "0.9"
 serde = { version = "1", features = ["derive"] }
 sha-1 = "0.10"
 tokio = { version = "1", features = ["full"] }

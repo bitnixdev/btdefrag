@@ -1,6 +1,7 @@
 mod browse;
 mod downloads;
 mod ingest;
+mod openapi;
 mod uploads;
 
 use std::sync::Arc;

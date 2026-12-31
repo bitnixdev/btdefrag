@@ -52,7 +52,7 @@ in {
     webListen = mkOption {
       type = types.str;
       default = "[::1]:3000";
-      description = "Web UI listen address. An empty string disables the web UI.";
+      description = "Listen address for the unauthenticated web UI and HTTP API. An empty string disables both.";
     };
 
     grpcListen = mkOption {
