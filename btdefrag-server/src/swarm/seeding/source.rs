@@ -190,6 +190,7 @@ impl VerifiedSeed<'_> {
             cancel: active.cancel.clone(),
             incoming_rx,
             peers: HashMap::new(),
+            published_peers: PublishedPeers::default(),
             choking: UploadSlots::new(4),
             event_tx,
             event_rx,

@@ -88,6 +88,17 @@ impl ScanWriter<'_> {
         use sqlx::Connection;
         Ok(self.conn.begin_with("BEGIN IMMEDIATE").await?)
     }
+
+    fn report_slow_write(&self, operation: &str, execution: std::time::Duration) {
+        if self.admission + self.pool + execution >= std::time::Duration::from_secs(1) {
+            log::warn!(
+                "slow database write operation={operation} admission_ms={} pool_ms={} execution_ms={}",
+                self.admission.as_millis(),
+                self.pool.as_millis(),
+                execution.as_millis()
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -264,9 +275,9 @@ impl OwnDb {
         Self::store_digest(&mut conn, sha256, size, v2_pieces_root).await
     }
 
-    /// SQLite busy timeouts do not order competing writers. Queue only
-    /// scan, file control and reconciliation writes here. Without a turn,
-    /// BEGIN from the catalog can starve behind successive scan batches.
+    /// SQLite busy timeouts do not order competing writers. Share the turn
+    /// with file controls, reconciliation, peer counts and settings so they
+    /// cannot starve behind successive scan batches.
     /// Reads and external clients remain independent.
     pub(crate) async fn scan_writer(&self) -> Result<ScanWriter<'_>> {
         let waiting = std::time::Instant::now();
@@ -1620,12 +1631,17 @@ impl OwnDb {
 
     /// Update peer count for a torrent.
     pub async fn update_peer_count(&self, info_hash: &[u8], peer_count: i32) -> Result<()> {
-        sqlx::query("UPDATE torrents SET peer_count = ?2 WHERE info_hash = ?1")
-            .bind(info_hash)
-            .bind(peer_count)
-            .execute(&self.pool)
-            .await
-            .context("update_peer_count failed")?;
+        let mut writer = self.scan_writer().await?;
+        let start = std::time::Instant::now();
+        sqlx::query(
+            "UPDATE torrents SET peer_count = ?2 WHERE info_hash = ?1 AND peer_count <> ?2",
+        )
+        .bind(info_hash)
+        .bind(peer_count)
+        .execute(&mut *writer.conn)
+        .await
+        .context("update_peer_count failed")?;
+        writer.report_slow_write("peer_count", start.elapsed());
         Ok(())
     }
 
@@ -2870,16 +2886,33 @@ impl OwnDb {
 
     /// Set a setting value (upsert).
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        Self::write_setting(&mut *self.pool.acquire().await?, key, value).await
+        self.set_settings_atomic(&[(key, value)]).await
     }
 
     /// Atomically upsert multiple settings in a single SQLite transaction.
     pub async fn set_settings_atomic(&self, entries: &[(&str, &str)]) -> Result<()> {
-        let mut tx = self.pool.begin().await.context("begin settings tx")?;
-        for &(key, value) in entries {
-            Self::write_setting(&mut tx, key, value).await?;
+        // An UPSERT acquires SQLite's write lock even when its predicate is
+        // false. Let periodic checkpoints of unchanged state stay read-only.
+        if entries.is_empty() {
+            return Ok(());
         }
-        tx.commit().await.context("commit settings tx")?;
+        if let &[(key, value)] = entries
+            && self.get_setting(key).await?.as_deref() == Some(value)
+        {
+            return Ok(());
+        }
+        let mut writer = self.scan_writer().await?;
+        let start = std::time::Instant::now();
+        if let &[(key, value)] = entries {
+            Self::write_setting(&mut writer.conn, key, value).await?;
+        } else {
+            let mut tx = writer.begin().await.context("begin settings tx")?;
+            for &(key, value) in entries {
+                Self::write_setting(&mut tx, key, value).await?;
+            }
+            tx.commit().await.context("commit settings tx")?;
+        }
+        writer.report_slow_write("settings", start.elapsed());
         Ok(())
     }
 
@@ -2899,7 +2932,8 @@ impl OwnDb {
              VALUES (?1, ?2, datetime('now'))
              ON CONFLICT (key) DO UPDATE SET
                 value = EXCLUDED.value,
-                updated_at = datetime('now')",
+                updated_at = datetime('now')
+             WHERE settings.value IS NOT EXCLUDED.value",
         )
         .bind(key)
         .bind(value)
@@ -3064,6 +3098,50 @@ pub struct FileTorrentRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unchanged_checkpoints_stay_read_only_and_batches_roll_back() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = OwnDb::connect(&dir.path().join("catalog.db")).await?;
+        db.set_setting("contacts", "initial").await?;
+        {
+            let _turn = db.scan_writes.lock().await;
+            let held = db.begin_scan_batch().await?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                db.set_setting("contacts", "initial"),
+            )
+            .await??;
+            held.rollback().await?;
+        }
+        db.execute_raw(
+            "CREATE TRIGGER reject_noop BEFORE UPDATE ON settings WHEN OLD.value=NEW.value
+                        BEGIN SELECT RAISE(ABORT,'unchanged'); END",
+        )
+        .await?;
+        db.set_settings_atomic(&[("contacts", "initial"), ("enabled", "yes")])
+            .await?;
+        db.execute_raw(
+            "CREATE TRIGGER reject_last BEFORE UPDATE ON settings WHEN NEW.key='enabled'
+                        BEGIN SELECT RAISE(ABORT,'last'); END",
+        )
+        .await?;
+        assert!(
+            db.set_settings_atomic(&[("contacts", "changed"), ("enabled", "no")])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.get_setting("contacts").await?.as_deref(),
+            Some("initial")
+        );
+        db.set_setting("contacts", "changed").await?;
+        assert_eq!(
+            db.get_setting("contacts").await?.as_deref(),
+            Some("changed")
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn paused_scan_count_is_the_intersection_even_for_sparse_scans() -> Result<()> {
