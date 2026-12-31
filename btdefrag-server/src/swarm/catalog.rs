@@ -17,9 +17,7 @@ use crate::db::own::{OwnDb, TorrentState};
 use crate::storage::capacity::IngestCapacity;
 use crate::storage::file_store::{FileStore, RegisterResult, ScanWithdrawals};
 use crate::storage::layout::{TorrentFile, TorrentLayout};
-use crate::storage::resolve::{
-    CandidateProof, IndexedTarget, MatchOutcome, PieceIndex, max_partial_candidate_size,
-};
+use crate::storage::resolve::{CandidateProof, IndexedTarget, MatchOutcome, PieceIndex};
 use crate::storage::scan::{DirectoryScan, ScanProgress, ScanResult};
 use crate::swarm::commands::FileRef;
 use crate::swarm::inbound::SwarmRoutes;

@@ -1,9 +1,6 @@
 //! Non-exact evaluation. Only the best evidence per target survives.
 mod checkpoint;
-use super::{
-    Arc, CandidateProof, HashMap, IndexedTarget, MatchOutcome, OwnDb, PieceIndex, Result,
-    max_partial_candidate_size,
-};
+use super::{Arc, CandidateProof, HashMap, IndexedTarget, MatchOutcome, OwnDb, PieceIndex, Result};
 use crate::db::own::candidates::{Candidate, Scope};
 use crate::storage::resolve::CandidateReads;
 use checkpoint::Prefix;
@@ -79,29 +76,50 @@ struct Search {
     common_size: Option<i64>,
 }
 
+#[test]
+fn all_zero_pieces_do_not_start_a_library_walk_for_partial_copies() {
+    use sha1::{Digest, Sha1};
+    let piece = 16384;
+    let zero = Sha1::digest(vec![0; piece]).into();
+    for count in [1, 2, 32] {
+        let size = (piece * count) as i64;
+        let slots = vec![(0, 0, size)];
+        let proof = |hashes| Arc::new(CandidateProof::v1(piece as i64, size, hashes));
+        let mut hashes = vec![zero; count];
+        assert!(Search::build(proof(hashes.clone()), slots.clone()).is_none());
+        hashes[count - 1] = Sha1::digest(vec![1; piece]).into();
+        let (_, min, _) = Search::build(proof(hashes), slots).unwrap();
+        assert_eq!(min, size + 1);
+    }
+}
+
 impl Search {
     fn build(proof: Arc<CandidateProof>, specs: Vec<(i32, i64, i64)>) -> Option<(Self, i64, i64)> {
-        let mut targets = Vec::new();
-        let mut min = i64::MAX;
-        let mut max = 0;
-        for (file_index, file_offset, file_size) in specs {
-            let Some(lower) = proof.min_verifiable_size(file_index, file_offset, file_size) else {
-                continue;
-            };
-            min = min.min(lower);
-            max = max.max(max_partial_candidate_size(file_size, proof.piece_length()));
-            targets.push(IndexedTarget {
-                target_id: targets.len(),
-                file_index,
-                file_offset,
-                file_size,
-                proof: proof.clone(),
-            });
-        }
+        let targets: Vec<_> = specs
+            .into_iter()
+            .enumerate()
+            .map(
+                |(target_id, (file_index, file_offset, file_size))| IndexedTarget {
+                    target_id,
+                    file_index,
+                    file_offset,
+                    file_size,
+                    proof: proof.clone(),
+                },
+            )
+            .collect();
         let size = targets.first()?.file_size;
         let common_size = targets.iter().all(|t| t.file_size == size).then_some(size);
         let index = PieceIndex::build(&targets);
-        (!index.is_empty() && min <= max).then_some((
+        let (min, max) = index.partial_sizes()?;
+        // Single-piece entries and zero prefixes can put an entire group
+        // of already-checked aliases at the lower bound. Seek past it.
+        let min = if common_size == Some(min) {
+            min.checked_add(1)?
+        } else {
+            min
+        };
+        Some((
             Self {
                 index,
                 targets,

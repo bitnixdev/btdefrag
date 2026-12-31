@@ -61,7 +61,7 @@ impl MatchOutcome {
 /// Upper bound on candidate disk size for non-exact-size partial matching:
 /// allows all truncated files (`< file_size`) and slightly larger files with
 /// modified/appended tails without hashing huge unrelated files against tiny entries.
-pub(crate) fn max_partial_candidate_size(file_size: i64, piece_length: i64) -> i64 {
+fn max_partial_candidate_size(file_size: i64, piece_length: i64) -> i64 {
     let margin = (file_size / 10).max(piece_length.saturating_mul(2));
     file_size.saturating_add(margin)
 }
@@ -403,40 +403,6 @@ impl CandidateProof {
             false.hash(&mut hasher);
         }
         hasher.finish()
-    }
-
-    /// Minimum candidate disk size that can cryptographically verify at least one
-    /// piece of the torrent entry. Returns `None` if no piece can be verified.
-    pub(crate) fn min_verifiable_size(
-        &self,
-        file_index: i32,
-        file_offset: i64,
-        file_size: i64,
-    ) -> Option<i64> {
-        if self.is_synthetic(file_index) || file_size <= 0 || self.piece_length <= 0 {
-            return None;
-        }
-        if self.v2_files.contains_key(&file_index) {
-            return Some(file_size.min(self.piece_length));
-        }
-        if !self.v1_hashes.is_empty() {
-            let contained = self.contained_pieces(file_offset, file_size);
-            if let Some(&(_, read_offset, len)) = contained.first() {
-                return i64::try_from(read_offset.saturating_add(len as u64)).ok();
-            }
-        }
-        if let Some(ref tree) = self.merkle_tree {
-            let contained = self.contained_pieces(file_offset, file_size);
-            if let Some(min_end) = contained
-                .into_iter()
-                .filter(|(idx, _, _)| tree.authenticated_leaf(*idx).is_some())
-                .map(|(_, read_offset, len)| read_offset.saturating_add(len as u64))
-                .min()
-            {
-                return i64::try_from(min_end).ok();
-            }
-        }
-        None
     }
 
     /// Return all piece indices wholly contained in `[file_offset, file_offset + file_size)`,
@@ -970,6 +936,7 @@ struct V1ShortOffsetGroup {
 /// coverage, or unauthenticated BEP 30 single-file Merkle roots). Zero-byte
 /// targets are never auto-matched by size.
 pub(crate) struct PieceIndex {
+    partial_sizes: Option<(i64, i64)>,
     v2_roots: HashMap<[u8; 32], Vec<usize>>,
     exact_sizes: HashMap<i64, Vec<usize>>,
     v2_buckets: BTreeMap<u64, V2PieceBucket>,
@@ -1002,7 +969,20 @@ impl CandidateCost {
 }
 
 impl PieceIndex {
+    /// A partial copy needs at least one complete, authenticated nonzero
+    /// piece. Whole-file roots and exact-size fallbacks cannot prove one.
+    pub(crate) fn partial_sizes(&self) -> Option<(i64, i64)> {
+        self.partial_sizes
+    }
+
     pub(crate) fn build(targets: &[IndexedTarget]) -> Self {
+        let mut partial_sizes = None;
+        let mut include_piece = |end: u64, max_size: i64| {
+            // Indexed pieces are contained in a file with an i64 size.
+            let (lo, hi) = partial_sizes.get_or_insert((i64::MAX, 0));
+            *lo = (*lo).min(end as i64);
+            *hi = (*hi).max(max_size);
+        };
         let mut v2_roots: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
         let mut exact_sizes: HashMap<i64, Vec<usize>> = HashMap::new();
         let mut v2_buckets: BTreeMap<u64, V2PieceBucket> = BTreeMap::new();
@@ -1047,6 +1027,7 @@ impl PieceIndex {
                         if hash == zero_hash {
                             continue;
                         }
+                        include_piece((idx as u64 + 1) * piece_len_u64, max_cand);
                         bucket.hashes.entry(hash).or_default().push((
                             target.target_id,
                             idx as u32,
@@ -1069,6 +1050,7 @@ impl PieceIndex {
                     let is_single = full_pieces == 0;
                     let zero_hash = zero_merkle_slice(tail_len, piece_len_u64, file_size_u64);
                     if tail_hash != zero_hash {
+                        include_piece(file_size_u64, max_cand);
                         let start_offset = full_pieces * piece_len_u64;
                         let group = v2_short_buckets.entry(start_offset).or_insert_with(|| {
                             V2ShortOffsetGroup {
@@ -1106,6 +1088,7 @@ impl PieceIndex {
                     if hash == zero_hash {
                         continue;
                     }
+                    include_piece(read_offset + len as u64, max_cand);
                     if len as u64 == piece_len_u64 {
                         let offset_mod = read_offset % piece_len_u64;
                         let len_bucket =
@@ -1169,6 +1152,7 @@ impl PieceIndex {
         }
 
         Self {
+            partial_sizes,
             v2_roots,
             exact_sizes,
             v2_buckets,
@@ -2147,15 +2131,7 @@ mod tests {
             Some(sparse_tree),
         ));
 
-        // 1. min_verifiable_size discovers authenticated leaf 0 for truncated matching.
-        assert_eq!(
-            proof.min_verifiable_size(0, 0, real.len() as i64),
-            Some(PIECE_LEN as i64)
-        );
-
-        // 2. Truncated candidate (only piece 0 on disk) hits PieceIndex and verifies as Partial(1/3).
-        let trunc_path = dir.path().join("merkle_trunc.bin");
-        std::fs::write(&trunc_path, &real[..PIECE_LEN])?;
+        // 1. Authenticated leaf 0 establishes the minimum partial size.
         let index = PieceIndex::build(&[IndexedTarget {
             target_id: 0,
             file_index: 0,
@@ -2163,6 +2139,11 @@ mod tests {
             file_size: real.len() as i64,
             proof: Arc::clone(&proof),
         }]);
+        assert_eq!(index.partial_sizes().unwrap().0, PIECE_LEN as i64);
+
+        // 2. Truncated candidate (only piece 0 on disk) hits PieceIndex and verifies as Partial(1/3).
+        let trunc_path = dir.path().join("merkle_trunc.bin");
+        std::fs::write(&trunc_path, &real[..PIECE_LEN])?;
         assert_eq!(
             index.match_candidate_sync(&trunc_path, PIECE_LEN as i64, None),
             vec![0]
@@ -2386,6 +2367,7 @@ mod tests {
                 proof: v2_zero_proof,
             },
         ]);
+        assert_eq!(idx.partial_sizes(), None);
         assert!(
             idx.match_candidate_sync(&empty_path, 0, None).is_empty(),
             "0-byte targets must never auto-match in PieceIndex"
