@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rune::{FileHandle, TextEdit, Tx};
+use rune::{TextEdit, Tx};
 
-use crate::backend::{Backend, BackendError, BackendReply, BackendSink, EventSink, FilePickSink};
+use crate::backend::{Backend, BackendError, BackendReply, BackendSink, EventSink};
 use crate::domain::{
     ActionKey, ActionKind, ActivityViewData, DownloadId, FileId, InfoHashHex, Route, ToastNotice,
     TrackerListSettingsViewData,
@@ -14,8 +14,11 @@ mod browse;
 mod feedback;
 mod filters;
 mod selection;
+mod uploads;
 pub(crate) use browse::{BrowseAction, Pane, Window};
 pub(crate) use filters::{DownloadFilter, Matches};
+use uploads::UploadBatch;
+pub use uploads::UploadItem;
 
 const DOWNLOAD_POLL_SECS: f64 = 1.5;
 
@@ -58,8 +61,7 @@ pub enum AddComposer {
     },
     Upload {
         data_dir: TextEdit,
-        file_name: Option<String>,
-        file_bytes: Option<Vec<u8>>,
+        files: Vec<UploadItem>,
         drag_hover: bool,
     },
     Scan {
@@ -80,6 +82,7 @@ pub struct WorkspaceControls {
     pub search: TextEdit,
     pub composer: AddComposer,
     composer_gen: u64,
+    rejected_uploads: Option<(Vec<UploadItem>, TextEdit)>,
     default_directory: Option<String>,
     pub tracker_url_input: TextEdit,
 }
@@ -131,12 +134,15 @@ impl WorkspaceControls {
     }
 
     pub fn open_upload(&mut self) {
-        if !matches!(self.composer, AddComposer::Upload { .. }) {
+        if self.rejected_uploads.is_some() || !matches!(self.composer, AddComposer::Upload { .. }) {
             self.bump_composer_gen();
+            let (files, data_dir) = self
+                .rejected_uploads
+                .take()
+                .unwrap_or_else(|| (Vec::new(), self.default_path()));
             self.composer = AddComposer::Upload {
-                data_dir: self.default_path(),
-                file_name: None,
-                file_bytes: None,
+                data_dir,
+                files,
                 drag_hover: false,
             };
         }
@@ -169,53 +175,6 @@ impl WorkspaceControls {
         }
     }
 
-    pub fn set_upload_file_if_gen(
-        &mut self,
-        expected_gen: u64,
-        name: String,
-        bytes: Vec<u8>,
-    ) -> bool {
-        if self.composer_gen != expected_gen {
-            return false;
-        }
-        if let AddComposer::Upload {
-            file_name,
-            file_bytes,
-            drag_hover,
-            ..
-        } = &mut self.composer
-        {
-            *file_name = Some(name);
-            *file_bytes = Some(bytes);
-            *drag_hover = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn set_upload_file(&mut self, name: String, bytes: Vec<u8>) {
-        if let AddComposer::Upload {
-            file_name,
-            file_bytes,
-            drag_hover,
-            ..
-        } = &mut self.composer
-        {
-            *file_name = Some(name);
-            *file_bytes = Some(bytes);
-            *drag_hover = false;
-        } else {
-            self.bump_composer_gen();
-            self.composer = AddComposer::Upload {
-                data_dir: self.default_path(),
-                file_name: Some(name),
-                file_bytes: Some(bytes),
-                drag_hover: false,
-            };
-        }
-    }
-
     pub fn set_drag_hover(&mut self, hover: bool) {
         if let AddComposer::Upload { drag_hover, .. } = &mut self.composer {
             *drag_hover = hover;
@@ -230,10 +189,7 @@ enum SubmittedDraft {
         uri: String,
         output_dir: Option<String>,
     },
-    Upload {
-        filename: String,
-        data_dir: Option<String>,
-    },
+    Upload(UploadBatch),
     Scan {
         path: String,
         include_dotfiles: bool,
@@ -251,14 +207,6 @@ impl SubmittedDraft {
                     output_dir: cur_out,
                 },
             ) => cur_uri.text.trim() == uri && trimmed_non_empty(&cur_out.text) == *output_dir,
-            (
-                Self::Upload { filename, data_dir },
-                AddComposer::Upload {
-                    data_dir: cur_dir,
-                    file_name: Some(cur_name),
-                    ..
-                },
-            ) => cur_name == filename && trimmed_non_empty(&cur_dir.text) == *data_dir,
             (
                 Self::Scan {
                     path,
@@ -396,11 +344,10 @@ impl RefreshGate {
     }
 }
 
-/// Pairs the active `Backend` with the UI's reply and file-pick sinks.
+/// Pairs the active `Backend` with the UI's reply sink.
 pub struct Transport {
     backend: Arc<dyn Backend>,
     sink: Option<BackendSink>,
-    file_sink: Option<FilePickSink>,
 }
 
 impl Transport {
@@ -408,7 +355,6 @@ impl Transport {
         Self {
             backend,
             sink: None,
-            file_sink: None,
         }
     }
 
@@ -416,21 +362,11 @@ impl Transport {
         self.sink = Some(sink);
     }
 
-    pub fn attach_file_sink(&mut self, sink: FilePickSink) {
-        self.file_sink = Some(sink);
-    }
-
     pub fn subscribe_events(
         &self,
         sink: EventSink,
     ) -> Option<Box<dyn crate::backend::EventSubscription>> {
         self.backend.subscribe_events(sink)
-    }
-
-    fn pick_torrent_file(&self, expected_gen: u64) {
-        if let Some(sink) = self.file_sink.clone() {
-            self.backend.pick_torrent_file(expected_gen, sink);
-        }
     }
 
     fn dispatch_route(&self, route: &Route, scan_after: Option<i64>, epoch: u64, initial: bool) {
@@ -480,10 +416,6 @@ impl UiState {
 
     pub fn attach_sink(&mut self, sink: BackendSink) {
         self.transport.attach_sink(sink);
-    }
-
-    pub fn attach_file_sink(&mut self, sink: FilePickSink) {
-        self.transport.attach_file_sink(sink);
     }
 
     pub fn route(&self) -> &Route {
@@ -562,6 +494,9 @@ impl UiState {
     }
 
     pub(crate) fn use_default_directory(&mut self) {
+        if self.upload_locked() {
+            return;
+        }
         let controls = &mut self.view.controls;
         let default = controls.default_path();
         if let Some(edit) = controls.directory() {
@@ -629,112 +564,6 @@ impl UiState {
         }
     }
 
-    pub fn upload_data_dir_edit_mut(&mut self) -> Option<&mut TextEdit> {
-        match &mut self.view.controls.composer {
-            AddComposer::Upload { data_dir, .. } => Some(data_dir),
-            _ => None,
-        }
-    }
-
-    pub fn set_upload_drag_hover(&mut self, hover: bool) {
-        self.view.controls.set_drag_hover(hover);
-    }
-
-    pub fn set_upload_file(&mut self, name: String, bytes: Vec<u8>) {
-        self.view.controls.set_upload_file(name, bytes);
-    }
-
-    pub fn open_file_picker(&mut self) {
-        if matches!(self.view.controls.composer, AddComposer::Upload { .. }) {
-            let expected_gen = self.view.controls.bump_composer_gen();
-            self.transport.pick_torrent_file(expected_gen);
-        }
-    }
-
-    pub fn apply_picked_file(
-        &mut self,
-        expected_gen: u64,
-        result: Result<(String, Vec<u8>), String>,
-    ) -> bool {
-        if self.view.controls.composer_gen() != expected_gen
-            || !matches!(self.view.controls.composer, AddComposer::Upload { .. })
-        {
-            return false;
-        }
-        match result {
-            Ok((name, bytes)) => {
-                self.view
-                    .controls
-                    .set_upload_file_if_gen(expected_gen, name, bytes);
-            }
-            Err(message) => {
-                self.view.feedback.error(message);
-            }
-        }
-        true
-    }
-
-    pub fn on_torrent_files_dropped(&mut self, files: &[FileHandle]) -> bool {
-        self.view.controls.set_drag_hover(false);
-        if !matches!(self.view.controls.composer, AddComposer::Upload { .. }) {
-            return false;
-        }
-        let Some(handle) = files.first().cloned() else {
-            return false;
-        };
-        let expected_gen = self.view.controls.bump_composer_gen();
-        let name = handle.name().to_owned();
-        #[cfg(target_arch = "wasm32")]
-        {
-            if let Some(sink) = self.transport.file_sink.clone() {
-                js_sys::futures::spawn_local(async move {
-                    let result = handle
-                        .read()
-                        .await
-                        .map(|bytes| (name.clone(), bytes))
-                        .map_err(|err| format!("failed to read {name}: {err}"));
-                    sink(expected_gen, result);
-                });
-            }
-            true
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if handle.path().is_none() {
-                let result = handle
-                    .read_bytes()
-                    .map(|bytes| (name.clone(), bytes))
-                    .map_err(|err| format!("failed to read {name}: {err}"));
-                return self.apply_picked_file(expected_gen, result);
-            }
-            if let Some(sink) = self.transport.file_sink.clone() {
-                let _ = std::thread::Builder::new()
-                    .name("btdefrag-read-torrent".to_owned())
-                    .spawn(move || {
-                        let result = handle
-                            .read_bytes()
-                            .map(|bytes| (name.clone(), bytes))
-                            .map_err(|err| format!("failed to read {name}: {err}"));
-                        sink(expected_gen, result);
-                    });
-            }
-            true
-        }
-    }
-
-    pub fn on_torrent_files_rejected(&mut self, files: &[FileHandle]) -> bool {
-        self.view.controls.set_drag_hover(false);
-        let name = files
-            .first()
-            .map(FileHandle::name)
-            .unwrap_or("file")
-            .to_owned();
-        self.view.feedback.error(format!(
-            "Unsupported file \"{name}\" — drop a .torrent file"
-        ));
-        true
-    }
-
     pub fn submit_magnet(&mut self) -> bool {
         let (uri, data_directory) = match &self.view.controls.composer {
             AddComposer::Magnet { uri, output_dir } => {
@@ -758,38 +587,6 @@ impl UiState {
         self.trigger_submission(
             ActionKind::AddMagnet {
                 uri,
-                data_directory,
-            },
-            context,
-        )
-    }
-
-    pub fn submit_upload(&mut self) -> bool {
-        let (filename, bytes, data_directory) = match &self.view.controls.composer {
-            AddComposer::Upload {
-                data_dir,
-                file_name: Some(name),
-                file_bytes: Some(bytes),
-                ..
-            } => (
-                name.clone(),
-                bytes.clone(),
-                trimmed_non_empty(&data_dir.text),
-            ),
-            _ => return false,
-        };
-        let context = SubmissionContext {
-            composer_gen: self.view.controls.composer_gen(),
-            origin_route: self.route.clone(),
-            draft: SubmittedDraft::Upload {
-                filename: filename.clone(),
-                data_dir: data_directory.clone(),
-            },
-        };
-        self.trigger_submission(
-            ActionKind::UploadTorrent {
-                filename,
-                bytes,
                 data_directory,
             },
             context,
@@ -1143,8 +940,8 @@ impl UiState {
                 action_id,
                 result,
                 info_hash,
-            }
-            | BackendReply::MagnetAdded {
+            } => self.uploaded(key, action_id, result, info_hash, tx),
+            BackendReply::MagnetAdded {
                 key,
                 action_id,
                 result,
@@ -1375,10 +1172,9 @@ impl UiState {
                         crate::domain::TorrentStatus::parse(&t.state).is_resolving()
                     })
             }),
-            Route::Activity => self
-                .activity()
-                .ready()
-                .is_some_and(|d| d.has_active_downloads() || d.has_resolving_magnets()),
+            Route::Activity => self.activity().ready().is_some_and(|d| {
+                d.has_active_downloads() || d.has_active_uploads() || d.has_resolving_magnets()
+            }),
             _ => false,
         }
     }

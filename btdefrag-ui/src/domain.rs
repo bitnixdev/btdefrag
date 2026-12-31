@@ -626,16 +626,27 @@ fn hex_upper(nibble: u8) -> char {
     }
 }
 
-/// Builds the upload endpoint path with an optional percent-encoded `data_directory` query param.
+/// The browser waits for durable admission. Matching continues in Activity.
 pub fn upload_torrent_path(data_directory: Option<&str>) -> String {
     match data_directory.map(str::trim).filter(|s| !s.is_empty()) {
         Some(dir) => format!(
-            "/api/torrents/upload?data_directory={}",
+            "/api/torrents/upload?background=true&data_directory={}",
             encode_query_component(dir)
         ),
-        None => "/api/torrents/upload".to_owned(),
+        None => "/api/torrents/upload?background=true".to_owned(),
     }
 }
+
+/// Two files can have identical names and lengths. Keep the selected handle until its turn.
+#[derive(Clone, Debug)]
+pub struct PickedTorrent(pub Arc<rune::FileHandle>);
+
+impl PartialEq for PickedTorrent {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for PickedTorrent {}
 
 /// Deduplication key for an in-flight mutation button.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -672,8 +683,7 @@ pub enum ActionKind {
     },
     CancelMagnet(InfoHashHex),
     UploadTorrent {
-        filename: String,
-        bytes: Vec<u8>,
+        file: PickedTorrent,
         data_directory: Option<String>,
     },
     CancelScan {
@@ -1571,6 +1581,7 @@ impl From<ManagedFileSummary> for ManagedFileItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivityViewData {
+    pub uploads: Vec<btdefrag_web_types::UploadActivity>,
     pub default_download_dir: Option<String>,
     pub unfinished_scans: btdefrag_web_types::ScanRunPage,
     pub pending: Vec<TorrentSummaryItem>,
@@ -1584,6 +1595,7 @@ impl ActivityViewData {
             default_download_dir: wire
                 .default_download_dir
                 .filter(|dir| !dir.trim().is_empty()),
+            uploads: wire.uploads,
             pending: wire
                 .pending
                 .into_iter()
@@ -1601,6 +1613,13 @@ impl ActivityViewData {
 
     pub fn has_active_scan(&self) -> bool {
         self.scan.as_ref().is_some_and(|s| s.active)
+    }
+
+    pub fn has_active_uploads(&self) -> bool {
+        use btdefrag_web_types::UploadPhase;
+        self.uploads
+            .iter()
+            .any(|job| !matches!(job.phase, UploadPhase::Complete | UploadPhase::Failed(_)))
     }
 
     pub fn has_resolving_magnets(&self) -> bool {

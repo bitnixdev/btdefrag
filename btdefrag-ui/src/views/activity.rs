@@ -1,6 +1,9 @@
 use super::*;
-use crate::domain::{ActivityViewData, DownloadItem, TorrentStatus, TorrentSummaryItem};
+use crate::domain::{
+    ActivityViewData, DownloadItem, InfoHashHex, TorrentStatus, TorrentSummaryItem,
+};
 use crate::state::DownloadFilter;
+use btdefrag_web_types::{UploadActivity, UploadPhase};
 
 mod composer;
 
@@ -52,6 +55,9 @@ impl View for ActivityView {
                         &data.unfinished_scans,
                     ));
                 }
+                if !data.uploads.is_empty() {
+                    main = main.child(uploads(&data.uploads));
+                }
                 main = main
                     .child(downloads(kit, state, data, w))
                     .child(magnets(state, data));
@@ -60,6 +66,55 @@ impl View for ActivityView {
         };
         scroll().child(main.child(body))
     }
+}
+
+fn uploads(jobs: &[UploadActivity]) -> El {
+    let p = Palette::browse();
+    let mut list = col().w_full().max_h(330.).scroll(Default::default());
+    for job in jobs {
+        let (phase, ink) = match job.phase {
+            UploadPhase::Queued => ("Queued for matching", p.dim),
+            UploadPhase::Matching => ("Matching local files…", p.accent),
+            UploadPhase::Confirming => ("Confirming matches…", p.accent),
+            UploadPhase::Verifying => ("Verifying pieces…", p.accent),
+            UploadPhase::Complete => ("Added to library", p.good),
+            UploadPhase::Failed(_) => ("Upload failed", p.bad),
+        };
+        let title = if job.phase == UploadPhase::Complete
+            && let Some(hash) = InfoHashHex::parse(&job.info_hash)
+        {
+            files::link(&job.name, hash.browse()).key(format!("upload-link-{}", job.info_hash))
+        } else {
+            clipped(&job.name, NAME, p.ink)
+                .truncate_middle()
+                .max_w_full()
+        };
+        let mut details = line().child(status(phase, ink));
+        if job.checks > 0 {
+            details = details.child(label(count(job.checks, "check"), CAPTION, p.dim));
+        }
+        if let UploadPhase::Failed(message) = &job.phase {
+            details = details.child(label(message, BODY, p.dim).max_w_full().wrap_anywhere());
+        }
+        list = list.child(
+            item()
+                .key(format!("upload-row-{}", job.info_hash))
+                .py(8.)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(8.)
+                        .child(icon(&FILE, 16.).color(p.dim))
+                        .child(flex().gap(5.).child(title).child(details)),
+                ),
+        );
+    }
+    col()
+        .key("uploads-section")
+        .w_full()
+        .child(list_heading("Uploads", jobs.len()))
+        .child(list)
 }
 
 fn download_filters(state: &UiState, w: f32) -> El {

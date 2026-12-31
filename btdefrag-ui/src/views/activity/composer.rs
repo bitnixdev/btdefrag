@@ -60,16 +60,98 @@ fn panel(title: &str, glyph: &'static Icon, p: Palette) -> El {
         )
 }
 
-fn footer(submit: El, trigger: &'static str) -> El {
+fn footer(submit: El, trigger: &'static str, uploading: bool) -> El {
     let p = Palette::browse();
     line().child(submit).child(
-        button_with_ink("Cancel", p.dim, p)
+        button_with_ink(if uploading { "Close" } else { "Cancel" }, p.dim, p)
             .on_press(move |s: &mut UiState, tx: &mut Tx| {
                 s.close_composer();
                 tx.focus(trigger, tx.focus_visible());
             })
             .key("cancel-composer"),
     )
+}
+
+fn dropzone(files: &[crate::state::UploadItem], hover: bool, current: Option<usize>) -> El {
+    let p = Palette::browse();
+    let title = if hover {
+        "Release to select files".into()
+    } else {
+        match files.len() {
+            0 => "Drop .torrent files here".into(),
+            1 => "Selected file".into(),
+            n => format!("Selected files · {}", number(n)),
+        }
+    };
+    let mut list = col()
+        .w_full()
+        .gap(4.)
+        .max_h(160.)
+        .scroll(Default::default());
+    if files.is_empty() {
+        list = list.child(label("No file selected", BODY, p.dim));
+    }
+    for (i, item) in files.iter().enumerate() {
+        let file = &item.file.0;
+        let ink = if item.failure.is_some() {
+            p.bad
+        } else if current == Some(i) {
+            p.accent
+        } else {
+            p.ink
+        };
+        let mut entry = row()
+            .w_full()
+            .gap(8.)
+            .items_center()
+            .child(clipped(file.name(), NUM, ink).truncate_middle().grow(1.));
+        if current.is_some_and(|index| i < index) && item.failure.is_none() {
+            entry = entry.child(label("Accepted", CAPTION, p.good));
+        } else if let Some(size) = file.size() {
+            entry = entry.child(label(ByteSize::new(size as i64).to_string(), NUM, p.dim));
+        }
+        list = list.child(entry);
+        if let Some(message) = &item.failure {
+            list = list.child(label(message, CAPTION, p.bad).w_full().wrap_anywhere());
+        }
+    }
+    let mut zone = col()
+        .key("upload-dropzone")
+        .w_full()
+        .padding(10.)
+        .gap(6.)
+        .radius(5.)
+        .fill(if hover { p.selected } else { p.base })
+        .border(1., if hover { p.accent } else { p.line });
+    if current.is_none() {
+        zone = zone
+            .accepts_extensions(&["torrent"])
+            .on_drop_hover(|s: &mut UiState, over, _| s.set_upload_drag_hover(over))
+            .on_drop_file_handles(|s: &mut UiState, files, _| {
+                s.on_torrent_files_dropped(files);
+            })
+            .on_drop_rejected_file_handles(|s: &mut UiState, files, _| {
+                s.on_torrent_files_rejected(files);
+            });
+    }
+    let choose = actions::control(
+        if files.is_empty() {
+            "Choose files…"
+        } else {
+            "Change files…"
+        },
+        p.accent,
+        current.is_none(),
+        UiState::open_file_picker,
+    )
+    .key("choose-torrent-file");
+    zone.child(
+        line()
+            .child(label(title, STRONG, p.ink))
+            .child(el().grow(1.))
+            .child(choose),
+    )
+    .child(list)
 }
 
 pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
@@ -117,103 +199,57 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
                 .key("magnet-composer")
                 .child(uri)
                 .child(directory)
-                .child(footer(submit, "open-magnet-composer"))
+                .child(footer(submit, "open-magnet-composer", false))
         }
         AddComposer::Upload {
             data_dir,
-            file_name,
-            file_bytes,
+            files,
             drag_hover,
         } => {
-            let pending = state.is_action_pending(&ActionKey::new("upload-torrent"));
-            let has_file = file_name.is_some() && file_bytes.is_some();
-            let selection = match (file_name, file_bytes) {
-                (Some(name), Some(bytes)) => {
-                    format!("{name} ({})", ByteSize::new(bytes.len() as i64))
+            let pending = state.uploading();
+            let choices = pending.map_or(files.as_slice(), |batch| batch.files.as_slice());
+            let retry = choices.iter().any(|file| file.failure.is_some());
+            let title = match pending {
+                Some(batch) if choices.len() > 1 => {
+                    format!("Uploading {} of {}…", batch.index + 1, choices.len())
                 }
-                (Some(name), None) => name.clone(),
-                _ => "No file selected".to_owned(),
+                Some(_) => "Uploading…".into(),
+                None if retry => format!("Retry {}", count(choices.len() as u64, "file")),
+                None if choices.len() > 1 => {
+                    format!("Upload {}", count(choices.len() as u64, "file"))
+                }
+                None => "Upload".into(),
             };
-            let dropzone = row()
-                .key("upload-dropzone")
-                .w_full()
-                .padding(12.)
-                .flex_wrap()
-                .items_center()
-                .gap(10.)
-                .radius(5.)
-                .fill(if *drag_hover { p.selected } else { p.base })
-                .border(1., if *drag_hover { p.accent } else { p.line })
-                .accepts_extensions(&["torrent"])
-                .on_drop_hover(|s: &mut UiState, over, _| {
-                    s.set_upload_drag_hover(over);
-                })
-                .on_drop_file_handles(|s: &mut UiState, files, _| {
-                    s.on_torrent_files_dropped(files);
-                })
-                .on_drop_rejected_file_handles(|s: &mut UiState, files, _| {
-                    s.on_torrent_files_rejected(files);
-                })
-                .child(
-                    flex()
-                        .min_w(218.)
-                        .gap(4.)
-                        .child(
-                            label(
-                                if *drag_hover {
-                                    "Release to attach this file"
-                                } else if has_file {
-                                    "Selected file"
-                                } else {
-                                    "Drop a .torrent file here"
-                                },
-                                STRONG,
-                                if *drag_hover { p.accent } else { p.ink },
-                            )
-                            .wrap(),
-                        )
-                        .child(
-                            label(selection, NUM, if has_file { p.good } else { p.dim })
-                                .w_full()
-                                .wrap_anywhere(),
-                        ),
-                )
-                .child(
-                    button(
-                        if has_file {
-                            "Change file…"
-                        } else {
-                            "Choose .torrent file…"
-                        },
-                        p,
-                    )
-                    .key("choose-torrent-file")
-                    .on_press(UiState::open_file_picker),
-                );
             let submit = actions::submit(
-                if pending {
-                    "Uploading…"
-                } else {
-                    "Upload & inspect"
-                },
-                has_file && !pending,
+                &title,
+                pending.is_none() && !files.is_empty(),
                 |s: &mut UiState| {
                     s.submit_upload();
                 },
             )
             .key("submit-upload");
-            panel("Upload .torrent", &FILE, p)
+            let mut form = panel("Upload .torrent files", &FILE, p)
                 .key("upload-composer")
-                .child(dropzone)
-                .child(directory(
+                .child(dropzone(choices, *drag_hover, pending.map(|b| b.index)));
+            if let Some(batch) = pending {
+                let path = batch
+                    .directory
+                    .as_deref()
+                    .or_else(|| state.default_directory())
+                    .unwrap_or("No directory specified");
+                form = form.child(label(format!("Data directory · {path}"), BODY, p.dim).w_full().wrap_anywhere())
+                    .child(label("You can close this form. Keep this tab open until the upload finishes.", CAPTION, p.dim).w_full().wrap());
+            } else {
+                form = form.child(directory(
                     kit,
                     state,
                     "upload-data-dir-input",
                     data_dir,
                     UiState::upload_data_dir_edit_mut,
                     UiState::submit_upload,
-                ))
-                .child(footer(submit, "open-upload-composer"))
+                ));
+            }
+            form.child(footer(submit, "open-upload-composer", pending.is_some()))
         }
         AddComposer::Scan {
             path,
@@ -238,7 +274,7 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
                 .child(label("Find complete and partial files. Verify their pieces against v1 and v2 torrents.", BODY, p.dim).w_full().wrap())
                 .child(directory(kit, state, "scan-path-input",
                     path, UiState::scan_path_edit_mut, UiState::submit_scan))
-                .child(toggle).child(footer(submit, "open-scan-composer"))
+                .child(toggle).child(footer(submit, "open-scan-composer", false))
         }
     })
 }

@@ -16,6 +16,7 @@ use crate::domain::{
 use crate::state::AddComposer;
 
 mod browse;
+mod uploads;
 
 fn sample_hash() -> &'static str {
     "0123456789abcdef0123456789abcdef01234567"
@@ -257,11 +258,17 @@ fn domain_formatting_and_route_parsing() {
     assert_eq!(FileId::new(7).pause_path(), "/api/files/7/pause");
     assert_eq!(FileId::new(7).resume_path(), "/api/files/7/resume");
     assert_eq!(DownloadId::new(9).cancel_path(), "/api/downloads/9/cancel");
-    assert_eq!(upload_torrent_path(None), "/api/torrents/upload");
-    assert_eq!(upload_torrent_path(Some("   ")), "/api/torrents/upload");
+    assert_eq!(
+        upload_torrent_path(None),
+        "/api/torrents/upload?background=true"
+    );
+    assert_eq!(
+        upload_torrent_path(Some("   ")),
+        "/api/torrents/upload?background=true"
+    );
     assert_eq!(
         upload_torrent_path(Some("/srv/data dir")),
-        "/api/torrents/upload?data_directory=%2Fsrv%2Fdata%20dir"
+        "/api/torrents/upload?background=true&data_directory=%2Fsrv%2Fdata%20dir"
     );
 
     assert_eq!(
@@ -634,7 +641,8 @@ fn composers_focus_their_first_control_and_cancel_returns_to_the_trigger() {
                     mods: Default::default(),
                 });
                 let _ = rt.frame(start + 0.064);
-                assert_eq!(fake.pick_request_count(), 1, "picker at {width}");
+                assert!(rt.file_dialog_multiple(), "picker at {width}");
+                rt.resolve_file_dialog_handles(None).unwrap();
             } else {
                 rt.key(rune::KeyEvent {
                     key: rune::Key::Text("/srv/public".into()),
@@ -846,8 +854,8 @@ fn magnet_and_upload_composers_submit_and_navigate() {
     let tree = a11y_value(&rt);
     let upload_btn = find_nodes_by_role(&tree, "button")
         .into_iter()
-        .find(|n| node_text(n) == "Upload & inspect")
-        .expect("expected Upload & inspect button");
+        .find(|n| node_text(n) == "Upload")
+        .expect("expected Upload button");
     assert!(is_disabled(upload_btn));
 
     let bad_file = FileHandle::from_bytes("notes.txt", b"hello".to_vec());
@@ -861,11 +869,15 @@ fn magnet_and_upload_composers_submit_and_navigate() {
             .contains("Unsupported file")
     );
 
-    // File picker delegates to backend.
+    // Rune returns the same file handles for picks and drops.
     rt.click("choose-torrent-file");
     let _ = rt.frame(0.152);
-    assert_eq!(fake.pick_request_count(), 1);
-    assert!(fake.reply_next_pick(Ok(("picked.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    assert!(rt.file_dialog_handles() && rt.file_dialog_multiple());
+    rt.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
+        "picked.torrent",
+        b"d4:infod1:xe".to_vec(),
+    )]))
+    .unwrap();
     let _ = rt.frame(0.160);
     assert!(
         rt.accessibility_json()
@@ -886,9 +898,9 @@ fn magnet_and_upload_composers_submit_and_navigate() {
     assert!(matches!(
         fake.history().last(),
         Some(FakeRequest::Action {
-            action: ActionKind::UploadTorrent { filename, bytes, .. },
+            action: ActionKind::UploadTorrent { file, .. },
             ..
-        }) if filename == "demo.torrent" && bytes == b"d4:name4:demoee"
+        }) if file.0.name() == "demo.torrent" && file.0.read_bytes().unwrap() == b"d4:name4:demoee"
     ));
 
     let uploaded_hash = InfoHashHex::new(sample_hash());
@@ -1441,7 +1453,11 @@ fn late_magnet_reply_does_not_close_switched_upload_composer() {
     let _ = rt.frame(0.064);
     rt.click("choose-torrent-file");
     let _ = rt.frame(0.072);
-    assert!(fake.reply_next_pick(Ok(("keep-me.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    rt.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
+        "keep-me.torrent",
+        b"d4:infod1:xe".to_vec(),
+    )]))
+    .unwrap();
     let _ = rt.frame(0.080);
 
     // Late magnet success arrives -> toast & refresh run, Upload composer stays intact!
@@ -1457,10 +1473,7 @@ fn late_magnet_reply_does_not_close_switched_upload_composer() {
     assert!(
         matches!(
             rt.state.composer(),
-            AddComposer::Upload {
-                file_name: Some(name),
-                ..
-            } if name == "keep-me.torrent"
+            AddComposer::Upload { files,.. } if files[0].file.0.name() == "keep-me.torrent"
         ),
         "expected Upload composer to remain open with keep-me.torrent intact"
     );
@@ -1596,7 +1609,11 @@ fn late_file_pick_does_not_reopen_or_overwrite_composer() {
     let _ = rt.frame(0.048);
     rt.click("cancel-composer");
     let _ = rt.frame(0.056);
-    assert!(fake.reply_next_pick(Ok(("stale.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    rt.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
+        "stale.torrent",
+        b"d4:infod1:xe".to_vec(),
+    )]))
+    .unwrap();
     let _ = rt.frame(0.064);
     assert!(matches!(rt.state.composer(), AddComposer::Closed));
     assert!(
@@ -1612,7 +1629,11 @@ fn late_file_pick_does_not_reopen_or_overwrite_composer() {
     let _ = rt.frame(0.080);
     rt.click("open-magnet-composer");
     let _ = rt.frame(0.088);
-    assert!(fake.reply_next_pick(Ok(("stale2.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    rt.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
+        "stale2.torrent",
+        b"d4:infod1:xe".to_vec(),
+    )]))
+    .unwrap();
     let _ = rt.frame(0.096);
     assert!(matches!(rt.state.composer(), AddComposer::Magnet { .. }));
     assert!(
@@ -1630,15 +1651,15 @@ fn late_file_pick_does_not_reopen_or_overwrite_composer() {
     let _ = rt.frame(0.120);
     rt.click("open-upload-composer");
     let _ = rt.frame(0.128);
-    assert!(fake.reply_next_pick(Ok(("stale3.torrent".to_owned(), b"d4:infod1:xe".to_vec()))));
+    rt.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
+        "stale3.torrent",
+        b"d4:infod1:xe".to_vec(),
+    )]))
+    .unwrap();
     let _ = rt.frame(0.136);
     assert!(matches!(
         rt.state.composer(),
-        AddComposer::Upload {
-            file_name: None,
-            file_bytes: None,
-            ..
-        }
+        AddComposer::Upload { files, .. } if files.is_empty()
     ));
     assert!(
         rt.accessibility_json()
@@ -1651,7 +1672,7 @@ fn late_file_pick_does_not_reopen_or_overwrite_composer() {
     let _ = rt.frame(0.144);
     rt.click("cancel-composer");
     let _ = rt.frame(0.152);
-    assert!(fake.reply_next_pick(Err("stale read failed".to_owned())));
+    rt.refuse_file_dialog("stale read failed");
     let _ = rt.frame(0.160);
     assert!(matches!(rt.state.composer(), AddComposer::Closed));
     assert!(rt.state.toast().is_none());
@@ -1700,11 +1721,14 @@ fn late_submission_reply_does_not_discard_edits_in_same_composer() {
             .contains("Added magnet A")
     );
 
-    // 2. Submit upload with dir A, edit data_dir to dir B in the same composer, then deliver A's success.
+    // 2. The upload draft is locked. Edits in a new form survive the old reply.
     rt.click("open-upload-composer");
     let _ = rt.frame(0.064);
     rt.update(|s, _| {
-        s.set_upload_file("demo.torrent".to_owned(), b"d4:infod1:xe".to_vec());
+        assert!(s.on_torrent_files_dropped(&[FileHandle::from_bytes(
+            "demo.torrent",
+            b"d4:infod1:xe".to_vec()
+        )]));
         s.upload_data_dir_edit_mut().unwrap().text = "/data/a".to_owned();
     });
     let _ = rt.frame(0.072);
@@ -1712,7 +1736,10 @@ fn late_submission_reply_does_not_discard_edits_in_same_composer() {
     let _ = rt.frame(0.080);
 
     rt.update(|s, _| {
-        s.upload_data_dir_edit_mut().unwrap().text = "/data/b".to_owned();
+        assert!(s.upload_data_dir_edit_mut().is_none());
+        s.close_composer();
+        s.open_magnet_composer();
+        s.magnet_output_dir_edit_mut().unwrap().text = "/data/b".to_owned();
     });
     let _ = rt.frame(0.088);
     assert!(fake.reply_next_upload(
@@ -1725,8 +1752,8 @@ fn late_submission_reply_does_not_discard_edits_in_same_composer() {
     let _ = rt.frame(0.096);
 
     assert!(
-        matches!(rt.state.composer(), AddComposer::Upload { data_dir, .. } if data_dir.text == "/data/b"),
-        "late upload A reply must not close edited upload B composer"
+        matches!(rt.state.composer(), AddComposer::Magnet { output_dir, .. } if output_dir.text == "/data/b"),
+        "late upload reply must preserve the new magnet draft"
     );
     assert_eq!(rt.state.route(), &Route::Activity);
     assert!(rt.take_history_requests().is_empty());

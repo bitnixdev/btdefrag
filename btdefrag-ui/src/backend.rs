@@ -111,8 +111,6 @@ pub enum Invalidation {
     Scan,
 }
 pub type EventSink = Arc<dyn Fn(Invalidation) + Send + Sync + 'static>;
-pub type FilePickSink = Arc<dyn Fn(u64, Result<(String, Vec<u8>), String>) + Send + Sync + 'static>;
-
 /// Owns a live SSE subscription separately from immutable `Arc` snapshots.
 /// Dropping closes the underlying stream and releases event listeners.
 pub trait EventSubscription: 'static {}
@@ -140,7 +138,6 @@ pub trait Backend: Send + Sync + 'static {
     fn subscribe_events(&self, _sink: EventSink) -> Option<Box<dyn EventSubscription>> {
         None
     }
-    fn pick_torrent_file(&self, _expected_gen: u64, _sink: FilePickSink) {}
 }
 
 /// No-op backend used by default on native headless builds without a scripted fake.
@@ -207,7 +204,6 @@ struct FakeInner {
     pending: Vec<PendingRequest>,
     history: Vec<FakeRequest>,
     event_sinks: Vec<EventSink>,
-    pick_sinks: Vec<(u64, FilePickSink)>,
 }
 
 /// Hand-written fake backend implementing `Backend` for native unit & headless tests.
@@ -264,26 +260,6 @@ impl FakeBackend {
             epoch,
             result: result.map(|scan| scan.map(Box::new)),
         });
-        true
-    }
-
-    pub fn pick_request_count(&self) -> usize {
-        self.inner.lock().unwrap().pick_sinks.len()
-    }
-
-    pub fn reply_next_pick(&self, result: Result<(String, Vec<u8>), String>) -> bool {
-        let entry = {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.pick_sinks.is_empty() {
-                None
-            } else {
-                Some(inner.pick_sinks.remove(0))
-            }
-        };
-        let Some((expected_gen, sink)) = entry else {
-            return false;
-        };
-        sink(expected_gen, result);
         true
     }
 
@@ -564,13 +540,5 @@ impl Backend for FakeBackend {
     fn subscribe_events(&self, sink: EventSink) -> Option<Box<dyn EventSubscription>> {
         self.inner.lock().unwrap().event_sinks.push(sink);
         Some(Box::new(FakeSubscription))
-    }
-
-    fn pick_torrent_file(&self, expected_gen: u64, sink: FilePickSink) {
-        self.inner
-            .lock()
-            .unwrap()
-            .pick_sinks
-            .push((expected_gen, sink));
     }
 }

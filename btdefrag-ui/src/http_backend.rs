@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use btdefrag_web_types::{
     ActionOutcome, ActivitySnapshot, AddMagnetOutcome, AddMagnetRequest, DownloadFilesRequest,
     ScanDirectoryRequest, TrackerListSettingsOutcome, TrackerListSettingsSnapshot,
@@ -10,30 +8,12 @@ use js_sys::futures::{JsFuture, spawn_local};
 use serde::de::DeserializeOwned;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{
-    Event, EventSource, File, Headers, HtmlElement, HtmlInputElement, RequestInit, Response,
-};
+use web_sys::{Event, EventSource, Headers, RequestInit, Response};
 
 use crate::backend::{
-    Backend, BackendError, BackendReply, BackendSink, EventSink, EventSubscription, FilePickSink,
-    Invalidation,
+    Backend, BackendError, BackendReply, BackendSink, EventSink, EventSubscription, Invalidation,
 };
 use crate::domain::{ActionKind, ActivityViewData, InfoHashHex, TrackerListSettingsViewData};
-
-struct ActiveFilePicker {
-    input: HtmlInputElement,
-    _on_change: Closure<dyn FnMut(Event)>,
-}
-
-impl Drop for ActiveFilePicker {
-    fn drop(&mut self) {
-        self.input.remove();
-    }
-}
-
-thread_local! {
-    static ACTIVE_PICKER: RefCell<Option<ActiveFilePicker>> = const { RefCell::new(None) };
-}
 
 /// Browser `fetch` + `EventSource` implementation of `Backend`.
 #[derive(Default)]
@@ -137,69 +117,30 @@ async fn request_json_with_body<T: DeserializeOwned>(
     serde_json::from_str(&body_text).map_err(|err| BackendError::Decode(err.to_string()))
 }
 
-async fn read_browser_file(file: File) -> Result<(String, Vec<u8>), String> {
-    let name = file.name();
-    let buf = JsFuture::from(file.array_buffer())
+async fn upload_file(
+    file: crate::domain::PickedTorrent,
+    url: &str,
+) -> Result<UploadTorrentOutcome, BackendError> {
+    use btdefrag_web_types::MAX_TORRENT_UPLOAD_BYTES as LIMIT;
+    let too_large = || {
+        BackendError::InvalidInput(format!(
+            "Torrent exceeds the {} MiB limit",
+            LIMIT / (1024 * 1024)
+        ))
+    };
+    if file.0.size().is_some_and(|len| len > LIMIT as u64) {
+        return Err(too_large());
+    }
+    let bytes = file
+        .0
+        .read_range(0, LIMIT + 1)
         .await
-        .map_err(|err| format!("Couldn’t read {name}. {}", browser_message(err)))?;
-    let bytes = Uint8Array::new(&buf).to_vec();
-    Ok((name, bytes))
-}
-
-/// Opens an ephemeral `<input type="file" accept=".torrent">` and delivers `(expected_gen, filename, bytes)`.
-pub fn pick_torrent_file(expected_gen: u64, sink: FilePickSink) {
-    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
-        sink(expected_gen, Err("no browser document".to_owned()));
-        return;
-    };
-    let Some(body) = document.body() else {
-        sink(expected_gen, Err("no document body".to_owned()));
-        return;
-    };
-    let Ok(el) = document.create_element("input") else {
-        sink(expected_gen, Err("failed to create file input".to_owned()));
-        return;
-    };
-    let Ok(input) = el.dyn_into::<HtmlInputElement>() else {
-        sink(expected_gen, Err("unexpected input element".to_owned()));
-        return;
-    };
-    input.set_type("file");
-    input.set_accept(".torrent");
-    if let Some(html_el) = input.dyn_ref::<HtmlElement>() {
-        let _ = html_el.style().set_property("display", "none");
+        .map_err(|e| BackendError::InvalidInput(format!("Could not read file. {e}")))?;
+    if bytes.len() > LIMIT {
+        return Err(too_large());
     }
-
-    let input_for_cb = input.clone();
-    let on_change = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
-        let file = input_for_cb.files().and_then(|list| list.get(0));
-        input_for_cb.remove();
-        let sink = sink.clone();
-        spawn_local(async move {
-            ACTIVE_PICKER.with(|slot| {
-                slot.borrow_mut().take();
-            });
-            if let Some(file) = file {
-                sink(expected_gen, read_browser_file(file).await);
-            }
-        });
-    });
-
-    if input
-        .add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref())
-        .is_err()
-    {
-        return;
-    }
-
-    let _ = body.append_child(&input);
-    ACTIVE_PICKER.with(|slot| {
-        *slot.borrow_mut() = Some(ActiveFilePicker {
-            input: input.clone(),
-            _on_change: on_change,
-        });
-    });
-    input.click();
+    let body = JsValue::from(Uint8Array::from(bytes.as_slice()));
+    request_json_with_body("POST", url, Some("application/octet-stream"), Some(&body)).await
 }
 
 impl Backend for HttpBackend {
@@ -314,20 +255,15 @@ impl Backend for HttpBackend {
                     });
                 });
             }
-            ActionKind::UploadTorrent { bytes, .. } => {
+            ActionKind::UploadTorrent { file, .. } => {
                 spawn_local(async move {
-                    let array = Uint8Array::from(bytes.as_slice());
-                    let body: JsValue = array.into();
-                    let outcome = request_json_with_body::<UploadTorrentOutcome>(
-                        method,
-                        &url,
-                        Some("application/octet-stream"),
-                        Some(&body),
-                    )
-                    .await;
-                    let (result, info_hash) = match outcome {
+                    let (result, info_hash) = match upload_file(file, &url).await {
                         Ok(out) => {
-                            let hash = out.info_hash.as_deref().and_then(InfoHashHex::parse);
+                            // Queued metadata may not be browsable until matching finishes.
+                            let hash = match out.state.as_deref() {
+                                Some("queued") => None,
+                                _ => out.info_hash.as_deref().and_then(InfoHashHex::parse),
+                            };
                             (
                                 Ok(ActionOutcome {
                                     ok: out.ok,
@@ -468,9 +404,5 @@ impl Backend for HttpBackend {
             on_scan,
             on_open,
         }))
-    }
-
-    fn pick_torrent_file(&self, expected_gen: u64, sink: FilePickSink) {
-        pick_torrent_file(expected_gen, sink);
     }
 }
