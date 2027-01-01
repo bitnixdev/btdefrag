@@ -1,0 +1,38 @@
+// Fast registration can refresh a previously proven location in the same
+// transaction as matching. Edits and unknown paths still require staging.
+struct Registration {
+    reused: Bool,
+    staged: Bool,
+    queued: Bool,
+    eligible: Bool,
+}
+
+impl Registration {
+    action init() -> Registration {
+        Self { reused: false, staged: false, queued: false, eligible: false }
+    }
+
+    action observe(self, fast: Bool, known: Bool, current: Bool, wanted: Bool) -> Registration {
+        let eligible = fast && known && current;
+        Self { reused: eligible, staged: !eligible, queued: wanted, eligible, }
+    }
+
+    action next(self) -> Registration {
+        any fast: Bool,
+        known: Bool,
+        current: Bool,
+        wanted: Bool {
+            self.observe(fast, known, current, wanted)
+        }
+    }
+
+    fn safe(self) -> Bool {
+        !self.reused || (self.eligible && !self.staged)
+    }
+}
+
+model bep_0003_reuse {
+    init = Registration::init;
+    next = Registration::next;
+    invariants = [Registration::safe];
+}

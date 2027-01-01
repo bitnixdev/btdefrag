@@ -734,7 +734,11 @@ impl FileStore {
                 edited,
             }));
         }
-        let queued = Claim::enqueue_matches(tx, &matching).await?;
+        let accepted = matching
+            .iter()
+            .map(|(claim, path, id, size)| (claim, path.as_str(), *id, *size))
+            .collect::<Vec<_>>();
+        let queued = Claim::enqueue_matches(tx, &accepted).await?;
         log::debug!(
             "ingest registration rows={} transaction_us={}",
             rows.len(),

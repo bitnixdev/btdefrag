@@ -444,7 +444,11 @@ impl DirectoryScan {
                             current = path;
                             accounted = accounted.saturating_add(len);
                             match result {
-                                Ok(file) => {
+                                Ok(work::Preparation::Current(id)) => {
+                                    files_skipped+=1;
+                                    seen_files_map.insert(id,current.display().to_string());
+                                }
+                                Ok(work::Preparation::File(file)) => {
                                     staged_bytes+=len;
                                     hashed_done += file.hashed_bytes();
                                     files.push(file);

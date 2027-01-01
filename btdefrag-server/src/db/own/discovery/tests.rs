@@ -2,6 +2,7 @@ mod latency;
 mod matches;
 mod recovery;
 mod retries;
+mod reuse;
 mod scheduling;
 
 use super::*;

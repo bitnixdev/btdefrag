@@ -4,6 +4,8 @@ use sqlx::SqliteConnection;
 use super::OwnDb;
 use crate::storage::file_store::Stamp;
 
+mod reuse;
+
 /// The filesystem stamp is checked again on dispatch, even for a completed walk.
 /// A claim cannot outlive its run, nor survive a path changing back to an old stamp.
 #[derive(sqlx::FromRow)]
@@ -20,6 +22,11 @@ pub(crate) struct Observation {
     stamp: Stamp,
     sha256: Option<Vec<u8>>,
     pieces_root: Option<Vec<u8>>,
+    /// A scheduling hint. Only the writer can turn it into a registration.
+    #[sqlx(default)]
+    known_id: Option<i64>,
+    #[sqlx(skip)]
+    refreshed: bool,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -39,6 +46,10 @@ pub(crate) struct Digest {
 }
 
 impl Observation {
+    pub(crate) fn refreshed_id(&self) -> Option<i64> {
+        self.known_id.filter(|_| self.refreshed)
+    }
+
     pub(crate) async fn validate(
         self,
         db: &OwnDb,

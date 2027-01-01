@@ -9,7 +9,34 @@ use crate::db::own::discovery::{Discovery, Observation, Retry, RetryQueue};
 use crate::storage::file_store::{FileStore, PreparedFile, ScanHashes};
 
 type Input = Result<(PathBuf, u64, Option<Observation>)>;
-type Completed = (PathBuf, u64, Result<PreparedFile>);
+type Completed = (PathBuf, u64, Result<Preparation>);
+
+pub(super) enum Preparation {
+    Current(i64),
+    File(PreparedFile),
+}
+
+fn refresh_pages(
+    paths: impl Stream<Item = Input> + Unpin,
+    run: Discovery,
+) -> impl Stream<Item = Input> {
+    async_stream::try_stream! {
+        // Only batch observations already available. Do not wait for a
+        // slow directory or a live edit to fill the rest of the page.
+        let mut pages=paths.ready_chunks(64);
+        while let Some(mut page)=pages.next().await {
+            // The dispatcher may stop polling for worker completions.
+            // Never suspend a database writer on the result channel.
+            let active = run.clone();
+            let ready = tokio::spawn(async move {
+                let rows=page.iter_mut().filter_map(|entry| entry.as_mut().ok()?.2.as_mut()).collect::<Vec<_>>();
+                active.refresh_current(rows).await?;
+                Ok::<_,anyhow::Error>(page)
+            }).await??;
+            for input in ready { yield input?; }
+        }
+    }
+}
 
 /// Preserve the original text across replay without parsing it to recover
 /// the failure class.
@@ -59,6 +86,10 @@ pub(super) fn scheduled(
 ) -> impl Stream<Item = Result<Completed>> {
     async_stream::try_stream! {
         let (tx,mut rx) = mpsc::channel(concurrency);
+        let paths = match &discovery {
+            Some(run) if run.fast => refresh_pages(paths,run.clone()).boxed(),
+            _ => paths.boxed(),
+        };
         // Dropping the stream cancels the dispatcher and its async workers.
         let mut dispatch = JoinSet::new();
         dispatch.spawn(run(paths, store, hashes, concurrency, discovery.map(RetryQueue::new), tx,activity));
@@ -135,13 +166,25 @@ async fn run(
             (None, None) => None,
             _ => anyhow::bail!("scan input does not belong to dispatcher"),
         };
+        // Advance the retry queue's cursor even for an unchanged path.
+        if let Some(id) = observation.as_ref().and_then(Observation::refreshed_id) {
+            if tx
+                .send((path, len, Ok(Preparation::Current(id))))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         let store = store.clone();
         let hashes = hashes.clone();
         let started = tokio::time::Instant::now();
         let job = workers.spawn(async move {
             let file = store
                 .prepare_observed(&path, Some(hashes), observation)
-                .await;
+                .await
+                .map(Preparation::File);
             (attempt, (path, len, file))
         });
         activity

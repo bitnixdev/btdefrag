@@ -37,6 +37,8 @@ The background verifier saves progress after each 4 GiB window. Restarting resum
 
 New bindings, replacements and moves still require verification before the scan finishes. In a large existing v1 layout, fast scans can verify just the pieces touching newly bound or replaced files, including shared boundaries. Unrelated pieces keep their existing credit or pending checks. Moves and previously required full checks still verify the whole layout. Exhaustive scans retain their full search.
 
+Fast scans refresh unchanged registered paths in batches, including when resuming a completed directory walk. Each path still gets a fresh filesystem check. Edits, withdrawals, retries and unresolved registrations go through the usual registration queue.
+
 Checkpoints remember the mode across pauses and restarts. To switch one interrupted scan to fast matching on startup, pass `--fast-scan-recovery RUN_ID` to `btdefrag-server` or set `BTDEFRAG_FAST_SCAN_RECOVERY` to its numeric ID. This applies only to that unpaused checkpoint. Get the current ID from `pipeline.run_id` in `GET /api/scans/status`.
 
 To compare both modes locally, run `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_reconciliation_at_scale -- --nocapture`. The benchmark times reconciliation after registration, including SQLite and final verification. All 64 synthetic files have a matching size among 2,250 v1 entries. Both modes must credit the same four pieces.

@@ -114,11 +114,13 @@ impl Discovery {
             "SELECT ? AS lease,o.priority_lease,o.id AS cursor, o.run_id, o.path, o.size AS observed_size,
                     o.failures, o.retry_at_ms, o.terminal_error,
                     i.generation, i.device, i.inode, i.size, i.mtime_ns AS mtime,
-                    i.sha256, i.pieces_root
+                    i.sha256, i.pieces_root,
+                    CASE WHEN ? AND o.failures=0 AND o.terminal_error IS NULL AND o.retry_at_ms IS NULL
+                         THEN (SELECT file_id FROM file_locations WHERE path=i.path) END AS known_id
              FROM scan_observations o JOIN scan_inputs i USING(path)
              WHERE o.run_id=? AND o.id>? AND o.id<=? AND (NOT ? OR o.priority_lease IS NOT ?) ORDER BY o.id LIMIT ?",
         )
-        .bind(self.lease).bind(self.id)
+        .bind(self.lease).bind(self.fast).bind(self.id)
         .bind(cursor).bind(latest).bind(fifo).bind(self.lease)
         .bind(remaining.min(PAGE as u64) as i64)
         .fetch_all(&self.db.pool)

@@ -66,7 +66,8 @@ impl DirectoryScan {
                 for entry in page{
                     let (path,_,file)=entry?;
                     match file{
-                        Ok(file)=>files.push(file),
+                        Ok(work::Preparation::File(file))=>files.push(file),
+                        Ok(work::Preparation::Current(_))=>unreachable!("imports have no discovery run"),
                         Err(error)=>log::warn!("attachment preparation {}: {error:#}",path.display()),
                     }
                 }

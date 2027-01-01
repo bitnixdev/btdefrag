@@ -11,14 +11,14 @@ pub(crate) const EARLY_BYTES: i64 = 64 * 1024 * 1024;
 impl Claim {
     pub(crate) async fn enqueue_matches(
         tx: &mut SqliteConnection,
-        files: &[(Self, String, i64, i64)],
+        files: &[(&Self, &str, i64, i64)],
     ) -> Result<bool> {
         if files.is_empty() {
             return Ok(false);
         }
         let mut q =
             QueryBuilder::new("WITH batch(run_id,path,generation,canonical,file_id,size) AS (");
-        q.push_values(files, |mut row, (claim, path, id, size)| {
+        q.push_values(files, |mut row, &(claim, path, id, size)| {
             row.push_bind(claim.run_id)
                 .push_bind(&claim.path)
                 .push_bind(claim.generation)
