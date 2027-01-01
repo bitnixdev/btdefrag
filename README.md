@@ -35,7 +35,9 @@ An unchanged v1 binding needs no comparison against itself. Fast scans verify mi
 
 The background verifier saves progress after each 4 GiB window. Restarting resumes from the last published window, and a second fast scan keeps that progress. The verifier can keep a previously verified piece without reading it again when all contributing paths still match their registered device, inode, size and modification time. Missing credit always requires a piece hash check before sharing.
 
-New bindings, replacements and moves still require verification before the scan finishes. In a large existing v1 layout, fast scans can verify just the pieces touching newly bound or replaced files, including shared boundaries. Unrelated pieces keep their existing credit or pending checks. Moves and previously required full checks still verify the whole layout. Exhaustive scans retain their full search.
+For a new, unbound v1 file over 64 MiB with just one exact-size candidate, a fast scan can use one verified nonzero piece to locate the file. Only that piece becomes available immediately. The remaining bytes, including shared boundaries, go into the durable background queue. A crash before that handoff leaves the whole file due for verification. Competing copies still get compared in full.
+
+For other new bindings and replacements in a large existing v1 layout, fast scans can verify just the pieces touching those files, including shared boundaries. Unrelated pieces keep their existing credit or pending checks. Moves and previously required full checks still verify the whole layout. Exhaustive scans retain their full search.
 
 Fast scans refresh unchanged registered paths in batches, including when resuming a completed directory walk. Each path still gets a fresh filesystem check. Edits, withdrawals, retries and unresolved registrations go through the usual registration queue.
 
@@ -43,7 +45,7 @@ Checkpoints remember the mode across pauses and restarts. To switch one interrup
 
 To compare both modes locally, run `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_reconciliation_at_scale -- --nocapture`. The benchmark times reconciliation after registration, including SQLite and final verification. All 64 synthetic files have a matching size among 2,250 v1 entries. Both modes must credit the same four pieces.
 
-Use `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_known_binding_reconciliation -- --nocapture` to measure a 512 MiB existing binding. It reports foreground latency and total time through piece verification separately.
+Use `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_known_binding_reconciliation -- --nocapture` to measure a 512 MiB existing binding. Substitute `compare_new_large_matches` to measure a first match. Both report foreground latency and total time through piece verification separately.
 
 ### Scan progress and recovery
 **Pause scan** stops discovery, hashing and registration at a committed boundary. It does not pause file sharing or undo completed changes. An in-flight read may finish, but the old scan cannot publish more work after pause. Paused scans stay paused across restart; use **Resume scan**, not a new request for the same roots. Pause is available during registration, not final torrent reconciliation. The HTTP equivalent is `POST /api/scans/{id}/pause?lease={lease}` with the active pipeline lease.

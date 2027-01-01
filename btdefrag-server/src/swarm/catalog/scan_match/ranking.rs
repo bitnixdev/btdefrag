@@ -174,11 +174,12 @@ impl Comparisons {
             {
                 continue;
             }
-            match cand.check() {
+            let before = match cand.check() {
                 Ok(before) => {
                     if early {
                         changes.insert(cand_idx, before);
                     }
+                    before
                 }
                 Err(e) => {
                     io_errors.push(format!(
@@ -187,7 +188,7 @@ impl Comparisons {
                     ));
                     continue;
                 }
-            }
+            };
             let path = PathBuf::from(&cand.disk_path);
             let hits = match index.hits(cand) {
                 Ok(hits) => hits,
@@ -244,19 +245,24 @@ impl Comparisons {
                     }
                     continue;
                 }
-                let outcome = match spec.proof.try_verify_path_sync(
-                    spec.slot.file_index,
-                    spec.slot.file_offset,
-                    spec.slot.size,
-                    &path,
-                ) {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        io_errors.push(format!(
-                            "{}: candidate verification failed: {error}",
-                            cand.disk_path
-                        ));
-                        continue;
+                let outcome = if let Some(piece) = index.uncontested(target_id, &spec.slot) {
+                    changes.insert(cand_idx, before);
+                    MatchOutcome::Sampled { piece }
+                } else {
+                    match spec.proof.try_verify_path_sync(
+                        spec.slot.file_index,
+                        spec.slot.file_offset,
+                        spec.slot.size,
+                        &path,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            io_errors.push(format!(
+                                "{}: candidate verification failed: {error}",
+                                cand.disk_path
+                            ));
+                            continue;
+                        }
                     }
                 };
                 // A later page may contain a stronger partial or the

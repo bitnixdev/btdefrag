@@ -2,19 +2,57 @@
 //! completion from an unchanged path, an existing membership or a cache hit.
 use super::{Discovery, EARLY_BYTES, ensure_lease};
 use crate::bep::bep_0052::metainfo::TorrentVersion;
+use crate::db::own::matching::Sample;
 use anyhow::{Result, ensure};
 use sqlx::{SqliteConnection, types::Json};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+pub(crate) type Samples = Arc<HashMap<i32, Sample>>;
+
+/// In-memory proofs belong to this pass and the last ticket it published.
+/// A newer ticket, interruption, or restart leaves the full receipt intact.
+#[derive(Default)]
+pub(crate) struct ScanSamples {
+    topics: HashMap<[u8; 20], (i64, HashMap<i32, Sample>)>,
+}
+
+impl ScanSamples {
+    pub(crate) fn record(&mut self, refresh: &Refresh, file: i32) {
+        let Some((_, id)) = &refresh.ticket else {
+            return;
+        };
+        if refresh.samples.is_empty() && !self.topics.contains_key(&refresh.topic) {
+            return;
+        }
+        let (ticket, samples) = self.topics.entry(refresh.topic).or_default();
+        *ticket = *id;
+        samples.remove(&file);
+        samples.extend(refresh.samples.iter().map(|(&f, &s)| (f, s)));
+    }
+
+    pub(crate) fn attach(&mut self, refresh: &mut Refresh) {
+        if let Some((_, id)) = &refresh.ticket
+            && let Some((ticket, samples)) = self.topics.remove(&refresh.topic)
+            && *id == ticket
+            && !refresh.files.is_empty()
+        {
+            refresh.samples = Arc::new(samples);
+        }
+    }
+}
 
 pub(crate) struct Refresh {
     pub(crate) topic: [u8; 20],
     // Empty means a full refresh, including receipts from older builds.
     pub(crate) files: Arc<[i32]>,
+    pub(crate) samples: Samples,
     ticket: Option<(Discovery, i64)>,
 }
 
 impl Discovery {
-    /// Newly bound bytes still need a synchronous proof. A large existing
+    /// A sampled new binding owes its entire file until proof publication.
+    /// Other newly bound bytes need a synchronous check. A large existing
     /// v1 layout retains its unrelated credit or pending background check.
     /// Coalesce changed slots, including across a restart.
     pub(in crate::db::own) async fn queue_binding(
@@ -22,8 +60,13 @@ impl Discovery {
         tx: &mut SqliteConnection,
         topic: [u8; 20],
         file: i32,
+        sample: Option<Sample>,
     ) -> Result<Refresh> {
         if self.fast {
+            let sample = match sample {
+                Some(s) if s.uncovered(tx, &topic).await? => Some(s),
+                _ => None,
+            };
             // Rotate the ticket even for a repeat of the same slot. Never
             // narrow a prior mandatory full check. Keep each write indexed
             // instead of copying the growing list for every binding.
@@ -31,7 +74,7 @@ impl Discovery {
                 "INSERT INTO scan_refreshes(run_id,info_hash)
                  SELECT ?1,?2 FROM torrents t
                  WHERE t.info_hash=?2 AND t.meta_version=?3 AND t.total_size>?4 AND (
-                   EXISTS(SELECT 1 FROM deferred_piece_checks WHERE info_hash=?2)
+                   ?6 OR EXISTS(SELECT 1 FROM deferred_piece_checks WHERE info_hash=?2)
                    OR EXISTS(SELECT 1 FROM torrent_files WHERE info_hash=?2
                              AND file_index<>?5 AND size>0 AND COALESCE(disk_path,'')<>''))
                  ON CONFLICT(run_id,info_hash) DO UPDATE SET id=excluded.id
@@ -43,10 +86,11 @@ impl Discovery {
             .bind(TorrentVersion::V1Only.to_db_int())
             .bind(EARLY_BYTES)
             .bind(file)
+            .bind(sample.is_some())
             .fetch_optional(&mut *tx)
             .await?;
             if let Some(id) = saved {
-                sqlx::query(
+                let inserted = sqlx::query(
                     "INSERT INTO scan_refresh_files(run_id,info_hash,file_index)
                      VALUES(?,?,?) ON CONFLICT DO NOTHING",
                 )
@@ -57,7 +101,14 @@ impl Discovery {
                 .await?;
                 // Only the final page reader can narrow the proof after all
                 // winners are in. An immediate fallback always checks it all.
-                return Ok(Refresh::new(self, id, topic, Vec::new()));
+                let mut refresh = Refresh::new(self, id, topic, Vec::new());
+                // Never narrow an earlier required check of this same slot.
+                if inserted.rows_affected() == 1
+                    && let Some(sample) = sample
+                {
+                    Arc::make_mut(&mut refresh.samples).insert(file, sample);
+                }
+                return Ok(refresh);
             }
         }
         self.queue_refresh(tx, topic).await
@@ -119,6 +170,7 @@ impl Refresh {
         Self {
             topic,
             files: files.into(),
+            samples: Default::default(),
             ticket: Some((run.clone(), id)),
         }
     }
@@ -127,6 +179,7 @@ impl Refresh {
         Self {
             topic,
             files: Arc::default(),
+            samples: Default::default(),
             ticket: None,
         }
     }

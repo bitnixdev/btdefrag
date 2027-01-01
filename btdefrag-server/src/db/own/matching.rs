@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use sqlx::{SqliteConnection, types::Json};
 use std::os::unix::fs::MetadataExt;
 mod neighbors;
-pub(crate) use neighbors::{Confirmed, Deferred, Neighbors, Rechecked, VerificationRead};
+pub(crate) use neighbors::{Confirmed, Deferred, Neighbors, Rechecked, Sample, VerificationRead};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChangeTime(i64, i64);
@@ -330,8 +330,9 @@ impl CheckedCandidate {
         db: &OwnDb,
         slot: &super::MatchableTorrentFile,
         run: Option<&super::discovery::Discovery>,
+        sample: Option<Sample>,
     ) -> Result<(super::discovery::Refresh, bool)> {
-        self.0.bind_registered(db, slot, run).await
+        self.0.bind_registered(db, slot, run, sample).await
     }
 }
 
@@ -367,13 +368,18 @@ impl ScanCandidate {
         slot: &super::MatchableTorrentFile,
         run: Option<&super::discovery::Discovery>,
     ) -> Result<(super::discovery::Refresh, bool)> {
-        self.clone().checked().await?.bind(db, slot, run).await
+        self.clone()
+            .checked()
+            .await?
+            .bind(db, slot, run, None)
+            .await
     }
     async fn bind_registered(
         &self,
         db: &OwnDb,
         slot: &super::MatchableTorrentFile,
         run: Option<&super::discovery::Discovery>,
+        sample: Option<Sample>,
     ) -> Result<(super::discovery::Refresh, bool)> {
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
@@ -409,7 +415,10 @@ impl ScanCandidate {
             }
         }
         let refresh = match run {
-            Some(scan) => scan.queue_binding(&mut tx, topic, slot.file_index).await?,
+            Some(scan) => {
+                scan.queue_binding(&mut tx, topic, slot.file_index, sample)
+                    .await?
+            }
             None => super::discovery::Refresh::inline(topic),
         };
         tx.commit().await?;

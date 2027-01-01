@@ -21,7 +21,7 @@ pub(crate) use matches::{EARLY_BYTES, MatchPage};
 mod observation;
 mod ready;
 mod refresh;
-pub(crate) use refresh::Refresh;
+pub(crate) use refresh::{Refresh, Samples, ScanSamples};
 mod retries;
 mod schedule;
 pub(crate) use retries::{Retry, RetryQueue};

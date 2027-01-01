@@ -1,4 +1,4 @@
-// Foreground verification owns every piece touching a new binding. A
+// Foreground verification owns every piece touching a normally ranked binding. A
 // neighboring file keeps its existing credit or its own pending check.
 struct Coverage {
     required: Bool,

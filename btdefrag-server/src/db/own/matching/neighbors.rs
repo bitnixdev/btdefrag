@@ -3,6 +3,7 @@
 use super::{ChangeTime, OwnDb, Stamp};
 use crate::bep::{bep_0003::piece::PieceHash, bep_0052::metainfo::TorrentVersion};
 use crate::db::own::TorrentState;
+use crate::db::own::discovery::Samples;
 use crate::storage::{
     capacity::IngestCapacity,
     layout::{TorrentFile, TorrentLayout},
@@ -18,6 +19,8 @@ mod deferred;
 pub(crate) use deferred::Deferred;
 mod pieces;
 use pieces::Pieces;
+mod sample;
+pub(crate) use sample::Sample;
 
 // Keep speculative work during registration small. The final scan
 // checks one layout at a time, yielding the probe between 16 MiB turns.
@@ -28,7 +31,7 @@ const FINAL_FILES: usize = 16_384;
 #[derive(Clone, Copy)]
 enum Scope<'a> {
     Early(&'a CandidateProof),
-    Final(&'a MatchActivity, &'a [i32]),
+    Final(&'a MatchActivity, &'a [i32], Option<&'a Samples>),
     Deferred(Deferred),
 }
 impl Scope<'_> {
@@ -42,7 +45,9 @@ impl Scope<'_> {
     fn pieces(self, slots: &[Slot], count: u32, length: i64) -> Result<Pieces> {
         match self {
             Self::Deferred(job) => Ok(Pieces::one(job.range(count)?)),
-            Self::Final(_, files) => Pieces::touching(slots, files, count, length),
+            Self::Final(_, files, samples) => {
+                Pieces::touching(slots, files, samples, count, length)
+            }
             Self::Early(_) => Ok(Pieces::one(0..count)),
         }
     }
@@ -285,7 +290,7 @@ impl Neighbors {
         let per_turn = (16 * 1024 * 1024 / length).clamp(1, 64) as u32;
         let allow_missing = !matches!(scope, Scope::Early(_));
         let optional = matches!(scope, Scope::Deferred(_));
-        if let Scope::Final(activity, _) = scope {
+        if let Scope::Final(activity, ..) = scope {
             activity.update(|p| {
                 p.pieces_checked = 0;
                 p.pieces_total = self.pieces.len() as u32;
@@ -306,6 +311,7 @@ impl Neighbors {
                         have,
                         previous,
                         failures,
+                        pieces,
                         ..
                     } = &mut evidence;
                     let extent = |file: i32| stamps.get(file as usize)?.map(|(s, _)| s.size);
@@ -325,6 +331,12 @@ impl Neighbors {
                             continue;
                         }
                         let expected = hashes[have.len()];
+                        if let Some(sample) = pieces.samples.get(&index)
+                            && sample.authenticates(stamps, expected)
+                        {
+                            have.push(1);
+                            continue;
+                        }
                         let bytes = match read(&layout, index, &extent) {
                             Err(error) if allow_missing => {
                                 let Some(io) = error.downcast_ref::<std::io::Error>() else {
@@ -346,7 +358,7 @@ impl Neighbors {
                     Ok::<_, anyhow::Error>((evidence, read))
                 })
                 .await??;
-            if let Scope::Final(activity, _) = scope {
+            if let Scope::Final(activity, ..) = scope {
                 activity.update(|p| p.pieces_checked = evidence.have.len() as u32);
             }
         }
@@ -459,7 +471,7 @@ mod tests {
                     &work,
                     layout,
                     1,
-                    Scope::Final(&MatchActivity::default(), &[]),
+                    Scope::Final(&MatchActivity::default(), &[], None),
                     move |_, index, _| {
                         assert_eq!(
                             index,
@@ -553,6 +565,7 @@ impl Rechecked {
             capacity,
             MatchActivity::default(),
             Arc::default(),
+            Arc::default(),
         )
         .await
     }
@@ -563,13 +576,14 @@ impl Rechecked {
         capacity: IngestCapacity,
         activity: MatchActivity,
         files: Arc<[i32]>,
+        samples: Samples,
     ) -> Result<Option<Self>> {
         Self::measure(
             db,
             topic,
             capacity,
             available,
-            Scope::Final(&activity, &files),
+            Scope::Final(&activity, &files, Some(&samples)),
         )
         .await
     }
@@ -582,7 +596,14 @@ impl Rechecked {
         read: PieceRead,
         activity: MatchActivity,
     ) -> Result<Option<Self>> {
-        Self::measure(db, topic, capacity, read, Scope::Final(&activity, &[])).await
+        Self::measure(
+            db,
+            topic,
+            capacity,
+            read,
+            Scope::Final(&activity, &[], None),
+        )
+        .await
     }
 
     async fn measure(
@@ -673,6 +694,7 @@ impl Confirmed {
             Pieces::touching(
                 &checked.evidence.slots,
                 &refresh.files,
+                Some(&refresh.samples),
                 count.try_into()?,
                 checked.length,
             )?
@@ -706,6 +728,9 @@ impl Confirmed {
             job.check(&mut tx).await?;
         }
         checked.evidence.replace_pieces(&mut tx, topic).await?;
+        if let Some(first) = expected.resume {
+            Deferred::cover(&mut tx, topic, first).await?;
+        }
         let has_credit = checked.evidence.have.contains(&1)
             || (checked.evidence.have.len() as i64 != count
                 && sqlx::query_scalar::<_, bool>(

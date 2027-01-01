@@ -30,6 +30,9 @@ pub(crate) enum MatchOutcome {
     /// At least one non-zero cryptographic piece matched, while some pieces are
     /// missing, zero-holes, or differ (swiss cheese / truncated / modified boundary).
     Partial { verified: u32, total: u32 },
+    /// One authenticated nonzero piece at the torrent's exact alignment.
+    /// Only used for a new v1 binding without a competing copy.
+    Sampled { piece: u32 },
     /// Zero pieces matched (or non-regular/synthetic file, or sparse zero hole only).
     Mismatch,
     /// No wholly-contained piece or per-file digest is available for this entry.
@@ -47,6 +50,7 @@ impl MatchOutcome {
             Self::Complete { verified, .. } => Some((3, verified)),
             Self::InteriorVerified { verified, .. } => Some((2, verified)),
             Self::Partial { verified, .. } => Some((1, verified)),
+            Self::Sampled { .. } => Some((1, 1)),
             Self::Mismatch | Self::Unverifiable => None,
         }
     }
@@ -56,6 +60,7 @@ impl MatchOutcome {
             Self::Complete { verified, .. }
             | Self::InteriorVerified { verified, .. }
             | Self::Partial { verified, .. } => verified,
+            Self::Sampled { .. } => 1,
             Self::Mismatch | Self::Unverifiable => 0,
         }
     }

@@ -3,18 +3,36 @@
 use super::*;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Pieces(Arc<[Range<u32>]>);
+pub(super) struct Pieces {
+    spans: Arc<[Range<u32>]>,
+    // Indexed by piece, after checking that the registered source and
+    // the offset still describe the bytes that the probe authenticated.
+    pub(super) samples: Arc<std::collections::HashMap<u32, Sample>>,
+    pub(super) resume: Option<u32>,
+}
 
 impl Pieces {
     pub(super) fn one(range: Range<u32>) -> Self {
-        Self(Arc::from([range]))
+        Self {
+            spans: Arc::from([range]),
+            samples: Default::default(),
+            resume: None,
+        }
     }
 
-    pub(super) fn touching(slots: &[Slot], files: &[i32], count: u32, length: i64) -> Result<Self> {
+    pub(super) fn touching(
+        slots: &[Slot],
+        files: &[i32],
+        probes: Option<&Samples>,
+        count: u32,
+        length: i64,
+    ) -> Result<Self> {
         if files.is_empty() {
             return Ok(Self::one(0..count));
         }
         let mut spans: Vec<Range<u32>> = Vec::new();
+        let mut samples = std::collections::HashMap::new();
+        let mut resume = None;
         let mut requested = files.iter().copied().peekable();
         let mut offset = 0i64;
         for slot in slots {
@@ -27,6 +45,17 @@ impl Pieces {
                 let first = u32::try_from(offset / length)?;
                 let after = u32::try_from(1 + (end - 1) / length)?;
                 ensure!(after <= count, "binding outside layout");
+                let (first, after) = if let Some(&sample) =
+                    probes.and_then(|p| p.get(&slot.file_index))
+                    && sample.applies(slot, offset, end, length)
+                {
+                    // The boundary before the sample also needs checking.
+                    resume.get_or_insert(first);
+                    samples.insert(sample.piece, sample);
+                    (sample.piece, sample.piece + 1)
+                } else {
+                    (first, after)
+                };
                 if let Some(last) = spans.last_mut()
                     && first <= last.end
                 {
@@ -38,15 +67,19 @@ impl Pieces {
             offset = end;
         }
         ensure!(requested.next().is_none(), "missing file in scan refresh");
-        Ok(Self(spans.into()))
+        Ok(Self {
+            spans: spans.into(),
+            samples: Arc::new(samples),
+            resume,
+        })
     }
 
     pub(super) fn ranges(&self) -> &[Range<u32>] {
-        &self.0
+        &self.spans
     }
 
     pub(super) fn len(&self) -> usize {
-        self.0.iter().map(Range::len).sum()
+        self.spans.iter().map(Range::len).sum()
     }
 
     pub(super) fn turns(&self, limit: u32) -> impl Iterator<Item = Range<u32>> {
@@ -133,7 +166,8 @@ mod tests {
                         .filter(|s| s.size > 0 && mask & (1 << s.file_index) != 0)
                         .map(|s| s.file_index)
                         .collect::<Vec<_>>();
-                    let pieces = Pieces::touching(&slots, &files, layout.total_pieces, length)?;
+                    let pieces =
+                        Pieces::touching(&slots, &files, None, layout.total_pieces, length)?;
                     let mut expected = Vec::new();
                     let mut sources = std::collections::BTreeSet::new();
                     for (i, bytes) in owners.chunks(length as usize).enumerate() {
@@ -163,7 +197,9 @@ mod tests {
                     );
                 }
                 for bad in [vec![0, 0], vec![5], vec![-1], vec![4, 0]] {
-                    assert!(Pieces::touching(&slots, &bad, layout.total_pieces, length).is_err());
+                    assert!(
+                        Pieces::touching(&slots, &bad, None, layout.total_pieces, length).is_err()
+                    );
                 }
             }
         }

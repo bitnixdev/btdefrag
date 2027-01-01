@@ -1,0 +1,113 @@
+// One independently verified nonzero v1 piece may locate a previously
+// unbound file. A durable receipt must cover every other piece until it
+// has its own result. Losing the in-memory proof restores a required read.
+struct Located {
+    bound: Bool,
+    required: Bool,
+    pending: Bool,
+    sample: Bool,
+    other: Bool,
+    checked: Bool,
+}
+
+impl Located {
+    fn empty() -> Located {
+        Self {
+            bound: false,
+            required: false,
+            pending: false,
+            sample: false,
+            other: false,
+            checked: false,
+        }
+    }
+
+    action init() -> Located {
+        Located::empty()
+    }
+
+    action locate(self) -> Located {
+        require !self.bound;
+        Self {
+            ..self,
+            bound: true,
+            required: true,
+        }
+    }
+
+    action publish(self, current: Bool, matches: Bool) -> Located {
+        require self.required;
+        if current {
+            Self {
+                ..self,
+                required: false,
+                pending: true,
+                sample: matches,
+            }
+        } else {
+            self
+        }
+    }
+
+    action verify(self, current: Bool, matches: Bool) -> Located {
+        require self.pending;
+        if current {
+            Self {
+                ..self,
+                pending: false,
+                other: matches,
+                checked: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    action recover(self, first: Bool, rest: Bool) -> Located {
+        require self.required;
+        Self {
+            ..self,
+            required: false,
+            sample: first,
+            other: rest,
+            checked: true,
+        }
+    }
+
+    action detach(self) -> Located {
+        require self.bound;
+        Located::empty()
+    }
+
+    action next(self) -> Located {
+        any {
+            self.locate(),
+            self.detach(),
+            any current: Bool,
+            matches: Bool {
+                self.publish(current, matches)
+            },
+            any current: Bool,
+            matches: Bool {
+                self.verify(current, matches)
+            },
+            any first: Bool,
+            rest: Bool {
+                self.recover(first, rest)
+            },
+        }
+    }
+
+    fn guarded(self) -> Bool {
+        (!self.other || self.checked)
+        && (!self.sample || (self.bound && !self.required))
+        && (!self.bound || self.required || self.pending || self.checked)
+        && !(self.required && self.pending)
+    }
+}
+
+model bep_0003_located {
+    init = Located::init;
+    next = Located::next;
+    invariants = [Located::guarded];
+}

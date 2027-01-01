@@ -1,5 +1,5 @@
-//! An optional interior check for an unchanged v1 binding. The foreground
-//! keeps ownership of edits and new bindings. A durable cursor advances
+//! Background coverage of a v1 binding after a guarded sample, or an
+//! unchanged binding missing pieces. A durable cursor advances
 //! only after a complete, guarded publication to both SQLite and live seeds.
 use super::*;
 use crate::db::own::discovery::EARLY_BYTES;
@@ -22,6 +22,22 @@ pub(crate) struct Deferred {
 }
 
 impl Deferred {
+    /// Called only by the bounded v1 verifier. Commit the remaining
+    /// obligation with the first proof. Rotate the generation so a worker
+    /// already reading the previous layout cannot acknowledge these bytes.
+    pub(super) async fn cover(tx: &mut SqliteConnection, topic: &[u8], first: u32) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO deferred_piece_checks(info_hash,next_piece) VALUES(?,?)
+            ON CONFLICT(info_hash) DO UPDATE SET id=excluded.id,
+                next_piece=MIN(next_piece,excluded.next_piece),ready_at=0,failures=0",
+        )
+        .bind(topic)
+        .bind(first)
+        .execute(tx)
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn status(db: &OwnDb) -> Result<Option<BackgroundVerification>> {
         let (pending, remaining, retrying) = sqlx::query_as::<_, (i64, i64, i64)>(
             "SELECT COUNT(*),

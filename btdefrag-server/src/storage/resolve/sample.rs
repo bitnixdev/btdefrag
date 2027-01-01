@@ -5,6 +5,8 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct SampleIndex {
     sizes: HashMap<i64, Samples>,
+    // Targets authenticated by a whole, nonzero v1 piece (no root or hint).
+    pieces: HashMap<usize, u32>,
 }
 
 type Digests = HashMap<[u8; 20], Vec<usize>>;
@@ -55,6 +57,12 @@ impl SampleIndex {
                         zero.get_or_insert(((start, len), digest));
                         return None;
                     }
+                    if len as i64 == length
+                        && proof.v1_hashes.get(piece as usize) == Some(&digest)
+                        && !proof.sha1_hints.contains_key(&target.file_index)
+                    {
+                        index.pieces.insert(target.target_id, piece);
+                    }
                     Some(((start, len), digest))
                 })
                 .or(zero);
@@ -89,6 +97,10 @@ impl SampleIndex {
 
     pub(crate) fn contains_size(&self, size: i64) -> bool {
         self.sizes.contains_key(&size)
+    }
+
+    pub(crate) fn nonzero_piece(&self, target: usize) -> Option<u32> {
+        self.pieces.get(&target).copied()
     }
 
     /// Preselected bindings bypass the sample even when their size changed.

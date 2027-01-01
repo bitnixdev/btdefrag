@@ -7,6 +7,7 @@ pub(in crate::swarm) struct Winner<'a> {
     meta: &'a TargetMeta,
     candidate: &'a ScanCandidate,
     outcome: Option<MatchOutcome>,
+    before: Option<ChangeTime>,
     dependencies: &'a HashSet<Topic>,
 }
 impl Winner<'_> {
@@ -31,6 +32,7 @@ impl Winner<'_> {
             meta,
             candidate: cand,
             outcome,
+            before,
             ..
         } = self;
         let actual_id = cand.file_id;
@@ -40,13 +42,20 @@ impl Winner<'_> {
         if downgraded.contains(&meta.info_hash) {
             slot.to_mut().torrent_state = TorrentState::Registered;
         }
+        let sample = match (outcome, before) {
+            (Some(MatchOutcome::Sampled { piece }), Some(before)) => meta
+                .proof
+                .v1_or_merkle_piece_hash(piece)
+                .and_then(|digest| cand.sample(&slot, before, piece, digest)),
+            _ => None,
+        };
         let result = match checked {
             Ok(location) if outcome.is_none() => location
                 .recheck(db, &slot, pass.result.pending.as_ref())
                 .await
                 .map(|()| None),
             Ok(location) => location
-                .bind(db, &slot, pass.result.pending.as_ref())
+                .bind(db, &slot, pass.result.pending.as_ref(), sample)
                 .await
                 .map(Some),
             Err(error) => Err(error),
@@ -87,6 +96,8 @@ impl Winner<'_> {
             pass.changed.push(refresh);
         } else if pass.result.pending.is_none() {
             pass.changed.push(refresh);
+        } else {
+            pass.samples.record(&refresh, meta.slot.file_index);
         }
     }
 }
@@ -103,6 +114,7 @@ impl Evidence {
         let topic = if pass.early { self.next_topic() } else { None };
         let metas = &self.metas;
         let candidates = &self.candidates;
+        let changes = &self.changes;
         let dependencies = &self.dependencies;
         // A winning challenger can disappear before publication. Request
         // verification of the incumbent first. A successful replacement
@@ -119,6 +131,7 @@ impl Evidence {
                 dependencies,
                 meta: &metas[id],
                 candidate: &candidates[index],
+                before: changes.get(&index).copied(),
                 outcome,
             })
     }

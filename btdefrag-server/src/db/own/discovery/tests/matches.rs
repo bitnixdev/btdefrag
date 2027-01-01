@@ -31,14 +31,14 @@ async fn changed_slots_coalesce_across_leases_and_cannot_narrow_full_refreshes()
         .bind(topic.as_slice())
         .execute(&mut *tx)
         .await?;
-    run.queue_binding(&mut tx, topic, 0).await?;
+    run.queue_binding(&mut tx, topic, 0, None).await?;
     tx.commit().await?;
     let stale = run.refresh_page(None).await?.1.pop().unwrap();
     assert_eq!(stale.files.as_ref(), &[0]);
     let mut tx = db.pool.begin().await?;
     let selected = (0..512).step_by(2).collect::<Vec<_>>();
     for &file in selected.iter().rev().chain(&selected) {
-        run.queue_binding(&mut tx, topic, file).await?;
+        run.queue_binding(&mut tx, topic, file, None).await?;
     }
     tx.commit().await?;
     assert!(stale.before_fallback().await.is_err());
@@ -58,7 +58,7 @@ async fn changed_slots_coalesce_across_leases_and_cannot_narrow_full_refreshes()
     // arrives before that recheck has run.
     let mut tx = db.pool.begin().await?;
     next.queue_refresh(&mut tx, topic).await?;
-    next.queue_binding(&mut tx, topic, 1).await?;
+    next.queue_binding(&mut tx, topic, 1, None).await?;
     tx.commit().await?;
     assert!(page[0].before_fallback().await.is_err());
     let current = next.refresh_page(None).await?.1.pop().unwrap();

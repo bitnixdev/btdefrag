@@ -3,7 +3,7 @@
 use super::*;
 use crate::db::own::{
     MatchableTorrentFile,
-    discovery::Refresh,
+    discovery::{Refresh, ScanSamples},
     matching::{
         ChangeTime, CheckedRanges, Confirmed, Deferred, Neighbors, Rechecked, Relocation,
         ScanCandidate, VerificationRead, WholeFile,
@@ -71,6 +71,7 @@ pub(in crate::swarm) struct Reconciliation {
     result: ScanResult,
     early: bool,
     changed: Vec<Refresh>,
+    samples: ScanSamples,
     detached: HashMap<Topic, Arc<Excluded>>,
 }
 
@@ -99,6 +100,7 @@ impl Reconciliation {
             early,
             interrupted: Default::default(),
             changed: Vec::new(),
+            samples: Default::default(),
             detached: HashMap::new(),
         };
         if let Some(run) = &pass.result.pending {
@@ -786,6 +788,7 @@ impl SeedCatalog {
             self.capacity.clone(),
             activity,
             refresh.files.clone(),
+            refresh.samples.clone(),
         )
     }
 
@@ -886,6 +889,7 @@ impl SeedCatalog {
             seen,
             mut result,
             changed: affected_topics,
+            samples,
             mut interrupted,
             ..
         } = pass;
@@ -906,6 +910,7 @@ impl SeedCatalog {
         FinalScan {
             interrupted,
             result,
+            samples,
             topics: topics.into_iter(),
             retries: Default::default(),
             exhausted: false,
@@ -920,6 +925,7 @@ impl SeedCatalog {
 #[tokio::test(start_paused = true)]
 async fn final_retry_queue_bounds_waiting_topics_and_drains_each_once() -> Result<()> {
     let mut pending = FinalScan {
+        samples: Default::default(),
         retries: Default::default(),
         exhausted: false,
         interrupted: Interruption::default(),
@@ -1007,6 +1013,7 @@ impl Check {
 }
 
 pub(in crate::swarm) struct FinalScan {
+    samples: ScanSamples,
     retries: std::collections::VecDeque<(tokio::time::Instant, Refresh)>,
     exhausted: bool,
     interrupted: Interruption,
@@ -1033,7 +1040,10 @@ impl FinalScan {
             && !self.exhausted
             && let Some(run) = &self.result.pending
         {
-            let (after, page) = run.refresh_page(self.after).await?;
+            let (after, mut page) = run.refresh_page(self.after).await?;
+            for refresh in &mut page {
+                self.samples.attach(refresh);
+            }
             self.exhausted = page.is_empty();
             self.after = after;
             self.topics = page.into_iter();

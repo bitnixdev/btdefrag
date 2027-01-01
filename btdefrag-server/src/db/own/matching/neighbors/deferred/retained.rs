@@ -86,7 +86,7 @@ async fn observations() -> Result<Vec<Value>> {
                         let scope = if optional {
                             Scope::Deferred(job)
                         } else {
-                            Scope::Final(&activity, &[])
+                            Scope::Final(&activity, &[], None)
                         };
                         sqlx::query("UPDATE torrent_pieces SET have=?")
                             .bind(had)
