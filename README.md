@@ -41,6 +41,8 @@ For other new bindings and replacements in a large existing v1 layout, fast scan
 
 Fast scans refresh unchanged registered paths in batches, including when resuming a completed directory walk. Each path still gets a fresh filesystem check. Edits, withdrawals, retries and unresolved registrations go through the usual registration queue.
 
+Once a fast scan has finished its required checks and retired its checkpoint, the server can delete temporary discovery records in the background. This applies to scans with more than 1,024 observations and no staged registrations. A subsequent scan finishes any interrupted cleanup before opening its checkpoint.
+
 Checkpoints remember the mode across pauses and restarts. To switch one interrupted scan to fast matching on startup, pass `--fast-scan-recovery RUN_ID` to `btdefrag-server` or set `BTDEFRAG_FAST_SCAN_RECOVERY` to its numeric ID. This applies only to that unpaused checkpoint. Get the current ID from `pipeline.run_id` in `GET /api/scans/status`.
 
 To compare both modes locally, run `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_reconciliation_at_scale -- --nocapture`. The benchmark times reconciliation after registration, including SQLite and final verification. All 64 synthetic files have a matching size among 2,250 v1 entries. Both modes must credit the same four pieces.
@@ -48,6 +50,8 @@ To compare both modes locally, run `nix develop -c cargo test --release --locked
 Use `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_known_binding_reconciliation -- --nocapture` to measure a 512 MiB existing binding. Substitute `compare_new_large_matches` to measure a first match. Both report foreground latency and total time through piece verification separately.
 
 Use `compare_many_registered_torrents` to time metadata loading with 2,500 unrelated torrents. Run `compare_large_fast_inventory` to measure two consecutive fast reconciliations over 567,585 synthetic catalog paths, 5,907 file entries and 103,242 pieces. Only 1,069 candidate files exist on disk. The test uses 4 KiB pieces to keep total payload near 200 MiB. These timings exclude discovery and registration.
+
+Use `compare_scan_retirement` to measure completion and cleanup separately with 567,585 observations in an on-disk SQLite database.
 
 ### Scan progress and recovery
 **Pause scan** stops discovery, hashing and registration at a committed boundary. It does not pause file sharing or undo completed changes. An in-flight read may finish, but the old scan cannot publish more work after pause. Paused scans stay paused across restart; use **Resume scan**, not a new request for the same roots. Pause is available during registration, not final torrent reconciliation. The HTTP equivalent is `POST /api/scans/{id}/pause?lease={lease}` with the active pipeline lease.

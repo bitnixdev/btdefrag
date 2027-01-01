@@ -1,6 +1,7 @@
 mod latency;
 mod matches;
 mod recovery;
+mod retire;
 mod retries;
 mod reuse;
 mod scheduling;

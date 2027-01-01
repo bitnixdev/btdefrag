@@ -1,0 +1,55 @@
+// Completing a scan fences every old lease before deleting any rows.
+// A pending piece check keeps the scan recoverable. If physical cleanup
+// is interrupted, reopening the database may collect a retired scan,
+// but cannot resume it.
+struct Retirement {
+    required: Bool,
+    resumable: Bool,
+    complete: Bool,
+    rows: Bool,
+}
+
+impl Retirement {
+    action init() -> Retirement {
+        Self { required: false, resumable: true, complete: false, rows: true }
+    }
+
+    action finish(self, required: Bool, deferred: Bool, deleted: Bool) -> Retirement {
+        require self.resumable;
+        Self {
+            required,
+            resumable: required,
+            complete: !required && (deferred || deleted),
+            rows: required || !deleted,
+        }
+    }
+
+    action reclaim(self) -> Retirement {
+        require !self.resumable;
+        Self {
+            ..self,
+            rows: false,
+        }
+    }
+
+    action next(self) -> Retirement {
+        any {
+            any required: Bool,
+            deferred: Bool,
+            deleted: Bool {
+                self.finish(required, deferred, deleted)
+            },
+            self.reclaim(),
+        }
+    }
+
+    fn fenced(self) -> Bool {
+        (!self.required || self.resumable) && (!self.resumable || (self.rows && !self.complete))
+    }
+}
+
+model bep_0003_retire {
+    init = Retirement::init;
+    next = Retirement::next;
+    invariants = [Retirement::fenced];
+}

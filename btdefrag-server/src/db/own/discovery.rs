@@ -44,6 +44,12 @@ impl std::fmt::Display for CancellationBlocked {
 impl std::error::Error for CancellationBlocked {}
 
 const PAGE: usize = 128;
+const RECLAIM_PAGE: i64 = 1024;
+
+enum Cleanup {
+    Foreground,
+    Background,
+}
 
 #[derive(Clone)]
 pub(crate) struct Discovery {
@@ -112,8 +118,20 @@ impl OwnDb {
         )
     }
 
+    // Retirement already committed. A crash or failed page leaves the old
+    // run invisible to recovery. The next discovery drains it before reuse.
+    fn reclaim_later(&self, id: i64) {
+        let db = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = db.reclaim_scan(id).await {
+                log::warn!("retired scan {id} cleanup deferred to next scan: {error:#}");
+            }
+        });
+    }
+
     /// A single cascading delete at library scale holds the SQLite writer for
-    /// seconds. Release the writer after each page, even on crash recovery.
+    /// seconds. Take a new FIFO turn per page so file controls and background
+    /// verification can write during cleanup, including on crash recovery.
     async fn reclaim_scan(&self, id: i64) -> Result<()> {
         for table in [
             "scan_observations",
@@ -125,21 +143,24 @@ impl OwnDb {
         ] {
             let sql = format!(
                 "DELETE FROM {table} WHERE rowid IN
-                    (SELECT rowid FROM {table} WHERE run_id=? LIMIT 1024)"
+                    (SELECT rowid FROM {table} WHERE run_id=? LIMIT ?)"
             );
-            while sqlx::query(&sql)
-                .bind(id)
-                .execute(&self.pool)
-                .await?
-                .rows_affected()
-                == 1024
-            {
+            loop {
+                let deleted = sqlx::query(&sql)
+                    .bind(id)
+                    .bind(RECLAIM_PAGE)
+                    .execute(&mut *self.scan_writer().await?.conn)
+                    .await?
+                    .rows_affected();
+                if deleted < RECLAIM_PAGE as u64 {
+                    break;
+                }
                 tokio::task::yield_now().await;
             }
         }
         sqlx::query("DELETE FROM scan_runs WHERE id=? AND retired=1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *self.scan_writer().await?.conn)
             .await?;
         Ok(())
     }
@@ -175,12 +196,7 @@ impl OwnDb {
         }
         tx.commit().await?;
         drop(writer);
-        let db = self.clone();
-        tokio::spawn(async move {
-            if let Err(error) = db.reclaim_scan(id).await {
-                log::warn!("cancelled scan cleanup deferred to next scan: {error:#}");
-            }
-        });
+        self.reclaim_later(id);
         Ok(true)
     }
 
@@ -597,12 +613,12 @@ impl Discovery {
         (progress, stream)
     }
 
-    pub(crate) async fn finish(self) -> Result<Vec<String>> {
-        let errors = sqlx::query_scalar("SELECT message FROM scan_walk_errors WHERE run_id=?")
-            .bind(self.id)
-            .fetch_all(&self.db.pool)
-            .await?;
-        let retired = sqlx::query_scalar::<_, i64>(
+    // Commit the lease fence before reporting completion, even when no
+    // subsequent foreground write would wait for the RETURNING statement.
+    async fn retire(&self) -> Result<Cleanup> {
+        let mut writer = self.db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        let deferred = sqlx::query_scalar::<_, bool>(
             // A missing path on replay must not retire the only durable read
             // guard for a still-bound file. Explicit detach removes the binding.
             "UPDATE scan_runs SET retired=1 WHERE id=? AND lease=? AND retired=0
@@ -610,27 +626,47 @@ impl Discovery {
              AND NOT EXISTS (
                SELECT 1 FROM scan_ready r JOIN scan_guard_paths g ON g.receipt=r.id
                JOIN torrent_files tf ON tf.disk_path=g.path WHERE r.run_id=scan_runs.id
-             ) RETURNING id",
+             ) RETURNING fast=1 AND observed_files>? AND NOT EXISTS (
+                 SELECT 1 FROM scan_ready WHERE run_id=scan_runs.id
+             )",
         )
         .bind(self.id)
         .bind(self.lease)
-        .fetch_optional(&self.db.pool)
+        .bind(RECLAIM_PAGE)
+        .fetch_optional(&mut *tx)
         .await?;
-        if retired.is_none() {
-            let mut conn = self.db.pool.acquire().await?;
-            ensure_lease(&mut conn, self.id, self.lease).await?;
+        let Some(deferred) = deferred else {
+            ensure_lease(&mut tx, self.id, self.lease).await?;
             let pending: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM scan_refreshes WHERE run_id=?")
                     .bind(self.id)
-                    .fetch_one(&mut *conn)
+                    .fetch_one(&mut *tx)
                     .await?;
             anyhow::ensure!(
                 pending == 0,
                 "scan verification pending for {pending} topic(s); retry scan or restart"
             );
             anyhow::bail!("pending edits still guard bound paths");
+        };
+        tx.commit().await?;
+        Ok(if deferred {
+            Cleanup::Background
+        } else {
+            Cleanup::Foreground
+        })
+    }
+
+    pub(crate) async fn finish(self) -> Result<Vec<String>> {
+        let errors = sqlx::query_scalar("SELECT message FROM scan_walk_errors WHERE run_id=?")
+            .bind(self.id)
+            .fetch_all(&self.db.pool)
+            .await?;
+        // Only discard inert observations asynchronously. Staged receipts
+        // can still carry path withdrawals, so drain those before returning.
+        match self.retire().await? {
+            Cleanup::Background => self.db.reclaim_later(self.id),
+            Cleanup::Foreground => self.db.reclaim_scan(self.id).await?,
         }
-        self.db.reclaim_scan(self.id).await?;
         Ok(errors)
     }
 }
