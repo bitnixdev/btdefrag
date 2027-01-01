@@ -40,12 +40,15 @@ impl Deferred {
         topic: [u8; 20],
     ) -> Result<bool> {
         // Do not defer the general verifier. Only admit layouts handled by
-        // the bounded v1 path, with no outstanding mandatory receipt.
+        // the bounded v1 path. A required whole-layout check takes priority
+        // over the optional queue, even when an interrupted scan replays.
         let layout = sqlx::query_as::<_, (i64, i64)>(
             "SELECT total_size,piece_length FROM torrents t
              WHERE info_hash=?1 AND meta_version=?2 AND total_size>0
              AND piece_length BETWEEN 1 AND ?3 AND state IN ('seeding','registered','stopped')
-             AND NOT EXISTS(SELECT 1 FROM scan_refreshes WHERE info_hash=?1)
+             AND NOT EXISTS(SELECT 1 FROM scan_refreshes r WHERE r.info_hash=?1
+                 AND NOT EXISTS(SELECT 1 FROM scan_refresh_files f
+                     WHERE f.run_id=r.run_id AND f.info_hash=r.info_hash))
              AND NOT EXISTS(SELECT 1 FROM manifest_matches WHERE info_hash=?1 AND recoverable=1)
              AND (SELECT SUM(size) FROM torrent_files
                   WHERE info_hash=?1 AND COALESCE(disk_path,'')<>'')>?4",
@@ -76,7 +79,9 @@ impl Deferred {
         let row = sqlx::query_as::<_, (i64, Vec<u8>, u32, i64, i64)>(
             "SELECT q.id,q.info_hash,q.next_piece,t.total_size,t.piece_length
              FROM deferred_piece_checks q JOIN torrents t ON t.info_hash=q.info_hash
-             WHERE q.ready_at<=unixepoch() ORDER BY q.ready_at,q.id LIMIT 1",
+             WHERE q.ready_at<=unixepoch()
+             AND NOT EXISTS(SELECT 1 FROM scan_refreshes WHERE info_hash=q.info_hash)
+             ORDER BY q.ready_at,q.id LIMIT 1",
         )
         .fetch_optional(&db.pool)
         .await?;
@@ -110,10 +115,14 @@ impl Deferred {
             if let Some(job) = Self::next(db).await? {
                 return Ok(job);
             }
-            let delay: Option<i64> =
-                sqlx::query_scalar("SELECT MIN(ready_at)-unixepoch() FROM deferred_piece_checks")
-                    .fetch_one(&db.pool)
-                    .await?;
+            // A mandatory check owns the new bytes first. Ignore blocked
+            // jobs here as well as in next() so they cannot cause a busy loop.
+            let delay: Option<i64> = sqlx::query_scalar(
+                "SELECT MIN(ready_at)-unixepoch() FROM deferred_piece_checks q
+                 WHERE NOT EXISTS(SELECT 1 FROM scan_refreshes WHERE info_hash=q.info_hash)",
+            )
+            .fetch_one(&db.pool)
+            .await?;
             match delay {
                 None => wake.notified().await,
                 Some(seconds) => {
@@ -135,8 +144,15 @@ impl Deferred {
 
     pub(super) async fn check(self, tx: &mut SqliteConnection) -> Result<()> {
         let current: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM deferred_piece_checks WHERE id=? AND info_hash=? AND next_piece=?)",
-        ).bind(self.id).bind(self.topic.as_slice()).bind(self.first).fetch_one(tx).await?;
+            "SELECT EXISTS(SELECT 1 FROM deferred_piece_checks q
+             WHERE id=? AND info_hash=? AND next_piece=?
+             AND NOT EXISTS(SELECT 1 FROM scan_refreshes WHERE info_hash=q.info_hash))",
+        )
+        .bind(self.id)
+        .bind(self.topic.as_slice())
+        .bind(self.first)
+        .fetch_one(tx)
+        .await?;
         ensure!(current, "deferred check superseded");
         Ok(())
     }

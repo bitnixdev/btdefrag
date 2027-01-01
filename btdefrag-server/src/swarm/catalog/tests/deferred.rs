@@ -6,6 +6,8 @@ use fast_scan::reconcile;
 use serde_json::{Value, json};
 use std::path::Path;
 
+mod targeted;
+
 const TOPIC: [u8; 20] = [73; 20];
 const MIB: i64 = 1 << 20;
 

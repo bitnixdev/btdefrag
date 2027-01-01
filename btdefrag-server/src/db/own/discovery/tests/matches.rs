@@ -4,6 +4,76 @@ use sha1::{Digest, Sha1};
 use std::path::Path;
 
 #[tokio::test]
+async fn changed_slots_coalesce_across_leases_and_cannot_narrow_full_refreshes() -> Result<()> {
+    use crate::bep::bep_0052::metainfo::TorrentVersion;
+    use crate::db::own::matching::Deferred;
+    let temp = tempfile::tempdir()?;
+    let roots = [temp.path().display().to_string()];
+    let database = temp.path().join("refresh.sqlite");
+    let db = OwnDb::connect(&database).await?;
+    let topic = [51; 20];
+    db.upsert_torrent(
+        &topic,
+        "queued",
+        1 << 20,
+        512 << 20,
+        &[],
+        &[0; 20],
+        6881,
+        None,
+        None,
+        TorrentVersion::V1Only,
+    )
+    .await?;
+    let run = db.discovery_with_mode(&roots, false, true).await?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("INSERT INTO deferred_piece_checks(info_hash,next_piece) VALUES(?,30)")
+        .bind(topic.as_slice())
+        .execute(&mut *tx)
+        .await?;
+    run.queue_binding(&mut tx, topic, 0).await?;
+    tx.commit().await?;
+    let stale = run.refresh_page(None).await?.1.pop().unwrap();
+    assert_eq!(stale.files.as_ref(), &[0]);
+    let mut tx = db.pool.begin().await?;
+    let selected = (0..512).step_by(2).collect::<Vec<_>>();
+    for &file in selected.iter().rev().chain(&selected) {
+        run.queue_binding(&mut tx, topic, file).await?;
+    }
+    tx.commit().await?;
+    assert!(stale.before_fallback().await.is_err());
+    stale.acknowledge().await?;
+    let prior = run.refresh_page(None).await?.1.pop().unwrap();
+    assert_eq!(prior.files.as_ref(), selected);
+    assert!(Deferred::next(&db).await?.is_none());
+    let db = OwnDb::connect(&database).await?;
+    let next = db.discovery_with_mode(&roots, false, true).await?;
+    assert!(prior.acknowledge().await.is_err());
+    let page = next.refresh_page(None).await?.1;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].files.as_ref(), selected);
+    assert_eq!(Deferred::status(&db).await?.unwrap().pieces_remaining, 482);
+
+    // A relocation requires a full recheck even when another binding
+    // arrives before that recheck has run.
+    let mut tx = db.pool.begin().await?;
+    next.queue_refresh(&mut tx, topic).await?;
+    next.queue_binding(&mut tx, topic, 1).await?;
+    tx.commit().await?;
+    assert!(page[0].before_fallback().await.is_err());
+    let current = next.refresh_page(None).await?.1.pop().unwrap();
+    assert!(current.files.is_empty());
+    assert!(Deferred::status(&db).await?.is_none());
+    current.acknowledge().await?;
+    assert!(next.refresh_page(None).await?.1.is_empty());
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_refresh_files")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(left, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn refresh_pages_coalesce_and_never_skip_the_next_generation() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let db = OwnDb::connect_in_memory().await?;

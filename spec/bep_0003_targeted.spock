@@ -1,0 +1,68 @@
+// Foreground verification owns every piece touching a new binding. A
+// neighboring file keeps its existing credit or its own pending check.
+struct Coverage {
+    required: Bool,
+    pending: Bool,
+    interior: Bool,
+    edge: Bool,
+    prior: Bool,
+}
+
+impl Coverage {
+    action init() -> Coverage {
+        Self { required: false, pending: true, interior: false, edge: false, prior: false }
+    }
+
+    action bind(self) -> Coverage {
+        Self {
+            ..self,
+            required: true,
+            interior: false,
+            edge: false,
+        }
+    }
+
+    action verify(self, current: Bool, edge: Bool) -> Coverage {
+        require self.required;
+        if current {
+            Self {
+                ..self,
+                required: false,
+                interior: true,
+                edge,
+            }
+        } else {
+            self
+        }
+    }
+
+    action finish(self) -> Coverage {
+        require self.pending && !self.required;
+        Self {
+            ..self,
+            pending: false,
+            prior: true,
+        }
+    }
+
+    action next(self) -> Coverage {
+        any {
+            self.bind(),
+            any current: Bool,
+            edge: Bool {
+                self.verify(current, edge)
+            },
+            self.finish(),
+        }
+    }
+
+    fn isolated(self) -> Bool {
+        (!self.required || (!self.interior && !self.edge)) && self.pending != self.prior
+    }
+}
+
+model bep_0003_targeted {
+    init = Coverage::init;
+    next = Coverage::next;
+    invariants = [Coverage::isolated];
+}

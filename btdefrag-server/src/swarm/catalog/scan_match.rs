@@ -777,10 +777,16 @@ impl SeedCatalog {
 
     pub(in crate::swarm) fn final_check(
         &self,
-        topic: Topic,
+        refresh: &Refresh,
         activity: MatchActivity,
     ) -> impl Future<Output = Result<Option<Rechecked>>> + Send + 'static + use<> {
-        Rechecked::track(self.db.clone(), topic, self.capacity.clone(), activity)
+        Rechecked::track(
+            self.db.clone(),
+            refresh.topic,
+            self.capacity.clone(),
+            activity,
+            refresh.files.clone(),
+        )
     }
 
     /// One read may finish while a foreground scan owns the catalog.
@@ -990,7 +996,7 @@ impl Check {
         activity: MatchActivity,
     ) -> impl Future<Output = Result<Option<Rechecked>>> + Send + 'static + use<> {
         let deadline = self.deadline;
-        let read = catalog.final_check(self.refresh.topic, activity);
+        let read = catalog.final_check(&self.refresh, activity);
         async move {
             if let Some(when) = deadline {
                 tokio::time::sleep_until(when).await;

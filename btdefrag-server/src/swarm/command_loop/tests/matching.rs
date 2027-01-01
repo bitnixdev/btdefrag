@@ -714,7 +714,7 @@ async fn stop_during_verification(before_stamps: bool) -> anyhow::Result<()> {
         Some(
             actor
                 .catalog
-                .final_check(topic, Default::default())
+                .final_check(&Refresh::inline(topic), Default::default())
                 .await?
                 .expect("eligible proof"),
         )

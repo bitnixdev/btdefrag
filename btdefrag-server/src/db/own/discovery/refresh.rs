@@ -1,15 +1,68 @@
 //! Binding and final verification can straddle a restart. Never infer
 //! completion from an unchanged path, an existing membership or a cache hit.
-use super::{Discovery, ensure_lease};
+use super::{Discovery, EARLY_BYTES, ensure_lease};
+use crate::bep::bep_0052::metainfo::TorrentVersion;
 use anyhow::{Result, ensure};
-use sqlx::SqliteConnection;
+use sqlx::{SqliteConnection, types::Json};
+use std::sync::Arc;
 
 pub(crate) struct Refresh {
     pub(crate) topic: [u8; 20],
+    // Empty means a full refresh, including receipts from older builds.
+    pub(crate) files: Arc<[i32]>,
     ticket: Option<(Discovery, i64)>,
 }
 
 impl Discovery {
+    /// Newly bound bytes still need a synchronous proof. A large existing
+    /// v1 layout retains its unrelated credit or pending background check.
+    /// Coalesce changed slots, including across a restart.
+    pub(in crate::db::own) async fn queue_binding(
+        &self,
+        tx: &mut SqliteConnection,
+        topic: [u8; 20],
+        file: i32,
+    ) -> Result<Refresh> {
+        if self.fast {
+            // Rotate the ticket even for a repeat of the same slot. Never
+            // narrow a prior mandatory full check. Keep each write indexed
+            // instead of copying the growing list for every binding.
+            let saved = sqlx::query_scalar(
+                "INSERT INTO scan_refreshes(run_id,info_hash)
+                 SELECT ?1,?2 FROM torrents t
+                 WHERE t.info_hash=?2 AND t.meta_version=?3 AND t.total_size>?4 AND (
+                   EXISTS(SELECT 1 FROM deferred_piece_checks WHERE info_hash=?2)
+                   OR EXISTS(SELECT 1 FROM torrent_files WHERE info_hash=?2
+                             AND file_index<>?5 AND size>0 AND COALESCE(disk_path,'')<>''))
+                 ON CONFLICT(run_id,info_hash) DO UPDATE SET id=excluded.id
+                 WHERE EXISTS(SELECT 1 FROM scan_refresh_files WHERE run_id=?1 AND info_hash=?2)
+                 RETURNING id",
+            )
+            .bind(self.id)
+            .bind(topic.as_slice())
+            .bind(TorrentVersion::V1Only.to_db_int())
+            .bind(EARLY_BYTES)
+            .bind(file)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(id) = saved {
+                sqlx::query(
+                    "INSERT INTO scan_refresh_files(run_id,info_hash,file_index)
+                     VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                )
+                .bind(self.id)
+                .bind(topic.as_slice())
+                .bind(file)
+                .execute(tx)
+                .await?;
+                // Only the final page reader can narrow the proof after all
+                // winners are in. An immediate fallback always checks it all.
+                return Ok(Refresh::new(self, id, topic, Vec::new()));
+            }
+        }
+        self.queue_refresh(tx, topic).await
+    }
+
     // Called only after ensure_binding in the same transaction.
     pub(in crate::db::own) async fn queue_refresh(
         &self,
@@ -29,10 +82,7 @@ impl Discovery {
         .bind(topic.as_slice())
         .fetch_one(tx)
         .await?;
-        Ok(Refresh {
-            topic,
-            ticket: Some((self.clone(), id)),
-        })
+        Ok(Refresh::new(self, id, topic, Vec::new()))
     }
 
     pub(crate) async fn refresh_page(
@@ -41,9 +91,11 @@ impl Discovery {
     ) -> Result<(Option<i64>, Vec<Refresh>)> {
         let mut conn = self.db.pool.acquire().await?;
         ensure_lease(&mut conn, self.id, self.lease).await?;
-        let rows = sqlx::query_as::<_, (i64, Vec<u8>)>(
-            "SELECT id,info_hash FROM scan_refreshes
-             WHERE run_id=? AND id>COALESCE(?,0) ORDER BY id LIMIT 32",
+        let rows = sqlx::query_as::<_, (i64, Vec<u8>, Json<Vec<i32>>)>(
+            "SELECT id,info_hash,
+                (SELECT json_group_array(file_index) FROM scan_refresh_files f
+                 WHERE f.run_id=r.run_id AND f.info_hash=r.info_hash)
+             FROM scan_refreshes r WHERE run_id=? AND id>COALESCE(?,0) ORDER BY id LIMIT 32",
         )
         .bind(self.id)
         .bind(after)
@@ -51,22 +103,30 @@ impl Discovery {
         .await?;
         let last = rows.last().map(|row| row.0);
         let mut page = Vec::with_capacity(rows.len());
-        for (id, hash) in rows {
-            page.push(Refresh {
-                topic: hash
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid refresh topic"))?,
-                ticket: Some((self.clone(), id)),
-            });
+        for (id, hash, Json(files)) in rows {
+            let topic = hash
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid refresh topic"))?;
+            page.push(Refresh::new(self, id, topic, files));
         }
         Ok((last, page))
     }
 }
 
 impl Refresh {
+    fn new(run: &Discovery, id: i64, topic: [u8; 20], mut files: Vec<i32>) -> Self {
+        files.sort_unstable();
+        Self {
+            topic,
+            files: files.into(),
+            ticket: Some((run.clone(), id)),
+        }
+    }
+
     pub(crate) fn inline(topic: [u8; 20]) -> Self {
         Self {
             topic,
+            files: Arc::default(),
             ticket: None,
         }
     }

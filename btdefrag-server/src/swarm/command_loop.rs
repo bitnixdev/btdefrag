@@ -562,7 +562,7 @@ impl SeedingLoop {
         {
             log::debug!("retrying overlapping scan verification: {error:#}");
             let (fresh, _) = self
-                .scan_work(self.catalog.final_check(topic, activity), None)
+                .scan_work(self.catalog.final_check(refresh, activity), None)
                 .await?;
             let replacement = match fresh {
                 Some(fresh) => Some(self.scan_work(fresh.confirm(), None).await?.0),

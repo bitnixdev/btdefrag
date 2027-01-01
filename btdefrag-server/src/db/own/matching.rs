@@ -409,7 +409,7 @@ impl ScanCandidate {
             }
         }
         let refresh = match run {
-            Some(scan) => scan.queue_refresh(&mut tx, topic).await?,
+            Some(scan) => scan.queue_binding(&mut tx, topic, slot.file_index).await?,
             None => super::discovery::Refresh::inline(topic),
         };
         tx.commit().await?;
