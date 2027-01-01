@@ -65,7 +65,9 @@ pub(super) async fn reconcile(
 }
 
 async fn comparisons() -> Result<Vec<Value>> {
-    let mut events = vec![json!({"state":{"selected":false,"verified":false,"credited":false}})];
+    let mut events = vec![
+        json!({"state":{"inspected":false,"selected":false,"verified":false,"credited":false}}),
+    ];
     for (fast, bound, exact, sample, verified) in [
         (true, false, true, true, true),
         (true, false, true, true, false),
@@ -130,7 +132,7 @@ async fn comparisons() -> Result<Vec<Value>> {
         assert!(!pieces.contains(&0));
         events.push(
             json!({"action":"compare","args":[fast,bound,exact,sample,verified],
-            "state":{"selected":selected,"verified":verified,"credited":credited}}),
+            "state":{"inspected":stats.candidates_total>0,"selected":selected,"verified":verified,"credited":credited}}),
         );
         if fast && !expected {
             assert!(catalog.scan_miss_cache.is_empty());
@@ -429,5 +431,61 @@ async fn large_layout_rechecks_bound_paths_once_and_rejects_stale_credit() -> Re
         .collect::<Vec<_>>();
     assert_eq!(db.get_have_piece_indices(&TOPIC).await?, expected);
     assert!(stale.publish(&db).await.is_err());
+    Ok(())
+}
+
+/// Separate the cost of loading the matching catalog from disk probes.
+/// The single scanned copy can belong to just one of these layouts.
+#[tokio::test]
+async fn compare_many_registered_torrents() -> Result<()> {
+    let unrelated = if cfg!(debug_assertions) { 16 } else { 2500 };
+    let tmp = TempDir::new()?;
+    std::fs::write(tmp.path().join("body"), b"bcdefghijkl")?;
+    let roots = [tmp.path().display().to_string()];
+    for fast in [false, true] {
+        let mut catalog = fixture().await?;
+        let db = &catalog.db;
+        db.execute_raw(&format!(
+            "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<{unrelated})
+             INSERT INTO torrents(info_hash,name,piece_length,total_size,state)
+             SELECT CAST(printf('%020d',id) AS BLOB),'unrelated',16384,16384,'stopped' FROM ids"
+        )).await?;
+        db.execute_raw(
+            "INSERT INTO torrent_files(info_hash,file_index,path,size)
+             SELECT info_hash,0,name,total_size FROM torrents WHERE name='unrelated'",
+        )
+        .await?;
+        db.execute_raw(&format!(
+            "INSERT INTO torrent_pieces(info_hash,piece_index,sha1_hash)
+             SELECT info_hash,0,X'{}' FROM torrents WHERE name='unrelated'",
+            hex::encode(sha1_hash(&[17; 16384]))
+        ))
+        .await?;
+        let scan = edits::register_with_mode(&mut catalog, &roots, fast).await?;
+        let mut pass = catalog
+            .begin_reconciliation(scan, &mpsc::channel(1).0)
+            .await?;
+        let now = tokio::time::Instant::now();
+        let snapshot = catalog.scan_snapshot(&pass).await?;
+        eprintln!(
+            "unrelated={unrelated} fast={fast} snapshot={:?}",
+            now.elapsed()
+        );
+        assert!(snapshot.affected(&[TOPIC].into()));
+        assert_eq!(snapshot.affected(&[*b"00000000000000000001"].into()), !fast);
+        let mut evidence = catalog
+            .prepare_snapshot(&mut pass, snapshot)?
+            .unwrap()
+            .evaluate()
+            .await?;
+        catalog.apply_search(&mut pass, &mut evidence).await;
+        let result = catalog
+            .finish_scan(pass, Ok(()))
+            .await?
+            .reconciled()
+            .await?;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(catalog.db.get_have_piece_indices(&TOPIC).await?, [1, 2]);
+    }
     Ok(())
 }

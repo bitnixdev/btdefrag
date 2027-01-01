@@ -18,6 +18,7 @@ mod registration;
 use anyhow::{Context, Result, bail};
 use sqlx::QueryBuilder;
 use sqlx::sqlite::SqlitePool;
+use std::collections::HashSet;
 
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 use crate::storage::layout::{TorrentFile, TorrentLayout};
@@ -35,8 +36,26 @@ struct SlotLayout<'a> {
     meta_version: TorrentVersion,
     torrent_state: TorrentState,
 }
+/// The same three ways a disk copy can reach a fast comparison.
+/// Keep borrowed paths for exact checks even on a very large scan.
+struct FastTargets<'a> {
+    sizes: HashSet<i64>,
+    ids: HashSet<i64>,
+    paths: HashSet<&'a str>,
+}
+
+impl FastTargets<'_> {
+    fn includes(&self, size: i64, id: Option<i64>, path: Option<&str>) -> bool {
+        self.sizes.contains(&size)
+            || id.is_some_and(|i| self.ids.contains(&i))
+            || path.is_some_and(|p| self.paths.contains(p))
+    }
+}
+
+#[derive(Clone, Copy)]
 enum SlotSelection<'a> {
     Snapshot(Option<&'a [i64]>),
+    Fast(&'a FastTargets<'a>),
     Recheck,
 }
 
@@ -740,8 +759,27 @@ impl OwnDb {
         &self,
         early: Option<&[i64]>,
     ) -> Result<Vec<MatchableTorrentFile>> {
-        let (condition, limit) = if early.is_some() {
-            (
+        self.select_slots(SlotSelection::Snapshot(early)).await
+    }
+
+    pub(crate) async fn fast_matchable_files(
+        &self,
+        candidates: &[matching::ScanCandidate],
+    ) -> Result<Vec<MatchableTorrentFile>> {
+        let targets = FastTargets {
+            sizes: candidates.iter().map(|c| c.size).collect(),
+            ids: candidates.iter().map(|c| c.file_id).collect(),
+            paths: candidates.iter().map(|c| c.disk_path.as_str()).collect(),
+        };
+        self.select_slots(SlotSelection::Fast(&targets)).await
+    }
+
+    async fn select_slots(
+        &self,
+        selection: SlotSelection<'_>,
+    ) -> Result<Vec<MatchableTorrentFile>> {
+        let (condition, limit) = match selection {
+            SlotSelection::Snapshot(Some(_)) => (
                 "t.info_hash IN (SELECT info_hash FROM torrent_files
               WHERE size IN (SELECT value FROM json_each(?1))
                 AND is_padding=0 AND COALESCE(disk_path,'')='')
@@ -749,9 +787,24 @@ impl OwnDb {
              AND NOT EXISTS(SELECT 1 FROM manifest_matches m WHERE m.info_hash=t.info_hash)
              AND",
                 "LIMIT 8",
-            )
-        } else {
-            ("", "")
+            ),
+            // Skip unrelated layouts before querying memberships, coverage
+            // and hashes. A scanned candidate is a registered location.
+            // Fetch all its aliases by ID to avoid serializing paths again.
+            // Only the actual scanned paths pass the exact check below.
+            SlotSelection::Fast(_) => (
+                "t.info_hash IN (
+                    SELECT info_hash FROM torrent_files WHERE is_padding=0 AND size>0
+                        AND size IN (SELECT value FROM json_each(?1))
+                    UNION ALL SELECT info_hash FROM torrent_memberships
+                        WHERE file_id IN (SELECT value FROM json_each(?2))
+                    UNION ALL SELECT f.info_hash FROM file_locations l
+                        CROSS JOIN torrent_files f ON f.disk_path=l.path
+                        WHERE l.file_id IN (SELECT value FROM json_each(?2))
+                 ) AND",
+                "",
+            ),
+            _ => ("", ""),
         };
         let sql = format!(
             "SELECT t.info_hash, t.piece_length, t.meta_version, t.state,t.total_size
@@ -764,10 +817,13 @@ impl OwnDb {
              ORDER BY t.added_at DESC {limit}"
         );
         let mut query = sqlx::query_as::<_, (Vec<u8>, i64, i32, TorrentState, i64)>(&sql);
-        if let Some(sizes) = early {
+        if let SlotSelection::Snapshot(Some(sizes)) = selection {
             query = query
                 .bind(sqlx::types::Json(sizes))
                 .bind(discovery::EARLY_BYTES);
+        } else if let SlotSelection::Fast(targets) = selection {
+            use sqlx::types::Json;
+            query = query.bind(Json(&targets.sizes)).bind(Json(&targets.ids));
         }
         let torrents = query
             .fetch_all(&self.pool)
@@ -777,7 +833,7 @@ impl OwnDb {
         let mut results = Vec::new();
         let mut budget = discovery::EARLY_BYTES;
         for (info_hash, piece_length, meta_version_int, torrent_state, total_size) in torrents {
-            if early.is_some() {
+            if matches!(selection, SlotSelection::Snapshot(Some(_))) {
                 if total_size > budget {
                     continue;
                 }
@@ -789,8 +845,7 @@ impl OwnDb {
                 meta_version: TorrentVersion::from_db_int(meta_version_int),
                 torrent_state,
             };
-            self.append_slots(layout, SlotSelection::Snapshot(early), &mut results)
-                .await?;
+            self.append_slots(layout, selection, &mut results).await?;
         }
         Ok(results)
     }
@@ -828,7 +883,7 @@ impl OwnDb {
         } = layout;
         let early = match selection {
             SlotSelection::Snapshot(sizes) => sizes,
-            SlotSelection::Recheck => None,
+            SlotSelection::Recheck | SlotSelection::Fast(_) => None,
         };
         let alignment = meta_version.implicit_alignment(piece_length);
         let files = sqlx::query_as::<
@@ -903,6 +958,11 @@ impl OwnDb {
                 continue;
             }
             let current_disk_path = disk_path.filter(|p| !p.is_empty());
+            if let SlotSelection::Fast(targets) = selection
+                && !targets.includes(size, bound_file_id, current_disk_path.as_deref())
+            {
+                continue;
+            }
             if let Some(sizes) = early
                 && (current_disk_path.is_some()
                     || bound_file_id.is_some()
@@ -3314,6 +3374,44 @@ mod tests {
         let selected = db.scan_inputs(&seen, true).await?;
         assert_eq!(&*selected, keep);
         let previous = db.find_managed_files_for_scanned(&selected).await?;
+        // Compare the prefiltered slots against the full layout for every
+        // subset of the two aliases, the moved file and the bound path.
+        // File offsets and piece coverage must include skipped neighbors.
+        let all = db.list_matchable_torrent_files().await?;
+        assert_eq!(all.len(), 3);
+        for mask in 0..(1 << previous.len()) {
+            let candidates = previous
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, row)| row.clone())
+                .collect::<Vec<_>>();
+            let expected = all
+                .iter()
+                .filter(|slot| {
+                    candidates.iter().any(|c| {
+                        c.size == slot.size
+                            || Some(c.file_id) == slot.bound_file_id
+                            || slot.current_disk_path.as_deref() == Some(c.disk_path.as_str())
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(
+                db.fast_matchable_files(&candidates).await?,
+                expected,
+                "mask={mask}"
+            );
+        }
+
+        // The header query accepts aliases. A different path to the
+        // same bytes does not itself qualify for a path-only binding.
+        db.upsert_file_location(bound, "/alias", 42, 2).await?;
+        let alias = db
+            .find_managed_files_for_scanned(&[(bound, "/alias".to_string())])
+            .await?;
+        assert_eq!(alias.len(), 1);
+        assert!(db.fast_matchable_files(&alias).await?.is_empty());
         db.delete_torrent(&topic).await?;
         let next = db.scan_inputs(&seen, true).await?;
         assert!(next.is_empty());

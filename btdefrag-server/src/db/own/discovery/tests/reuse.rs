@@ -222,7 +222,7 @@ async fn compare_warm_registration() -> Result<()> {
     assert_eq!(initial.files_registered, count);
     for fast in [false, true] {
         for resume in [false, true] {
-            let start = std::time::Instant::now();
+            let start = tokio::time::Instant::now();
             let result = scan(&db, &roots, fast).await?;
             eprintln!(
                 "warm paths={count}, resume={resume}, fast={fast}, elapsed={:?}",

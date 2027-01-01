@@ -188,7 +188,7 @@ mod tests {
         for n in [1, 32, 256, 2049] {
             let mut expected = Vec::new();
             for batch in [false, true, true, false, false, true, true, false] {
-                let start = std::time::Instant::now();
+                let start = tokio::time::Instant::now();
                 if batch {
                     db.count_slot_pieces(&topic, (2049 * (P + 1)) as i64, &mut slots[..n])
                         .await?;

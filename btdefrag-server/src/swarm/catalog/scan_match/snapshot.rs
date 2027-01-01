@@ -4,6 +4,13 @@ use super::*;
 use crate::swarm::catalog::stored::Stored;
 use std::collections::VecDeque;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Early,
+    Fast,
+    Exhaustive,
+}
+
 #[derive(Default)]
 pub(in crate::swarm) struct Snapshot {
     pub(super) candidates: Vec<ScanCandidate>,
@@ -65,7 +72,7 @@ impl Snapshot {
     pub(super) async fn load(
         db: &OwnDb,
         seen_files: &[(i64, String)],
-        early: bool,
+        scope: Scope,
     ) -> Result<Self> {
         if seen_files.is_empty() {
             return Ok(Self::default());
@@ -74,8 +81,15 @@ impl Snapshot {
         if candidates.is_empty() {
             return Ok(Self::default());
         }
-        let sizes = early.then(|| candidates.iter().map(|c| c.size).collect::<Vec<_>>());
-        let matchable = db.matchable_files(sizes.as_deref()).await?;
+        let early = scope == Scope::Early;
+        let matchable = match scope {
+            Scope::Early => {
+                let sizes = candidates.iter().map(|c| c.size).collect::<Vec<_>>();
+                db.matchable_files(Some(&sizes)).await?
+            }
+            Scope::Fast => db.fast_matchable_files(&candidates).await?,
+            Scope::Exhaustive => db.list_matchable_torrent_files().await?,
+        };
         if matchable.is_empty() {
             return Ok(Self::default());
         }

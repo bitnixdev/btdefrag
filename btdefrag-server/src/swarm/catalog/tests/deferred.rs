@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 mod located;
+mod scale;
 mod targeted;
 
 const TOPIC: [u8; 20] = [73; 20];
@@ -20,6 +21,20 @@ async fn open(dir: &Path) -> Result<SeedCatalog> {
         None,
         Arc::new(TrackerClient::new()),
     ))
+}
+
+async fn finish_background(catalog: &mut SeedCatalog) -> Result<()> {
+    let job = Deferred::next(&catalog.db)
+        .await?
+        .context("remaining pieces must be durable")?;
+    let proof = job
+        .read(catalog.db.clone(), catalog.capacity.clone())
+        .await?
+        .confirm()
+        .await?;
+    catalog.publish_background((job, Ok(proof))).await?;
+    assert!(Deferred::status(&catalog.db).await?.is_none());
+    Ok(())
 }
 
 async fn layout(dir: &Path, matches: bool, tail: bool) -> Result<(SeedCatalog, Vec<String>)> {
@@ -340,7 +355,7 @@ async fn known_binding(count: i64, length: i64, one_missing: bool) -> Result<()>
             "UPDATE torrent_pieces SET have=(piece_index=0)"
         })
         .await?;
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let stats = reconcile(&mut catalog, result).await?;
         let foreground = start.elapsed();
         assert_eq!(stats.candidates_checked, 1);

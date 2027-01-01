@@ -52,20 +52,6 @@ async fn unbound(dir: &Path, bytes: i64, length: i64) -> Result<(SeedCatalog, Ve
     Ok((catalog, roots))
 }
 
-async fn finish_background(catalog: &mut SeedCatalog) -> Result<()> {
-    let job = Deferred::next(&catalog.db)
-        .await?
-        .context("remaining pieces must be durable")?;
-    let proof = job
-        .read(catalog.db.clone(), catalog.capacity.clone())
-        .await?
-        .confirm()
-        .await?;
-    catalog.publish_background((job, Ok(proof))).await?;
-    assert!(Deferred::status(&catalog.db).await?.is_none());
-    Ok(())
-}
-
 async fn locate(
     catalog: &mut SeedCatalog,
     roots: &[String],

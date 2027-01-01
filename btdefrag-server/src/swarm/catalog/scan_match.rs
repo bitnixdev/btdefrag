@@ -314,7 +314,7 @@ impl SeedCatalog {
                 return Ok(None);
             };
             let pass = Reconciliation::early(run, std::mem::take(&mut page.files)).await?;
-            let snapshot = Snapshot::load(&db, &pass.seen, true).await?;
+            let snapshot = Snapshot::load(&db, &pass.seen, snapshot::Scope::Early).await?;
             let paths = pass.seen.len();
             Ok(Some(EarlyInput {
                 page,
@@ -332,11 +332,18 @@ impl SeedCatalog {
     ) -> impl Future<Output = Result<Snapshot>> + Send + 'static + use<> {
         let db = self.db.clone();
         let seen = Arc::clone(&pass.seen);
-        let early = pass.early;
-        let fast = !early && pass.result.pending.as_ref().is_some_and(|run| run.fast);
+        let scope = if pass.early {
+            snapshot::Scope::Early
+        } else if pass.result.pending.as_ref().is_some_and(|run| run.fast) {
+            snapshot::Scope::Fast
+        } else {
+            snapshot::Scope::Exhaustive
+        };
         async move {
-            let inputs = db.scan_inputs(&seen, fast).await?;
-            Snapshot::load(&db, &inputs, early).await
+            let inputs = db
+                .scan_inputs(&seen, scope == snapshot::Scope::Fast)
+                .await?;
+            Snapshot::load(&db, &inputs, scope).await
         }
     }
 

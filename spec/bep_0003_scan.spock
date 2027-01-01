@@ -1,6 +1,8 @@
-// A sample can select a disk file for verification. Credit for another
-// piece still requires its own proof, including for a known binding.
+// Size, bound identity or path can select a layout before reading
+// piece metadata. A sample can select a disk file for verification.
+// Credit for another piece still requires its own proof.
 struct Scan {
+    inspected: Bool,
     selected: Bool,
     verified: Bool,
     credited: Bool,
@@ -8,7 +10,7 @@ struct Scan {
 
 impl Scan {
     action init() -> Scan {
-        Self { selected: false, verified: false, credited: false }
+        Self { inspected: false, selected: false, verified: false, credited: false }
     }
 
     action compare(
@@ -19,8 +21,9 @@ impl Scan {
         sample: Bool,
         verified: Bool
     ) -> Scan {
-        let selected = !fast || bound || (exact && sample);
-        Self { selected, verified, credited: selected && verified }
+        let inspected = !fast || bound || exact;
+        let selected = inspected && (!fast || bound || sample);
+        Self { inspected, selected, verified, credited: selected && verified }
     }
 
     action next(self) -> Scan {
@@ -34,7 +37,7 @@ impl Scan {
     }
 
     fn requires_proof(self) -> Bool {
-        !self.credited || (self.selected && self.verified)
+        (!self.selected || self.inspected) && (!self.credited || (self.selected && self.verified))
     }
 }
 

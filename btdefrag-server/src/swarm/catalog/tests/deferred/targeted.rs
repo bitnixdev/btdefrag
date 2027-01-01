@@ -237,7 +237,7 @@ async fn adding_a_piece_to_a_verified_library() -> Result<()> {
             .await?;
         db.mark_pieces_have(&TOPIC, &expected).await?;
         let scan = edits::register_with_mode(&mut catalog, &roots, fast).await?;
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let stats = reconcile(&mut catalog, scan).await?;
         eprintln!(
             "{} MiB verified plus one new piece, fast={fast}, elapsed={:?}, pieces={}",
