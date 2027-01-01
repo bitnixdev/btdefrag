@@ -254,6 +254,7 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
         AddComposer::Scan {
             path,
             include_dotfiles,
+            fast,
         } => {
             let pending = state.is_action_pending(&ActionKey::new("scan-directory"));
             let toggle = Checkbox::new(*include_dotfiles)
@@ -262,6 +263,17 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
                 .on_toggle(UiState::toggle_scan_dotfiles)
                 .build(kit)
                 .key("scan-include-dotfiles");
+            let fast_toggle = Checkbox::new(*fast)
+                .label("Fast scan")
+                .label_with(move |_, _| label("Fast scan", BODY, p.ink))
+                .on_toggle(UiState::toggle_fast_scan)
+                .build(kit)
+                .key("scan-fast");
+            let help = if *fast {
+                "Check known files and sample exact-size copies. This can miss partial files."
+            } else {
+                "Find complete and partial files. Verify their pieces against v1 and v2 torrents."
+            };
             let submit = actions::submit(
                 if pending { "Starting…" } else { "Start scan" },
                 !pending && (!path.text.trim().is_empty() || state.default_directory().is_some()),
@@ -270,11 +282,20 @@ pub(super) fn form(kit: &Kit, state: &UiState) -> Option<El> {
                 },
             )
             .key("submit-scan");
-            panel("Scan directory", &FOLDER, p).key("scan-composer")
-                .child(label("Find complete and partial files. Verify their pieces against v1 and v2 torrents.", BODY, p.dim).w_full().wrap())
-                .child(directory(kit, state, "scan-path-input",
-                    path, UiState::scan_path_edit_mut, UiState::submit_scan))
-                .child(toggle).child(footer(submit, "open-scan-composer", false))
+            panel("Scan directory", &FOLDER, p)
+                .key("scan-composer")
+                .child(label(help, BODY, p.dim).w_full().wrap())
+                .child(directory(
+                    kit,
+                    state,
+                    "scan-path-input",
+                    path,
+                    UiState::scan_path_edit_mut,
+                    UiState::submit_scan,
+                ))
+                .child(toggle)
+                .child(fast_toggle)
+                .child(footer(submit, "open-scan-composer", false))
         }
     })
 }

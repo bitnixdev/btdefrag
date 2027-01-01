@@ -5,6 +5,45 @@ use crate::storage::file_store::PreparedFile;
 use std::path::Path;
 
 #[tokio::test]
+async fn fast_scan_mode_survives_pause_retry_and_reopen_without_a_second_request() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db_path = temp.path().join("index.db");
+    let file = temp.path().join("input");
+    std::fs::write(&file, b"data")?;
+    let roots = [file.display().to_string()];
+    let db = OwnDb::connect(&db_path).await?;
+    let run = db.discovery_with_mode(&roots, false, true).await?;
+    assert!(run.fast);
+    assert!(run.pause(run.id, run.lease).await?);
+    assert!(db.discovery(&roots, false).await.is_err());
+    db.pool.close().await;
+    let db = OwnDb::connect(&db_path).await?;
+    let page = db.unfinished_scans(None, None).await?;
+    assert_eq!(page.runs.len(), 1);
+    let saved = &page.runs[0];
+    assert!(saved.fast && saved.paused);
+    let pending = db.saved_scan(saved.id, saved.lease).await?.unwrap();
+    let resumed = pending.with_read_retry().reopen().await?;
+    assert!(resumed.fast);
+    let default = db.discovery(&roots, false).await?;
+    assert_eq!(default.id, resumed.id);
+    assert!(!default.fast);
+    let mut upgrade = db.interrupted_scans().await?.pop().unwrap();
+    upgrade.request_fast();
+    assert!(upgrade.reopen().await?.fast);
+    assert!(
+        db.interrupted_scans()
+            .await?
+            .pop()
+            .unwrap()
+            .reopen()
+            .await?
+            .fast
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_scan_survives_interrupted_cleanup_and_allows_fresh_request() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let db_path = temp.path().join("catalog.db");

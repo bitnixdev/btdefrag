@@ -2656,6 +2656,7 @@ mod tests {
     mod boundary;
     mod candidates;
     mod edits;
+    mod fast_scan;
     mod upload;
     use super::*;
     use sha1::{Digest, Sha1};

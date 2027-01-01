@@ -1849,6 +1849,7 @@ pub(super) async fn scan_directory(
         move |progress_tx, reply| Command::Scan {
             paths: vec![path],
             include_dotfiles: req.include_dotfiles,
+            fast: req.fast,
             include_paths: false,
             progress_tx,
             reply,

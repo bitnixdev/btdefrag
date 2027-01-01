@@ -94,6 +94,7 @@ async fn blocked_early_lookup_serves_controls_and_discards_an_invalidated_empty_
             Command::Scan {
                 paths: roots.to_vec(),
                 include_dotfiles: false,
+                fast: false,
                 include_paths: false,
                 progress_tx: progress,
                 reply,
@@ -388,6 +389,7 @@ async fn complete_matches_seed_while_scan_delivery_is_blocked() -> anyhow::Resul
     tx.send(Command::Scan {
         paths: vec![root.path().display().to_string()],
         include_dotfiles: false,
+        fast: false,
         include_paths: false,
         progress_tx,
         reply,

@@ -253,6 +253,7 @@ impl BtDefrag for BtDefragRpc {
                     move |progress_tx, reply| Command::Scan {
                         paths: req.directories,
                         include_dotfiles: req.include_dotfiles,
+                        fast: req.fast,
                         include_paths: true,
                         progress_tx,
                         reply,

@@ -153,6 +153,7 @@ message SwarmCounts {
 message ScanRequest {
   repeated string directories = 1;
   bool include_dotfiles = 2;
+  bool fast = 3;  // Check known bindings and sample exact-size copies. May miss partial files.
 }
 
 message ScanProgress {

@@ -173,8 +173,11 @@ impl FileStore {
         &self,
         paths: &[String],
         include_dotfiles: bool,
+        fast: bool,
     ) -> Result<crate::db::own::discovery::Discovery> {
-        self.db.discovery(paths, include_dotfiles).await
+        self.db
+            .discovery_with_mode(paths, include_dotfiles, fast)
+            .await
     }
 
     /// Register a file: stat it, check if its inode+size+mtime is already known

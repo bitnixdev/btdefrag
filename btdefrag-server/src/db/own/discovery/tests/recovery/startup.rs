@@ -5,6 +5,13 @@ use crate::web::ScanTracker;
 
 /// No HTTP listener and no submitted commands: all work must come from SQLite.
 async fn boot(db: &OwnDb) -> Result<btdefrag_web_types::ScanStatusSummary> {
+    boot_with_mode(db, None).await
+}
+
+async fn boot_with_mode(
+    db: &OwnDb,
+    fast: Option<i64>,
+) -> Result<btdefrag_web_types::ScanStatusSummary> {
     let catalog = SeedCatalog::new(
         db.clone(),
         SwarmRoutes::default(),
@@ -17,7 +24,8 @@ async fn boot(db: &OwnDb) -> Result<btdefrag_web_types::ScanStatusSummary> {
     let tracker = ScanTracker::default();
     let actor = SeedingLoop::new(catalog, rx, events)
         .with_scan_recovery(db, tracker.clone())
-        .await?;
+        .await?
+        .fast_scan_recovery(fast);
     assert!(tracker.snapshot().unwrap().active);
     assert!(tracker.try_start("duplicate".into()).is_err());
     drop(tx);
@@ -25,6 +33,34 @@ async fn boot(db: &OwnDb) -> Result<btdefrag_web_types::ScanStatusSummary> {
     let result = tracker.snapshot().unwrap();
     assert!(!result.active);
     Ok(result)
+}
+
+#[tokio::test]
+async fn startup_can_limit_one_interrupted_run_without_changing_the_default() -> Result<()> {
+    use crate::{db::own::TorrentState, torrent::Metainfo};
+    use sha1::{Digest, Sha1};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    fs::write(root.join("truncated"), [7; 16384])?;
+    let db = OwnDb::connect_in_memory().await?;
+    let roots = [root.display().to_string()];
+    let mut raw = b"d4:infod6:lengthi32768e4:name1:x12:piece lengthi16384e6:pieces40:".to_vec();
+    raw.extend(Sha1::digest([7; 16384]).repeat(2));
+    raw.extend(b"ee");
+    let meta = Metainfo::parse(&raw)?;
+    db.register_manifest(&meta, &[1; 20], None, None).await?;
+    db.update_torrent_state(&meta.info_hash, TorrentState::Stopped)
+        .await?;
+    let old = db.discovery(&roots, false).await?;
+    let first = boot_with_mode(&db, Some(old.id)).await?;
+    assert!(first.error.is_none(), "{first:?}");
+    assert!(db.get_have_piece_indices(&meta.info_hash).await?.is_empty());
+    let fresh = db.discovery(&roots, false).await?;
+    assert_ne!(fresh.id, old.id);
+    let second = boot_with_mode(&db, Some(old.id)).await?;
+    assert!(second.error.is_none(), "{second:?}");
+    assert_eq!(db.get_have_piece_indices(&meta.info_hash).await?, [0]);
+    Ok(())
 }
 
 /// A failed binding transaction has no refresh receipt. Keep its scan,

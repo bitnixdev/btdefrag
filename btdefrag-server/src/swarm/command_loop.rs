@@ -58,6 +58,7 @@ enum ScanRequest {
     New {
         paths: Vec<String>,
         include_dotfiles: bool,
+        fast: bool,
         include_paths: bool,
     },
     Resume(PendingScan),
@@ -165,6 +166,17 @@ impl SeedingLoop {
         Ok(self)
     }
 
+    /// Change only the specified interrupted run at the usual lease claim.
+    /// No effect on paused, retired, or future requests.
+    pub fn fast_scan_recovery(mut self, run_id: Option<i64>) -> Self {
+        if let (Some(id), Some((_, pending))) = (run_id, &mut self.recovery)
+            && let Some(run) = pending.iter_mut().find(|run| run.run_id() == id)
+        {
+            run.request_fast();
+        }
+        self
+    }
+
     async fn resume_seeding(&mut self) {
         #[cfg(test)]
         if let Some(gate) = self.restore_gate.take() {
@@ -244,6 +256,7 @@ impl SeedingLoop {
                 Command::Scan {
                     paths,
                     include_dotfiles,
+                    fast,
                     include_paths,
                     progress_tx,
                     reply,
@@ -251,6 +264,7 @@ impl SeedingLoop {
                     ScanRequest::New {
                         paths,
                         include_dotfiles,
+                        fast,
                         include_paths,
                     },
                     progress_tx,
@@ -293,9 +307,11 @@ impl SeedingLoop {
                 ScanRequest::New {
                     paths,
                     include_dotfiles,
+                    fast,
                     include_paths,
                 } => {
-                    scan.run(&paths, include_dotfiles, &progress, Some(tx), include_paths)
+                    scan.with_fast_matching(fast)
+                        .run(&paths, include_dotfiles, &progress, Some(tx), include_paths)
                         .await
                 }
                 ScanRequest::Resume(pending) => scan.resume(pending, &progress, tx).await,
@@ -408,10 +424,12 @@ impl SeedingLoop {
                     MatchStep::Verifying
                 }
             });
-            let outcome = self.refresh_scan_topic(&refresh).await;
+            let outcome = self.refresh_scan_topic(&refresh, activity.clone()).await;
             pending.record(refresh, outcome).await?;
             activity.update(|p| {
                 p.checks += 1;
+                p.pieces_checked = 0;
+                p.pieces_total = 0;
                 p.step = MatchStep::VerificationQueue;
             });
             self.emit_event();
@@ -474,10 +492,17 @@ impl SeedingLoop {
         }
     }
 
-    async fn refresh_scan_topic(&mut self, check: &Check) -> anyhow::Result<VerificationRead> {
+    async fn refresh_scan_topic(
+        &mut self,
+        check: &Check,
+        activity: crate::storage::scan::MatchActivity,
+    ) -> anyhow::Result<VerificationRead> {
         let refresh = &check.refresh;
-        let (checked, overlap) = self.scan_work(check.evaluate(&self.catalog), None).await?;
-        self.finish_verification(refresh, checked, overlap).await
+        let (checked, overlap) = self
+            .scan_work(check.evaluate(&self.catalog, activity.clone()), None)
+            .await?;
+        self.finish_verification(refresh, checked, overlap, activity)
+            .await
     }
 
     async fn finish_verification(
@@ -485,6 +510,7 @@ impl SeedingLoop {
         refresh: &Refresh,
         checked: Option<Rechecked>,
         overlap: Overlap,
+        activity: crate::storage::scan::MatchActivity,
     ) -> anyhow::Result<VerificationRead> {
         let topic = refresh.topic;
         // Start the stamp pass only once the actor has accepted the read
@@ -513,7 +539,7 @@ impl SeedingLoop {
         {
             log::debug!("retrying overlapping scan verification: {error:#}");
             let (fresh, _) = self
-                .scan_work(self.catalog.final_check(topic), None)
+                .scan_work(self.catalog.final_check(topic, activity), None)
                 .await?;
             let replacement = match fresh {
                 Some(fresh) => Some(self.scan_work(fresh.confirm(), None).await?.0),
@@ -992,6 +1018,7 @@ mod tests {
         tx.send(Command::Scan {
             paths: vec![root.display().to_string()],
             include_dotfiles: false,
+            fast: false,
             include_paths: false,
             progress_tx: progress_tx.clone(),
             reply,
@@ -1070,6 +1097,7 @@ mod tests {
         tx.send(Command::Scan {
             paths: vec![dir.path().display().to_string()],
             include_dotfiles: false,
+            fast: false,
             include_paths: true,
             progress_tx,
             reply,

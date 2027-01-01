@@ -104,6 +104,7 @@ async fn trial(root: &Path, early: bool, controls: bool, multi: bool, active: bo
     tx.send(Command::Scan {
         paths: vec![root.display().to_string()],
         include_dotfiles: false,
+        fast: false,
         include_paths: false,
         progress_tx,
         reply,

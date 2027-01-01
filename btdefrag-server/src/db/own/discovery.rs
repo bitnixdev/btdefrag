@@ -50,6 +50,7 @@ pub(crate) struct Discovery {
     db: OwnDb,
     id: i64,
     lease: i64,
+    pub(crate) fast: bool,
     include_dotfiles: bool,
     // Independent from the work watch: observing a writer wait should not
     // wake the job scheduler or publish an uncommitted page.
@@ -183,11 +184,22 @@ impl OwnDb {
         Ok(true)
     }
 
-    /// Only the catalog's single active Scan may resume a matching request.
+    #[cfg(test)]
     pub(crate) async fn discovery(
         &self,
         paths: &[String],
         include_dotfiles: bool,
+    ) -> Result<Discovery> {
+        self.discovery_with_mode(paths, include_dotfiles, false)
+            .await
+    }
+
+    /// Only the catalog's single active Scan may resume a matching request.
+    pub(crate) async fn discovery_with_mode(
+        &self,
+        paths: &[String],
+        include_dotfiles: bool,
+        fast: bool,
     ) -> Result<Discovery> {
         for id in sqlx::query_scalar("SELECT id FROM scan_runs WHERE retired=1")
             .fetch_all(&self.pool)
@@ -217,9 +229,16 @@ impl OwnDb {
         }
         let mut writer = self.scan_writer().await?;
         let mut tx = writer.begin().await?;
-        let (id,lease) = sqlx::query_as::<_,(i64,i64)>(
-            "INSERT INTO scan_runs(request) VALUES (?) ON CONFLICT(request) DO UPDATE SET lease=lease+1,recovery_issue=NULL WHERE retired=0 AND paused=0 RETURNING id,lease"
-        ).bind(request).fetch_optional(&mut *tx).await?.context("scan paused; resume the saved scan instead")?;
+        let (id, lease) = sqlx::query_as::<_, (i64, i64)>(
+            "INSERT INTO scan_runs(request,fast) VALUES (?,?) ON CONFLICT(request) DO UPDATE
+             SET lease=lease+1,recovery_issue=NULL,fast=excluded.fast
+             WHERE retired=0 AND paused=0 RETURNING id,lease",
+        )
+        .bind(request)
+        .bind(fast)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("scan paused; resume the saved scan instead")?;
         for (root, identity) in roots.into_iter().zip(identities) {
             sqlx::query(
                 "INSERT INTO scan_frontier(run_id, path, is_root, root_device, root_inode)
@@ -237,6 +256,7 @@ impl OwnDb {
             db: self.clone(),
             id,
             lease,
+            fast,
             first_match: Default::default(),
             matched_pages: Default::default(),
             walk_step: std::sync::Mutex::new(DiscoveryStep::Restoring).into(),

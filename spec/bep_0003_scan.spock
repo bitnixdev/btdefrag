@@ -1,0 +1,45 @@
+// A sample can select a disk file for verification. Credit for another
+// piece still requires its own proof, including for a known binding.
+struct Scan {
+    selected: Bool,
+    verified: Bool,
+    credited: Bool,
+}
+
+impl Scan {
+    action init() -> Scan {
+        Self { selected: false, verified: false, credited: false }
+    }
+
+    action compare(
+        self,
+        fast: Bool,
+        bound: Bool,
+        exact: Bool,
+        sample: Bool,
+        verified: Bool
+    ) -> Scan {
+        let selected = !fast || bound || (exact && sample);
+        Self { selected, verified, credited: selected && verified }
+    }
+
+    action next(self) -> Scan {
+        any fast: Bool,
+        bound: Bool,
+        exact: Bool,
+        sample: Bool,
+        verified: Bool {
+            self.compare(fast, bound, exact, sample, verified)
+        }
+    }
+
+    fn requires_proof(self) -> Bool {
+        !self.credited || (self.selected && self.verified)
+    }
+}
+
+model bep_0003_scan {
+    init = Scan::init;
+    next = Scan::next;
+    invariants = [Scan::requires_proof];
+}

@@ -67,6 +67,9 @@ enum Commands {
         /// Include dotfiles and dot-directories
         #[arg(long)]
         include_dotfiles: bool,
+        /// Check known bindings and sample exact-size copies. May miss partial files.
+        #[arg(long)]
+        fast: bool,
     },
 
     /// List registered (managed) files
@@ -375,11 +378,13 @@ async fn main() -> Result<()> {
         Commands::Scan {
             directories,
             include_dotfiles,
+            fast,
         } => {
             let response = client
                 .scan(ScanRequest {
                     directories,
                     include_dotfiles,
+                    fast,
                 })
                 .await
                 .context("scan failed")?;

@@ -104,6 +104,7 @@ async fn required_json_fields_alone_build_valid_ui_requests() -> anyhow::Result<
 
     let scan: ScanDirectoryRequest = serde_json::from_value(example("/api/scan", "post"))?;
     assert!(!scan.include_dotfiles);
+    assert!(!scan.fast);
     let magnet: AddMagnetRequest = serde_json::from_value(example("/api/torrents/magnet", "post"))?;
     assert!(magnet.uri.starts_with("magnet:") && magnet.data_directory.is_none());
     let batch: DownloadFilesRequest =

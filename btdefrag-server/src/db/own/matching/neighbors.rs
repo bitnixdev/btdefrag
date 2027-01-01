@@ -7,10 +7,30 @@ use crate::storage::{
     capacity::IngestCapacity,
     layout::{TorrentFile, TorrentLayout},
     resolve::{CandidateProof, CandidateReads},
+    scan::MatchActivity,
 };
 use anyhow::{Context, Result, ensure};
 use sqlx::SqliteConnection;
 use std::sync::Arc;
+
+// Keep speculative work during registration small. The final scan
+// checks one layout at a time, yielding the probe between 16 MiB turns.
+// At the final limit its bitmap pair and ordered SHA-1s use 5.5 MiB.
+const FINAL_PIECES: i64 = 262_144;
+
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Early,
+    Final(&'a MatchActivity),
+}
+impl Scope<'_> {
+    fn limits(self) -> (usize, i64) {
+        match self {
+            Self::Early => (256, 4096),
+            Self::Final(_) => (16_384, FINAL_PIECES),
+        }
+    }
+}
 
 #[derive(PartialEq, Eq, sqlx::FromRow)]
 struct Slot {
@@ -23,7 +43,7 @@ struct Slot {
 }
 
 impl Slot {
-    async fn load(conn: &mut SqliteConnection, topic: &[u8]) -> Result<Vec<Self>> {
+    async fn load(conn: &mut SqliteConnection, topic: &[u8], limit: usize) -> Result<Vec<Self>> {
         // A membership-only binding may resolve to another location. Do not
         // guess which one: leave those layouts to the general refresh.
         Ok(sqlx::query_as("SELECT tf.file_index,tf.size,COALESCE(tf.disk_path,'') AS disk_path,
@@ -38,8 +58,8 @@ impl Slot {
              END AS eligible
              FROM torrent_files tf LEFT JOIN file_locations fl ON fl.path=tf.disk_path
              LEFT JOIN managed_files mf ON mf.id=fl.file_id
-             WHERE tf.info_hash=? ORDER BY tf.file_index LIMIT 257")
-             .bind(topic).fetch_all(conn).await?)
+             WHERE tf.info_hash=? ORDER BY tf.file_index LIMIT ?")
+             .bind(topic).bind(limit as i64 + 1).fetch_all(conn).await?)
     }
 
     fn stamp(&self, failures: Option<&CandidateReads>) -> Result<Option<(Stamp, ChangeTime)>> {
@@ -95,7 +115,7 @@ impl Neighbors {
         proof: Arc<CandidateProof>,
         capacity: &IngestCapacity,
     ) -> Result<Option<Self>> {
-        Self::read(db, topic, length, proof, false, available, capacity).await
+        Self::read(db, topic, length, proof, Scope::Early, available, capacity).await
     }
 
     async fn read(
@@ -103,15 +123,17 @@ impl Neighbors {
         topic: [u8; 20],
         length: i64,
         proof: Arc<CandidateProof>,
-        allow_missing: bool,
+        scope: Scope<'_>,
         read: PieceRead,
         capacity: &IngestCapacity,
     ) -> Result<Option<Self>> {
+        let (files, pieces) = scope.limits();
+        let allow_missing = matches!(scope, Scope::Final(_));
         let slots = {
             let mut conn = db.pool.acquire().await?;
-            Slot::load(&mut conn, &topic).await?
+            Slot::load(&mut conn, &topic, files).await?
         };
-        if slots.len() > 256
+        if slots.len() > files
             || !slots.iter().any(|s| !s.disk_path.is_empty())
             || slots.iter().any(|s| !s.eligible)
         {
@@ -121,7 +143,7 @@ impl Neighbors {
             .iter()
             .try_fold(0i64, |sum, s| sum.checked_add(s.size))
             .context("neighbor size overflow")?;
-        if size <= 0 || length <= 0 || 1 + (size - 1) / length > 4096 {
+        if size <= 0 || length <= 0 || 1 + (size - 1) / length > pieces {
             return Ok(None);
         }
         // A concurrent withdrawal may only change the bitmap. Don't
@@ -174,7 +196,7 @@ impl Neighbors {
         })
         .await??;
         evidence
-            .authenticate(capacity, layout, length, proof, allow_missing, read)
+            .authenticate(capacity, layout, length, proof, scope, read)
             .await
             .map(Some)
     }
@@ -187,12 +209,19 @@ impl Neighbors {
         layout: TorrentLayout,
         length: i64,
         proof: Arc<CandidateProof>,
-        allow_missing: bool,
+        scope: Scope<'_>,
         read: impl FnMut(&TorrentLayout, u32, &dyn Fn(i32) -> Option<i64>) -> Result<Option<Vec<u8>>>
         + Send
         + 'static,
     ) -> Result<Self> {
         let per_turn = (16 * 1024 * 1024 / length).clamp(1, 64) as u32;
+        let allow_missing = matches!(scope, Scope::Final(_));
+        if let Scope::Final(activity) = scope {
+            activity.update(|p| {
+                p.pieces_checked = 0;
+                p.pieces_total = layout.total_pieces;
+            });
+        }
         let mut evidence = self;
         let mut read = read;
         for start in (0..layout.total_pieces).step_by(per_turn as usize) {
@@ -235,6 +264,9 @@ impl Neighbors {
                     Ok::<_, anyhow::Error>((evidence, read))
                 })
                 .await??;
+            if let Scope::Final(activity) = scope {
+                activity.update(|p| p.pieces_checked = evidence.have.len() as u32);
+            }
         }
         Ok(evidence)
     }
@@ -261,7 +293,7 @@ impl Neighbors {
     ) -> Result<()> {
         ensure!(
             self.have.len() as i64 == count
-                && Slot::load(tx, topic).await?.as_slice() == self.slots.as_ref(),
+                && Slot::load(tx, topic, self.slots.len()).await?.as_slice() == self.slots.as_ref(),
             "verified neighbors superseded"
         );
         let updated = sqlx::query(
@@ -331,22 +363,29 @@ mod tests {
         let mut tx = Some(tx);
         let task = tokio::spawn(async move {
             evidence
-                .authenticate(&work, layout, 1, proof, true, move |_, index, _| {
-                    assert_eq!(
-                        index,
-                        progress.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    );
-                    if index == 0 {
-                        tx.take().unwrap().send(()).unwrap();
-                        rx.recv_timeout(Duration::from_secs(5))?;
-                    }
-                    match index {
-                        63 => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
-                        64 => Ok(None),
-                        128 => Ok(Some(vec![0])),
-                        _ => Ok(Some(vec![index as u8])),
-                    }
-                })
+                .authenticate(
+                    &work,
+                    layout,
+                    1,
+                    proof,
+                    Scope::Final(&MatchActivity::default()),
+                    move |_, index, _| {
+                        assert_eq!(
+                            index,
+                            progress.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        );
+                        if index == 0 {
+                            tx.take().unwrap().send(()).unwrap();
+                            rx.recv_timeout(Duration::from_secs(5))?;
+                        }
+                        match index {
+                            63 => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+                            64 => Ok(None),
+                            128 => Ok(Some(vec![0])),
+                            _ => Ok(Some(vec![index as u8])),
+                        }
+                    },
+                )
                 .await
         });
         timeout(Duration::from_secs(5), started).await??;
@@ -410,12 +449,22 @@ impl CheckedCredit {
 }
 
 impl Rechecked {
+    #[cfg(test)]
     pub(crate) async fn evaluate(
         db: OwnDb,
         topic: [u8; 20],
         capacity: IngestCapacity,
     ) -> Result<Option<Self>> {
-        Self::evaluate_with(db, topic, capacity, available).await
+        Self::track(db, topic, capacity, MatchActivity::default()).await
+    }
+
+    pub(crate) async fn track(
+        db: OwnDb,
+        topic: [u8; 20],
+        capacity: IngestCapacity,
+        activity: MatchActivity,
+    ) -> Result<Option<Self>> {
+        Self::evaluate_with(db, topic, capacity, available, activity).await
     }
 
     pub(crate) async fn evaluate_with(
@@ -423,6 +472,7 @@ impl Rechecked {
         topic: [u8; 20],
         capacity: IngestCapacity,
         read: PieceRead,
+        activity: MatchActivity,
     ) -> Result<Option<Self>> {
         let Some(row) = db.get_torrent_info(&topic).await? else {
             return Ok(None);
@@ -436,7 +486,7 @@ impl Rechecked {
             )
             || size <= 0
             || !(1..=64 * 1024 * 1024).contains(&length)
-            || 1 + (size - 1) / length > 4096
+            || 1 + (size - 1) / length > FINAL_PIECES
         {
             return Ok(None);
         }
@@ -448,8 +498,16 @@ impl Rechecked {
             return Ok(None);
         }
         let proof = Arc::new(CandidateProof::v1(length, size, hashes));
-        let Some(evidence) =
-            Neighbors::read(&db, topic, length, proof, true, read, &capacity).await?
+        let Some(evidence) = Neighbors::read(
+            &db,
+            topic,
+            length,
+            proof,
+            Scope::Final(&activity),
+            read,
+            &capacity,
+        )
+        .await?
         else {
             return Ok(None);
         };

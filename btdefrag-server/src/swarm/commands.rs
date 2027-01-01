@@ -263,6 +263,7 @@ pub enum Command {
     Scan {
         paths: Vec<String>,
         include_dotfiles: bool,
+        fast: bool,
         /// The gRPC response includes every path; web scans only need counts.
         include_paths: bool,
         progress_tx: mpsc::Sender<ScanProgress>,

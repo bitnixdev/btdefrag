@@ -9,7 +9,15 @@ async fn register_edit(catalog: &mut SeedCatalog, path: &Path) -> Result<ScanRes
 }
 
 async fn register_roots(catalog: &mut SeedCatalog, roots: &[String]) -> Result<ScanResult> {
-    let scan = catalog.directory_scan();
+    register_with_mode(catalog, roots, false).await
+}
+
+pub(super) async fn register_with_mode(
+    catalog: &mut SeedCatalog,
+    roots: &[String],
+    fast: bool,
+) -> Result<ScanResult> {
+    let scan = catalog.directory_scan().with_fast_matching(fast);
     let (progress, _) = mpsc::channel(1);
     let (tx, mut rx) = mpsc::channel::<ScanBatch>(1);
     let (result, ()) = tokio::join!(scan.run(roots, false, &progress, Some(tx), false), async {

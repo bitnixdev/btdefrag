@@ -14,6 +14,7 @@ pub struct PendingScan {
     paths: Vec<String>,
     include_dotfiles: bool,
     retry_reads: bool,
+    request_fast: bool,
 }
 
 impl OwnDb {
@@ -31,8 +32,8 @@ impl OwnDb {
         active: Option<i64>,
     ) -> Result<ScanRunPage> {
         const PAGE: usize = 4;
-        let rows = sqlx::query_as::<_, (i64, i64, bool, String, bool, bool, bool,bool, Option<String>)>(
-            "SELECT r.id,r.lease,r.paused,r.request,
+        let rows = sqlx::query_as::<_, (i64, i64, bool, bool, String, bool, bool, bool,bool, Option<String>)>(
+            "SELECT r.id,r.lease,r.paused,r.fast,r.request,
             EXISTS(SELECT 1 FROM scan_frontier WHERE run_id=r.id AND complete=0),
             EXISTS(SELECT 1 FROM scan_ready WHERE run_id=r.id),
             EXISTS(SELECT 1 FROM scan_refreshes WHERE run_id=r.id),
@@ -51,6 +52,7 @@ impl OwnDb {
             id,
             lease,
             paused,
+            fast,
             request,
             discovery_pending,
             registration_pending,
@@ -73,6 +75,7 @@ impl OwnDb {
                 id,
                 lease,
                 paused,
+                fast,
                 first_root,
                 root_count,
                 include_dotfiles,
@@ -120,6 +123,7 @@ impl OwnDb {
             .with_context(|| format!("invalid stored scan request {id}"))?;
         Ok(PendingScan {
             retry_reads: false,
+            request_fast: false,
             db: self.clone(),
             id,
             lease,
@@ -135,6 +139,10 @@ pub(crate) enum Resume {
 }
 
 impl PendingScan {
+    pub(crate) fn request_fast(&mut self) {
+        self.request_fast = true;
+    }
+
     pub(crate) fn with_read_retry(self) -> Self {
         Self {
             retry_reads: true,
@@ -228,13 +236,15 @@ impl PendingScan {
     }
 
     async fn claim(self) -> Result<Discovery> {
-        let lease = sqlx::query_scalar(
+        let (lease, fast) = sqlx::query_as::<_, (i64, bool)>(
             "UPDATE scan_runs SET lease=lease+1,recovery_issue=NULL,paused=0,
-             retry_reads=retry_reads OR ?3 WHERE id=?1 AND retired=0 AND lease=?2 RETURNING lease",
+             retry_reads=retry_reads OR ?3,fast=fast OR ?4
+             WHERE id=?1 AND retired=0 AND lease=?2 RETURNING lease,fast",
         )
         .bind(self.id)
         .bind(self.lease)
         .bind(self.retry_reads)
+        .bind(self.request_fast)
         .fetch_optional(&self.db.pool)
         .await?
         .context("scan retired during recovery")?;
@@ -243,6 +253,7 @@ impl PendingScan {
             matched_pages: Default::default(),
             walk_step: std::sync::Mutex::new(super::DiscoveryStep::Restoring).into(),
             lease,
+            fast,
             db: self.db,
             id: self.id,
             include_dotfiles: self.include_dotfiles,

@@ -264,6 +264,9 @@ fn checkpoint(state: &UiState, active: bool, run: &ScanRun) -> El {
     if run.include_dotfiles {
         meta = meta.child(label("Includes hidden files", CAPTION, p.dim));
     }
+    if run.fast {
+        meta = meta.child(label("Fast scan", CAPTION, p.dim));
+    }
     let stages = [
         (run.discovery_pending, "discovery"),
         (run.registration_pending, "registration"),

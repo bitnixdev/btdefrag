@@ -16,6 +16,9 @@ use crate::bep::bep_0030::MerkleTorrent;
 use crate::bep::bep_0052::merkle::{MerkleTree, MerkleVerification, zero_piece_merkle_hash};
 use crate::storage::verification::MAX_PIECE;
 
+mod sample;
+pub(crate) use sample::SampleIndex;
+
 /// Outcome of cryptographically checking a disk candidate against a torrent entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatchOutcome {
@@ -393,7 +396,7 @@ impl CandidateProof {
         }
         if let Some(ref tree) = self.merkle_tree {
             true.hash(&mut hasher);
-            for (piece_idx, _, _) in self.contained_pieces(file_offset, file_size) {
+            for piece_idx in self.interior_indices(file_offset, file_size) {
                 if let Some(leaf) = tree.authenticated_leaf(piece_idx) {
                     piece_idx.hash(&mut hasher);
                     leaf.hash(&mut hasher);
@@ -405,55 +408,38 @@ impl CandidateProof {
         hasher.finish()
     }
 
-    /// Return all piece indices wholly contained in `[file_offset, file_offset + file_size)`,
-    /// along with each piece's `(piece_index, file_read_offset, piece_byte_len)`.
+    // Round the start up and the end down. Only the torrent's last
+    // piece may be short. Counting and sampling need no piece vector.
+    fn interior_indices(&self, offset: i64, size: i64) -> std::ops::Range<u32> {
+        let length = self.piece_length;
+        if !(1..=i64::from(MAX_PIECE)).contains(&length)
+            || offset < 0
+            || size <= 0
+            || offset >= self.total_size
+        {
+            return 0..0;
+        }
+        let Some(end) = offset.checked_add(size) else {
+            return 0..0;
+        };
+        let end = end.min(self.total_size);
+        let first = offset / length + i64::from(offset % length != 0);
+        let limit = end / length + i64::from(end == self.total_size && end % length != 0);
+        let bounded = |n| u32::try_from(n).unwrap_or(u32::MAX);
+        bounded(first)..bounded(limit)
+    }
+
+    /// Wholly contained pieces as (piece index, file read offset, byte length).
     pub(crate) fn contained_pieces(
         &self,
-        file_offset: i64,
-        file_size: i64,
-    ) -> Vec<(u32, u64, usize)> {
-        if self.piece_length <= 0 || file_size <= 0 || self.total_size <= 0 {
-            return Vec::new();
-        }
-        let Some(file_end) = file_offset.checked_add(file_size) else {
-            return Vec::new();
-        };
-        let first_piece = if file_offset % self.piece_length == 0 {
-            file_offset / self.piece_length
-        } else {
-            (file_offset / self.piece_length) + 1
-        };
-        let mut pieces = Vec::new();
-        let mut piece = first_piece;
-        while let Some(piece_start) = piece.checked_mul(self.piece_length) {
-            if piece_start >= file_end || piece_start >= self.total_size {
-                break;
-            }
-            let Some(piece_end) = piece_start
-                .checked_add(self.piece_length)
-                .map(|e| e.min(self.total_size))
-            else {
-                break;
-            };
-            if piece_end > file_end || piece_end <= piece_start {
-                break;
-            }
-            let Ok(len) = usize::try_from(piece_end - piece_start) else {
-                break;
-            };
-            if len == 0 || len > MAX_PIECE as usize {
-                break;
-            }
-            let Ok(read_offset) = u64::try_from(piece_start - file_offset) else {
-                break;
-            };
-            let Ok(index) = u32::try_from(piece) else {
-                break;
-            };
-            pieces.push((index, read_offset, len));
-            piece += 1;
-        }
-        pieces
+        offset: i64,
+        size: i64,
+    ) -> impl ExactSizeIterator<Item = (u32, u64, usize)> + Clone {
+        self.interior_indices(offset, size).map(move |index| {
+            let start = i64::from(index) * self.piece_length;
+            let len = (self.total_size - start).min(self.piece_length);
+            (index, (start - offset) as u64, len as usize)
+        })
     }
 
     /// Synchronously verify a single disk candidate against all applicable torrent proofs.
@@ -602,10 +588,10 @@ impl CandidateProof {
         // 2. Pure V1: verify every wholly-contained piece within disk_size.
         if piece_result.is_none() && !self.v1_hashes.is_empty() {
             let contained = self.contained_pieces(file_offset, file_size);
-            if !contained.is_empty() {
+            let total = contained.len() as u32;
+            if total > 0 {
                 let mut file = reads.opened(disk_path)?;
-                let total = contained.len() as u32;
-                let covered_bytes: u64 = contained.iter().map(|&(_, _, len)| len as u64).sum();
+                let covered_bytes: u64 = contained.clone().map(|(_, _, len)| len as u64).sum();
                 let covers_entire_file = covered_bytes == file_size as u64;
                 let mut verified = 0u32;
                 let mut verified_nonzero = 0u32;
@@ -669,23 +655,21 @@ impl CandidateProof {
                 } else {
                     contained.len() as u32
                 };
-                let covered_bytes: u64 = contained.iter().map(|&(_, _, len)| len as u64).sum();
+                let covered_bytes: u64 = contained.clone().map(|(_, _, len)| len as u64).sum();
                 let covers_entire_file = covered_bytes == file_size as u64;
-                let auth_contained: Vec<_> = contained
-                    .into_iter()
-                    .filter(|(idx, _, _)| tree.authenticated_leaf(*idx).is_some())
-                    .collect();
-                if !auth_contained.is_empty() {
+                let mut auth_contained = contained
+                    .filter_map(|(idx, start, len)| {
+                        Some((tree.authenticated_leaf(idx)?, start, len))
+                    })
+                    .peekable();
+                if auth_contained.peek().is_some() {
                     let mut file = reads.opened(disk_path)?;
                     let mut verified = 0u32;
                     let mut verified_nonzero = 0u32;
-                    for (piece_idx, read_offset, len) in auth_contained {
+                    for (expected_hash, read_offset, len) in auth_contained {
                         if read_offset.saturating_add(len as u64) > disk_size as u64 {
                             continue;
                         }
-                        let Some(expected_hash) = tree.authenticated_leaf(piece_idx) else {
-                            continue;
-                        };
                         file.seek(SeekFrom::Start(read_offset))?;
                         let mut buf = vec![0u8; len];
                         file.read_exact(&mut buf)?;
@@ -1682,7 +1666,9 @@ mod tests {
                 hashes,
             ));
 
-            let contained = proof.contained_pieces(prefix_len as i64, file_len as i64);
+            let contained: Vec<_> = proof
+                .contained_pieces(prefix_len as i64, file_len as i64)
+                .collect();
             assert!(!contained.is_empty());
 
             // Full mismatch decoy: mutate EVERY contained piece -> 0 verified pieces -> Mismatch!

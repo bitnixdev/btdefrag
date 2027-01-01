@@ -339,9 +339,11 @@ impl Backend for HttpBackend {
                     ActionKind::ScanDirectory {
                         path,
                         include_dotfiles,
+                        fast,
                     } => Some(serde_json::to_string(&ScanDirectoryRequest {
                         path,
                         include_dotfiles,
+                        fast,
                     })),
                     ActionKind::DownloadFiles { file_indices, .. } => {
                         Some(serde_json::to_string(&DownloadFilesRequest {

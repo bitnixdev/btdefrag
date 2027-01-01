@@ -6,7 +6,7 @@ use crate::db::own::matching::CheckedCandidate;
 pub(in crate::swarm) struct Winner<'a> {
     meta: &'a TargetMeta,
     candidate: &'a ScanCandidate,
-    outcome: MatchOutcome,
+    outcome: Option<MatchOutcome>,
     dependencies: &'a HashSet<Topic>,
 }
 impl Winner<'_> {
@@ -41,6 +41,11 @@ impl Winner<'_> {
             slot.to_mut().torrent_state = TorrentState::Registered;
         }
         let result = match checked {
+            Ok(location) if outcome.is_none() => {
+                location
+                    .recheck(db, &slot, pass.result.pending.as_ref())
+                    .await
+            }
             Ok(location) => location.bind(db, &slot, pass.result.pending.as_ref()).await,
             Err(error) => Err(error),
         };
@@ -62,14 +67,16 @@ impl Winner<'_> {
                 return;
             }
         };
-        info!(
-            "hash-matched ({:?}) file_id={} ({}) → {}:{}",
-            outcome,
-            actual_id,
-            cand.disk_path,
-            hex::encode(meta.info_hash),
-            meta.slot.file_index
-        );
+        if let Some(outcome) = outcome {
+            info!(
+                "hash-matched ({:?}) file_id={} ({}) → {}:{}",
+                outcome,
+                actual_id,
+                cand.disk_path,
+                hex::encode(meta.info_hash),
+                meta.slot.file_index
+            );
+        }
         if pass.early {
             // One early turn handles exactly one topic. Only its newest
             // ticket may acknowledge the coalesced binding changes.
@@ -94,10 +101,18 @@ impl Evidence {
         let metas = &self.metas;
         let candidates = &self.candidates;
         let dependencies = &self.dependencies;
-        let winners = &mut self.winners;
-        winners
+        // A winning challenger can disappear before publication. Request
+        // verification of the incumbent first. A successful replacement
+        // supersedes that ticket in the same transaction as the binding.
+        let winners = self
+            .winners
             .extract_if(move |&id, _| topic.is_none_or(|hash| metas[id].info_hash == hash))
-            .map(move |(id, (index, outcome))| Winner {
+            .map(|(id, (index, outcome))| (id, index, Some(outcome)));
+        self.rechecks
+            .drain()
+            .map(|(_, (id, index))| (id, index, None))
+            .chain(winners)
+            .map(move |(id, index, outcome)| Winner {
                 dependencies,
                 meta: &metas[id],
                 candidate: &candidates[index],

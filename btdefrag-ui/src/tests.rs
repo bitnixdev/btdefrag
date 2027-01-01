@@ -658,6 +658,7 @@ fn composers_focus_their_first_control_and_cancel_returns_to_the_trigger() {
                     rt.state.composer(),
                     AddComposer::Scan {
                         include_dotfiles: true,
+                        fast: false,
                         ..
                     }
                 ));
@@ -2166,6 +2167,7 @@ fn scan_composer_dispatches_scan_and_renders_progress() {
     );
 
     rt.click("scan-include-dotfiles");
+    rt.click_by_role("checkbox", "Fast scan");
     rt.update(|s, _| {
         s.scan_path_edit_mut().unwrap().text = "/srv/incomplete".to_owned();
     });
@@ -2179,6 +2181,7 @@ fn scan_composer_dispatches_scan_and_renders_progress() {
             action: ActionKind::ScanDirectory {
                 path,
                 include_dotfiles: true,
+                fast: true,
             },
             ..
         }) if path == "/srv/incomplete"
@@ -2325,6 +2328,9 @@ fn verification_progress_distinguishes_attempts_from_completed_checks() {
         matching: Some(ScanMatching {
             step: MatchStep::Retrying,
             attempt: 2,
+            fast: true,
+            pieces_checked: 519,
+            pieces_total: 901,
             checks: 17,
             retries: 3,
             ..Default::default()
@@ -2337,6 +2343,8 @@ fn verification_progress_distinguishes_attempts_from_completed_checks() {
     let text = &stages.last().unwrap().detail;
     for expected in [
         "Retrying verification",
+        "519 of 901 pieces checked",
+        "Fast scan",
         "match attempt 2",
         "17 checks finished",
         "3 verification retries",
@@ -2415,6 +2423,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
                 first_root: "/offline/media".into(),
                 root_count: 2,
                 include_dotfiles: true,
+                fast: true,
                 discovery_pending: true,
                 registration_pending: false,
                 verification_pending: true,
@@ -2541,6 +2550,7 @@ fn checkpoint_pages_keep_library_search_and_reject_late_reads() {
                     first_root: format!("/root-{id}"),
                     root_count: 1,
                     include_dotfiles: false,
+                    fast: false,
                     discovery_pending: false,
                     registration_pending: true,
                     verification_pending: false,
@@ -2649,6 +2659,7 @@ fn resume_checkpoint_sends_only_the_displayed_id_and_lease() {
                 first_root: "/offline".into(),
                 root_count: 3,
                 include_dotfiles: false,
+                fast: false,
                 discovery_pending: false,
                 registration_pending: true,
                 verification_pending: true,

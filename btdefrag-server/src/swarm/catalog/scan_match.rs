@@ -9,6 +9,7 @@ use crate::db::own::{
         VerificationRead, WholeFile,
     },
 };
+use crate::storage::scan::MatchActivity;
 use std::collections::HashSet;
 
 mod boundary;
@@ -154,6 +155,7 @@ pub(in crate::swarm) struct Search {
     metas: Arc<Vec<TargetMeta>>,
     indexed: Vec<IndexedTarget>,
     early: bool,
+    fast: bool,
     cached_misses: Arc<HashMap<i64, u64>>,
     index_fingerprint: u64,
 }
@@ -169,6 +171,7 @@ pub(in crate::swarm) struct Evidence {
     candidates: Arc<Vec<ScanCandidate>>,
     metas: Arc<Vec<TargetMeta>>,
     winners: HashMap<usize, (usize, MatchOutcome)>,
+    rechecks: HashMap<Topic, (usize, usize)>,
     changes: HashMap<usize, ChangeTime>,
     neighbors: HashMap<Topic, Neighbors>,
     // Includes neighboring slots skipped by the index as already complete.
@@ -395,6 +398,7 @@ impl SeedCatalog {
             candidates: Arc::new(candidates),
             metas: Arc::new(metas),
             early: pass.early,
+            fast: pass.result.pending.as_ref().is_some_and(|run| run.fast),
             indexed,
             cached_misses,
             index_fingerprint,
@@ -486,6 +490,7 @@ impl Search {
             search,
             ranking::Report {
                 selections,
+                rechecks,
                 new_misses,
                 io_errors: mut errors,
                 changes,
@@ -645,6 +650,7 @@ impl Search {
             candidates,
             metas,
             winners,
+            rechecks,
             new_misses,
             index_fingerprint,
             errors,
@@ -685,6 +691,7 @@ impl SeedCatalog {
         }
 
         let activity = crate::storage::scan::MatchActivity::default();
+        activity.update(|p| p.fast = result.pending.as_ref().is_some_and(|run| run.fast));
         let _ = progress_tx
             .send(ScanProgress::Reconciling {
                 matching: activity.clone(),
@@ -765,8 +772,9 @@ impl SeedCatalog {
     pub(in crate::swarm) fn final_check(
         &self,
         topic: Topic,
+        activity: MatchActivity,
     ) -> impl Future<Output = Result<Option<Rechecked>>> + Send + 'static + use<> {
-        Rechecked::evaluate(self.db.clone(), topic, self.capacity.clone())
+        Rechecked::track(self.db.clone(), topic, self.capacity.clone(), activity)
     }
 
     pub(in crate::swarm) async fn publish_check(
@@ -798,11 +806,12 @@ impl SeedCatalog {
         pass: Reconciliation,
         search: Result<()>,
     ) -> Result<ScanResult> {
+        let activity = pass.activity.clone();
         let repairs = self.db.reconcile_memberships_by_disk_path().await;
         let mut pending = self.apply_scan(pass, search, repairs);
         while let Some(check) = pending.next().await? {
             let outcome = async {
-                let checked = match check.evaluate(self).await? {
+                let checked = match check.evaluate(self, activity.clone()).await? {
                     Some(proof) => Some(proof.confirm().await?),
                     None => None,
                 };
@@ -936,9 +945,10 @@ impl Check {
     pub(in crate::swarm) fn evaluate(
         &self,
         catalog: &SeedCatalog,
+        activity: MatchActivity,
     ) -> impl Future<Output = Result<Option<Rechecked>>> + Send + 'static + use<> {
         let deadline = self.deadline;
-        let read = catalog.final_check(self.refresh.topic);
+        let read = catalog.final_check(self.refresh.topic, activity);
         async move {
             if let Some(when) = deadline {
                 tokio::time::sleep_until(when).await;

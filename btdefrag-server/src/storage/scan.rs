@@ -235,6 +235,7 @@ impl ScanResult {
 /// A directory scan that walks paths and registers files via FileStore.
 pub struct DirectoryScan {
     matching: Option<mpsc::Sender<Discovery>>,
+    fast: bool,
     file_store: FileStore,
     capacity: IngestCapacity,
 }
@@ -248,8 +249,13 @@ impl DirectoryScan {
         Self {
             file_store,
             matching: None,
+            fast: false,
             capacity,
         }
+    }
+
+    pub(crate) fn with_fast_matching(self, fast: bool) -> Self {
+        Self { fast, ..self }
     }
 
     pub(crate) fn with_matching(self, matching: mpsc::Sender<Discovery>) -> Self {
@@ -289,7 +295,11 @@ impl DirectoryScan {
         include_paths: bool,
     ) -> Result<ScanResult> {
         let input = if batches.is_some() {
-            ScanInput::Durable(self.file_store.discover(dirs, include_dotfiles).await?)
+            ScanInput::Durable(
+                self.file_store
+                    .discover(dirs, include_dotfiles, self.fast)
+                    .await?,
+            )
         } else {
             ScanInput::Inline(dirs, include_dotfiles)
         };

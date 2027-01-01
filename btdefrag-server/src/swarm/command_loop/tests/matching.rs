@@ -86,6 +86,7 @@ async fn interrupted_read(exhaust: bool) -> anyhow::Result<()> {
                 }
                 layout.read_available_piece(i, extent)
             },
+            Default::default(),
         )
         .await?;
         let confirmed = checked.unwrap().confirm().await?;
@@ -103,13 +104,14 @@ async fn interrupted_read(exhaust: bool) -> anyhow::Result<()> {
         tx.send(Command::Scan {
             paths: roots.to_vec(),
             include_dotfiles: false,
+            fast: false,
             include_paths: false,
             progress_tx: progress,
             reply,
         })
         .await
         .unwrap();
-        let mut retry = Box::pin(actor.refresh_scan_topic(&check));
+        let mut retry = Box::pin(actor.refresh_scan_topic(&check, Default::default()));
         assert!(futures::poll!(&mut retry).is_pending());
         assert!(busy.try_recv()?.is_err());
         drop(tx);
@@ -476,6 +478,7 @@ async fn revalidation_keeps_unrelated_seeding_controls_but_rejects_removal() -> 
     tx.send(Command::Scan {
         paths: roots,
         include_dotfiles: false,
+        fast: false,
         include_paths: false,
         progress_tx: progress,
         reply,
@@ -532,6 +535,7 @@ async fn repair_lookup_yields_the_command_inbox_with_the_only_reader_held() -> a
     tx.send(Command::Scan {
         paths: vec![".".into()],
         include_dotfiles: false,
+        fast: false,
         include_paths: false,
         progress_tx,
         reply,
@@ -592,6 +596,7 @@ async fn waiting_for_scan_inputs_does_not_block_the_command_inbox() -> anyhow::R
     tx.send(Command::Scan {
         paths: roots,
         include_dotfiles: false,
+        fast: false,
         include_paths: false,
         progress_tx: progress,
         reply,
@@ -709,7 +714,7 @@ async fn stop_during_verification(before_stamps: bool) -> anyhow::Result<()> {
         Some(
             actor
                 .catalog
-                .final_check(topic)
+                .final_check(topic, Default::default())
                 .await?
                 .expect("eligible proof"),
         )
@@ -728,10 +733,19 @@ async fn stop_during_verification(before_stamps: bool) -> anyhow::Result<()> {
         match prepared {
             Some(evidence) => {
                 actor
-                    .finish_verification(&ticket, Some(evidence), Overlap::default())
+                    .finish_verification(
+                        &ticket,
+                        Some(evidence),
+                        Overlap::default(),
+                        Default::default(),
+                    )
                     .await
             }
-            None => actor.refresh_scan_topic(&Check::from(ticket)).await,
+            None => {
+                actor
+                    .refresh_scan_topic(&Check::from(ticket), Default::default())
+                    .await
+            }
         }
     });
     let (reply, removed) = oneshot::channel();

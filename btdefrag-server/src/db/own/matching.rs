@@ -300,6 +300,30 @@ impl Relocation {
 /// Database identity and slot guards still run in the writer transaction.
 pub(crate) struct CheckedCandidate(ScanCandidate);
 impl CheckedCandidate {
+    /// Existing bindings need a durable recheck, never a speculative write
+    /// to a membership or the piece bitmap. Use the same publication guards.
+    pub(crate) async fn recheck(
+        self,
+        db: &OwnDb,
+        slot: &super::MatchableTorrentFile,
+        run: Option<&super::discovery::Discovery>,
+    ) -> Result<(super::discovery::Refresh, bool)> {
+        let run = run.context("missing scan for recheck")?;
+        ensure!(
+            slot.bound_file_id == Some(self.0.file_id)
+                && slot.current_disk_path.as_deref() == Some(&self.0.disk_path),
+            "unbound recheck"
+        );
+        let mut writer = db.scan_writer().await?;
+        let mut tx = writer.begin().await?;
+        self.0.guard_binding(&mut tx, slot, Some(run)).await?;
+        let refresh = run
+            .queue_refresh(&mut tx, slot.info_hash.as_slice().try_into()?)
+            .await?;
+        tx.commit().await?;
+        Ok((refresh, false))
+    }
+
     pub(crate) async fn bind(
         self,
         db: &OwnDb,
@@ -397,6 +421,24 @@ impl ScanCandidate {
         slot: &super::MatchableTorrentFile,
         run: Option<&super::discovery::Discovery>,
     ) -> Result<()> {
+        self.guard_binding(tx, slot, run).await?;
+        OwnDb::bind_file(
+            tx,
+            &slot.info_hash,
+            slot.file_index,
+            self.file_id,
+            &self.disk_path,
+            &slot.path_in_torrent,
+        )
+        .await
+    }
+
+    async fn guard_binding(
+        &self,
+        tx: &mut SqliteConnection,
+        slot: &super::MatchableTorrentFile,
+        run: Option<&super::discovery::Discovery>,
+    ) -> Result<()> {
         if let Some(run) = run {
             run.ensure_binding(tx, &slot.info_hash, &self.disk_path)
                 .await?;
@@ -423,15 +465,7 @@ impl ScanCandidate {
             .bind(self.file_id).bind(self.inode).bind(self.device).bind(self.mtime_ns).bind(self.size).bind(slot.bound_file_id).bind(slot.piece_length).bind(slot.meta_version.to_db_int())
             .fetch_one(&mut *tx).await?;
         ensure!(current, "scan binding superseded");
-        OwnDb::bind_file(
-            tx,
-            &slot.info_hash,
-            slot.file_index,
-            self.file_id,
-            &self.disk_path,
-            &slot.path_in_torrent,
-        )
-        .await
+        Ok(())
     }
 }
 

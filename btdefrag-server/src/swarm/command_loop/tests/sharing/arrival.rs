@@ -22,6 +22,7 @@ async fn scan(tx: &CommandQueue, paths: Vec<String>) -> Result<(ScanResult, u64)
     tx.send(Command::Scan {
         paths,
         include_dotfiles: false,
+        fast: false,
         include_paths: false,
         progress_tx,
         reply,

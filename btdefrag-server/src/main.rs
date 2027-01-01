@@ -55,6 +55,10 @@ struct Args {
     #[arg(long, env="BTDEFRAG_SCAN_WORKERS",value_parser=clap::value_parser!(u8).range(1..=32))]
     scan_workers: Option<u8>,
 
+    /// Use fast matching when resuming this interrupted scan at startup
+    #[arg(long, env = "BTDEFRAG_FAST_SCAN_RECOVERY", value_name = "RUN_ID", value_parser = clap::value_parser!(i64).range(1..))]
+    fast_scan_recovery: Option<i64>,
+
     /// Bitmagnet PostgreSQL connection string (read-only)
     #[arg(long, env = "BITMAGNET_DB")]
     bitmagnet_db: Option<String>,
@@ -500,7 +504,8 @@ async fn main() -> Result<()> {
         // Spawn the seeding loop actor — it resumes seeding on startup
         let seeding = SeedingLoop::new(coordinator, rx, event_tx.clone())
             .with_scan_recovery(db, scans.clone())
-            .await?;
+            .await?
+            .fast_scan_recovery(args.fast_scan_recovery);
         tokio::spawn(seeding.run());
 
         Some(tx)

@@ -67,6 +67,7 @@ pub enum AddComposer {
     Scan {
         path: TextEdit,
         include_dotfiles: bool,
+        fast: bool,
     },
 }
 
@@ -154,6 +155,7 @@ impl WorkspaceControls {
             self.composer = AddComposer::Scan {
                 path: self.default_path(),
                 include_dotfiles: false,
+                fast: false,
             };
         }
     }
@@ -193,6 +195,7 @@ enum SubmittedDraft {
     Scan {
         path: String,
         include_dotfiles: bool,
+        fast: bool,
     },
     TrackerListUrl(String),
 }
@@ -211,12 +214,16 @@ impl SubmittedDraft {
                 Self::Scan {
                     path,
                     include_dotfiles,
+                    fast,
                 },
                 AddComposer::Scan {
                     path: cur_path,
                     include_dotfiles: cur_dotfiles,
+                    fast: cur_fast,
                 },
-            ) => cur_path.text.trim() == path && cur_dotfiles == include_dotfiles,
+            ) => {
+                cur_path.text.trim() == path && cur_dotfiles == include_dotfiles && cur_fast == fast
+            }
             _ => false,
         }
     }
@@ -520,12 +527,19 @@ impl UiState {
         }
     }
 
+    pub fn toggle_fast_scan(&mut self) {
+        if let AddComposer::Scan { fast, .. } = &mut self.view.controls.composer {
+            *fast = !*fast;
+        }
+    }
+
     pub fn submit_scan(&mut self) -> bool {
-        let (draft, include_dotfiles) = match &self.view.controls.composer {
+        let (draft, include_dotfiles, fast) = match &self.view.controls.composer {
             AddComposer::Scan {
                 path,
                 include_dotfiles,
-            } => (path.text.trim(), *include_dotfiles),
+                fast,
+            } => (path.text.trim(), *include_dotfiles, *fast),
             _ => return false,
         };
         let Some(path) =
@@ -539,12 +553,14 @@ impl UiState {
             draft: SubmittedDraft::Scan {
                 path: draft.to_owned(),
                 include_dotfiles,
+                fast,
             },
         };
         self.trigger_submission(
             ActionKind::ScanDirectory {
                 path,
                 include_dotfiles,
+                fast,
             },
             context,
         )

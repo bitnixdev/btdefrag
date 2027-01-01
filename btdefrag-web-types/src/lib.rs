@@ -400,6 +400,9 @@ pub struct ScanDirectoryRequest {
     /// Include hidden entries whose names start with a dot.
     #[serde(default)]
     pub include_dotfiles: bool,
+    /// Check known bindings and sample exact-size copies. May miss partial files.
+    #[serde(default)]
+    pub fast: bool,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -431,6 +434,8 @@ pub struct ScanRun {
     pub first_root: String,
     pub root_count: u64,
     pub include_dotfiles: bool,
+    #[serde(default)]
+    pub fast: bool,
     pub discovery_pending: bool,
     pub registration_pending: bool,
     pub verification_pending: bool,
@@ -506,6 +511,8 @@ pub enum MatchStep {
 pub struct ScanMatching {
     pub step: MatchStep,
     pub attempt: u8,
+    #[serde(default)]
+    pub fast: bool,
     /// Completed candidate turns in this attempt, counted by path, including cached misses.
     #[serde(default)]
     pub candidates_checked: u64,
@@ -514,6 +521,11 @@ pub struct ScanMatching {
     /// Workers holding a probe permit for this scan, excluding queued work.
     #[serde(default)]
     pub active_probes: u8,
+    /// Progress through the current v1 layout, including missing pieces.
+    #[serde(default)]
+    pub pieces_checked: u32,
+    #[serde(default)]
+    pub pieces_total: u32,
     pub membership_pages: u64,
     /// Completed verification turns, not successful torrents or pieces.
     pub checks: u64,

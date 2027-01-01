@@ -266,6 +266,7 @@ async fn pause_scan_during_progress_backpressure_keeps_verified_sharing_live() -
     tx.send(Command::Scan {
         paths,
         include_dotfiles: false,
+        fast: false,
         include_paths: false,
         progress_tx,
         reply,
@@ -2644,6 +2645,7 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
         &ScanDirectoryRequest {
             path: "   ".to_owned(),
             include_dotfiles: false,
+            fast: false,
         },
     )
     .await;
@@ -2655,6 +2657,7 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
         &ScanDirectoryRequest {
             path: tmp.path().join("does-not-exist").display().to_string(),
             include_dotfiles: false,
+            fast: false,
         },
     )
     .await;
@@ -2668,6 +2671,7 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
         &ScanDirectoryRequest {
             path: plain_file.display().to_string(),
             include_dotfiles: false,
+            fast: false,
         },
     )
     .await;
@@ -2762,48 +2766,52 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
     std::fs::write(scan_dir.join("partial_legacy.part"), &v1_swiss).unwrap();
     std::fs::write(scan_dir.join("completely_renamed_v2.dat"), &v2_real).unwrap();
 
-    let scan_resp = post_json(
-        &server,
-        "/api/scan",
-        &ScanDirectoryRequest {
-            path: scan_dir.display().to_string(),
-            include_dotfiles: false,
-        },
-    )
-    .await;
-    assert_eq!(scan_resp.status(), StatusCode::OK);
-    let scan_outcome: ActionOutcome = read_json(scan_resp).await;
-    assert!(scan_outcome.ok);
-
-    // Wait for background scan to reach phase == "done".
-    let mut snapshot = None;
-    for _ in 0..100 {
-        let dash: DashboardSnapshot = read_json(
-            server
-                .client
-                .get(server.url("/api/dashboard"))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap(),
-        )
-        .await;
-        if dash
-            .scan
-            .as_ref()
-            .is_some_and(|s| !s.active && s.phase == "done")
-        {
-            snapshot = Some(dash);
-            break;
+    let scan = async |body: serde_json::Value| {
+        let response = post_json(&server, "/api/scan", &body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let outcome: ActionOutcome = read_json(response).await;
+        assert!(outcome.ok);
+        for _ in 0..100 {
+            let dash: DashboardSnapshot = read_json(
+                server
+                    .client
+                    .get(server.url("/api/dashboard"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap(),
+            )
+            .await;
+            if dash
+                .scan
+                .as_ref()
+                .is_some_and(|s| !s.active && s.phase == "done")
+            {
+                return dash;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let dash = snapshot.expect("scan did not finish in time");
+        panic!("scan did not finish in time");
+    };
+
+    // The v2 root matches. The v1 sample misses its damaged first piece.
+    let first = scan(serde_json::json!({"path":scan_dir, "fast":true})).await;
+    let state = first.scan.as_ref().unwrap();
+    assert!(state.pipeline.as_ref().unwrap().matching.unwrap().fast);
+    assert_eq!(state.files_registered, 3);
+    assert_eq!(first.stats.managed_files, 3);
+    assert_eq!(first.stats.matched_files, 1);
+    assert_eq!(first.files[0].torrents[0].info_hash, v2_hash);
+
+    // Older clients omit the mode. Recover the later piece on the same
+    // unchanged paths without having to repeat registration hashing.
+    let dash = scan(serde_json::json!({"path":scan_dir})).await;
     let scan_state = dash.scan.as_ref().unwrap();
     let pipeline = scan_state.pipeline.as_ref().unwrap();
     assert!(pipeline.run_id.is_some());
     let matching = pipeline.matching.unwrap();
+    assert!(!matching.fast);
     assert_eq!(matching.step, btdefrag_web_types::MatchStep::Finishing);
     assert!(matching.attempt >= 1);
     assert!(
@@ -2821,7 +2829,7 @@ async fn scan_directory_api_matches_partial_v1_and_v2_and_dashboard_hides_unmatc
         (3, 0, 0)
     );
     assert_eq!(scan_state.files_found, 3);
-    assert_eq!(scan_state.files_registered, 3);
+    assert_eq!(scan_state.files_skipped, 3);
     assert!(scan_state.error.is_none());
 
     // Stats track all 3 scanned files, while dashboard.files exposes ONLY the 2 torrent-matched files!
@@ -2902,6 +2910,7 @@ async fn scan_directory_closed_command_channel_transitions_to_error_and_unblocks
         &ScanDirectoryRequest {
             path: tmp.path().display().to_string(),
             include_dotfiles: false,
+            fast: false,
         },
     )
     .await;
@@ -2940,6 +2949,7 @@ async fn scan_directory_closed_command_channel_transitions_to_error_and_unblocks
         &ScanDirectoryRequest {
             path: tmp.path().display().to_string(),
             include_dotfiles: false,
+            fast: false,
         },
     )
     .await;

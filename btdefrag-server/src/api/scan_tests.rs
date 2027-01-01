@@ -24,6 +24,7 @@ async fn slow_or_disconnected_rpc_does_not_own_scan_progress() -> anyhow::Result
         Request::new(ScanRequest {
             directories: vec!["first".into(), "second".into()],
             include_dotfiles: true,
+            fast: true,
         })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -33,6 +34,7 @@ async fn slow_or_disconnected_rpc_does_not_own_scan_progress() -> anyhow::Result
             let Some(Command::Scan {
                 paths,
                 include_dotfiles,
+                fast,
                 include_paths,
                 progress_tx,
                 reply,
@@ -41,7 +43,7 @@ async fn slow_or_disconnected_rpc_does_not_own_scan_progress() -> anyhow::Result
                 panic!("missing scan")
             };
             assert_eq!(paths, ["first", "second"]);
-            assert!(include_dotfiles && include_paths);
+            assert!(include_dotfiles && include_paths && fast);
             assert!(tracker.try_run("web".into(), None).is_err());
             let mut duplicate = server.scan(request()).await.unwrap().into_inner();
             assert_eq!(duplicate.next().await.unwrap().unwrap().phase, "error");

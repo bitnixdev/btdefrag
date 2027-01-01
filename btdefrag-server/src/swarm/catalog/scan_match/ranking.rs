@@ -7,13 +7,16 @@ use futures::{StreamExt, stream};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
+mod plan;
+use plan::Plan;
+
 type Rank = (u8, u32);
 type Hit = (usize, MatchOutcome);
 type Incumbent = OnceLock<std::result::Result<Option<Rank>, ()>>;
 
 struct Comparisons {
     search: Search,
-    index: PieceIndex,
+    index: Plan,
     current_ranks: Vec<Incumbent>,
     ranking: Mutex<Ranking>,
 }
@@ -26,6 +29,7 @@ struct Ranking {
 #[derive(Default)]
 pub(super) struct Report {
     pub(super) selections: Vec<(usize, TargetSelection)>,
+    pub(super) rechecks: HashMap<Topic, (usize, usize)>,
     pub(super) new_misses: Vec<i64>,
     pub(super) io_errors: Vec<String>,
     pub(super) changes: HashMap<usize, ChangeTime>,
@@ -76,6 +80,13 @@ async fn compare(
     while let Some(batch) = work.next().await {
         let batch = batch?;
         report.new_misses.extend(batch.new_misses);
+        for (topic, hit) in batch.rechecks {
+            report
+                .rechecks
+                .entry(topic)
+                .and_modify(|old| *old = (*old).min(hit))
+                .or_insert(hit);
+        }
         report.io_errors.extend(batch.io_errors);
         report.changes.extend(batch.changes);
     }
@@ -86,8 +97,15 @@ impl Search {
     pub(super) async fn rank(mut self) -> Result<(Self, Report)> {
         let capacity = self.capacity.clone();
         let indexed = std::mem::take(&mut self.indexed);
-        let index = capacity.probe(move || PieceIndex::build(&indexed)).await?;
-        if index.is_empty() {
+        let metas = self.metas.clone();
+        let candidates = self.candidates.clone();
+        let early = self.early;
+        let fast = self.fast;
+        let index = capacity
+            .probe(move || Plan::build(&indexed, &metas, &candidates, early, fast))
+            .await?;
+        let count = index.len(&self.candidates);
+        if count == 0 {
             return Ok((self, Report::default()));
         }
         let candidates = self.candidates.clone();
@@ -95,7 +113,7 @@ impl Search {
         activity.update(|p| {
             p.step = btdefrag_web_types::MatchStep::Comparing;
             p.candidates_checked = 0;
-            p.candidates_total = candidates.len() as u64;
+            p.candidates_total = count as u64;
         });
         let comparisons = Arc::new(Comparisons {
             current_ranks: (0..self.metas.len()).map(|_| OnceLock::new()).collect(),
@@ -105,10 +123,11 @@ impl Search {
         });
         let mut start = 0;
         let turns = std::iter::from_fn(|| {
-            if start == candidates.len() {
+            if start == count {
                 return None;
             }
-            let end = start + turn(candidates[start..].iter().map(|c| c.size));
+            let end = start
+                + turn((start..count).map(|i| candidates[comparisons.index.position(i)].size));
             let range = start..end;
             start = end;
             Some(range)
@@ -142,13 +161,17 @@ impl Comparisons {
             changes,
             new_misses,
             io_errors,
+            rechecks,
             ..
         } = &mut report;
         let verify_specs = &search.metas;
         let early = search.early;
-        for cand_idx in range {
+        for position in range {
+            let cand_idx = index.position(position);
             let cand = &search.candidates[cand_idx];
-            if search.cached_misses.get(&cand.file_id) == Some(&search.index_fingerprint) {
+            if index.exhaustive()
+                && search.cached_misses.get(&cand.file_id) == Some(&search.index_fingerprint)
+            {
                 continue;
             }
             match cand.check() {
@@ -166,11 +189,7 @@ impl Comparisons {
                 }
             }
             let path = PathBuf::from(&cand.disk_path);
-            let hits = match index.try_match_candidate_sync(
-                &path,
-                cand.size,
-                cand.v2_pieces_root.as_deref(),
-            ) {
+            let hits = match index.hits(cand) {
                 Ok(hits) => hits,
                 Err(e) => {
                     io_errors.push(format!("{}: piece-index read failed: {e}", cand.disk_path));
@@ -179,7 +198,10 @@ impl Comparisons {
             };
             if hits.is_empty() {
                 match cand.check() {
-                    Ok(_) => new_misses.push(cand.file_id),
+                    // A sample miss says nothing about later pieces. It
+                    // must never suppress a subsequent exhaustive search.
+                    Ok(_) if index.exhaustive() => new_misses.push(cand.file_id),
+                    Ok(_) => {}
                     Err(e) => io_errors.push(format!(
                         "{}: candidate changed during probe: {e}",
                         cand.disk_path
@@ -198,6 +220,34 @@ impl Comparisons {
                     .is_some_and(|paths| paths.contains(&cand.disk_path))
                 {
                     continue;
+                }
+                // The v1 layout verifier can check a known path once,
+                // including its neighbors. If another copy competes for
+                // this slot, its comparison still measures the incumbent.
+                if search.fast
+                    && !early
+                    && spec.slot.meta_version == TorrentVersion::V1Only
+                    && spec.slot.bound_file_id == Some(cand.file_id)
+                    && spec.slot.current_disk_path.as_deref() == Some(&cand.disk_path)
+                {
+                    if spec.slot.have_pieces == 0 {
+                        rechecks
+                            .entry(spec.info_hash)
+                            .or_insert((target_id, cand_idx));
+                        continue;
+                    }
+                    // A standalone proof cannot improve the existing count
+                    // when only shared edges remain. A changed neighbor
+                    // will queue its own layout verification.
+                    if (spec.is_active_swarm || spec.slot.torrent_state == TorrentState::Stopped)
+                        && spec
+                            .proof
+                            .contained_pieces(spec.slot.file_offset, spec.slot.size)
+                            .len()
+                            <= spec.slot.have_pieces as usize
+                    {
+                        continue;
+                    }
                 }
                 let outcome = match spec.proof.try_verify_path_sync(
                     spec.slot.file_index,
@@ -228,6 +278,9 @@ impl Comparisons {
                     let Some(path) = spec.slot.current_disk_path.as_deref() else {
                         return Ok(None);
                     };
+                    if path == cand.disk_path {
+                        return Ok(Some(rank));
+                    }
                     match spec.proof.try_verify_path_sync(
                         spec.slot.file_index,
                         spec.slot.file_offset,

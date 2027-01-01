@@ -705,6 +705,7 @@ pub enum ActionKind {
     ScanDirectory {
         path: String,
         include_dotfiles: bool,
+        fast: bool,
     },
     StartTorrent(InfoHashHex),
     StopTorrent(InfoHashHex),
@@ -1021,6 +1022,16 @@ impl ScanStatusItem {
                     MatchStep::Finishing => "Finishing scan".into(),
                     MatchStep::Unknown => detail,
                 };
+                if m.pieces_total > 0 {
+                    detail.push_str(&format!(
+                        " · {} of {} checked",
+                        number(m.pieces_checked),
+                        count(m.pieces_total, "piece")
+                    ));
+                }
+                if m.fast {
+                    detail.push_str(" · Fast scan");
+                }
                 if m.attempt > 1 {
                     detail.push_str(&format!(" · match attempt {}", m.attempt));
                 }

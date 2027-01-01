@@ -70,6 +70,7 @@ async fn catalog_scan(
     let command = |progress_tx, reply| Command::Scan {
         paths: vec![path.clone()],
         include_dotfiles: false,
+        fast: false,
         include_paths: false,
         progress_tx,
         reply,
