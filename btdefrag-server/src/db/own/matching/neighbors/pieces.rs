@@ -101,6 +101,10 @@ mod tests {
                         disk_path: String::new(),
                         location: None,
                         file_id: None,
+                        registered_size: None,
+                        device: None,
+                        inode: None,
+                        mtime_ns: None,
                         eligible: true,
                     })
                     .collect::<Vec<_>>();

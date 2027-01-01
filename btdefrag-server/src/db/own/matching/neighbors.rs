@@ -55,6 +55,10 @@ struct Slot {
     disk_path: String,
     location: Option<i64>,
     file_id: Option<i64>,
+    registered_size: Option<i64>,
+    device: Option<i64>,
+    inode: Option<i64>,
+    mtime_ns: Option<i64>,
     eligible: bool,
 }
 
@@ -63,7 +67,7 @@ impl Slot {
         // A membership-only binding may resolve to another location. Do not
         // guess which one: leave those layouts to the general refresh.
         Ok(sqlx::query_as("SELECT tf.file_index,tf.size,COALESCE(tf.disk_path,'') AS disk_path,
-             fl.id AS location,fl.file_id,
+             fl.id AS location,fl.file_id,mf.size AS registered_size,fl.device,fl.inode,fl.mtime_ns,
              tf.is_padding=0 AND CASE WHEN COALESCE(tf.disk_path,'')='' THEN
                 NOT EXISTS(SELECT 1 FROM torrent_memberships tm
                    WHERE tm.info_hash=tf.info_hash AND tm.file_index=tf.file_index)
@@ -76,6 +80,15 @@ impl Slot {
              LEFT JOIN managed_files mf ON mf.id=fl.file_id
              WHERE tf.info_hash=? ORDER BY tf.file_index LIMIT ?")
              .bind(topic).bind(limit as i64 + 1).fetch_all(conn).await?)
+    }
+
+    fn registered(&self) -> Option<Stamp> {
+        Some(Stamp {
+            size: self.registered_size?,
+            device: self.device?,
+            inode: self.inode?,
+            mtime: self.mtime_ns?,
+        })
     }
 
     fn stamp(&self, failures: Option<&CandidateReads>) -> Result<Option<(Stamp, ChangeTime)>> {
@@ -271,6 +284,7 @@ impl Neighbors {
     ) -> Result<Self> {
         let per_turn = (16 * 1024 * 1024 / length).clamp(1, 64) as u32;
         let allow_missing = !matches!(scope, Scope::Early(_));
+        let optional = matches!(scope, Scope::Deferred(_));
         if let Scope::Final(activity, _) = scope {
             activity.update(|p| {
                 p.pieces_checked = 0;
@@ -286,14 +300,30 @@ impl Neighbors {
                 .probe(move || {
                     let topic = layout.info_hash;
                     let Self {
+                        slots,
                         stamps,
                         hashes,
                         have,
+                        previous,
                         failures,
                         ..
                     } = &mut evidence;
                     let extent = |file: i32| stamps.get(file as usize)?.map(|(s, _)| s.size);
+                    let unchanged = |file: i32| {
+                        let (stamp, _) = stamps[file as usize]?;
+                        (slots[file as usize].registered()? == stamp).then_some(stamp.size)
+                    };
                     for index in turn {
+                        // A background pass fills missing coverage. Preserve
+                        // an existing bit only if every contributor is still
+                        // registered and current. Never create credit here.
+                        if optional
+                            && previous[have.len()] == 1
+                            && layout.available_range(index, unchanged)?.is_some()
+                        {
+                            have.push(1);
+                            continue;
+                        }
                         let expected = hashes[have.len()];
                         let bytes = match read(&layout, index, &extent) {
                             Err(error) if allow_missing => {

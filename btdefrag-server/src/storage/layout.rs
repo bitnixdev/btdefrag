@@ -252,13 +252,13 @@ impl TorrentLayout {
         Ok(piece.start + i64::from(offset)..piece.start + end)
     }
 
-    /// Skip known holes and truncations; an I/O failure inside a recorded
-    /// extent must not masquerade as a missing piece.
-    pub(crate) fn read_available_piece(
+    /// All contributors, including both sides of a shared edge, must
+    /// supply their entire part of the piece.
+    pub(crate) fn available_range(
         &self,
         index: u32,
         extent: impl Fn(i32) -> Option<i64>,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Range<i64>>> {
         let range = self.piece_range(index)?;
         for file in self.covering(&range) {
             let end = range.end.min(file.offset_in_torrent + file.size) - file.offset_in_torrent;
@@ -269,7 +269,19 @@ impl TorrentLayout {
                 return Ok(None);
             }
         }
-        self.read_range_sync(range).map(Some)
+        Ok(Some(range))
+    }
+
+    /// Skip known holes and truncations. An I/O failure inside a recorded
+    /// extent must not masquerade as a missing piece.
+    pub(crate) fn read_available_piece(
+        &self,
+        index: u32,
+        extent: impl Fn(i32) -> Option<i64>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.available_range(index, extent)?
+            .map(|range| self.read_range_sync(range))
+            .transpose()
     }
 
     /// For callers already on a blocking thread, e.g. a budgeted

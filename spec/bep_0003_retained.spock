@@ -1,0 +1,44 @@
+// Only a background pass can keep prior credit. A missing piece or a
+// change to any source of the piece requires fresh verification.
+struct Proof {
+    reusable: Bool,
+    measured: Bool,
+    matches: Bool,
+    credited: Bool,
+}
+
+impl Proof {
+    action init() -> Proof {
+        Self { reusable: false, measured: false, matches: false, credited: false }
+    }
+
+    action check(self, optional: Bool, had: Bool, intact: Bool, matches: Bool) -> Proof {
+        let reusable = optional && had && intact;
+        Self {
+            reusable,
+            measured: !reusable,
+            matches: !reusable && matches,
+            credited: reusable || matches,
+        }
+    }
+
+    action next(self) -> Proof {
+        any optional: Bool,
+        had: Bool,
+        intact: Bool,
+        matches: Bool {
+            self.check(optional, had, intact, matches)
+        }
+    }
+
+    fn proven(self) -> Bool {
+        !(self.reusable && self.measured)
+        && self.credited == (self.reusable || (self.measured && self.matches))
+    }
+}
+
+model bep_0003_retained {
+    init = Proof::init;
+    next = Proof::next;
+    invariants = [Proof::proven];
+}

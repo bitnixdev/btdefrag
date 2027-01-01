@@ -280,13 +280,18 @@ async fn compare_known_binding_reconciliation() -> Result<()> {
     } else {
         16 * MIB
     };
+    known_binding(count, length, false).await?;
+    known_binding(count, MIB / 4, true).await
+}
+
+async fn known_binding(count: i64, length: i64, one_missing: bool) -> Result<()> {
     let pieces = count * MIB / length;
     let tmp = TempDir::new()?;
     let path = tmp.path().join("copy");
     let mut file = std::fs::File::create(&path)?;
     let mut hashes = Vec::new();
     for i in 0..pieces {
-        let bytes = vec![i as u8 + 1; length as usize];
+        let bytes = vec![(i % 250) as u8 + 1; length as usize];
         hashes.push(sha1_hash(&bytes));
         file.write_all(&bytes)?;
     }
@@ -328,14 +333,23 @@ async fn compare_known_binding_reconciliation() -> Result<()> {
             db.replace_torrent_file_binding(&TOPIC, 0, *id, path, "copy")
                 .await?;
         }
-        db.execute_raw("UPDATE torrent_pieces SET have=(piece_index=0)")
-            .await?;
+        db.execute_raw(if one_missing {
+            "UPDATE torrent_pieces SET have=(piece_index<>1)"
+        } else {
+            "UPDATE torrent_pieces SET have=(piece_index=0)"
+        })
+        .await?;
         let start = std::time::Instant::now();
         let stats = reconcile(&mut catalog, result).await?;
         let foreground = start.elapsed();
         assert_eq!(stats.candidates_checked, 1);
         if fast {
-            assert_eq!(db.get_have_piece_indices(&TOPIC).await?, [0]);
+            let before = db.get_have_piece_indices(&TOPIC).await?;
+            assert_eq!(
+                before.len(),
+                if one_missing { pieces as usize - 1 } else { 1 }
+            );
+            assert!(!before.contains(&1));
             assert_eq!(stats.pieces_checked, 0);
             let job = Deferred::next(&db).await?.unwrap();
             let proof = job
@@ -346,7 +360,7 @@ async fn compare_known_binding_reconciliation() -> Result<()> {
             catalog.publish_background((job, Ok(proof))).await?;
         }
         eprintln!(
-            "{count} MiB existing, fast={fast}, foreground={foreground:?}, including verification={:?}",
+            "{count} MiB existing, one_missing={one_missing}, fast={fast}, foreground={foreground:?}, including verification={:?}",
             start.elapsed()
         );
         assert_eq!(

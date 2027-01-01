@@ -5,6 +5,9 @@ use super::*;
 use crate::db::own::discovery::EARLY_BYTES;
 use btdefrag_web_types::BackgroundVerification;
 
+#[cfg(test)]
+mod retained;
+
 // Bound replay after restart without reloading the entire layout for each
 // piece. Each individual read still yields the shared capacity every 16 MiB.
 const WINDOW_BYTES: u64 = 4 * 1024 * 1024 * 1024;
