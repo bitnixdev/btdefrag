@@ -1,0 +1,43 @@
+// A sample from an unbound file can locate a copy only if no other
+// candidate passes that same check. The second hit requires comparing
+// both sources. Every later hit needs exactly one more comparison.
+struct Competition {
+    held: Bool,
+    contested: Bool,
+    compare_first: Bool,
+    compare_current: Bool,
+}
+
+impl Competition {
+    action init() -> Competition {
+        Self { held: false, contested: false, compare_first: false, compare_current: false }
+    }
+
+    action probe(self, hit: Bool) -> Competition {
+        let contested = self.contested || (self.held && hit);
+        Self {
+            held: (self.held || hit) && !contested,
+            contested,
+            compare_first: self.held && hit,
+            compare_current: hit && contested,
+        }
+    }
+
+    action next(self) -> Competition {
+        any hit: Bool {
+            self.probe(hit)
+        }
+    }
+
+    fn no_shortcut_on_ties(self) -> Bool {
+        !(self.held && self.contested)
+        && (!self.compare_first || self.compare_current)
+        && (!self.compare_current || self.contested)
+    }
+}
+
+model bep_0003_competition {
+    init = Competition::init;
+    next = Competition::next;
+    invariants = [Competition::no_shortcut_on_ties];
+}

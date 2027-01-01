@@ -35,7 +35,7 @@ An unchanged v1 binding needs no comparison against itself. Fast scans verify mi
 
 The background verifier saves progress after each 4 GiB window. Restarting resumes from the last published window, and a second fast scan keeps that progress. The verifier can keep a previously verified piece without reading it again when all contributing paths still match their registered device, inode, size and modification time. Missing credit always requires a piece hash check before sharing.
 
-For a new, unbound v1 file over 64 MiB with just one exact-size candidate, a fast scan can use one verified nonzero piece to locate the file. Only that piece becomes available immediately. The remaining bytes, including shared boundaries, go into the durable background queue. A crash before that handoff leaves the whole file due for verification. Competing copies still get compared in full.
+For a new, unbound v1 file over 64 MiB, a fast scan can locate the file when exactly one same-size candidate passes the nonzero piece check. Only that piece becomes available immediately. The remaining bytes, including shared boundaries, go into the durable background queue. A crash before that handoff leaves the whole file due for verification. If two or more candidates pass, the server compares all of those copies in full to select the best one.
 
 For other new bindings and replacements in a large existing v1 layout, fast scans can verify just the pieces touching those files, including shared boundaries. Unrelated pieces keep their existing credit or pending checks. Moves and previously required full checks still verify the whole layout. Exhaustive scans retain their full search.
 
@@ -47,7 +47,7 @@ Checkpoints remember the mode across pauses and restarts. To switch one interrup
 
 To compare both modes locally, run `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_reconciliation_at_scale -- --nocapture`. The benchmark times reconciliation after registration, including SQLite and final verification. All 64 synthetic files have a matching size among 2,250 v1 entries. Both modes must credit the same four pieces.
 
-Use `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_known_binding_reconciliation -- --nocapture` to measure a 512 MiB existing binding. Substitute `compare_new_large_matches` to measure a first match. Both report foreground latency and total time through piece verification separately.
+Use `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_known_binding_reconciliation -- --nocapture` to measure a 512 MiB existing binding. Substitute `compare_new_large_matches` to measure a first match or `compare_equal_size_miss` to add a same-size file that fails the sample. Each reports foreground latency and total time through piece verification separately.
 
 Use `compare_many_registered_torrents` to time metadata loading with 2,500 unrelated torrents. Run `compare_large_fast_inventory` to measure two consecutive fast reconciliations over 567,585 synthetic catalog paths, 5,907 file entries and 103,242 pieces. Only 1,069 candidate files exist on disk. The test uses 4 KiB pieces to keep total payload near 200 MiB. These timings exclude discovery and registration.
 

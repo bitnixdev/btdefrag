@@ -12,7 +12,6 @@ pub(super) enum Plan {
         paths: HashMap<String, Vec<usize>>,
         files: HashMap<i64, Vec<usize>>,
         positions: Vec<usize>,
-        unique_sizes: HashSet<i64>,
     },
 }
 
@@ -42,52 +41,35 @@ impl Plan {
                 }
             }
         }
-        let mut unique_sizes = HashSet::new();
-        let mut duplicates = HashSet::new();
         let positions = candidates
             .iter()
             .enumerate()
             .filter_map(|(i, c)| {
-                if fast
-                    && !early
-                    && c.size > crate::db::own::discovery::EARLY_BYTES
-                    && index.contains_size(c.size)
-                    && !unique_sizes.insert(c.size)
-                {
-                    duplicates.insert(c.size);
-                }
                 (index.contains_size(c.size)
                     || files.contains_key(&c.file_id)
                     || paths.contains_key(&c.disk_path))
                 .then_some(i)
             })
             .collect();
-        unique_sizes.retain(|size| !duplicates.contains(size));
         Self::Sampled {
             index,
             paths,
             files,
             positions,
-            unique_sizes,
         }
     }
 
     /// A new slot can only have reached hits() through the exact-size
-    /// index. Never use a single piece to compare two possible sources.
-    pub(super) fn uncontested(&self, id: usize, slot: &MatchableTorrentFile) -> Option<u32> {
-        let Self::Sampled {
-            index,
-            unique_sizes,
-            ..
-        } = self
-        else {
+    /// index. Ranking decides whether any other candidate passed its probe.
+    pub(super) fn locating_piece(&self, id: usize, slot: &MatchableTorrentFile) -> Option<u32> {
+        let Self::Sampled { index, .. } = self else {
             return None;
         };
         if slot.meta_version != TorrentVersion::V1Only
             || slot.current_disk_path.is_some()
             || slot.bound_file_id.is_some()
             || slot.have_pieces != 0
-            || !unique_sizes.contains(&slot.size)
+            || slot.size <= crate::db::own::discovery::EARLY_BYTES
         {
             return None;
         }

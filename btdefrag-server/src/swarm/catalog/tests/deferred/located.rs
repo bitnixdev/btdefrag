@@ -247,10 +247,20 @@ async fn two_equal_size_hits_still_choose_the_more_complete_copy() -> Result<()>
     Ok(())
 }
 
-/// Compare first-time, uncontested v1 matches. Include the verification
-/// worker in the second timing and require an identical final bitmap.
+/// Time the foreground separately and require identical final bitmaps.
 #[tokio::test]
 async fn compare_new_large_matches() -> Result<()> {
+    compare_new(false).await
+}
+
+/// A second file of the same length fails the aligned nonzero sample.
+/// Its presence must not force a full ranking read of the winner.
+#[tokio::test]
+async fn compare_equal_size_miss() -> Result<()> {
+    compare_new(true).await
+}
+
+async fn compare_new(with_miss: bool) -> Result<()> {
     let (bytes, length) = if cfg!(debug_assertions) {
         (65 * MIB, MIB)
     } else {
@@ -260,10 +270,17 @@ async fn compare_new_large_matches() -> Result<()> {
     for fast in [false, true] {
         let tmp = TempDir::new()?;
         let (mut catalog, roots) = unbound(tmp.path(), bytes, length).await?;
+        if with_miss {
+            let mut miss = File::create(tmp.path().join("files").join("miss"))?;
+            miss.set_len(bytes as u64)?;
+            miss.seek(SeekFrom::Start((2 * length - 3) as u64))?;
+            miss.write_all(&vec![19; length as usize])?;
+        }
         let result = edits::register_with_mode(&mut catalog, &roots, fast).await?;
         let start = tokio::time::Instant::now();
         let stats = reconcile(&mut catalog, result).await?;
         let foreground = start.elapsed();
+        assert_eq!(stats.candidates_checked, 1 + u64::from(with_miss));
         if fast {
             assert_eq!(stats.pieces_checked, 1);
             assert_eq!(catalog.db.get_have_piece_indices(&TOPIC).await?, [2]);
@@ -272,11 +289,16 @@ async fn compare_new_large_matches() -> Result<()> {
             assert_eq!(stats.pieces_checked, (bytes / length + 1) as u32);
         }
         eprintln!(
-            "{} MiB new match, fast={fast}, foreground={foreground:?}, including verification={:?}",
+            "{} MiB new match, same-size miss={with_miss}, fast={fast}, foreground={foreground:?}, including verification={:?}",
             bytes / MIB,
             start.elapsed()
         );
         assert!(Deferred::status(&catalog.db).await?.is_none());
+        let layout = catalog
+            .db
+            .get_torrent_layout(&TOPIC, TorrentVersion::V1Only, length)
+            .await?;
+        assert!(layout.files[1].disk_path.ends_with("copy"));
         results.push(catalog.db.get_have_piece_indices(&TOPIC).await?);
     }
     assert_eq!(results[0], results[1]);

@@ -7,7 +7,9 @@ use futures::{StreamExt, stream};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 
+mod competition;
 mod plan;
+use competition::Competition;
 use plan::Plan;
 
 type Rank = (u8, u32);
@@ -22,6 +24,7 @@ struct Comparisons {
 }
 #[derive(Default)]
 struct Ranking {
+    samples: HashMap<usize, Competition>,
     best_by_target: HashMap<usize, (Rank, Vec<Hit>)>,
     tied_with_current: HashMap<usize, Vec<Hit>>,
     refresh_same_path: HashMap<usize, Hit>,
@@ -150,12 +153,7 @@ impl Search {
 }
 impl Comparisons {
     fn check(&self, range: Range<usize>) -> Report {
-        let Self {
-            search,
-            index,
-            current_ranks,
-            ranking,
-        } = self;
+        let Self { search, index, .. } = self;
         let mut report = Report::default();
         let Report {
             changes,
@@ -189,7 +187,6 @@ impl Comparisons {
                     continue;
                 }
             };
-            let path = PathBuf::from(&cand.disk_path);
             let hits = match index.hits(cand) {
                 Ok(hits) => hits,
                 Err(e) => {
@@ -245,115 +242,141 @@ impl Comparisons {
                     }
                     continue;
                 }
-                let outcome = if let Some(piece) = index.uncontested(target_id, &spec.slot) {
+                let due = if !early && let Some(piece) = index.locating_piece(target_id, &spec.slot)
+                {
                     changes.insert(cand_idx, before);
-                    MatchOutcome::Sampled { piece }
+                    self.ranking
+                        .lock()
+                        .expect("ranking poisoned")
+                        .samples
+                        .entry(target_id)
+                        .or_default()
+                        .hit(cand_idx, piece)
                 } else {
-                    match spec.proof.try_verify_path_sync(
-                        spec.slot.file_index,
-                        spec.slot.file_offset,
-                        spec.slot.size,
-                        &path,
-                    ) {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
+                    [None, Some(cand_idx)]
+                };
+                for source in due.into_iter().flatten() {
+                    // The first hit may be from an earlier worker. Recheck
+                    // its location before opening it for a full comparison.
+                    if source != cand_idx {
+                        let first = &search.candidates[source];
+                        if let Err(e) = first.check() {
                             io_errors.push(format!(
-                                "{}: candidate verification failed: {error}",
-                                cand.disk_path
+                                "{}: candidate verification failed: {e}",
+                                first.disk_path
                             ));
                             continue;
                         }
                     }
-                };
-                // A later page may contain a stronger partial or the
-                // neighboring bytes that decide a shared boundary.
-                if early && !outcome.is_complete() {
-                    continue;
+                    self.verify_hit(target_id, source, io_errors);
                 }
-                let Some(rank) = outcome.rank() else {
-                    continue;
-                };
-                // A missing binding can be relocated. Any other failed
-                // read leaves its rank unknown, not worse than a partial.
-                let Ok(current_rank) = *current_ranks[target_id].get_or_init(|| {
-                    let Some(path) = spec.slot.current_disk_path.as_deref() else {
-                        return Ok(None);
-                    };
-                    if path == cand.disk_path {
-                        return Ok(Some(rank));
-                    }
-                    match spec.proof.try_verify_path_sync(
-                        spec.slot.file_index,
-                        spec.slot.file_offset,
-                        spec.slot.size,
-                        std::path::Path::new(path),
-                    ) {
-                        Ok(outcome) => Ok(outcome.rank()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                        Err(e) => {
-                            io_errors
-                                .push(format!("{path}: bound candidate verification failed: {e}"));
-                            Err(())
-                        }
-                    }
-                }) else {
-                    continue;
-                };
-
-                // Only the in-memory decision is serialized. The incumbent
-                // and candidate disk reads above run outside this lock.
-                let mut ranking = ranking.lock().expect("ranking poisoned");
-                if let Some(cur) = current_rank {
-                    if rank < cur {
-                        continue;
-                    }
-                    if rank == cur {
-                        if spec.slot.current_disk_path.as_deref() == Some(cand.disk_path.as_str()) {
-                            // Same bound path became valid/repaired on disk while DB
-                            // piece state or non-Stopped swarm state is stale.
-                            if spec.slot.bound_file_id != Some(cand.file_id)
-                                || outcome.verified_pieces() > spec.slot.have_pieces
-                                || (!spec.is_active_swarm
-                                    && spec.slot.torrent_state != TorrentState::Stopped)
-                            {
-                                ranking
-                                    .refresh_same_path
-                                    .entry(target_id)
-                                    .and_modify(|hit| {
-                                        if cand_idx < hit.0 {
-                                            *hit = (cand_idx, outcome);
-                                        }
-                                    })
-                                    .or_insert((cand_idx, outcome));
-                            }
-                        } else if spec.has_shared_boundary
-                            && matches!(
-                                outcome,
-                                MatchOutcome::InteriorVerified { .. }
-                                    | MatchOutcome::Partial { .. }
-                            )
-                            && spec.slot.total_pieces > 0
-                            && spec.slot.have_pieces < spec.slot.total_pieces
-                        {
-                            ranking
-                                .tied_with_current
-                                .entry(target_id)
-                                .or_default()
-                                .push((cand_idx, outcome));
-                        }
-                        continue;
-                    }
-                }
-
-                ranking.consider(
-                    target_id,
-                    rank,
-                    (cand_idx, outcome),
-                    spec.has_shared_boundary,
-                );
             }
         }
         report
+    }
+
+    fn verify_hit(&self, target_id: usize, cand_idx: usize, io_errors: &mut Vec<String>) {
+        let spec = &self.search.metas[target_id];
+        let cand = &self.search.candidates[cand_idx];
+        let outcome = match spec.proof.try_verify_path_sync(
+            spec.slot.file_index,
+            spec.slot.file_offset,
+            spec.slot.size,
+            std::path::Path::new(&cand.disk_path),
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                io_errors.push(format!(
+                    "{}: candidate verification failed: {error}",
+                    cand.disk_path
+                ));
+                return;
+            }
+        };
+        // A later page may contain a stronger partial or the
+        // neighboring bytes that decide a shared boundary.
+        if self.search.early && !outcome.is_complete() {
+            return;
+        }
+        let Some(rank) = outcome.rank() else {
+            return;
+        };
+        // A missing binding can be relocated. Any other failed
+        // read leaves its rank unknown, not worse than a partial.
+        let Ok(current_rank) = *self.current_ranks[target_id].get_or_init(|| {
+            let Some(path) = spec.slot.current_disk_path.as_deref() else {
+                return Ok(None);
+            };
+            if path == cand.disk_path {
+                return Ok(Some(rank));
+            }
+            match spec.proof.try_verify_path_sync(
+                spec.slot.file_index,
+                spec.slot.file_offset,
+                spec.slot.size,
+                std::path::Path::new(path),
+            ) {
+                Ok(outcome) => Ok(outcome.rank()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => {
+                    io_errors.push(format!("{path}: bound candidate verification failed: {e}"));
+                    Err(())
+                }
+            }
+        }) else {
+            return;
+        };
+
+        // Only the in-memory decision is serialized. The incumbent
+        // and candidate disk reads above run outside this lock.
+        let mut ranking = self.ranking.lock().expect("ranking poisoned");
+        if let Some(cur) = current_rank {
+            if rank < cur {
+                return;
+            }
+            if rank == cur {
+                if spec.slot.current_disk_path.as_deref() == Some(cand.disk_path.as_str()) {
+                    // Same bound path became valid/repaired on disk while DB
+                    // piece state or non-Stopped swarm state is stale.
+                    if spec.slot.bound_file_id != Some(cand.file_id)
+                        || outcome.verified_pieces() > spec.slot.have_pieces
+                        || (!spec.is_active_swarm
+                            && spec.slot.torrent_state != TorrentState::Stopped)
+                    {
+                        ranking
+                            .refresh_same_path
+                            .entry(target_id)
+                            .and_modify(|hit| {
+                                if cand_idx < hit.0 {
+                                    *hit = (cand_idx, outcome);
+                                }
+                            })
+                            .or_insert((cand_idx, outcome));
+                    }
+                } else if spec.has_shared_boundary
+                    && matches!(
+                        outcome,
+                        MatchOutcome::InteriorVerified { .. } | MatchOutcome::Partial { .. }
+                    )
+                    && spec.slot.total_pieces > 0
+                    && spec.slot.have_pieces < spec.slot.total_pieces
+                {
+                    ranking
+                        .tied_with_current
+                        .entry(target_id)
+                        .or_default()
+                        .push((cand_idx, outcome));
+                }
+                return;
+            }
+        }
+
+        ranking.consider(
+            target_id,
+            rank,
+            (cand_idx, outcome),
+            spec.has_shared_boundary,
+        );
     }
 }
 impl Ranking {
@@ -391,12 +414,15 @@ impl Ranking {
     }
     fn choose(self) -> Vec<(usize, TargetSelection)> {
         let Self {
+            samples,
             best_by_target,
             tied_with_current,
             refresh_same_path,
-            ..
         } = self;
-        let mut out: Vec<(usize, TargetSelection)> = Vec::new();
+        let mut out: Vec<_> = samples
+            .into_iter()
+            .filter_map(|(id, contest)| Some((id, contest.single()?)))
+            .collect();
         let mut seen_targets = std::collections::HashSet::new();
 
         for (target_id, (_rank, mut cands)) in best_by_target {

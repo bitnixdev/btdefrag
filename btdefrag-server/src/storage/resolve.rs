@@ -50,8 +50,8 @@ impl MatchOutcome {
             Self::Complete { verified, .. } => Some((3, verified)),
             Self::InteriorVerified { verified, .. } => Some((2, verified)),
             Self::Partial { verified, .. } => Some((1, verified)),
-            Self::Sampled { .. } => Some((1, 1)),
-            Self::Mismatch | Self::Unverifiable => None,
+            // One sample can locate a copy but cannot rank competing sources.
+            Self::Sampled { .. } | Self::Mismatch | Self::Unverifiable => None,
         }
     }
 
