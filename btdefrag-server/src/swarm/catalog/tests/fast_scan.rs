@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::{Value, json};
 
+mod previous;
+
 const TOPIC: [u8; 20] = [71; 20];
 
 async fn fixture() -> Result<SeedCatalog> {
@@ -131,7 +133,7 @@ async fn comparisons() -> Result<Vec<Value>> {
         assert_eq!(pieces.contains(&1), expected && sample);
         assert!(!pieces.contains(&0));
         events.push(
-            json!({"action":"compare","args":[fast,bound,exact,sample,verified],
+            json!({"action":"compare","args":[fast,bound,false,exact,sample,verified],
             "state":{"inspected":stats.candidates_total>0,"selected":selected,"verified":verified,"credited":credited}}),
         );
         if fast && !expected {
@@ -271,7 +273,9 @@ async fn a_disappearing_upgrade_keeps_the_bound_copy_eligible_for_verification()
 #[tokio::test]
 #[ignore = "requires spock"]
 async fn spock_bep_0003_scan() -> Result<()> {
-    crate::bep::conformance::trace_model("bep_0003_scan", 3, comparisons().await?);
+    let mut trace = comparisons().await?;
+    trace.extend(previous::edited().await?);
+    crate::bep::conformance::trace_model("bep_0003_scan", 3, trace);
     Ok(())
 }
 

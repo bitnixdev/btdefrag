@@ -4,6 +4,7 @@ mod coverage;
 mod detach;
 pub(crate) mod discovery;
 mod edits;
+pub(crate) use edits::PreviousPaths;
 mod library;
 pub(crate) mod matching;
 pub(crate) mod memberships;
@@ -36,19 +37,22 @@ struct SlotLayout<'a> {
     meta_version: TorrentVersion,
     torrent_state: TorrentState,
 }
-/// The same three ways a disk copy can reach a fast comparison.
-/// Keep borrowed paths for exact checks even on a very large scan.
+/// Use the same keys as the fast comparison plan and borrow candidate paths.
 struct FastTargets<'a> {
     sizes: HashSet<i64>,
     ids: HashSet<i64>,
     paths: HashSet<&'a str>,
+    previous: &'a PreviousPaths,
 }
 
 impl FastTargets<'_> {
-    fn includes(&self, size: i64, id: Option<i64>, path: Option<&str>) -> bool {
+    fn includes(&self, slot: (&[u8], i32), size: i64, id: Option<i64>, path: Option<&str>) -> bool {
         self.sizes.contains(&size)
             || id.is_some_and(|i| self.ids.contains(&i))
-            || path.is_some_and(|p| self.paths.contains(p))
+            || match path {
+                Some(path) => self.paths.contains(path),
+                None => self.previous.includes(slot, &self.paths),
+            }
     }
 }
 
@@ -765,11 +769,13 @@ impl OwnDb {
     pub(crate) async fn fast_matchable_files(
         &self,
         candidates: &[matching::ScanCandidate],
+        previous: &PreviousPaths,
     ) -> Result<Vec<MatchableTorrentFile>> {
         let targets = FastTargets {
             sizes: candidates.iter().map(|c| c.size).collect(),
             ids: candidates.iter().map(|c| c.file_id).collect(),
             paths: candidates.iter().map(|c| c.disk_path.as_str()).collect(),
+            previous,
         };
         self.select_slots(SlotSelection::Fast(&targets)).await
     }
@@ -801,6 +807,7 @@ impl OwnDb {
                     UNION ALL SELECT f.info_hash FROM file_locations l
                         CROSS JOIN torrent_files f ON f.disk_path=l.path
                         WHERE l.file_id IN (SELECT value FROM json_each(?2))
+                    UNION ALL SELECT info_hash FROM scan_previous_paths WHERE run_id=?3
                  ) AND",
                 "",
             ),
@@ -823,7 +830,10 @@ impl OwnDb {
                 .bind(discovery::EARLY_BYTES);
         } else if let SlotSelection::Fast(targets) = selection {
             use sqlx::types::Json;
-            query = query.bind(Json(&targets.sizes)).bind(Json(&targets.ids));
+            query = query
+                .bind(Json(&targets.sizes))
+                .bind(Json(&targets.ids))
+                .bind(targets.previous.run);
         }
         let torrents = query
             .fetch_all(&self.pool)
@@ -959,7 +969,12 @@ impl OwnDb {
             }
             let current_disk_path = disk_path.filter(|p| !p.is_empty());
             if let SlotSelection::Fast(targets) = selection
-                && !targets.includes(size, bound_file_id, current_disk_path.as_deref())
+                && !targets.includes(
+                    (info_hash, file_index),
+                    size,
+                    bound_file_id,
+                    current_disk_path.as_deref(),
+                )
             {
                 continue;
             }
@@ -1629,11 +1644,11 @@ impl OwnDb {
     pub(crate) async fn scan_inputs<'a>(
         &self,
         seen: &'a [(i64, String)],
-        fast: bool,
+        fast_run: Option<i64>,
     ) -> Result<std::borrow::Cow<'a, [(i64, String)]>> {
-        if !fast || seen.len() <= Self::SCAN_PAGE {
+        let Some(run) = fast_run.filter(|_| seen.len() > Self::SCAN_PAGE) else {
             return Ok(seen.into());
-        }
+        };
         let ids = sqlx::query_scalar::<_, i64>(
             "SELECT id FROM managed_files
              WHERE size IN (SELECT size FROM torrent_files WHERE size>0 AND is_padding=0)
@@ -1641,8 +1656,11 @@ impl OwnDb {
                  JOIN torrent_files f USING(info_hash,file_index)
              UNION ALL SELECT l.file_id FROM torrent_files f CROSS JOIN file_locations l
                  WHERE f.disk_path IS NOT NULL AND f.disk_path<>'' AND l.path=f.disk_path
+             UNION ALL SELECT l.file_id FROM scan_previous_paths p CROSS JOIN file_locations l
+                 WHERE p.run_id=? AND l.path=p.path
              LIMIT ?",
         )
+        .bind(run)
         .bind(seen.len() as i64)
         .fetch_all(&self.pool)
         .await?;
@@ -3364,14 +3382,14 @@ mod tests {
             seen[i * 1366] = row.clone();
         }
         assert!(matches!(
-            db.scan_inputs(&seen, false).await?,
+            db.scan_inputs(&seen, None).await?,
             Cow::Borrowed(_)
         ));
         assert!(matches!(
-            db.scan_inputs(&seen[..12], true).await?,
+            db.scan_inputs(&seen[..12], Some(0)).await?,
             Cow::Borrowed(_)
         ));
-        let selected = db.scan_inputs(&seen, true).await?;
+        let selected = db.scan_inputs(&seen, Some(0)).await?;
         assert_eq!(&*selected, keep);
         let previous = db.find_managed_files_for_scanned(&selected).await?;
         // Compare the prefiltered slots against the full layout for every
@@ -3398,7 +3416,8 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>();
             assert_eq!(
-                db.fast_matchable_files(&candidates).await?,
+                db.fast_matchable_files(&candidates, &PreviousPaths::default())
+                    .await?,
                 expected,
                 "mask={mask}"
             );
@@ -3411,9 +3430,13 @@ mod tests {
             .find_managed_files_for_scanned(&[(bound, "/alias".to_string())])
             .await?;
         assert_eq!(alias.len(), 1);
-        assert!(db.fast_matchable_files(&alias).await?.is_empty());
+        assert!(
+            db.fast_matchable_files(&alias, &PreviousPaths::default())
+                .await?
+                .is_empty()
+        );
         db.delete_torrent(&topic).await?;
-        let next = db.scan_inputs(&seen, true).await?;
+        let next = db.scan_inputs(&seen, Some(0)).await?;
         assert!(next.is_empty());
         assert!(!db.scanned_candidates_current(&next, &previous).await?);
         Ok(())

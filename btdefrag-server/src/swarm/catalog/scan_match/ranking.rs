@@ -242,8 +242,7 @@ impl Comparisons {
                     }
                     continue;
                 }
-                let due = if !early && let Some(piece) = index.locating_piece(target_id, &spec.slot)
-                {
+                let due = if !early && let Some(piece) = index.locating_piece(target_id, spec) {
                     changes.insert(cand_idx, before);
                     self.ranking
                         .lock()

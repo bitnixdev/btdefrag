@@ -76,6 +76,11 @@ pub(in crate::swarm) struct Reconciliation {
 }
 
 impl Reconciliation {
+    fn fast_run(&self) -> Option<i64> {
+        let run = self.result.pending.as_ref()?;
+        (run.fast && !self.early).then(|| run.progress().0)
+    }
+
     pub(in crate::swarm) async fn early(
         run: crate::db::own::discovery::Discovery,
         files: Vec<(i64, String)>,
@@ -132,6 +137,7 @@ impl Evidence {
 struct TargetMeta {
     info_hash: Topic,
     slot: MatchableTorrentFile,
+    previous_path: Option<String>,
     excluded: Option<Arc<Excluded>>,
     proof: Arc<CandidateProof>,
     is_active_swarm: bool,
@@ -332,17 +338,16 @@ impl SeedCatalog {
     ) -> impl Future<Output = Result<Snapshot>> + Send + 'static + use<> {
         let db = self.db.clone();
         let seen = Arc::clone(&pass.seen);
+        let fast_run = pass.fast_run();
         let scope = if pass.early {
             snapshot::Scope::Early
-        } else if pass.result.pending.as_ref().is_some_and(|run| run.fast) {
-            snapshot::Scope::Fast
+        } else if let Some(run) = fast_run {
+            snapshot::Scope::Fast(run)
         } else {
             snapshot::Scope::Exhaustive
         };
         async move {
-            let inputs = db
-                .scan_inputs(&seen, scope == snapshot::Scope::Fast)
-                .await?;
+            let inputs = db.scan_inputs(&seen, fast_run).await?;
             Snapshot::load(&db, &inputs, scope).await
         }
     }
@@ -383,6 +388,7 @@ impl SeedCatalog {
             });
             metas.push(TargetMeta {
                 info_hash: hash_arr,
+                previous_path: target.previous_path,
                 is_active_swarm: self.active_swarms.contains_key(&hash_arr),
                 has_shared_boundary: proof.has_shared_boundary(
                     entry.file_index,
@@ -425,7 +431,7 @@ impl SeedCatalog {
     ) -> impl Future<Output = Result<Option<Evidence>>> + Send + 'static + use<> {
         let db = self.db.clone();
         let seen = Arc::clone(&pass.seen);
-        let fast = !pass.early && pass.result.pending.as_ref().is_some_and(|run| run.fast);
+        let fast = pass.fast_run();
         async move {
             let inputs = db.scan_inputs(&seen, fast).await?;
             if !db

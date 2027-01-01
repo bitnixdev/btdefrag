@@ -33,7 +33,12 @@ impl Plan {
         let mut files = HashMap::<_, Vec<_>>::new();
         if !early {
             for (id, meta) in metas.iter().enumerate() {
-                if let Some(path) = &meta.slot.current_disk_path {
+                if let Some(path) = meta
+                    .slot
+                    .current_disk_path
+                    .as_ref()
+                    .or(meta.previous_path.as_ref())
+                {
                     paths.entry(path.clone()).or_default().push(id);
                 }
                 if let Some(file_id) = meta.slot.bound_file_id {
@@ -59,13 +64,15 @@ impl Plan {
         }
     }
 
-    /// A new slot can only have reached hits() through the exact-size
-    /// index. Ranking decides whether any other candidate passed its probe.
-    pub(super) fn locating_piece(&self, id: usize, slot: &MatchableTorrentFile) -> Option<u32> {
+    /// Only slots reached exclusively through the sample index qualify.
+    /// A previous path can bypass the probe, so compare those copies in full.
+    pub(super) fn locating_piece(&self, id: usize, meta: &TargetMeta) -> Option<u32> {
         let Self::Sampled { index, .. } = self else {
             return None;
         };
+        let slot = &meta.slot;
         if slot.meta_version != TorrentVersion::V1Only
+            || meta.previous_path.is_some()
             || slot.current_disk_path.is_some()
             || slot.bound_file_id.is_some()
             || slot.have_pieces != 0

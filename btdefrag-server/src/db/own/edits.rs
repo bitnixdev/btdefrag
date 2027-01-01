@@ -168,6 +168,55 @@ pub(crate) struct VerifiedAlternates {
     copies: Copies,
 }
 
+/// A hint is scoped to the scan which withdrew the path. A membership or
+/// piece credit must be earned afresh, even after recovery of that scan.
+#[derive(Default)]
+pub(crate) struct PreviousPaths {
+    pub(super) run: i64,
+    paths: HashMap<([u8; 20], i32), String>,
+}
+
+impl PreviousPaths {
+    pub(super) fn includes(
+        &self,
+        slot: (&[u8], i32),
+        paths: &std::collections::HashSet<&str>,
+    ) -> bool {
+        let Ok(topic) = <[u8; 20]>::try_from(slot.0) else {
+            return false;
+        };
+        self.paths
+            .get(&(topic, slot.1))
+            .is_some_and(|path| paths.contains(path.as_str()))
+    }
+
+    pub(crate) fn take(&mut self, topic: [u8; 20], file: i32) -> Option<String> {
+        self.paths.remove(&(topic, file))
+    }
+}
+
+impl OwnDb {
+    pub(crate) async fn previous_paths(&self, run: i64) -> Result<PreviousPaths> {
+        let rows = sqlx::query_as::<_, (Vec<u8>, i32, String)>(
+            "SELECT p.info_hash,p.file_index,p.path FROM scan_previous_paths p
+             JOIN torrent_files f USING(info_hash,file_index)
+             WHERE p.run_id=? AND COALESCE(f.disk_path,'')=''",
+        )
+        .bind(run)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut paths = HashMap::with_capacity(rows.len());
+        for (hash, index, path) in rows {
+            let topic = hash
+                .as_slice()
+                .try_into()
+                .context("invalid former binding")?;
+            paths.insert((topic, index), path);
+        }
+        Ok(PreviousPaths { run, paths })
+    }
+}
+
 impl VerifiedAlternates {
     async fn replacement(
         &self,
@@ -419,6 +468,20 @@ impl OwnDb {
                 .execute(&mut *tx)
                 .await?;
             } else {
+                if let Copies::Alternates(Some(run)) = proofs.copies {
+                    sqlx::query(
+                        "INSERT INTO scan_previous_paths(run_id,info_hash,file_index,path)
+                         SELECT r.id,f.info_hash,f.file_index,f.disk_path
+                         FROM scan_runs r JOIN torrent_files f ON f.info_hash=?2 AND f.file_index=?3
+                         WHERE r.id=?1 AND r.fast=1 AND r.retired=0 AND f.size>0 AND f.disk_path<>''
+                         ON CONFLICT(run_id,info_hash,file_index) DO UPDATE SET path=excluded.path",
+                    )
+                    .bind(run)
+                    .bind(hash.as_slice())
+                    .bind(file_index)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 let member_ids = sqlx::query_scalar::<_, i64>(
                     "SELECT file_id FROM torrent_memberships
                      WHERE info_hash = ?1 AND file_index = ?2",

@@ -27,6 +27,8 @@ Both modes register files by content and verify pieces before sharing. **Exhaust
 
 Choose **Fast scan** in Activity, run `btdefrag scan --fast /data/media`, or send `{"path":"/data/media","fast":true}` to `POST /api/scan`. Fast scans check known bindings and look for new copies of the exact expected size. Use an exhaustive scan to recover unfamiliar partial copies, including exact-size copies with a damaged sample. A fast miss never suppresses that later search.
 
+If an edit breaks a binding, the scan withdraws the old piece credit. When no alternate copy can take over, a fast scan remembers the former path for that file entry until the scan finishes. It checks that copy even if its size changed or its sample was damaged. Only pieces that pass verification become available again.
+
 Upgrade the server before using a newer CLI. An older server can ignore the new option and run an exhaustive scan. During reconciliation, check `pipeline.matching.fast` in `GET /api/scans/status`.
 
 Fast scans use file sizes, known file identities and bound paths to narrow the search before loading piece hashes. For v1, a file can start inside a piece. With 16 MiB pieces and a file starting 3 MiB into a piece, the first independent sample starts 13 MiB into the file. The server groups matching sizes and byte ranges so one read can screen multiple entries. It skips known zero pieces when possible. A v2 file can use its stored Merkle root. A hit still requires verification, including both proofs for hybrids. A file entirely inside a shared piece needs other evidence to be identified independently.

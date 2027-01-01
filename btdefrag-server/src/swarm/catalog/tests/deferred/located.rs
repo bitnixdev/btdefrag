@@ -221,6 +221,49 @@ async fn recover() -> Result<Vec<Value>> {
 }
 
 #[tokio::test]
+async fn a_resumed_edit_must_not_advertise_the_old_sample() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (mut catalog, roots) = unbound(tmp.path(), 65 * MIB, MIB).await?;
+    let path = tmp.path().join("files/copy");
+    let mut file = File::options().write(true).open(&path)?;
+    file.seek(SeekFrom::Start((3 * MIB - 3) as u64))?;
+    file.write_all(&vec![77; MIB as usize])?;
+    drop(file);
+    let result = edits::register_with_mode(&mut catalog, &roots, true).await?;
+    reconcile(&mut catalog, result).await?;
+    finish_background(&mut catalog).await?;
+    assert_eq!(
+        catalog.db.get_have_piece_indices(&TOPIC).await?,
+        (1..65).collect::<Vec<_>>()
+    );
+
+    // Change one byte in the original sample and another in a later
+    // piece. Neither can retain credit after this scan restarts.
+    let mut file = File::options().write(true).open(&path)?;
+    for piece in [2, 25] {
+        file.seek(SeekFrom::Start((piece * MIB - 3) as u64))?;
+        file.write_all(&[93])?;
+    }
+    drop(file);
+    let edited = edits::register_with_mode(&mut catalog, &roots, true).await?;
+    assert!(catalog.db.get_have_piece_indices(&TOPIC).await?.is_empty());
+    let run = edited.pending.as_ref().unwrap().progress().0;
+    drop(edited);
+    drop(catalog);
+
+    let mut catalog = open(tmp.path()).await?;
+    let resumed = edits::register_with_mode(&mut catalog, &roots, true).await?;
+    assert_eq!(resumed.pending.as_ref().unwrap().progress().0, run);
+    reconcile(&mut catalog, resumed).await?;
+    let have = catalog.db.get_have_piece_indices(&TOPIC).await?;
+    assert_eq!(
+        have,
+        (1..65).filter(|i| ![2, 25].contains(i)).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn two_equal_size_hits_still_choose_the_more_complete_copy() -> Result<()> {
     let tmp = TempDir::new()?;
     let (mut catalog, roots) = unbound(tmp.path(), 65 * MIB, MIB).await?;

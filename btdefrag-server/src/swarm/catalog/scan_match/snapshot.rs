@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
     Early,
-    Fast,
+    Fast(i64),
     Exhaustive,
 }
 
@@ -25,6 +25,7 @@ pub(in crate::swarm) struct Snapshot {
 pub(super) struct Target {
     pub(super) info_hash: Topic,
     pub(super) slot: MatchableTorrentFile,
+    pub(super) previous_path: Option<String>,
     pub(super) proof: Arc<CandidateProof>,
 }
 fn complete(entry: &MatchableTorrentFile) -> bool {
@@ -82,12 +83,16 @@ impl Snapshot {
             return Ok(Self::default());
         }
         let early = scope == Scope::Early;
+        let mut previous = crate::db::own::PreviousPaths::default();
         let matchable = match scope {
             Scope::Early => {
                 let sizes = candidates.iter().map(|c| c.size).collect::<Vec<_>>();
                 db.matchable_files(Some(&sizes)).await?
             }
-            Scope::Fast => db.fast_matchable_files(&candidates).await?,
+            Scope::Fast(run) => {
+                previous = db.previous_paths(run).await?;
+                db.fast_matchable_files(&candidates, &previous).await?
+            }
             Scope::Exhaustive => db.list_matchable_torrent_files().await?,
         };
         if matchable.is_empty() {
@@ -232,6 +237,7 @@ impl Snapshot {
             dependencies.insert(hash_arr);
             targets.push(Target {
                 info_hash: hash_arr,
+                previous_path: previous.take(hash_arr, entry.file_index),
                 slot: entry,
                 proof: Arc::clone(proof),
             });

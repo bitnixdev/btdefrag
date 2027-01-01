@@ -1,5 +1,6 @@
 // Size, bound identity or path can select a layout before reading
-// piece metadata. A sample can select a disk file for verification.
+// piece metadata. A former binding removed by this scan can select
+// that exact path for verification, even after a failed sample.
 // Credit for another piece still requires its own proof.
 struct Scan {
     inspected: Bool,
@@ -17,22 +18,24 @@ impl Scan {
         self,
         fast: Bool,
         bound: Bool,
+        former: Bool,
         exact: Bool,
         sample: Bool,
         verified: Bool
     ) -> Scan {
-        let inspected = !fast || bound || exact;
-        let selected = inspected && (!fast || bound || sample);
+        let inspected = !fast || bound || former || exact;
+        let selected = !fast || bound || (exact && sample) || (former && (sample || verified));
         Self { inspected, selected, verified, credited: selected && verified }
     }
 
     action next(self) -> Scan {
         any fast: Bool,
         bound: Bool,
+        former: Bool,
         exact: Bool,
         sample: Bool,
         verified: Bool {
-            self.compare(fast, bound, exact, sample, verified)
+            self.compare(fast, bound, former, exact, sample, verified)
         }
     }
 
