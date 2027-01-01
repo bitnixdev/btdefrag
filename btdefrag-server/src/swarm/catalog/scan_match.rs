@@ -5,8 +5,8 @@ use crate::db::own::{
     MatchableTorrentFile,
     discovery::Refresh,
     matching::{
-        ChangeTime, CheckedRanges, Confirmed, Neighbors, Rechecked, Relocation, ScanCandidate,
-        VerificationRead, WholeFile,
+        ChangeTime, CheckedRanges, Confirmed, Deferred, Neighbors, Rechecked, Relocation,
+        ScanCandidate, VerificationRead, WholeFile,
     },
 };
 use crate::storage::scan::MatchActivity;
@@ -331,7 +331,11 @@ impl SeedCatalog {
         let db = self.db.clone();
         let seen = Arc::clone(&pass.seen);
         let early = pass.early;
-        async move { Snapshot::load(&db, &seen, early).await }
+        let fast = !early && pass.result.pending.as_ref().is_some_and(|run| run.fast);
+        async move {
+            let inputs = db.scan_inputs(&seen, fast).await?;
+            Snapshot::load(&db, &inputs, early).await
+        }
     }
 
     pub(in crate::swarm) fn prepare_snapshot(
@@ -412,9 +416,11 @@ impl SeedCatalog {
     ) -> impl Future<Output = Result<Option<Evidence>>> + Send + 'static + use<> {
         let db = self.db.clone();
         let seen = Arc::clone(&pass.seen);
+        let fast = !pass.early && pass.result.pending.as_ref().is_some_and(|run| run.fast);
         async move {
+            let inputs = db.scan_inputs(&seen, fast).await?;
             if !db
-                .scanned_candidates_current(&seen, &evidence.candidates)
+                .scanned_candidates_current(&inputs, &evidence.candidates)
                 .await?
             {
                 return Ok(None);
@@ -775,6 +781,42 @@ impl SeedCatalog {
         activity: MatchActivity,
     ) -> impl Future<Output = Result<Option<Rechecked>>> + Send + 'static + use<> {
         Rechecked::track(self.db.clone(), topic, self.capacity.clone(), activity)
+    }
+
+    /// One read may finish while a foreground scan owns the catalog.
+    /// The actor requests the final stamp check when ready to publish.
+    pub(in crate::swarm) fn background_check(
+        &self,
+        wake: Arc<tokio::sync::Notify>,
+    ) -> impl Future<Output = (Deferred, Result<Rechecked>)> + Send + 'static + use<> {
+        let db = self.db.clone();
+        let capacity = self.capacity.clone();
+        async move {
+            loop {
+                match Deferred::wait(&db, &wake).await {
+                    Ok(job) => return (job, job.read(db, capacity).await),
+                    Err(error) => {
+                        warn!("failed to load pending piece checks: {error:#}");
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::swarm) async fn publish_background(
+        &mut self,
+        (job, proof): (Deferred, Result<Confirmed>),
+    ) -> Result<()> {
+        let outcome = async {
+            let refresh = Refresh::inline(job.topic);
+            let read = self.publish_check(&refresh, Some(proof?)).await?;
+            anyhow::ensure!(read == VerificationRead::Complete, "interrupted piece read");
+            Ok(())
+        }
+        .await;
+        job.record(&self.db, outcome.is_ok()).await?;
+        outcome
     }
 
     pub(in crate::swarm) async fn publish_check(

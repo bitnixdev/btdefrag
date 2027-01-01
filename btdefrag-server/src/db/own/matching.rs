@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use sqlx::{SqliteConnection, types::Json};
 use std::os::unix::fs::MetadataExt;
 mod neighbors;
-pub(crate) use neighbors::{Confirmed, Neighbors, Rechecked, VerificationRead};
+pub(crate) use neighbors::{Confirmed, Deferred, Neighbors, Rechecked, VerificationRead};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChangeTime(i64, i64);
@@ -307,7 +307,7 @@ impl CheckedCandidate {
         db: &OwnDb,
         slot: &super::MatchableTorrentFile,
         run: Option<&super::discovery::Discovery>,
-    ) -> Result<(super::discovery::Refresh, bool)> {
+    ) -> Result<()> {
         let run = run.context("missing scan for recheck")?;
         ensure!(
             slot.bound_file_id == Some(self.0.file_id)
@@ -317,11 +317,12 @@ impl CheckedCandidate {
         let mut writer = db.scan_writer().await?;
         let mut tx = writer.begin().await?;
         self.0.guard_binding(&mut tx, slot, Some(run)).await?;
-        let refresh = run
-            .queue_refresh(&mut tx, slot.info_hash.as_slice().try_into()?)
-            .await?;
+        let topic = slot.info_hash.as_slice().try_into()?;
+        if !run.fast || !Deferred::enqueue(&mut tx, topic).await? {
+            run.queue_refresh(&mut tx, topic).await?;
+        }
         tx.commit().await?;
-        Ok((refresh, false))
+        Ok(())
     }
 
     pub(crate) async fn bind(

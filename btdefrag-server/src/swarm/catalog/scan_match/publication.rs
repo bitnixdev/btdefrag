@@ -41,16 +41,19 @@ impl Winner<'_> {
             slot.to_mut().torrent_state = TorrentState::Registered;
         }
         let result = match checked {
-            Ok(location) if outcome.is_none() => {
-                location
-                    .recheck(db, &slot, pass.result.pending.as_ref())
-                    .await
-            }
-            Ok(location) => location.bind(db, &slot, pass.result.pending.as_ref()).await,
+            Ok(location) if outcome.is_none() => location
+                .recheck(db, &slot, pass.result.pending.as_ref())
+                .await
+                .map(|()| None),
+            Ok(location) => location
+                .bind(db, &slot, pass.result.pending.as_ref())
+                .await
+                .map(Some),
             Err(error) => Err(error),
         };
         let refresh = match result {
-            Ok((refresh, empty)) => {
+            Ok(None) => return,
+            Ok(Some((refresh, empty))) => {
                 if empty {
                     downgraded.insert(meta.info_hash);
                 }

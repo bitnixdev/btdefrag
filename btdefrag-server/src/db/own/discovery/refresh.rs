@@ -16,6 +16,12 @@ impl Discovery {
         tx: &mut SqliteConnection,
         topic: [u8; 20],
     ) -> Result<Refresh> {
+        // A required full check supersedes any optional coverage for this
+        // topic. Fence a read already in flight in this same transaction.
+        sqlx::query("DELETE FROM deferred_piece_checks WHERE info_hash=?")
+            .bind(topic.as_slice())
+            .execute(&mut *tx)
+            .await?;
         let id = sqlx::query_scalar(
             "INSERT OR REPLACE INTO scan_refreshes(run_id,info_hash) VALUES(?,?) RETURNING id",
         )

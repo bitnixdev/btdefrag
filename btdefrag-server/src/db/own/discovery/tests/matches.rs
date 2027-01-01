@@ -20,10 +20,19 @@ async fn refresh_pages_coalesce_and_never_skip_the_next_generation() -> Result<(
         topics.push(meta.info_hash);
     }
     let mut tx = db.pool.begin().await?;
+    sqlx::query("INSERT INTO deferred_piece_checks(info_hash) VALUES(?)")
+        .bind(topics[0].as_slice())
+        .execute(&mut *tx)
+        .await?;
     for &topic in &topics {
         run.queue_refresh(&mut tx, topic).await?;
     }
     tx.commit().await?;
+    assert!(
+        crate::db::own::matching::Deferred::status(&db)
+            .await?
+            .is_none()
+    );
     let (cursor, page) = run.refresh_page(None).await?;
     assert_eq!(page.len(), 32);
     let mut tx = db.pool.begin().await?;

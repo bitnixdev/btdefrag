@@ -2060,12 +2060,44 @@ fn settings_route_renders_and_manages_tracker_list_urls() {
 }
 
 #[test]
+fn background_checks_remain_visible_after_scan_completion_and_restart() {
+    for phase in ["done", "background"] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, Route::Activity, (390., 1040.), None);
+        let mut activity = empty_activity();
+        Arc::make_mut(&mut activity).scan = Some(
+            ScanStatusSummary {
+                phase: phase.into(),
+                background: Some(btdefrag_web_types::BackgroundVerification {
+                    pending: 2,
+                    pieces_remaining: 1007,
+                    retrying: 1,
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        assert!(fake.reply_next_activity(Ok(activity)));
+        let _ = rt.frame(0.032);
+        let tree = rt.accessibility_json().to_string();
+        assert!(
+            tree.contains("Background verification")
+                && tree.contains("1,007 pieces left to check")
+                && tree.contains("1 job waiting to retry")
+        );
+        assert!(!tree.contains("Pause scan"));
+        clear_event_subscription();
+    }
+}
+
+#[test]
 fn finished_scans_reveal_every_reported_message_and_keep_the_full_error_count() {
     let fake = FakeBackend::new();
     let mut rt = boot_runtime(&fake, Route::Activity, (390., 1040.), None);
     let mut activity = empty_activity();
     Arc::make_mut(&mut activity).scan = Some(
         ScanStatusSummary {
+            background: None,
             active: false,
             phase: "done".into(),
             path: "/srv".into(),
@@ -2107,6 +2139,7 @@ fn scans_only_show_a_fraction_while_the_total_is_known_and_registration_is_open(
         let mut activity = empty_activity();
         Arc::make_mut(&mut activity).scan = Some(
             ScanStatusSummary {
+                background: None,
                 active: true,
                 phase: "registering".into(),
                 path: "/srv/iso".into(),
@@ -2204,6 +2237,7 @@ fn scan_composer_dispatches_scan_and_renders_progress() {
         pending: Vec::new(),
         downloads: Vec::new(),
         scan: Some(ScanStatusSummary {
+            background: None,
             pipeline: Some(btdefrag_web_types::ScanPipeline {
                 run_id: Some(9),
                 discovery_complete: true,
@@ -2430,6 +2464,7 @@ fn file_library_shows_stalled_registration_while_discovery_advances() {
                 recovery_issue: Some(btdefrag_web_types::ScanRootIssue::Changed),
             });
         Arc::make_mut(&mut page).scan = Some(ScanStatusSummary {
+            background: None,
             pipeline: Some(btdefrag_web_types::ScanPipeline {
                 run_id: Some(72),
                 lease: Some(13),

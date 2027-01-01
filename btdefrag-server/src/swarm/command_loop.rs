@@ -223,8 +223,30 @@ impl SeedingLoop {
     }
 
     async fn serve_commands(mut self) {
+        // Let a bounded read release its permits while the actor handles a
+        // command or a foreground scan. Drop the task on shutdown.
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut checks = tokio::task::JoinSet::new();
+        checks.spawn(self.catalog.background_check(wake.clone()));
         loop {
             let cmd = tokio::select! {
+                Some(result) = checks.join_next(), if !self.rx.is_closed() => {
+                    match result {
+                        Ok((job, read)) => {
+                            let confirmed = match read {
+                                Ok(read) => self.scan_work(read.confirm(), None).await.map(|(proof,_)|proof),
+                                Err(error) => Err(error),
+                            };
+                            if let Err(error) = self.catalog.publish_background((job,confirmed)).await {
+                                warn!("background piece verification deferred: {error:#}");
+                            }
+                            self.emit_event();
+                        }
+                        Err(error) => warn!("background piece worker interrupted: {error:#}"),
+                    }
+                    checks.spawn(self.catalog.background_check(wake.clone()));
+                    continue;
+                }
                 result = self.attachments.completed(), if self.attachments.running()=>{
                     self.complete_attach(result).await;
                     continue;
@@ -281,6 +303,7 @@ impl SeedingLoop {
                 }
             };
             let result = self.run_scan(request, progress_tx, None).await;
+            wake.notify_one();
             if result.is_ok() {
                 self.emit_event();
             }

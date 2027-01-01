@@ -926,9 +926,10 @@ impl OwnDb {
                 bound_paused: bound_paused != 0,
                 have_pieces: 0,
                 total_pieces: 0,
+                missing_interior: false,
             });
         }
-        self.count_slot_pieces(info_hash, &mut results[start..])
+        self.count_slot_pieces(info_hash, offset, &mut results[start..])
             .await
             .with_context(|| {
                 format!(
@@ -1560,6 +1561,43 @@ impl OwnDb {
     }
 
     const SCAN_PAGE: usize = 4096;
+
+    /// Intersect a large scan with the indexed sizes and existing bindings
+    /// before serializing paths or probing individual locations. A moved
+    /// file can match by identity alone, a partial by its bound path alone.
+    /// Keep the original order and every alias for ranking and relocation.
+    pub(crate) async fn scan_inputs<'a>(
+        &self,
+        seen: &'a [(i64, String)],
+        fast: bool,
+    ) -> Result<std::borrow::Cow<'a, [(i64, String)]>> {
+        if !fast || seen.len() <= Self::SCAN_PAGE {
+            return Ok(seen.into());
+        }
+        let ids = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM managed_files
+             WHERE size IN (SELECT size FROM torrent_files WHERE size>0 AND is_padding=0)
+             UNION ALL SELECT m.file_id FROM torrent_memberships m
+                 JOIN torrent_files f USING(info_hash,file_index)
+             UNION ALL SELECT l.file_id FROM torrent_files f CROSS JOIN file_locations l
+                 WHERE f.disk_path IS NOT NULL AND f.disk_path<>'' AND l.path=f.disk_path
+             LIMIT ?",
+        )
+        .bind(seen.len() as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        // The limit may truncate the union. Fall back to the paged path.
+        if ids.len() == seen.len() {
+            return Ok(seen.into());
+        }
+        let ids: std::collections::HashSet<_> = ids.into_iter().collect();
+        Ok(std::borrow::Cow::Owned(
+            seen.iter()
+                .filter(|(id, _)| ids.contains(id))
+                .cloned()
+                .collect(),
+        ))
+    }
 
     /// Revalidate the ordered input without materializing a second copy
     /// of the library. Paused or detached rows can make a page short or
@@ -2763,8 +2801,17 @@ impl OwnDb {
         meta_version: TorrentVersion,
         piece_length: i64,
     ) -> Result<TorrentLayout> {
-        let rows = sqlx::query_as::<_, (i32, String, i64, Option<String>, bool)>(
-            "SELECT tf.file_index, tf.path, tf.size, tf.disk_path, tf.is_padding
+        // Resolve a sparse layout in one snapshot. An unbound slot used
+        // to require a separate SQL request for every publication window.
+        let rows = sqlx::query_as::<_, (i32, String, i64, String, bool)>(
+            "SELECT tf.file_index, tf.path, tf.size,
+                COALESCE(NULLIF(tf.disk_path, ''), CASE WHEN tf.size <> 0 THEN (
+                    SELECT fl.path FROM torrent_memberships tm
+                    JOIN managed_files mf ON mf.id = tm.file_id
+                    JOIN file_locations fl ON fl.file_id = mf.id
+                    WHERE tm.info_hash=tf.info_hash AND tm.file_index=tf.file_index AND mf.paused=0
+                    LIMIT 1
+                ) END, ''), tf.is_padding
              FROM torrent_files tf
              WHERE tf.info_hash = ?1
              ORDER BY tf.file_index",
@@ -2775,29 +2822,7 @@ impl OwnDb {
         .context("get_torrent_layout failed")?;
 
         let mut files = Vec::with_capacity(rows.len());
-        for (file_index, path, size, stored_disk_path, is_padding) in rows {
-            let disk_path = match stored_disk_path.filter(|p| !p.is_empty()) {
-                Some(p) => p,
-                None if size == 0 => String::new(),
-                None => {
-                    // Fallback: look up via live unpaused memberships
-                    let membership_path = sqlx::query_scalar::<_, String>(
-                        "SELECT fl.path FROM torrent_memberships tm
-                         JOIN managed_files mf ON mf.id = tm.file_id
-                         JOIN file_locations fl ON fl.file_id = mf.id
-                         WHERE tm.info_hash = ?1 AND tm.file_index = ?2 AND mf.paused = 0
-                         LIMIT 1",
-                    )
-                    .bind(info_hash.as_slice())
-                    .bind(file_index)
-                    .fetch_optional(&mut *db)
-                    .await
-                    .context("get disk path via membership failed")?;
-
-                    membership_path.unwrap_or_default()
-                }
-            };
-
+        for (file_index, path, size, disk_path, is_padding) in rows {
             files.push(TorrentFile {
                 file_index,
                 path,
@@ -3067,6 +3092,7 @@ pub struct MatchableTorrentFile {
     pub bound_paused: bool,
     pub have_pieces: u32,
     pub total_pieces: u32,
+    pub(crate) missing_interior: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3223,6 +3249,75 @@ mod tests {
                 assert_eq!(paths, ["/copy0", "/copy1", "/copy2"]);
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fast_inputs_preserve_partial_bindings_aliases_and_scanned_order() -> Result<()> {
+        use std::borrow::Cow;
+        let db = OwnDb::connect_in_memory().await?;
+        let topic = [42; 20];
+        db.upsert_torrent(
+            &topic,
+            "inputs",
+            4,
+            36,
+            &[],
+            &[1; 20],
+            6881,
+            None,
+            None,
+            TorrentVersion::V1Only,
+        )
+        .await?;
+        let files: Vec<_> = (0..3)
+            .map(|i| TorrentFile {
+                file_index: i,
+                path: format!("entry{i}"),
+                size: 12,
+                disk_path: if i == 2 {
+                    "/partial".into()
+                } else {
+                    String::new()
+                },
+                is_padding: false,
+            })
+            .collect();
+        db.insert_torrent_files(&topic, &files).await?;
+        let exact = db.upsert_managed_file(&[1; 32], 12).await?;
+        let moved = db.upsert_managed_file(&[2; 32], 7).await?;
+        let bound = db.upsert_managed_file(&[3; 32], 3).await?;
+        let unrelated = db.upsert_managed_file(&[4; 32], 99).await?;
+        db.insert_torrent_membership(moved, &topic, 1, "entry1")
+            .await?;
+        let keep = vec![
+            (exact, "/b".to_owned()),
+            (moved, "/renamed".to_owned()),
+            (bound, "/partial".to_owned()),
+            (exact, "/a".to_owned()),
+        ];
+        for (id, path) in &keep {
+            db.upsert_file_location(*id, path, *id, 2).await?;
+        }
+        let mut seen = vec![(unrelated, "/other".to_owned()); OwnDb::SCAN_PAGE + 10];
+        for (i, row) in keep.iter().enumerate() {
+            seen[i * 1366] = row.clone();
+        }
+        assert!(matches!(
+            db.scan_inputs(&seen, false).await?,
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            db.scan_inputs(&seen[..12], true).await?,
+            Cow::Borrowed(_)
+        ));
+        let selected = db.scan_inputs(&seen, true).await?;
+        assert_eq!(&*selected, keep);
+        let previous = db.find_managed_files_for_scanned(&selected).await?;
+        db.delete_torrent(&topic).await?;
+        let next = db.scan_inputs(&seen, true).await?;
+        assert!(next.is_empty());
+        assert!(!db.scanned_candidates_current(&next, &previous).await?);
         Ok(())
     }
 

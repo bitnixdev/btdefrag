@@ -1,0 +1,45 @@
+// Existing bindings may lack interior pieces. Finishing discovery does not
+// make an unverified piece available. A stale result cannot advance the job.
+struct Interior {
+    pending: Bool,
+    credited: Bool,
+    verified: Bool,
+}
+
+impl Interior {
+    action init() -> Interior {
+        Self { pending: false, credited: false, verified: false }
+    }
+
+    action enqueue(self) -> Interior {
+        Self {
+            ..self,
+            pending: true,
+        }
+    }
+
+    action publish(self, current: Bool, matches: Bool) -> Interior {
+        require self.pending;
+        if current { Self { pending: false, credited: matches, verified: matches } } else { self }
+    }
+
+    action next(self) -> Interior {
+        any {
+            self.enqueue(),
+            any current: Bool,
+            matches: Bool {
+                self.publish(current, matches)
+            },
+        }
+    }
+
+    fn proven(self) -> Bool {
+        !self.credited || self.verified
+    }
+}
+
+model bep_0003_deferred {
+    init = Interior::init;
+    next = Interior::next;
+    invariants = [Interior::proven];
+}

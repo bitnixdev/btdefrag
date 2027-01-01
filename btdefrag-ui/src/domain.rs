@@ -851,6 +851,7 @@ pub fn parse_http_error_message(status: u16, body: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanStatusItem {
+    pub background: Option<btdefrag_web_types::BackgroundVerification>,
     pub pipeline: Option<btdefrag_web_types::ScanPipeline>,
     pub active: bool,
     pub phase: String,
@@ -879,6 +880,21 @@ pub enum StageState {
 }
 
 impl ScanStatusItem {
+    pub fn verification_line(&self) -> Option<String> {
+        let work = self.background?;
+        let mut line = format!(
+            "Background verification · {} left to check",
+            count(work.pieces_remaining, "piece")
+        );
+        if work.retrying > 0 {
+            line.push_str(&format!(
+                " · {} waiting to retry",
+                count(work.retrying, "job")
+            ));
+        }
+        Some(line)
+    }
+
     pub fn stages(&self) -> Vec<ScanStage> {
         let Some(p) = self.pipeline.as_ref().filter(|_| self.active) else {
             return Vec::new();
@@ -1272,6 +1288,7 @@ impl ScanStatusItem {
 impl From<ScanStatusSummary> for ScanStatusItem {
     fn from(wire: ScanStatusSummary) -> Self {
         Self {
+            background: wire.background,
             pipeline: wire.pipeline,
             active: wire.active,
             phase: wire.phase,

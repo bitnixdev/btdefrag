@@ -43,7 +43,7 @@ async fn fixture() -> Result<SeedCatalog> {
     Ok(catalog)
 }
 
-async fn reconcile(
+pub(super) async fn reconcile(
     catalog: &mut SeedCatalog,
     result: ScanResult,
 ) -> Result<btdefrag_web_types::ScanMatching> {
@@ -145,6 +145,70 @@ async fn comparisons() -> Result<Vec<Value>> {
 #[tokio::test]
 async fn fast_misses_preserve_later_recovery_and_hits_require_piece_proofs() -> Result<()> {
     comparisons().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_edges_do_not_hide_an_unchecked_interior() -> Result<()> {
+    let mut catalog = test_catalog().await;
+    let db = catalog.db.clone();
+    let root = TempDir::new()?;
+    let dir = root.path().canonicalize()?;
+    let files = [("left", "a"), ("body", "bcdefghijk"), ("right", "l")];
+    db.upsert_torrent(
+        &TOPIC,
+        "shared",
+        4,
+        12,
+        &[],
+        &[0; 20],
+        6881,
+        None,
+        None,
+        TorrentVersion::V1Only,
+    )
+    .await?;
+    let mut entries = Vec::new();
+    for (i, (name, data)) in files.iter().enumerate() {
+        std::fs::write(dir.join(name), data)?;
+        entries.push(TorrentFile {
+            file_index: i as i32,
+            path: name.to_string(),
+            size: data.len() as i64,
+            disk_path: String::new(),
+            is_padding: false,
+        });
+    }
+    db.insert_torrent_files(&TOPIC, &entries).await?;
+    db.insert_torrent_pieces(
+        &TOPIC,
+        &[sha1_hash(b"abcd"), sha1_hash(b"efgh"), sha1_hash(b"ijkl")],
+    )
+    .await?;
+    db.update_torrent_state(&TOPIC, TorrentState::Stopped)
+        .await?;
+    let roots = [dir.display().to_string()];
+    let result = edits::register_with_mode(&mut catalog, &roots, true).await?;
+    for entry in &entries {
+        let (id, path) = result
+            .seen_files
+            .iter()
+            .find(|(_, path)| std::path::Path::new(path).ends_with(&entry.path))
+            .unwrap();
+        db.replace_torrent_file_binding(&TOPIC, entry.file_index, *id, path, &entry.path)
+            .await?;
+    }
+    db.mark_pieces_have(&TOPIC, &[0, 2]).await?;
+    db.execute_raw(
+        "CREATE TRIGGER no_rebind BEFORE UPDATE OF disk_path ON torrent_files
+        BEGIN SELECT RAISE(ABORT,'unchanged binding rewritten'); END",
+    )
+    .await?;
+    let stats = reconcile(&mut catalog, result).await?;
+    assert_eq!(db.get_have_piece_indices(&TOPIC).await?, [0, 1, 2]);
+    assert_eq!(stats.pieces_checked, 3);
+    let again = edits::register_with_mode(&mut catalog, &roots, true).await?;
+    assert_eq!(reconcile(&mut catalog, again).await?.pieces_checked, 0);
     Ok(())
 }
 

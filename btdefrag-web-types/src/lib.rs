@@ -598,9 +598,21 @@ pub struct ScanPipeline {
     pub errors: u64,
 }
 
+/// Global durable work, independent of scan leases. Remaining positions
+/// include holes. The counter does not represent newly available pieces.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundVerification {
+    pub pending: u64,
+    pub pieces_remaining: u64,
+    pub retrying: u64,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanStatusSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundVerification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline: Option<ScanPipeline>,
     pub active: bool,

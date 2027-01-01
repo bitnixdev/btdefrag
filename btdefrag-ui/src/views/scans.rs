@@ -59,6 +59,11 @@ pub(super) fn status(kit: &Kit, state: &UiState, scan: Option<&ScanStatusItem>) 
     let Some(scan) = scan else {
         return empty("No recent scan");
     };
+    if scan.phase == "background"
+        && let Some(text) = scan.verification_line()
+    {
+        return item().child(note(text, p.accent));
+    }
     let ink = if scan.error.is_some() || scan.phase == "error" {
         p.bad
     } else if scan.active {
@@ -97,6 +102,9 @@ pub(super) fn status(kit: &Kit, state: &UiState, scan: Option<&ScanStatusItem>) 
     }
     if let Some(detail) = scan.activity_line() {
         block = block.child(note(detail, p.dim));
+    }
+    if let Some(detail) = scan.verification_line() {
+        block = block.child(note(detail, p.accent));
     }
     if let Some(throughput) = scan.throughput() {
         block = block.child(note(throughput, p.ink));

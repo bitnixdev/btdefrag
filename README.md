@@ -31,9 +31,15 @@ Upgrade the server before using a newer CLI. An older server can ignore the new 
 
 For v1, a file can start inside a piece. With 16 MiB pieces and a file starting 3 MiB into a piece, the first independent sample starts 13 MiB into the file. The server groups matching sizes and byte ranges so one read can screen multiple entries. It skips known zero pieces when possible. A v2 file can use its stored Merkle root. A hit still requires verification, including both proofs for hybrids. A file entirely inside a shared piece needs other evidence to be identified independently.
 
+An unchanged v1 binding needs no comparison against itself. Fast scans verify missing coverage in the background when the layout has more than 64 MiB of bound files and supports bounded verification. A completed scan can therefore have checks pending. Activity and Browse show the remaining work. `GET /api/scans/status` reports `background.pending`, `background.pieces_remaining` and `background.retrying` across scans. The remaining count includes positions with missing data. Only verified pieces become available.
+
+The verifier saves progress after each 4 GiB window. Restarting resumes from the last published window, and a second fast scan keeps that progress. New bindings, replacements and moves still require verification before the scan finishes. Exhaustive scans retain their full search.
+
 Checkpoints remember the mode across pauses and restarts. To switch one interrupted scan to fast matching on startup, pass `--fast-scan-recovery RUN_ID` to `btdefrag-server` or set `BTDEFRAG_FAST_SCAN_RECOVERY` to its numeric ID. This applies only to that unpaused checkpoint. Get the current ID from `pipeline.run_id` in `GET /api/scans/status`.
 
 To compare both modes locally, run `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_reconciliation_at_scale -- --nocapture`. The benchmark times reconciliation after registration, including SQLite and final verification. All 64 synthetic files have a matching size among 2,250 v1 entries. Both modes must credit the same four pieces.
+
+Use `nix develop -c cargo test --release --locked -p btdefrag-server --lib compare_known_binding_reconciliation -- --nocapture` to measure a 512 MiB existing binding. It reports foreground latency and total time through piece verification separately.
 
 ### Scan progress and recovery
 **Pause scan** stops discovery, hashing and registration at a committed boundary. It does not pause file sharing or undo completed changes. An in-flight read may finish, but the old scan cannot publish more work after pause. Paused scans stay paused across restart; use **Resume scan**, not a new request for the same roots. Pause is available during registration, not final torrent reconciliation. The HTTP equivalent is `POST /api/scans/{id}/pause?lease={lease}` with the active pipeline lease.

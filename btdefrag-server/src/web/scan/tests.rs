@@ -1,6 +1,39 @@
 use super::*;
 use crate::storage::scan::{ScanActivity, ScanRates};
 
+#[tokio::test]
+async fn durable_verification_remains_visible_without_holding_scan_admission() -> anyhow::Result<()>
+{
+    let db = crate::db::own::OwnDb::connect_in_memory().await?;
+    let tracker = ScanTracker::new();
+    assert!(tracker.report(&db).await?.is_none());
+    db.execute_raw(
+        "INSERT INTO torrents(info_hash,name,piece_length,total_size)
+                    VALUES(zeroblob(20),'ongoing',4,17)",
+    )
+    .await?;
+    db.execute_raw(
+        "INSERT INTO deferred_piece_checks(info_hash,next_piece,failures)
+                    VALUES(zeroblob(20),2,1)",
+    )
+    .await?;
+    let status = tracker.report(&db).await?.unwrap();
+    assert!(!status.active);
+    assert_eq!(status.phase, "background");
+    let work = status.background.unwrap();
+    assert_eq!(
+        (work.pending, work.pieces_remaining, work.retrying),
+        (1, 3, 1)
+    );
+    tracker.try_start("/files".into()).unwrap();
+    let running = tracker.report(&db).await?.unwrap();
+    assert!(running.active);
+    assert_eq!(running.background, Some(work));
+    db.delete_torrent(&[0; 20]).await?;
+    assert!(tracker.report(&db).await?.unwrap().background.is_none());
+    Ok(())
+}
+
 fn sample(found: u64, prepared: u64, registered: u64) -> ScanProgress {
     ScanProgress::Registering {
         found,

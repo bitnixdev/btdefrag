@@ -89,6 +89,14 @@ impl ScanTracker {
         // The independent clock remains available even during a writer wait.
         // Read only on demand; never hold the tracker mutex across SQL.
         let mut status = self.snapshot();
+        if let Some(work) = crate::db::own::matching::Deferred::status(db).await? {
+            status
+                .get_or_insert_with(|| ScanStatusSummary {
+                    phase: "background".into(),
+                    ..Default::default()
+                })
+                .background = Some(work);
+        }
         if let Some(scan) = &mut status
             && scan.active
             && let Some(p) = &mut scan.pipeline
@@ -143,6 +151,7 @@ impl ScanTracker {
             reconciling: None,
             matching: None,
             status: ScanStatusSummary {
+                background: None,
                 pipeline: Some(ScanPipeline {
                     run_id,
                     ..Default::default()

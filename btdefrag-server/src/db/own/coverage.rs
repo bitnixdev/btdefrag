@@ -11,6 +11,7 @@ impl OwnDb {
     pub(super) async fn count_slot_pieces(
         &self,
         topic: &[u8],
+        layout_size: i64,
         slots: &mut [MatchableTorrentFile],
     ) -> Result<()> {
         for page in slots.chunks_mut(PAGE) {
@@ -24,38 +25,42 @@ impl OwnDb {
                         return None;
                     }
                     let first = (slot.file_offset / slot.piece_length) as u32;
-                    let last = ((slot.file_offset + slot.size - 1) / slot.piece_length) as u32;
-                    Some((index, first, last))
+                    let end = slot.file_offset + slot.size;
+                    let last = ((end - 1) / slot.piece_length) as u32;
+                    // The torrent's last short piece can be wholly contained.
+                    // A verified left/right edge never counts as an interior.
+                    let inside = first + u32::from(slot.file_offset % slot.piece_length != 0);
+                    let until =
+                        last + u32::from(end == layout_size || end % slot.piece_length == 0);
+                    Some((index, first, last, inside, until))
                 })
                 .collect();
-            match ranges.as_slice() {
-                [] => continue,
-                &[(index, first, last)] => {
-                    let slot = &mut page[index];
-                    (slot.have_pieces, slot.total_pieces) =
-                        self.count_have_pieces_range(topic, first, last).await?;
-                }
-                _ => {
-                    // One indexed seek per interval, no GROUP BY spool of
-                    // pieces. A shared edge counts for each touching file.
-                    let rows = sqlx::query_as::<_, (i64, Json<(u32, u32)>)>(
-                        "SELECT json_extract(span.value,'$[0]'),
-                           (SELECT json_array(COALESCE(SUM(have=1),0),COUNT(*))
+            if ranges.is_empty() {
+                continue;
+            }
+            // One indexed seek per interval, no GROUP BY spool of
+            // pieces. A shared edge counts for each touching file.
+            let rows = sqlx::query_as::<_, (i64, Json<(u32, u32, u32)>)>(
+                "SELECT json_extract(span.value,'$[0]'),
+                           (SELECT json_array(COALESCE(SUM(have=1),0),COUNT(*),
+                              COUNT(*) FILTER (WHERE have=0
+                                  AND piece_index>=json_extract(span.value,'$[3]')
+                                  AND piece_index<json_extract(span.value,'$[4]')))
                             FROM torrent_pieces WHERE info_hash=?1
                             AND piece_index BETWEEN json_extract(span.value,'$[1]')
                                                 AND json_extract(span.value,'$[2]'))
                          FROM json_each(?2) AS span",
-                    )
-                    .bind(topic)
-                    .bind(Json(&ranges))
-                    .fetch_all(&self.pool)
-                    .await
-                    .context("count scan slot pieces")?;
-                    for (i, Json(counts)) in rows {
-                        let slot = &mut page[i as usize];
-                        (slot.have_pieces, slot.total_pieces) = counts;
-                    }
-                }
+            )
+            .bind(topic)
+            .bind(Json(&ranges))
+            .fetch_all(&self.pool)
+            .await
+            .context("count scan slot pieces")?;
+            for (i, Json((have, total, missing))) in rows {
+                let slot = &mut page[i as usize];
+                slot.have_pieces = have;
+                slot.total_pieces = total;
+                slot.missing_interior = missing > 0;
             }
         }
         Ok(())
@@ -156,6 +161,17 @@ mod tests {
                     expected,
                     "{version:?} slot {i}"
                 );
+                if version == TorrentVersion::V1Only {
+                    let total = sizes.iter().sum::<usize>();
+                    let missing = expected.1 > 0
+                        && (start / P..offset.div_ceil(P)).any(|j| {
+                            j * P >= start
+                                && ((j + 1) * P).min(total) <= offset
+                                && j % 3 == 1
+                                && j % 41 != 17
+                        });
+                    assert_eq!(slot.missing_interior, missing, "slot {i}");
+                }
             }
             assert!(iter.next().is_none());
         }
@@ -174,7 +190,8 @@ mod tests {
             for batch in [false, true, true, false, false, true, true, false] {
                 let start = std::time::Instant::now();
                 if batch {
-                    db.count_slot_pieces(&topic, &mut slots[..n]).await?;
+                    db.count_slot_pieces(&topic, (2049 * (P + 1)) as i64, &mut slots[..n])
+                        .await?;
                 } else {
                     for slot in &mut slots[..n] {
                         let first = (slot.file_offset / slot.piece_length) as u32;

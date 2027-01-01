@@ -2655,6 +2655,7 @@ fn write_piece_to_file(
 mod tests {
     mod boundary;
     mod candidates;
+    mod deferred;
     mod edits;
     mod fast_scan;
     mod upload;

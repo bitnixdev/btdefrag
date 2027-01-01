@@ -230,24 +230,19 @@ impl Comparisons {
                     && spec.slot.bound_file_id == Some(cand.file_id)
                     && spec.slot.current_disk_path.as_deref() == Some(&cand.disk_path)
                 {
-                    if spec.slot.have_pieces == 0 {
+                    // The same binding needs no ranking read. In particular,
+                    // startup may have recovered just the two shared edges.
+                    // One guarded layout check covers every such file.
+                    if spec.slot.have_pieces == 0
+                        || spec.slot.missing_interior
+                        || (!spec.is_active_swarm
+                            && spec.slot.torrent_state != TorrentState::Stopped)
+                    {
                         rechecks
                             .entry(spec.info_hash)
                             .or_insert((target_id, cand_idx));
-                        continue;
                     }
-                    // A standalone proof cannot improve the existing count
-                    // when only shared edges remain. A changed neighbor
-                    // will queue its own layout verification.
-                    if (spec.is_active_swarm || spec.slot.torrent_state == TorrentState::Stopped)
-                        && spec
-                            .proof
-                            .contained_pieces(spec.slot.file_offset, spec.slot.size)
-                            .len()
-                            <= spec.slot.have_pieces as usize
-                    {
-                        continue;
-                    }
+                    continue;
                 }
                 let outcome = match spec.proof.try_verify_path_sync(
                     spec.slot.file_index,
