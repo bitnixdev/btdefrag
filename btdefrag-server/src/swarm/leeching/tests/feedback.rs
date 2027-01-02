@@ -67,6 +67,85 @@ async fn rotate_only_one_idle_peer_when_a_replacement_is_dialable() {
     );
 }
 
+#[test]
+fn unusable_contacts_never_consume_a_dial_slot() {
+    let mut queue = DialQueue::default();
+    for addr in [
+        "0.0.0.0:65535",
+        "[::]:6881",
+        "[::ffff:0.0.0.0]:65535",
+        "224.0.0.1:51413",
+        "[ff02::1]:6881",
+        "255.255.255.255:6881",
+        "[::ffff:255.255.255.255]:6881",
+        "192.0.2.1:0",
+    ] {
+        queue.learn(addr.parse().unwrap(), None);
+    }
+    let good = ["10.0.0.3:65535", "[::1]:6881", "[fe80::1%2]:6881"]
+        .map(|addr| addr.parse::<SocketAddr>().unwrap());
+    for addr in good {
+        assert!(queue.learn(addr, None));
+    }
+    assert_eq!(queue.iter().copied().collect::<Vec<_>>(), good);
+}
+
+#[tokio::test]
+#[ignore = "requires spock"]
+async fn spock_bep_0023_dials() {
+    use rand::SeedableRng;
+    let (mut swarm, _events, _commands) = test_swarm().await;
+    tokio::time::pause();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(23);
+    let mut observe = |s: &mut LeechingSwarm| {
+        let batch = s.dial_batch();
+        let mut prev = Instant::now();
+        let spaced = batch.iter().all(|_| {
+            let next = s.known_peers.pace.reserve(&mut rng);
+            let gap = next - prev;
+            prev = next;
+            (Duration::from_millis(40)..=Duration::from_millis(160)).contains(&gap)
+        });
+        let state = json!({"known":s.known_peers.len(),"scheduled":batch.len(),"spaced":spaced});
+        (state, batch)
+    };
+    for (kind, ip, port) in [
+        ("Unicast", "192.0.2.1", 65535),
+        ("Local", "10.0.0.1", 6881),
+        ("Wildcard", "0.0.0.0", 65535),
+        ("Broadcast", "255.255.255.255", 6881),
+        ("Multicast", "224.0.0.1", 6881),
+        ("NoPort", "192.0.2.1", 0),
+    ] {
+        for mapped in [false, true] {
+            swarm.known_peers = DialQueue::default();
+            let mut trace = vec![json!({"state":observe(&mut swarm).0})];
+            let ip: std::net::Ipv4Addr = ip.parse().unwrap();
+            let ip = if mapped {
+                ip.to_ipv6_mapped().into()
+            } else {
+                ip.into()
+            };
+            let addr = SocketAddr::new(ip, port);
+            swarm.known_peers.remember(addr.into(), None);
+            swarm.discovered("[::1]:6881".parse().unwrap(), swarm.info_hash);
+            let (state, batch) = observe(&mut swarm);
+            trace.push(json!({"action":"offer","args":[kind,mapped],"state":state}));
+            for (peer, _) in batch {
+                swarm
+                    .finish_dial(peer.into(), Err(anyhow::anyhow!("refused")))
+                    .await;
+            }
+            tokio::time::advance(CONNECT_INTERVAL - Duration::from_millis(1)).await;
+            swarm.discovered(addr, swarm.info_hash);
+            trace.push(json!({"action":"failed","args":[],"state":observe(&mut swarm).0}));
+            tokio::time::advance(Duration::from_millis(1)).await;
+            trace.push(json!({"action":"retry","args":[],"state":observe(&mut swarm).0}));
+            crate::bep::conformance::trace_model("bep_0023_dials", 23, trace);
+        }
+    }
+}
+
 #[tokio::test]
 async fn repeated_discovery_cannot_bypass_the_endpoint_deadline() {
     let (mut swarm, _events, _commands) = test_swarm().await;

@@ -6,6 +6,73 @@ use crate::bep::bep_0023::{PeerEndpoint, PeerTarget};
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::time::Instant;
+
+/// Space actual opens across discovery batches, including one-at-a-time DHT
+/// results and retries becoming eligible on the same timer tick.
+#[derive(Default)]
+pub(super) struct DialPace(Option<Instant>);
+
+impl DialPace {
+    pub(super) fn reserve(&mut self, rng: &mut impl rand::Rng) -> Instant {
+        let now = Instant::now();
+        let start =
+            self.0.unwrap_or(now).max(now) + Duration::from_millis(rng.random_range(40..=160));
+        self.0 = Some(start);
+        start
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TimedOut {
+    Connect,
+    Handshake,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Connect => "connection timed out",
+            Self::Handshake => "handshake timed out",
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DialReport {
+    handshakes: usize,
+    connect_timeouts: usize,
+    handshake_timeouts: usize,
+    other_errors: usize,
+}
+
+impl DialReport {
+    pub(super) fn record(&mut self, result: &Result<IncomingPeer>) {
+        match result {
+            Ok(_) => self.handshakes += 1,
+            Err(e) => match e.downcast_ref::<TimedOut>() {
+                Some(TimedOut::Connect) => self.connect_timeouts += 1,
+                Some(TimedOut::Handshake) => self.handshake_timeouts += 1,
+                None => self.other_errors += 1,
+            },
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Option<Self> {
+        (self.handshakes + self.connect_timeouts + self.handshake_timeouts + self.other_errors > 0)
+            .then(|| std::mem::take(self))
+    }
+}
+
+impl std::fmt::Display for DialReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} handshakes, {} connect timeouts, {} handshake timeouts, {} other errors",
+            self.handshakes, self.connect_timeouts, self.handshake_timeouts, self.other_errors
+        )
+    }
+}
 
 pub struct OutboundHandshake {
     our_peer_id: [u8; 20],
@@ -37,12 +104,10 @@ impl OutboundHandshake {
         self.dial(addr.into(), timeout).await
     }
     pub(crate) async fn dial(&self, target: PeerTarget, timeout: Duration) -> Result<IncomingPeer> {
-        tokio::time::timeout(timeout, async {
-            let (peer, stream) = self.network.open(target).await.context("connect to peer")?;
-            self.finish(peer, stream).await
-        })
-        .await
-        .context("connection or handshake timed out")?
+        if let PeerTarget::Socket(peer) = &target {
+            anyhow::ensure!(peer.dialable(), "invalid peer destination");
+        }
+        self.exchange(timeout, self.network.open(target)).await
     }
 
     pub(crate) async fn dial_utp(
@@ -51,22 +116,25 @@ impl OutboundHandshake {
         timeout: Duration,
     ) -> Result<IncomingPeer> {
         let addr = *peer.as_ref();
-        self.exchange(peer, timeout, self.network.connect_utp(addr))
-            .await
+        self.exchange(timeout, async {
+            Ok((peer, self.network.connect_utp(addr).await?))
+        })
+        .await
     }
 
     async fn exchange(
         &self,
-        peer: PeerEndpoint,
         timeout: Duration,
-        connection: impl Future<Output = std::io::Result<PeerStream>>,
+        connection: impl Future<Output = Result<(PeerEndpoint, PeerStream)>>,
     ) -> Result<IncomingPeer> {
-        tokio::time::timeout(timeout, async {
-            let stream = connection.await.context("connect to peer")?;
-            self.finish(peer, stream).await
-        })
-        .await
-        .context("connection or handshake timed out")?
+        let deadline = Instant::now() + timeout;
+        let (peer, stream) = tokio::time::timeout_at(deadline, connection)
+            .await
+            .context(TimedOut::Connect)?
+            .context("connect to peer")?;
+        tokio::time::timeout_at(deadline, self.finish(peer, stream))
+            .await
+            .context(TimedOut::Handshake)?
     }
 
     async fn finish(&self, peer: PeerEndpoint, mut stream: PeerStream) -> Result<IncomingPeer> {
@@ -95,6 +163,60 @@ mod tests {
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[tokio::test(start_paused = true)]
+    async fn jitter_separates_bursts_without_carrying_idle_time_forward() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(55);
+        let mut pace = DialPace::default();
+        for _ in 0..8 {
+            let mut last = Instant::now();
+            let mut gaps = std::collections::HashSet::new();
+            for _ in 0..30 {
+                let start = pace.reserve(&mut rng);
+                let gap = start - last;
+                assert!((Duration::from_millis(40)..=Duration::from_millis(160)).contains(&gap));
+                gaps.insert(gap);
+                last = start;
+            }
+            assert!(gaps.len() > 1);
+            tokio::time::advance(Duration::from_secs(30)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn one_deadline_distinguishes_a_missing_connection_from_a_silent_peer() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (stream, accepted) =
+            tokio::try_join!(tokio::net::TcpStream::connect(addr), listener.accept())?;
+        let _silent = accepted.0;
+        tokio::time::pause();
+        let connector = OutboundHandshake::new([1; 20], public([2; 20]));
+        let mut stats = DialReport::default();
+        stats.record(&connector.exchange(TIMEOUT, std::future::pending()).await);
+        let start = Instant::now();
+        let stalled = connector
+            .exchange(TIMEOUT, async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Ok((addr.into(), PeerStream::Left(stream)))
+            })
+            .await;
+        stats.record(&stalled);
+        // Tokio rounds a deadline up to the next millisecond tick.
+        assert!((TIMEOUT..=TIMEOUT + Duration::from_millis(1)).contains(&start.elapsed()));
+        let first = stats.take().unwrap();
+        assert_eq!(
+            (
+                first.connect_timeouts,
+                first.handshake_timeouts,
+                first.other_errors
+            ),
+            (1, 1, 0)
+        );
+        assert!(stats.take().is_none());
+        Ok(())
+    }
 
     /// Spawn a mock peer that accepts a connection and responds with a handshake.
     async fn scripted_peer(

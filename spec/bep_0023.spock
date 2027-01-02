@@ -173,3 +173,77 @@ model bep_0023_identity {
     next = Admission::next;
     invariants = [Admission::never_admit_wrong_id];
 }
+
+// A tracker or direct discovery offers one candidate alongside a usable
+// neighbor. An IPv4-mapped alias must pass the same destination checks.
+// Delay the actual opens, including retries, without consuming their
+// handshake budgets or letting a new referral bypass a failed dial.
+type Destination =
+    | Unicast
+    | Local
+    | Wildcard
+    | Multicast
+    | Broadcast
+    | NoPort
+
+struct Attempts {
+    known: Nat,
+    scheduled: Nat,
+    spaced: Bool,
+    cooling: Bool,
+}
+
+impl Attempts {
+    action init() -> Attempts {
+        Self { known: 0, scheduled: 0, spaced: true, cooling: false }
+    }
+
+    action offer(self, destination: Destination, mapped: Bool) -> Attempts {
+        require self.known == 0;
+        let count = if destination == Unicast || destination == Local { 2 } else { 1 };
+        Self {
+            ..self,
+            known: count,
+            scheduled: count,
+        }
+    }
+
+    action failed(self) -> Attempts {
+        require self.scheduled > 0;
+        Self {
+            ..self,
+            scheduled: 0,
+            cooling: true,
+        }
+    }
+
+    action retry(self) -> Attempts {
+        require self.cooling;
+        Self {
+            ..self,
+            scheduled: self.known,
+            cooling: false,
+        }
+    }
+
+    action next(self) -> Attempts {
+        any {
+            any destination: Destination,
+            mapped: Bool {
+                self.offer(destination, mapped)
+            },
+            self.failed(),
+            self.retry(),
+        }
+    }
+
+    fn paced(self) -> Bool {
+        self.spaced && self.scheduled <= self.known && (self.cooling ==> self.scheduled == 0)
+    }
+}
+
+model bep_0023_dials {
+    init = Attempts::init;
+    next = Attempts::next;
+    invariants = [Attempts::paced];
+}

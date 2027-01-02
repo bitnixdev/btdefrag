@@ -63,6 +63,16 @@ impl AsRef<SocketAddr> for PeerEndpoint {
     }
 }
 impl PeerEndpoint {
+    /// Bind wildcards, groups and a zero port cannot identify a peer.
+    /// Tracker and LAN referrals can legitimately use non-public unicast.
+    pub(crate) fn dialable(&self) -> bool {
+        let ip = self.address.ip().to_canonical();
+        self.address.port() != 0
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+    }
+
     pub(crate) fn verify(self, id: [u8; 20]) -> Result<()> {
         ensure!(
             self.expected.is_none_or(|expected| expected == id),
@@ -155,7 +165,9 @@ impl PeerIdentities {
     ) -> impl Iterator<Item = PeerTarget> + '_ {
         sockets
             .into_iter()
-            .map(|addr| PeerTarget::Socket(self.endpoint(addr)))
+            .map(|addr| self.endpoint(addr))
+            .filter(PeerEndpoint::dialable)
+            .map(PeerTarget::Socket)
             .chain(self.named().map(PeerTarget::Named))
     }
 
