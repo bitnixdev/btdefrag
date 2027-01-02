@@ -1,0 +1,42 @@
+// A seed may immediately fill an unused upload slot on INTERESTED,
+// without evicting any other peer or rotating its optimistic recipient.
+struct WarmSeed {
+    selected: Set<Nat>,
+    granted: Bool,
+}
+
+impl WarmSeed {
+    action init() -> WarmSeed {
+        Self { selected: {}, granted: false }
+    }
+
+    action interested(self, peer: 0..5) -> WarmSeed {
+        let granted = self.selected.len() < 4 && !(peer in self.selected);
+        Self { selected: if granted { self.selected | {peer} } else { self.selected }, granted }
+    }
+
+    action disconnect(self, peer: 0..5) -> WarmSeed {
+        Self { selected: self.selected - {peer}, granted: false }
+    }
+
+    action next(self) -> WarmSeed {
+        any {
+            any p: 0..5 {
+                self.interested(p)
+            },
+            any p: 0..5 {
+                self.disconnect(p)
+            },
+        }
+    }
+
+    fn limited(self) -> Bool {
+        self.selected.len() <= 4
+    }
+}
+
+model bep_0003_warm {
+    init = WarmSeed::init;
+    next = WarmSeed::next;
+    invariants = [WarmSeed::limited];
+}

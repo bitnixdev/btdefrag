@@ -305,6 +305,14 @@ impl PexState {
         })
     }
 
+    pub(crate) fn listeners(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.0.values().filter_map(|peer| peer.listening)
+    }
+
+    pub(crate) fn has_referrals(&self) -> bool {
+        self.0.values().any(|peer| !peer.offered.is_empty())
+    }
+
     pub(crate) fn connected_to(&self, address: SocketAddr) -> Option<PeerId> {
         self.0.iter().find_map(|(&id, peer)| {
             (peer.socket == address || peer.listening == Some(address)).then_some(id)

@@ -174,6 +174,7 @@ impl Route {
 #[derive(Clone, Default)]
 pub struct SwarmRoutes {
     transport: Transport,
+    pub(super) seed_budget: super::seeding::SeedBudget,
     active: Arc<RwLock<HashMap<[u8; 20], Vec<Route>>>>,
     local_discovery: Option<LocalDiscovery>,
     dht: Option<DhtHandle>,

@@ -142,40 +142,6 @@ impl LeechingPeerHandle {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct DialHistory {
-    until: Option<Instant>,
-    failures: u32,
-    attempts: u64,
-}
-
-impl DialHistory {
-    pub(super) fn ready(&self) -> bool {
-        self.until.is_none_or(|until| Instant::now() >= until)
-    }
-    fn recent(&self) -> bool {
-        self.until
-            .is_some_and(|until| until + Duration::from_secs(600) > Instant::now())
-    }
-    pub(super) fn disconnected(&mut self) {
-        self.until = Some(Instant::now() + CONNECT_INTERVAL);
-    }
-    pub(super) fn finish(&mut self, failed: bool) {
-        self.attempts += 1;
-        let delay = if failed {
-            30 << self.failures.min(4)
-        } else {
-            30
-        };
-        self.until = Some(Instant::now() + Duration::from_secs(delay));
-        self.failures = if failed {
-            self.failures.saturating_add(1)
-        } else {
-            0
-        };
-    }
-}
-
 impl LeechingSwarm {
     pub(super) fn refresh_interest(&mut self) {
         for id in self.peers.keys().copied().collect::<Vec<_>>() {
@@ -266,12 +232,7 @@ impl LeechingSwarm {
     }
 
     pub(super) fn rotate_idle(&mut self) {
-        self.known_peers
-            .redial
-            .retain(|_, history| history.recent());
-        self.known_peers
-            .named_redial
-            .retain(|_, history| history.recent());
+        self.known_peers.prune();
         for peer in self.peers.values() {
             let f = &peer.flow;
             debug!(

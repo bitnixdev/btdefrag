@@ -22,6 +22,83 @@ use tokio_util::codec::Framed;
 
 const DATA: &[u8] = b"payload";
 
+/// Neither a port forward nor a download is needed. The only peer in the
+/// tracker response waits for the seed to open the stream.
+#[tokio::test]
+async fn idle_seed_dials_a_tracker_peer_and_serves_the_first_request() -> Result<()> {
+    let dir = TempDir::new()?;
+    let peer = TcpListener::bind("127.0.0.1:0").await?;
+    let port = peer.local_addr()?.port();
+    let tracker = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/announce", tracker.local_addr()?);
+    let route = axum::routing::get(move || async move {
+        [
+            b"d8:intervali300e5:peers6:\x7f\0\0\x01".as_slice(),
+            &port.to_be_bytes(),
+            b"e",
+        ]
+        .concat()
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(tracker, axum::Router::new().route("/announce", route)).await
+    });
+    let Dict(mut fields) = serde_bencode::from_bytes(&metainfo(0)?)? else {
+        unreachable!()
+    };
+    fields.insert(b"announce".to_vec(), Bytes(url.into_bytes()));
+    let raw = serde_bencode::to_bytes(&Dict(fields))?;
+    let hash = Metainfo::parse(&raw)?.info_hash;
+    let path = dir.path().join("outbound.torrent");
+    std::fs::write(&path, raw)?;
+    std::fs::write(dir.path().join("a"), DATA)?;
+    let mut catalog = test_catalog().await;
+    catalog.listen_port = std::num::NonZeroU16::new(6881);
+    let (tx, _rx) = mpsc::channel(32);
+    let added = catalog
+        .add_torrent(path.to_str().unwrap(), dir.path().to_str(), tx)
+        .await?;
+    assert_eq!(added.pieces_have, 1);
+    let (mut stream, _) = timeout(Duration::from_secs(9), peer.accept())
+        .await
+        .context("idle seed never dialed")??;
+    timeout(Duration::from_secs(2), async {
+        assert!(Handshake::read(&mut stream).await?.identifies(&hash));
+        Handshake::new(hash, [9; 20])
+            .advertising([0; 8].into())
+            .write(&mut stream)
+            .await?;
+        let mut wire = Framed::new(stream, PeerCodec::default());
+        assert_eq!(
+            wire.next().await.unwrap()?,
+            PeerMessage::Bitfield {
+                bitfield: vec![128]
+            }
+        );
+        wire.send(PeerMessage::Interested).await?;
+        assert_eq!(wire.next().await.unwrap()?, PeerMessage::Unchoke);
+        wire.send(PeerMessage::Request {
+            index: 0,
+            begin: 0,
+            length: DATA.len() as u32,
+        })
+        .await?;
+        assert_eq!(
+            wire.next().await.unwrap()?,
+            PeerMessage::Piece {
+                index: 0,
+                begin: 0,
+                data: DATA.to_vec()
+            }
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("seed delayed the first upload")??;
+    catalog.stop_torrent(&hash).await?;
+    server.abort();
+    Ok(())
+}
+
 fn file(name: &[u8], size: usize, pad: bool) -> Value {
     let mut fields = HashMap::from([
         (b"path".to_vec(), List(vec![Bytes(name.to_vec())])),

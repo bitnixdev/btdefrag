@@ -180,6 +180,7 @@ impl VerifiedSeed<'_> {
 
         let (event_tx, event_rx) = mpsc::channel(256);
         let swarm = SeedingSwarm {
+            outbound: SeedDials::new(peer_id, self.routes.seed_budget.clone()),
             distribution,
             network: self.network,
             info_hash: topic,

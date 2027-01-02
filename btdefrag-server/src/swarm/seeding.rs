@@ -5,6 +5,9 @@
 
 mod gates;
 pub(super) use gates::LiveSeeds;
+mod outbound;
+pub(super) use outbound::SeedBudget;
+use outbound::SeedDials;
 mod source;
 pub(super) use source::{ActiveSwarm, SeedSource, Serving};
 
@@ -22,6 +25,7 @@ use crate::bep::bep_0003::choking::{PeerStats, UploadSlots};
 use crate::bep::bep_0011::{Direction, PexState};
 use crate::bep::bep_0012::AnnounceList;
 use crate::bep::bep_0016::SuperSeed;
+use crate::bep::bep_0023::NamedPeer;
 use crate::bep::{
     bep_0003::bitfield::Bitfield, bep_0021::SeedStatus, bep_0052::hashes::HashSource,
 };
@@ -38,6 +42,8 @@ struct PeerHandle {
     cmd_tx: mpsc::Sender<PeerCommand>,
     stats: PeerStats,
     addr: SocketAddr,
+    named: Option<NamedPeer>,
+    outbound_since: Option<tokio::time::Instant>,
 }
 
 /// One consistent view for disk reads, hash requests and tracker announces.
@@ -105,6 +111,7 @@ impl SeedView {
 }
 
 pub struct SeedingSwarm {
+    outbound: SeedDials,
     distribution: Option<SuperSeed>,
     network: SwarmNetwork,
     info_hash: [u8; 20],
@@ -156,15 +163,24 @@ impl SeedingSwarm {
                     info!("swarm shutting down for {}", hex::encode(self.info_hash));
                     break;
                 }
-                // A passive seed only needs to publish its address.
-                Some(_) = discovered.recv() => {}
-                Some((_addr, attempt)) = self.rendezvous.next() => {
+                Some((addr, hash)) = discovered.recv(), if self.network.allows_exchange() => {
+                    self.outbound.contacts.learn(addr, (hash != self.info_hash).then_some(hash));
+                }
+                _ = tokio::time::sleep_until(self.outbound.next),
+                    if !self.outbound.contacts.is_empty() || !self.outbound.contacts.names.is_empty()
+                        || self.pex_state.has_referrals() => self.sample_peer(),
+                Some(Ok((target, result))) = self.outbound.connections.join_next() => {
+                    self.finish_dial(target, result).await;
+                }
+                Some((addr, attempt)) = self.rendezvous.next() => {
+                    self.outbound.pending.remove(&addr);
+                    self.outbound.contacts.redial.entry(addr).or_default().finish(attempt.is_none());
                     if let Some(peer) = attempt {
-                        self.handle_peer(peer, Direction::Outbound).await;
+                        self.handle_peer(peer, Direction::Outbound, None).await;
                     }
                 }
                 Some(incoming) = self.incoming_rx.recv() => {
-                    self.handle_peer(incoming, Direction::Inbound).await;
+                    self.handle_peer(incoming, Direction::Inbound, None).await;
                 }
                 Some(event) = self.event_rx.recv() => {
                     self.handle_peer_event(event).await;
@@ -177,7 +193,13 @@ impl SeedingSwarm {
                         self.handle_announcement(announcement).await;
                     }
                 }
-                _ = pex_timer.tick(), if self.network.allows_exchange() => {
+                _ = pex_timer.tick() => {
+                    if let Some(report) = self.outbound.contacts.report.take() {
+                        debug!("seed outbound {}: {report}, {} live peers", hex::encode(self.info_hash), self.peers.len());
+                    }
+                    if !self.network.allows_exchange() {
+                        continue;
+                    }
                     self.pex_state.broadcast(|id, contacts| {
                         if let Some(peer) = self.peers.get(&id) {
                             // A busy writer retains its last sent snapshot and retries next tick.
@@ -188,6 +210,7 @@ impl SeedingSwarm {
             }
         }
 
+        self.outbound.connections.shutdown().await;
         schedule.settle(&mut self.trackers).await;
         drop(schedule);
         let left = Some(self.updates.borrow().left);
@@ -202,7 +225,18 @@ impl SeedingSwarm {
         // as the coordinator may have already restarted a new swarm.
     }
 
-    async fn handle_peer(&mut self, incoming: IncomingPeer, direction: Direction) {
+    async fn handle_peer(
+        &mut self,
+        incoming: IncomingPeer,
+        direction: Direction,
+        named: Option<NamedPeer>,
+    ) {
+        if direction == Direction::Outbound
+            && !incoming
+                .matches_referral(named.as_ref(), |addr| self.outbound.contacts.target(addr))
+        {
+            return;
+        }
         let mut updates = self.updates.clone();
         let view = updates.borrow_and_update().clone();
         let grants = incoming.fast_grants(view.layout.total_pieces);
@@ -255,6 +289,8 @@ impl SeedingSwarm {
                 cmd_tx,
                 stats,
                 addr,
+                named,
+                outbound_since: (direction == Direction::Outbound).then(tokio::time::Instant::now),
             },
         );
 
@@ -278,8 +314,7 @@ impl SeedingSwarm {
         }));
 
         debug!(
-            "accepted peer {} for torrent {}",
-            addr,
+            "{direction:?} peer {addr} for torrent {}",
             hex::encode(self.info_hash)
         );
     }
@@ -290,6 +325,11 @@ impl SeedingSwarm {
             PeerEvent::Interested { peer_id } => {
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
                     handle.stats = handle.stats.became_interested();
+                    if let Ok(slot) = handle.cmd_tx.try_reserve()
+                        && self.choking.offer_vacancy(handle.stats)
+                    {
+                        slot.send(PeerCommand::Unchoke);
+                    }
                 }
             }
             PeerEvent::NotInterested { peer_id } => {
@@ -299,14 +339,30 @@ impl SeedingSwarm {
             }
             PeerEvent::Disconnected { peer_id } => {
                 if let Some(handle) = self.peers.remove(&peer_id) {
+                    self.choking.release(peer_id);
                     debug!("peer {} disconnected", handle.addr);
+                    if let Some(name) = handle.named {
+                        self.outbound
+                            .contacts
+                            .named_redial
+                            .entry(name.endpoint_key())
+                            .or_default()
+                            .disconnected();
+                    } else if handle.outbound_since.is_some() {
+                        self.outbound
+                            .contacts
+                            .redial
+                            .entry(handle.addr)
+                            .or_default()
+                            .disconnected();
+                    }
                     self.pex_state.disconnected(peer_id);
                     if let Some(seed) = &mut self.distribution {
                         seed.leave(peer_id);
                     }
                 }
                 if let Some((replacement, direction)) = self.rendezvous.released(peer_id) {
-                    self.handle_peer(replacement, direction).await;
+                    self.handle_peer(replacement, direction, None).await;
                 }
             }
             PeerEvent::BlockUploaded {
@@ -326,13 +382,19 @@ impl SeedingSwarm {
                 }
             }
             PeerEvent::Holepunch { peer_id, message } => {
-                let _ = self.rendezvous.receive(
+                let room = self.outbound.room(&self.peers);
+                if let Some(addr) = self.rendezvous.receive(
                     &self.pex_state,
                     peer_id,
                     message,
                     |id| self.peers.get(&id).map(|p| &p.cmd_tx),
-                    |addr| Some(addr.into()),
-                );
+                    |addr| {
+                        (room && !self.outbound.pending.contains(&addr))
+                            .then(|| self.outbound.contacts.target(addr))
+                    },
+                ) {
+                    self.outbound.pending.insert(addr);
+                }
             }
             PeerEvent::ExtensionHandshake {
                 peer_id,
@@ -425,12 +487,11 @@ impl SeedingSwarm {
                     piece_index
                 );
             }
-            // BEP 11 PEX — seeding swarm doesn't need peer discovery
-            PeerEvent::PexReceived { peer_id, .. } => {
-                debug!(
-                    "peer {} sent PEX (ignored in seeding swarm)",
-                    hex::encode(peer_id)
-                );
+            PeerEvent::PexReceived { peer_id, message } => {
+                if self.network.allows_exchange() {
+                    self.pex_state
+                        .received(peer_id, message, tokio::time::Instant::now());
+                }
             }
             PeerEvent::DhtPort { peer_id, port } => {
                 if let Some(peer) = self.peers.get(&peer_id) {
@@ -522,6 +583,7 @@ impl SeedingSwarm {
             response: resp,
         } = announcement
         else {
+            self.outbound.revoke().await;
             self.peers.clear();
             self.distribution = SuperSeed::activate(
                 self.distribution.is_some(),
@@ -537,6 +599,22 @@ impl SeedingSwarm {
             self.published_peers.clear(&self.db, &self.info_hash).await;
             return;
         };
+        for addr in &resp.peers {
+            self.outbound.contacts.remember(
+                resp.identities.endpoint(*addr),
+                self.network.secondary_tracker(),
+            );
+        }
+        for name in resp.identities.named() {
+            if self
+                .peers
+                .values()
+                .filter_map(|p| p.named.as_ref())
+                .all(|p| !p.same_endpoint(&name))
+            {
+                self.outbound.contacts.referred(name);
+            }
+        }
         let interval = resp
             .interval
             .map_or(crate::tracker::DEFAULT_INTERVAL, std::num::NonZeroU32::get);

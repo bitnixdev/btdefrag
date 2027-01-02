@@ -30,6 +30,10 @@ impl PeerStats {
         }
     }
 
+    pub(crate) fn interested(&self) -> bool {
+        self.interested
+    }
+
     pub fn lost_interest(self) -> Self {
         Self {
             interested: false,
@@ -80,6 +84,23 @@ impl UploadSlots {
         self.selected.contains(peer_id)
     }
 
+    /// Fill a vacancy without disturbing the ten-second ranking or
+    /// rotating the optimistic peer. Repeated INTERESTED is idempotent.
+    pub(crate) fn offer_vacancy(&mut self, peer: PeerStats) -> bool {
+        if !peer.interested || self.selected.len() >= self.limit || self.serves(&peer.peer_id) {
+            return false;
+        }
+        self.selected.push(peer.peer_id);
+        true
+    }
+
+    pub(crate) fn release(&mut self, peer_id: [u8; 20]) {
+        self.selected.retain(|id| *id != peer_id);
+        if self.optimistic.is_some_and(|(id, _)| id == peer_id) {
+            self.optimistic = None;
+        }
+    }
+
     pub fn next_round(
         &self,
         peers: impl Iterator<Item = PeerStats>,
@@ -127,6 +148,48 @@ impl UploadSlots {
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    #[ignore = "requires spock"]
+    fn spock_bep_0003_warm() {
+        use serde_json::json;
+        let mut slots = UploadSlots::new(4);
+        let mut run = vec![json!({"state":{"selected":[]}})];
+        enum Event {
+            Interested(u8),
+            Disconnect(u8),
+        }
+        use Event::*;
+        for event in [
+            Interested(2),
+            Interested(2),
+            Interested(4),
+            Interested(3),
+            Interested(0),
+            Interested(1),
+            Disconnect(2),
+            Interested(1),
+        ] {
+            let (action, id, granted) = match event {
+                Interested(id) => {
+                    let peer = PeerStats::connected([id; 20], Instant::now());
+                    assert!(!slots.offer_vacancy(peer));
+                    (
+                        "interested",
+                        id,
+                        slots.offer_vacancy(peer.became_interested()),
+                    )
+                }
+                Disconnect(id) => {
+                    slots.release([id; 20]);
+                    ("disconnect", id, false)
+                }
+            };
+            let selected: Vec<_> = (0..5).filter(|i| slots.serves(&[*i; 20])).collect();
+            run.push(json!({"action":action,"args":[id],"state":{"selected":selected,"granted":granted}}));
+        }
+        crate::bep::conformance::trace_model("bep_0003_warm", 3, run);
+    }
 
     #[test]
     fn the_optimistic_peer_never_exceeds_the_interested_peer_cap() {

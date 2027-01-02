@@ -1,0 +1,75 @@
+// BEPs 3, 11, 27 and 55. A seed has one connected relay and no tracker
+// candidates. A referral is useful for a direct dial even when the target
+// lacks holepunch support. Relay consent must still hold after the timeout.
+struct SeedRelay {
+    phase: Nat,
+    public: Bool,
+    willing: Bool,
+    idle: Bool,
+    pending: Bool,
+    requested: Bool,
+}
+
+impl SeedRelay {
+    action init() -> SeedRelay {
+        Self {
+            phase: 0,
+            public: false,
+            willing: false,
+            idle: false,
+            pending: false,
+            requested: false,
+        }
+    }
+
+    action offer(self, public: Bool, willing: Bool, idle: Bool) -> SeedRelay {
+        require self.phase == 0;
+        Self {
+            ..self,
+            phase: 1,
+            public,
+            willing,
+            idle,
+            pending: public && idle,
+        }
+    }
+
+    action timeout(self, withdrew: Bool) -> SeedRelay {
+        require self.phase == 1;
+        Self {
+            ..self,
+            phase: 2,
+            pending: false,
+            requested: self.pending && self.willing && !withdrew,
+        }
+    }
+
+    action next(self) -> SeedRelay {
+        any {
+            any public: Bool,
+            willing: Bool,
+            idle: Bool {
+                self.offer(public, willing, idle)
+            },
+            any withdrew: Bool {
+                self.timeout(withdrew)
+            },
+        }
+    }
+
+    fn eligible(self) -> Bool {
+        (self.requested ==> (self.public && self.idle && self.willing))
+        && (self.pending ==> (self.public && self.idle))
+    }
+
+    fn done(self) -> Bool {
+        self.phase == 2
+    }
+}
+
+model bep_0055_seed {
+    init = SeedRelay::init;
+    next = SeedRelay::next;
+    terminal = SeedRelay::done;
+    invariants = [SeedRelay::eligible];
+}

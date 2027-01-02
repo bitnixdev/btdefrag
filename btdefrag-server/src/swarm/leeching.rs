@@ -3,6 +3,7 @@
 // Follows SeedingSwarm pattern but connects outbound to peers and
 // requests pieces rather than serving them.
 
+use super::contacts::{CONNECT_INTERVAL, Connections, DialHistory, DialQueue};
 use super::multi_source::staged::Staged;
 use crate::bep::bep_0003::choking::{PeerStats, UploadSlots};
 use log::{debug, info, trace, warn};
@@ -22,19 +23,18 @@ use crate::bep::bep_0003::bitfield::Bitfield;
 use crate::bep::bep_0010::PeerExtensionMap;
 use crate::bep::bep_0011::{Direction, PexState};
 use crate::bep::bep_0012::AnnounceList;
-use crate::bep::bep_0023::{NamedPeer, PeerEndpoint, PeerTarget};
+use crate::bep::bep_0023::{NamedPeer, PeerTarget};
 use crate::bep::bep_0040::{PeerPriority, Rank};
 use crate::db::own::OwnDb;
 use crate::protocol::peer::{NegotiatedPeer, PeerCommand, PeerEvent};
-use crate::swarm::outbound::{DialPace, DialReport, OutboundHandshake};
+use crate::swarm::outbound::OutboundHandshake;
 use crate::tracker::{Announcement, TrackerClient, TrackerSchedule, TrackerSession};
 
 mod flow;
-use flow::{DialHistory, Flow};
+use flow::Flow;
 
 const PEER_CHANNEL_SIZE: usize = 128;
 const MAX_PEERS: usize = 30;
-const CONNECT_INTERVAL: Duration = Duration::from_secs(30);
 // Start at 512 KiB, grow to 1 MiB within negotiated reqq.
 const INITIAL_WINDOW: usize = 32;
 const MAX_INFLIGHT_PER_PEER: usize = 64;
@@ -189,137 +189,6 @@ impl VerifiedPieces {
     }
 }
 
-/// Keep the v2 swarm identity and expected peer ID with the endpoint.
-#[derive(Default)]
-struct DialQueue {
-    pace: DialPace,
-    report: DialReport,
-    contacts: Vec<(PeerEndpoint, Option<[u8; 20]>)>,
-    names: VecDeque<NamedPeer>,
-    resolving: Vec<NamedPeer>,
-    attempted: HashSet<SocketAddr>,
-    redial: HashMap<SocketAddr, DialHistory>,
-    named_redial: HashMap<String, DialHistory>,
-}
-
-impl DialQueue {
-    /// SOCKS CONNECT resolves names remotely. The proxy address does not
-    /// identify these peers or participate in IP-based scheduling.
-    fn referred(&mut self, name: NamedPeer) -> bool {
-        if let Some(old) = self
-            .names
-            .iter_mut()
-            .chain(&mut self.resolving)
-            .find(|old| old.same_endpoint(&name))
-        {
-            *old = old.refreshed(name);
-            return false;
-        }
-        if self.names.len() >= 32 {
-            return false;
-        }
-        self.names.push_back(name);
-        true
-    }
-
-    fn reserve_name(&mut self) -> Option<NamedPeer> {
-        let position = self.names.iter().position(|name| {
-            self.named_redial
-                .get(&name.endpoint_key())
-                .is_none_or(DialHistory::ready)
-        })?;
-        let name = self.names.remove(position)?;
-        self.resolving.push(name.clone());
-        Some(name)
-    }
-
-    /// A later tracker answer may have supplied an identity while this
-    /// endpoint was connecting. Check that identity before admitting it.
-    fn resolved(&mut self, name: &NamedPeer) -> Option<NamedPeer> {
-        let slot = self
-            .resolving
-            .iter()
-            .position(|peer| peer.same_endpoint(name))?;
-        Some(self.resolving.swap_remove(slot))
-    }
-
-    fn learn(&mut self, addr: SocketAddr, secondary: Option<[u8; 20]>) -> bool {
-        self.remember(addr.into(), secondary)
-    }
-    fn remember(&mut self, addr: PeerEndpoint, secondary: Option<[u8; 20]>) -> bool {
-        if !addr.dialable() {
-            return false;
-        }
-        if let Some((contact, known)) = self
-            .contacts
-            .iter_mut()
-            .find(|(peer, _)| peer.as_ref() == addr.as_ref())
-        {
-            *contact = contact.refreshed(addr);
-            *known = secondary.or(*known);
-            return false;
-        }
-        if self.contacts.len() >= 4096 {
-            return false;
-        }
-        self.contacts.push((addr, secondary));
-        true
-    }
-    fn target(&self, addr: SocketAddr) -> PeerEndpoint {
-        let target = PeerEndpoint::from(addr);
-        self.contacts
-            .iter()
-            .find(|(peer, _)| peer.as_ref() == target.as_ref())
-            .map(|(peer, _)| *peer)
-            .unwrap_or(target)
-    }
-    fn via(&self, addr: SocketAddr) -> Option<[u8; 20]> {
-        self.contacts
-            .iter()
-            .find(|(peer, _)| *peer.as_ref() == addr)
-            .and_then(|(_, secondary)| *secondary)
-    }
-    fn iter(&self) -> impl Iterator<Item = &SocketAddr> {
-        self.contacts.iter().map(|(peer, _)| peer.as_ref())
-    }
-    fn len(&self) -> usize {
-        self.contacts.len()
-    }
-    fn is_empty(&self) -> bool {
-        self.contacts.is_empty()
-    }
-
-    /// Only scheduled attempts count. Give every eligible contact a turn
-    /// before a refused connection can take another slot in the next round.
-    fn select(
-        &mut self,
-        priority: &PeerPriority,
-        busy: &HashSet<SocketAddr>,
-        limit: usize,
-    ) -> Vec<SocketAddr> {
-        let (fresh, retries): (Vec<_>, Vec<_>) = self
-            .iter()
-            .filter(|peer| !busy.contains(peer))
-            .copied()
-            .partition(|peer| !self.attempted.contains(peer));
-        let mut selected = priority.prioritized(fresh);
-        selected.truncate(limit);
-        let mut start = 0;
-        if selected.len() < limit && !retries.is_empty() {
-            start = selected.len();
-            self.attempted.clear();
-            selected.extend(
-                priority
-                    .prioritized(retries)
-                    .into_iter()
-                    .take(limit - start),
-            );
-        }
-        self.attempted.extend(&selected[start..]);
-        selected
-    }
-}
-
 pub struct LeechingSwarm {
     pub(super) staged: Staged,
     choking: UploadSlots,
@@ -347,7 +216,7 @@ pub struct LeechingSwarm {
     pending_addrs: HashSet<SocketAddr>,
     uploaded: u64,
     pub(super) account: super::accounting::Account,
-    connections: tokio::task::JoinSet<(PeerTarget, anyhow::Result<IncomingPeer>)>,
+    connections: Connections,
     network: SwarmNetwork,
     /// Block requests that couldn't be dispatched (no eligible peer yet).
     pending_requests: VecDeque<(u32, u32, u32)>,
@@ -712,37 +581,15 @@ impl LeechingSwarm {
     }
 
     async fn finish_dial(&mut self, target: PeerTarget, result: anyhow::Result<IncomingPeer>) {
-        self.known_peers.report.record(&result);
-        match target {
-            PeerTarget::Socket(peer) => {
-                let addr = *peer.as_ref();
-                self.pending_addrs.remove(&addr);
-                self.known_peers
-                    .redial
-                    .entry(addr)
-                    .or_default()
-                    .finish(result.is_err());
-                match result {
-                    Ok(incoming) => self.handle_peer(incoming, Direction::Outbound).await,
-                    Err(e) => {
-                        trace!("outbound connection to {addr} failed: {e:#}");
-                        self.rendezvous.failed(&self.pex_state, addr, |id| {
-                            self.peers.get(&id).map(|p| &p.cmd_tx)
-                        });
-                    }
-                }
-            }
-            PeerTarget::Named(name) => {
-                self.known_peers
-                    .named_redial
-                    .entry(name.endpoint_key())
-                    .or_default()
-                    .finish(result.is_err());
-                if let (Some(current), Ok(incoming)) = (self.known_peers.resolved(&name), result) {
-                    self.admit_peer(incoming, Direction::Outbound, Some(current))
-                        .await;
-                }
-            }
+        if let Some((incoming, named)) =
+            self.known_peers
+                .complete(&mut self.pending_addrs, target, result, |addr| {
+                    self.rendezvous.failed(&self.pex_state, addr, |id| {
+                        self.peers.get(&id).map(|p| &p.cmd_tx)
+                    })
+                })
+        {
+            self.admit_peer(incoming, Direction::Outbound, named).await;
         }
         if self.connections.is_empty() {
             self.report_dials();
@@ -1376,12 +1223,7 @@ impl LeechingSwarm {
     // the live claims from current handles so either can disappear first.
     fn busy_endpoints(&self) -> HashSet<SocketAddr> {
         let mut busy = self.pending_addrs.clone();
-        busy.extend(
-            self.known_peers
-                .redial
-                .iter()
-                .filter_map(|(addr, history)| (!history.ready()).then_some(*addr)),
-        );
+        busy.extend(self.known_peers.cooling());
         for peer in self.peers.values().filter(|peer| peer.named.is_none()) {
             busy.insert(peer.addr);
             if let Reachability::Accepted(Some(port)) = peer.reachability {
@@ -1471,21 +1313,8 @@ impl LeechingSwarm {
     }
 
     fn dial(&mut self, connector: OutboundHandshake, target: PeerTarget) {
-        let pending = target.clone();
-        let start = self.known_peers.pace.reserve(&mut rand::rng());
-        // Reserve capacity now, but let revocation interrupt the wait and
-        // give the eventual connect and handshake their entire shared budget.
-        let dial = self.trackers.peer_task(async move {
-            tokio::time::sleep_until(start).await;
-            connector.dial(pending, Duration::from_secs(10)).await
-        });
-        self.connections.spawn(async move {
-            (
-                target,
-                dial.await
-                    .unwrap_or_else(|| anyhow::bail!("private tracker changed")),
-            )
-        });
+        self.known_peers
+            .dial(&mut self.connections, &self.trackers, connector, target);
     }
 
     fn update_peer_count_in_db(&self) {

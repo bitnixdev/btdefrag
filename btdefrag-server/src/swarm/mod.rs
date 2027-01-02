@@ -2,6 +2,7 @@ mod accounting;
 pub mod catalog;
 pub mod command_loop;
 pub mod commands;
+mod contacts;
 pub mod dht;
 pub mod downloads;
 pub mod inbound;
