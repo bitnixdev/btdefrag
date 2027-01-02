@@ -147,6 +147,7 @@ impl VerifiedSeed<'_> {
         let topic = self.view.layout.info_hash;
         let (active, incoming_rx) = ActiveSwarm::open(self.view, live).await;
         let initial = active.contents.borrow().clone();
+        self.network.live.start(initial.layout.total_pieces);
         let distribution = serving.distribution(&initial);
         let trackers = TrackerSession::new(
             client,

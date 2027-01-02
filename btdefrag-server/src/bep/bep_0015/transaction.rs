@@ -206,6 +206,7 @@ impl<'a> Transaction<'a> {
                     CompactPeersV4(packet).decode()
                 };
                 Reply::Announced(AnnounceResponse {
+                    population: Some(crate::tracker::Population { seeders, leechers }),
                     identities: Default::default(),
                     interval,
                     peers,

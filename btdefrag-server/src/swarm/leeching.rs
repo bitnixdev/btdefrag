@@ -243,6 +243,7 @@ impl LeechingSwarm {
         network: SwarmNetwork,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
+        network.live.start(piece_count);
         Self {
             info_hash,
             peer_id,
@@ -511,6 +512,7 @@ impl LeechingSwarm {
             .await;
 
         // Shut down all peers
+        self.network.live.clear();
         for (_pid, handle) in self.peers.drain() {
             let _ = handle.cmd_tx.send(PeerCommand::Shutdown).await;
         }
@@ -651,6 +653,12 @@ impl LeechingSwarm {
             .leeching(self.piece_count, self.event_tx.clone(), cmd_rx)
             .sharing(self.staged.subscribe(negotiated.uses_v2()));
 
+        self.network.live.connected(
+            remote_peer_id,
+            named.is_none().then_some(addr),
+            direction,
+            utp,
+        );
         self.peers.insert(
             remote_peer_id,
             LeechingPeerHandle {
@@ -730,6 +738,7 @@ impl LeechingSwarm {
     }
 
     async fn handle_peer_event(&mut self, event: PeerEvent) {
+        self.network.live.observe(&event);
         match event {
             PeerEvent::Connected { .. } => {}
             PeerEvent::Interested { peer_id } => {
@@ -1351,6 +1360,7 @@ impl LeechingSwarm {
             // The private scope has already closed every peer socket.
             // Drop completed handshakes, stale reports and dial targets
             // before the next tracker is allowed to provide peers.
+            self.network.live.clear();
             self.connections.shutdown().await;
             self.known_peers = DialQueue::default();
             self.pending_addrs.clear();
@@ -1379,6 +1389,7 @@ impl LeechingSwarm {
             self.published_peers.clear(&self.db, &self.info_hash).await;
             return;
         };
+        self.network.live.announced(&resp);
         let mut names = 0;
         for peer in resp.identities.named() {
             if self

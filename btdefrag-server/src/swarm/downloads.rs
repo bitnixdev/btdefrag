@@ -434,6 +434,16 @@ impl PreparedDownload {
 }
 
 impl Downloads {
+    /// Capture the shared routes without holding the downloads mutex
+    /// while counting pieces on the seed and download views.
+    pub(crate) fn live_swarm(
+        &self,
+        hash: [u8; 20],
+    ) -> impl Future<Output = Option<btdefrag_web_types::SwarmSnapshot>> + use<> {
+        let routes = self.routes.clone();
+        async move { routes.snapshot(&hash).await }
+    }
+
     pub fn new(
         db: OwnDb,
         tracker_client: Arc<TrackerClient>,

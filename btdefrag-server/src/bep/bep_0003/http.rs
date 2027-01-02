@@ -342,6 +342,10 @@ impl AnnounceResponse {
         #[derive(Deserialize, Debug)]
         struct TrackerResponse {
             #[serde(default)]
+            complete: Option<serde_bencode::value::Value>,
+            #[serde(default)]
+            incomplete: Option<serde_bencode::value::Value>,
+            #[serde(default)]
             interval: Option<u64>,
             #[serde(default, rename = "min interval")]
             min_interval: Option<u64>,
@@ -396,7 +400,16 @@ impl AnnounceResponse {
             _ => None,
         };
 
+        // Bad optional counts must not discard otherwise usable contacts.
+        let count = |value| match value {
+            Some(serde_bencode::value::Value::Int(n)) => u32::try_from(n).ok(),
+            _ => None,
+        };
+        let population = count(resp.complete)
+            .zip(count(resp.incomplete))
+            .map(|(seeders, leechers)| crate::tracker::Population { seeders, leechers });
         Ok(AnnounceResponse {
+            population,
             identities,
             interval,
             peers,
@@ -411,6 +424,26 @@ impl AnnounceResponse {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+    #[tokio::test]
+    async fn announce_counts_are_optional_and_do_not_limit_returned_addresses() {
+        for (fields, expected) in [
+            ("8:completei3e10:incompletei7e", Some((3, 7))),
+            ("8:completei0e10:incompletei0e", Some((0, 0))),
+            ("8:completei3e", None),
+            ("8:completei-1e10:incompletei7e", None),
+            ("8:completei3e10:incomplete4:oops", None),
+            ("8:completei4294967296e10:incompletei0e", None),
+        ] {
+            let raw = format!("d{fields}8:intervali60e5:peers6:ABCDEFe");
+            let response = AnnounceResponse::from_http(raw.as_bytes()).await.unwrap();
+            assert_eq!(response.peers.len(), 1);
+            assert_eq!(
+                response.population.map(|p| (p.seeders, p.leechers)),
+                expected
+            );
+        }
+    }
     #[test]
     fn paused_event_as_str() {
         assert_eq!(AnnounceEvent::Paused.as_str(), Some("paused"));

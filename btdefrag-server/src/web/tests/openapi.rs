@@ -69,7 +69,8 @@ async fn discover_the_web_api_without_credentials_or_a_ui_bundle() -> anyhow::Re
             assert!(!template.contains('{'), "{id} {template}");
         }
     }
-    assert_eq!(operations.len(), 29);
+    assert!(operations.contains("torrent_swarm"));
+    assert_eq!(operations.len(), 30);
     Ok(())
 }
 

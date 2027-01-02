@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 mod browse;
 pub use browse::*;
+mod swarm;
+pub use swarm::*;
 
 /// Per-file limit shared by the web picker and the HTTP endpoint.
 pub const MAX_TORRENT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -248,6 +250,8 @@ pub struct TorrentDetailSnapshot {
     pub total_pieces: u64,
     pub uploaded: i64,
     pub peer_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmSnapshot>,
     pub piece_length: i64,
     pub total_size: i64,
     pub trackers: Vec<String>,

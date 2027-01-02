@@ -518,6 +518,7 @@ async fn browse_details(
         page.members = Default::default();
         page.availability = None;
         page.details = Some(BrowseDetails {
+            swarm: None,
             piece_length: 0,
             staged_pieces: 0,
             trackers: pending.trackers,
@@ -526,7 +527,7 @@ async fn browse_details(
         });
         return Ok(());
     }
-    let (Some(active), Some(pieces)) = (&page.active, page.pieces) else {
+    let (Some(active), Some(pieces)) = (&mut page.active, page.pieces) else {
         return Ok(());
     };
     let hash = InfoHash::try_from(active.info_hash.as_str())?;
@@ -538,7 +539,12 @@ async fn browse_details(
     else {
         return Ok(());
     };
+    let swarm = live_swarm(state, hash.as_slice()).await;
+    if let Some(snapshot) = &swarm {
+        active.peer_count = snapshot.peers.len() as i64;
+    }
     page.details = Some(BrowseDetails {
+        swarm,
         piece_length,
         staged_pieces: pieces.staged,
         trackers: visible_trackers(tiers),
@@ -898,6 +904,7 @@ async fn pending_detail(
             ),
         };
         return Ok(Some(TorrentDetailSnapshot {
+            swarm: None,
             info_hash: hex::encode(&pending.info_hash),
             name: pending.display_name,
             state: if awaiting && matches!(pending.state, PendingMagnetState::Resolving) {
@@ -934,6 +941,24 @@ fn visible_trackers(tiers: Vec<Vec<String>>) -> Vec<String> {
         }
     }
     trackers
+}
+
+async fn live_swarm(state: &AppState, hash: &[u8]) -> Option<btdefrag_web_types::SwarmSnapshot> {
+    let snapshot = state
+        .downloads
+        .as_ref()?
+        .lock()
+        .await
+        .live_swarm(hash.try_into().ok()?);
+    snapshot.await
+}
+
+pub(super) async fn torrent_swarm(
+    State(state): State<AppState>,
+    Path(TorrentPath { hash }): Path<TorrentPath>,
+) -> Result<Json<Option<btdefrag_web_types::SwarmSnapshot>>, ApiError> {
+    let hash = InfoHash::try_from(hash.as_str())?;
+    Ok(Json(live_swarm(&state, hash.as_slice()).await))
 }
 
 pub(super) async fn torrent_detail(
@@ -1053,6 +1078,7 @@ pub(super) async fn torrent_detail(
         .collect();
 
     let trackers = visible_trackers(torrent.tracker_url_tiers);
+    let swarm = live_swarm(&state, canonical_hash).await;
 
     Ok(Json(TorrentDetailSnapshot {
         info_hash: hex::encode(&torrent.info_hash),
@@ -1063,7 +1089,10 @@ pub(super) async fn torrent_detail(
         staged_pieces: u64::from(staged),
         total_pieces: u64::from(total),
         uploaded: torrent.uploaded,
-        peer_count: i64::from(torrent.peer_count),
+        peer_count: swarm
+            .as_ref()
+            .map_or(i64::from(torrent.peer_count), |s| s.peers.len() as i64),
+        swarm,
         piece_length,
         total_size: torrent.total_size,
         trackers,

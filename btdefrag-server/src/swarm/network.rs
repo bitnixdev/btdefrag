@@ -74,6 +74,7 @@ impl SwarmIdentity {
 
     pub fn on(self, dht: Option<DhtHandle>) -> SwarmNetwork {
         SwarmNetwork {
+            live: Default::default(),
             dht: dht.filter(|_| self.discovery.allows_exchange()),
             dht_source: None,
             identity: self,
@@ -88,6 +89,7 @@ impl SwarmIdentity {
 
 #[derive(Clone)]
 pub struct SwarmNetwork {
+    pub(super) live: super::live::LivePeers,
     transport: Transport,
     local_discovery: Option<LocalDiscovery>,
     identity: SwarmIdentity,

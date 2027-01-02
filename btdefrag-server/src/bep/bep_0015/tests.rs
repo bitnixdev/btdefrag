@@ -107,6 +107,10 @@ async fn rejects_unmatched_replies_without_poisoning_cached_identity() -> Result
     let exchange = async {
         let first = client.announce(&req).await?;
         assert_eq!(first.interval, std::num::NonZeroU32::new(900));
+        assert_eq!(
+            first.population.map(|p| (p.seeders, p.leechers)),
+            Some((3, 7))
+        );
         assert_eq!(first.peers, ["192.0.2.1:6881".parse::<SocketAddr>()?]);
         assert!(first.external_ip.is_none());
         let error = client.announce(&req).await.unwrap_err();
@@ -136,7 +140,8 @@ async fn rejects_unmatched_replies_without_poisoning_cached_identity() -> Result
             .await?;
         let mut body = Vec::new();
         body.put_u32(900);
-        body.put_u64(0);
+        body.put_u32(7);
+        body.put_u32(3);
         body.extend_from_slice(&[192, 0, 2, 1, 0x1a, 0xe1]);
         tracker.send(&announce, 1, &body).await?;
         let reused = tracker.read().await?;

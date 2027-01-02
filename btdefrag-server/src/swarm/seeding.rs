@@ -217,6 +217,7 @@ impl SeedingSwarm {
         self.trackers.stop(self.uploaded_total, 0, left).await;
 
         // Shut down all peers
+        self.network.live.clear();
         for (_pid, handle) in self.peers.drain() {
             let _ = handle.cmd_tx.send(PeerCommand::Shutdown).await;
         }
@@ -283,6 +284,12 @@ impl SeedingSwarm {
                 .distributing(offers, grants)
                 .watching(updates);
 
+        self.network.live.connected(
+            remote_peer_id,
+            named.is_none().then_some(addr),
+            direction,
+            utp,
+        );
         self.peers.insert(
             remote_peer_id,
             PeerHandle {
@@ -320,6 +327,7 @@ impl SeedingSwarm {
     }
 
     async fn handle_peer_event(&mut self, event: PeerEvent) {
+        self.network.live.observe(&event);
         match event {
             PeerEvent::Connected { .. } => {}
             PeerEvent::Interested { peer_id } => {
@@ -583,6 +591,7 @@ impl SeedingSwarm {
             response: resp,
         } = announcement
         else {
+            self.network.live.clear();
             self.outbound.revoke().await;
             self.peers.clear();
             self.distribution = SuperSeed::activate(
@@ -599,6 +608,7 @@ impl SeedingSwarm {
             self.published_peers.clear(&self.db, &self.info_hash).await;
             return;
         };
+        self.network.live.announced(&resp);
         for addr in &resp.peers {
             self.outbound.contacts.remember(
                 resp.identities.endpoint(*addr),

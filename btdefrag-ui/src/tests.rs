@@ -100,6 +100,7 @@ fn sample_torrent(downloading: bool) -> Arc<btdefrag_web_types::BrowsePage> {
     torrent.peer_count = 2;
     p.torrents.rows = vec![torrent.clone()];
     p.details = Some(BrowseDetails {
+        swarm: None,
         piece_length: 1024,
         staged_pieces: 2,
         trackers: vec!["https://tracker.example".into()],

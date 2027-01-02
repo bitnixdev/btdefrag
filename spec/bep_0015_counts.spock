@@ -1,0 +1,46 @@
+// BEPs 3, 7, 15 and 27. A tracker reports a complete pair of counts
+// or no counts. Different announces can describe overlapping populations.
+// Display one current pair. Expiry or a private switch removes it.
+struct Report {
+    known: Bool,
+    seeders: Nat,
+    leechers: Nat,
+}
+
+impl Report {
+    action init() -> Report {
+        Self { known: false, seeders: 0, leechers: 0 }
+    }
+
+    action announce(self, containsCounts: Bool, seeds: 0..3, leeches: 0..3) -> Report {
+        if containsCounts { Self { known: true, seeders: seeds, leechers: leeches } } else { self }
+    }
+
+    action forget(self, switched: Bool) -> Report {
+        require self.known;
+        Self { known: false, seeders: 0, leechers: 0 }
+    }
+
+    action next(self) -> Report {
+        any {
+            any known: Bool,
+            seeds: 0..3,
+            leeches: 0..3 {
+                self.announce(known, seeds, leeches)
+            },
+            any switched: Bool {
+                self.forget(switched)
+            },
+        }
+    }
+
+    fn single(self) -> Bool {
+        self.seeders < 3 && self.leechers < 3
+    }
+}
+
+model bep_0015_counts {
+    init = Report::init;
+    next = Report::next;
+    invariants = [Report::single];
+}

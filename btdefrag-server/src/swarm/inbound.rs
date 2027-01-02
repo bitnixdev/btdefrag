@@ -182,6 +182,22 @@ pub struct SwarmRoutes {
 }
 
 impl SwarmRoutes {
+    pub(super) async fn snapshot(
+        &self,
+        hash: &[u8; 20],
+    ) -> Option<btdefrag_web_types::SwarmSnapshot> {
+        let views: Vec<_> = self
+            .active
+            .read()
+            .await
+            .get(hash)?
+            .iter()
+            .filter(|route| !route.sender.is_closed())
+            .map(|route| route.network.live.clone())
+            .collect();
+        super::live::LivePeers::snapshot(views)
+    }
+
     pub fn anonymous(proxy: crate::bep::bep_0037::AnonymousProxy) -> Self {
         Self {
             transport: Transport::Anonymous(proxy),

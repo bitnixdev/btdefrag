@@ -7,6 +7,7 @@ pub mod dht;
 pub mod downloads;
 pub mod inbound;
 pub mod leeching;
+mod live;
 pub mod magnet;
 pub mod multi_source;
 pub mod network;

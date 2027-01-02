@@ -1,0 +1,57 @@
+// BEPs 3, 6 and 54. One seed and two other possible peers report on
+// a two-piece torrent. Availability counts copies of the rarest piece
+// and the fraction of pieces which have at least one extra copy.
+type Inventory =
+    | Gone
+    | Unknown
+    | Empty
+    | First
+    | Last
+    | Both
+
+fn count(yes: Bool) -> Nat {
+    if yes { 1 } else { 0 }
+}
+
+struct Observed {
+    connected: Nat,
+    seeders: Nat,
+    unknown: Nat,
+    halves: Nat,
+}
+
+impl Observed {
+    action init() -> Observed {
+        Self { connected: 1, seeders: 1, unknown: 0, halves: 2 }
+    }
+
+    action inventory(self, a: Inventory, b: Inventory) -> Observed {
+        let seeders = 1 + count(a == Both) + count(b == Both);
+        let first = seeders + count(a == First) + count(b == First);
+        let last = seeders + count(a == Last) + count(b == Last);
+        let rarest = if first < last { first } else { last };
+        Self {
+            connected: 1 + count(a != Gone) + count(b != Gone),
+            seeders,
+            unknown: count(a == Unknown) + count(b == Unknown),
+            halves: 2 * rarest + count(first != last),
+        }
+    }
+
+    action next(self) -> Observed {
+        any a: Inventory,
+        b: Inventory {
+            self.inventory(a, b)
+        }
+    }
+
+    fn bounded(self) -> Bool {
+        self.seeders * 2 <= self.halves && self.halves <= (self.connected - self.unknown) * 2
+    }
+}
+
+model bep_0003_swarm {
+    init = Observed::init;
+    next = Observed::next;
+    invariants = [Observed::bounded];
+}

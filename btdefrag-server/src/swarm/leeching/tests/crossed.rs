@@ -29,6 +29,7 @@ async fn refresh(swarm: &mut LeechingSwarm, id: Option<[u8; 20]>) -> Result<()> 
         .handle_announcement(Announcement::Response {
             tier: 0,
             response: AnnounceResponse {
+                population: None,
                 interval: std::num::NonZeroU32::new(60),
                 peers,
                 identities,

@@ -347,6 +347,11 @@ impl PeerExtensionMap {
         })
     }
 
+    /// Display only. A remote's self-description conveys no capabilities.
+    pub(crate) fn client_version(&self) -> Option<&str> {
+        self.remote.client_version.as_deref()
+    }
+
     /// A peer's holepunch flag can be reported over PEX even when the
     /// local transport cannot participate in an introduction.
     fn outgoing_id<M: ExtensionMessage>(&self) -> Option<u8> {

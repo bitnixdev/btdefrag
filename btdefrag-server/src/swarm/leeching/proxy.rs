@@ -57,6 +57,7 @@ impl ProxySwarm {
             .handle_announcement(Announcement::Response {
                 tier: 0,
                 response: AnnounceResponse {
+                    population: None,
                     interval: std::num::NonZeroU32::new(60),
                     peers,
                     identities,

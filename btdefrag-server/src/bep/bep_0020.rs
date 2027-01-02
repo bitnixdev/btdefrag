@@ -65,6 +65,10 @@ impl fmt::Display for PeerId {
 }
 
 impl PeerId {
+    pub(crate) fn client_hint(&self) -> Option<String> {
+        self.identify().map(|_| self.to_string())
+    }
+
     fn identify(&self) -> Option<Hint> {
         // O and Q are overloaded in the Shadow registry. Prefer a complete
         // Opera or Queen Bee signature before attempting that convention.

@@ -159,8 +159,10 @@ pub struct BrowsePage {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<crate::SwarmSnapshot>,
     pub piece_length: i64,
     pub staged_pieces: u64,
     /// Sanitized hosts supplied by the torrent or magnet.

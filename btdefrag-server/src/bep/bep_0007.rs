@@ -171,6 +171,7 @@ impl AnnounceResponse {
             }
         }
         AnnounceResponse {
+            population: self.population.or(other.population),
             identities: self.identities.merge(other.identities),
             interval: self.interval.max(other.interval),
             peers,
@@ -375,6 +376,7 @@ mod tests {
 
     fn make_response(interval: u32, peers: Vec<SocketAddr>) -> AnnounceResponse {
         AnnounceResponse {
+            population: None,
             identities: Default::default(),
             interval: std::num::NonZeroU32::new(interval),
             peers,
@@ -405,6 +407,10 @@ mod tests {
     #[test]
     fn merge_preserves_first_non_none_fields() {
         let a = AnnounceResponse {
+            population: Some(crate::tracker::Population {
+                seeders: 3,
+                leechers: 7,
+            }),
             identities: Default::default(),
             interval: std::num::NonZeroU32::new(900),
             peers: vec![],
@@ -413,6 +419,10 @@ mod tests {
             external_ip: None,
         };
         let b = AnnounceResponse {
+            population: Some(crate::tracker::Population {
+                seeders: 2,
+                leechers: 9,
+            }),
             identities: Default::default(),
             interval: std::num::NonZeroU32::new(900),
             peers: vec![],
@@ -421,6 +431,10 @@ mod tests {
             external_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         };
         let merged = a.merge(b);
+        assert_eq!(
+            merged.population.map(|p| (p.seeders, p.leechers)),
+            Some((3, 7))
+        );
         assert_eq!(merged.warning_message.as_deref(), Some("warn"));
         assert_eq!(merged.tracker_id.as_deref(), Some("tid"));
         assert_eq!(merged.external_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));

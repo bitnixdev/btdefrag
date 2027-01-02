@@ -61,8 +61,16 @@ pub struct AnnounceRequest {
     pub numwant: Option<u32>,
 }
 
+/// Both counts come from the same tracker response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Population {
+    pub seeders: u32,
+    pub leechers: u32,
+}
+
 #[derive(Debug)]
 pub struct AnnounceResponse {
+    pub population: Option<Population>,
     pub interval: Option<std::num::NonZeroU32>,
     pub peers: Vec<SocketAddr>,
     pub identities: crate::bep::bep_0023::PeerIdentities,

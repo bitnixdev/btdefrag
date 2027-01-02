@@ -33,7 +33,7 @@ async fn idle_seed_dials_a_tracker_peer_and_serves_the_first_request() -> Result
     let url = format!("http://{}/announce", tracker.local_addr()?);
     let route = axum::routing::get(move || async move {
         [
-            b"d8:intervali300e5:peers6:\x7f\0\0\x01".as_slice(),
+            b"d8:completei3e10:incompletei1e8:intervali300e5:peers6:\x7f\0\0\x01".as_slice(),
             &port.to_be_bytes(),
             b"e",
         ]
@@ -90,6 +90,23 @@ async fn idle_seed_dials_a_tracker_peer_and_serves_the_first_request() -> Result
                 data: DATA.to_vec()
             }
         );
+        loop {
+            let swarm = catalog.routes.snapshot(&hash).await.unwrap();
+            let report = swarm.tracker.unwrap();
+            assert_eq!((report.seeders, report.leechers), (3, 1));
+            let [row] = swarm.peers.as_slice() else {
+                panic!("expected one outbound peer")
+            };
+            assert_eq!(row.address, Some(peer.local_addr()?.to_string()));
+            assert!(!row.inbound);
+            if row.uploaded > 0 {
+                assert!(row.interested);
+                assert_eq!(row.uploaded, DATA.len() as u64);
+                assert!(row.upload_rate > 0);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         Ok::<_, anyhow::Error>(())
     })
     .await

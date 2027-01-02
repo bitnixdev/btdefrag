@@ -316,6 +316,14 @@ fn torrents() -> ApiRouter<AppState> {
             }),
         )
         .api_route(
+            "/api/torrents/{hash}/swarm",
+            get_with(api::torrent_swarm, |op| {
+                op.id("torrent_swarm").summary(
+                    "Read live peer and tracker observations, or null for an inactive swarm",
+                )
+            }),
+        )
+        .api_route(
             "/api/torrents/{hash}/start",
             post_with(api::start_torrent, |op| {
                 op.id("start_torrent")
