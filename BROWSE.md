@@ -8,21 +8,25 @@ Open `/` to see **All locations**, including torrents without a disk match. The 
 
 Each torrent appears once when any of its files has a location in that subtree. Filter by state and by the file condition. A file must satisfy the folder and condition together. **Matches** shows the qualifying entries, **Files** the entire original manifest, **Shared** entries with other sources and **Unbound** entries without a managed file.
 
-**Has pieces** (`subset=has_pieces`) shows files with at least one verified piece in the selected torrent. **Gaps** shows files with at least one missing piece. A partially verified file appears in both. Each row shows verified pieces over total pieces for that entry. These filters search the entire torrent before pagination, including entries outside the current folder.
+Open a torrent folder to load one level of original paths. Choose an open folder to collapse it. Folders show their total size and file count. Each file fits on one line with its size and either `have/total pieces` or a green **complete**. Click a filename to inspect its paths, other sources or active download.
 
-The piece count covers the whole torrent and uses the catalog’s stored verification state. A boundary piece counts once in the total and can match multiple files. Padding contributes to offsets and stays out of the list. **Files** includes empty entries and remains available when no pieces are recorded.
+**Has pieces** (`subset=has_pieces`) shows files with at least one verified piece in the selected torrent. **Gaps** shows files with at least one missing piece. A partially verified file appears in both. These filters search the entire torrent before pagination, including entries outside the current folder. Piece filters and file searches show matching paths in a flat list so you can check just those files.
+
+File rows and piece filters use the catalog’s stored verification state. The torrent header also counts verified pieces staged by active downloads. A boundary piece counts once in the total and can match multiple files. Padding contributes to offsets and stays out of the list. **Files** includes empty entries and remains available when no pieces are recorded.
 
 Use **Filter files** to narrow the current list by original filename, tracked path or SHA-256. It searches all pages and works alongside the piece filters. **Details** opens seeding controls, piece counts and tracker hosts in the inspector while keeping your folder, filters and page. On narrow screens the inspector slides over the list. Swipe right, press Escape or choose **Back to files** to return to the same rows. Old links at `/torrents/<hash>` and `/files/<sha256>` open Browse with the appropriate inspector selected.
 
 In **Details**, choose **Available**, **Downloading** or **Linked** to filter the list. Their counts cover all original file entries in the torrent. A linked file can also be downloading to another location. **Available** only includes unbound regular files without an active transfer. Empty files are selectable. Symbolic links and older entries with an unknown file type remain visible in **Files**.
 
-Check available files to download them together. **Select page** affects available entries on this page only. Checks persist across filters and pages in the same torrent. Choose the selected count to review the full list, remove a file or start the download. Changing torrents, leaving Browse or reloading clears the checks. Clicking a filename opens its inspector independently of its checkbox. Downloads use the torrent’s output directory when set, otherwise the server’s default download directory. Active transfers show their destination, verified progress, peer count and **Cancel**.
+Check a closed folder to select every available file below it without loading its contents. Open it to uncheck individual files or subfolders. A dash marks a partial selection. **Select page** applies to the visible files and to all available descendants of the folders on that page. Checks persist across folders, filters and pages in the same torrent. Choose the selected count to review folders, files and exclusions, then **Download** to start the batch. Changing torrents, leaving Browse or reloading clears the checks.
 
-Choose a file to see its SHA-256, recorded paths and original entries. **Also in** opens another torrent and follows the same content. The results stay in their original scope, even when the source is outside it. **Folder** on a disk path takes you to that folder, clears previous filters and keeps the digest selected. Use the browser's Back button to retrace your steps. On narrow screens **Filters** opens the hierarchy.
+Downloads use the torrent’s output directory when set, otherwise the server’s default download directory. Active transfers show their destination, verified progress, peer count and **Cancel**.
 
-All empty files have the same digest. Browse opens a zero-byte entry by its original index and leaves it out of **Shared** and **Also in**. A named file in the supplied data directory or a selected download can still bind that entry. Folder and path searches follow only its recorded path.
+Choose a file to see its SHA-256, recorded paths and original entries. A source link opens the other torrent at the folder containing that content. The results stay in their original scope, even when the source is outside it. **Folder** on a disk path takes you to that folder, clears previous filters and keeps the digest selected. Use the browser's Back button to retrace your steps. On narrow screens **Filters** opens the hierarchy.
 
-The numbers next to states and file conditions are whole-library totals. Folder counts include descendants and count distinct torrents or files, independent of the filters. Large branches omit counts. Adding sibling counts can double-count a source. File rows group copies by digest and show the first matching location. The inspector shows the recorded paths separately and checks their current lengths. Size and availability of verified pieces can differ.
+All empty files have the same digest. Browse opens a zero-byte entry by its original index and leaves it out of **Shared** and cross-torrent links. A named file in the supplied data directory or a selected download can still bind that entry. Folder and path searches follow only its recorded path.
+
+The numbers next to states and file conditions are whole-library totals. Disk folder counts include descendants and count distinct torrents or files, independent of the filters. Large branches omit counts. Adding sibling counts can double-count a source. File rows group copies by digest and show the first matching location. The inspector shows the recorded paths separately and checks their current lengths. Size and availability of verified pieces can differ.
 
 ## Try the Rune preview
 
@@ -43,9 +47,13 @@ Rune virtualizes folder and result rows. Torrent and file results have separate 
 
 ## Requests
 
+`GET /api/browse?prefix=` opens the root of the selected torrent. Use a relative directory ending in `/` such as `prefix=Music%2FLive%2F` to open it. `tree.folders` and `members.rows` share a 64-entry window and the `members` cursor. Directories come first, followed by files in original index order. Omit `prefix` for the flat list.
+
 `GET /api/browse` accepts `within` for a literal search inside the current torrent. `info=true` requests a torrent summary in place of the file inspector. The `available`, `downloading` and `linked` values for `subset` filter by original entry before pagination. The response keeps the bounded file page and omits the full manifest. A resolving magnet can show its status here before any files are known.
 
-`POST /api/torrents/{hash}/files/download` accepts a JSON body such as `{"file_indices":[2,17,5904]}`. Each number is an original zero-based index in that torrent. Checks stay in the browser until submission. The server validates the selection and destinations before queuing any files. A stale selection that includes a linked file or active transfer returns HTTP 409 with `unavailable_indices`. Browse removes those checks even on other pages. No downloads start until you retry the remaining selection.
+`POST /api/torrents/{hash}/files/download` accepts a JSON body such as `{"file_indices":[2,17,5904]}`. Each number is an original zero-based index in that torrent. Check folders with `{"prefixes":["Music/"],"excluded_prefixes":["Music/Demos/"],"excluded_indices":[17]}`. The most specific folder wins. Explicit file indices override folder choices. Paths are literal and case-sensitive.
+
+Checks stay in the browser until submission. The server expands folders to available entries, combines them with explicit indices, removes duplicates and validates destinations before queuing the batch. If an explicitly checked file is already linked or downloading, the server returns HTTP 409 with `unavailable_indices`. Browse removes those checks even on other pages. No downloads start until you retry the remaining selection.
 
 ## Production read path
 

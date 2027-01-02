@@ -34,6 +34,7 @@ pub(crate) enum BrowseAction {
     Condition(FileFilter),
     Search(String, String),
     Within(String),
+    Prefix(String),
     Torrent(String),
     Info(bool),
     File(String),
@@ -59,6 +60,7 @@ impl BrowseAction {
         };
         let clear_torrent = |q: &mut BrowseQuery| {
             q.torrent.clear();
+            q.prefix = None;
             q.within.clear();
             q.info = false;
             q.subset = MemberFilter::Matched;
@@ -70,6 +72,7 @@ impl BrowseAction {
             File(_)
                 | Info(_)
                 | Within(_)
+                | Prefix(_)
                 | Subset(_)
                 | Page(Window::Members | Window::Sources | Window::Paths, _)
         ) && let Some(hash) = active()
@@ -104,6 +107,7 @@ impl BrowseAction {
                     clear_file(&mut q);
                 }
                 q.torrent = torrent;
+                q.prefix = None;
                 q.within.clear();
                 q.info = false;
                 q.file = file;
@@ -118,18 +122,30 @@ impl BrowseAction {
             Within(term) => {
                 clear_file(&mut q);
                 q.members.clear();
+                q.prefix = None;
                 q.within = term;
+                return q;
+            }
+            Prefix(prefix) => {
+                clear_file(&mut q);
+                q.members.clear();
+                q.prefix = (!prefix.is_empty()).then_some(prefix);
                 return q;
             }
             Subset(subset) => {
                 q.info = false;
                 clear_file(&mut q);
                 q.members.clear();
+                q.prefix = None;
                 q.subset = subset;
                 return q;
             }
             Page(Window::Members, key) => {
                 clear_file(&mut q);
+                // A source link may have revealed a nested file on the server.
+                if let Some(tree) = page.and_then(|page| page.tree.as_ref()) {
+                    q.prefix = (!tree.prefix.is_empty()).then(|| tree.prefix.clone());
+                }
                 q.members = key;
                 return q;
             }
@@ -293,7 +309,10 @@ impl BrowseControls {
         let reset_members = reset_list
             || changed_torrent
             || prev.is_none_or(|q| {
-                q.subset != next.subset || q.members != next.members || q.within != next.within
+                q.subset != next.subset
+                    || q.members != next.members
+                    || q.within != next.within
+                    || q.prefix != next.prefix
             });
         if reset_list {
             tx.scroll_to_instant("browse-results", 0., 0.);
@@ -467,6 +486,7 @@ impl UiState {
                     | Source { .. }
                     | Location(_)
                     | Subset(_)
+                    | Prefix(_)
             )
         {
             return;
@@ -477,6 +497,7 @@ impl UiState {
             Torrent(_)
             | Info(false)
             | Within(_)
+            | Prefix(_)
             | Subset(_)
             | Source { .. }
             | Page(Window::Members, _) => Pane::Contents,

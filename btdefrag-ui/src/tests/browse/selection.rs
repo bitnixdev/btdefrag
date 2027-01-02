@@ -1,5 +1,268 @@
 use super::*;
-use btdefrag_web_types::BrowseDownload;
+use btdefrag_web_types::{BrowseDownload, BrowseTree, DownloadFilesRequest, TorrentFolder};
+
+const ALBUM: &str = "Recordings + 音 #1%/";
+
+#[test]
+fn initial_browse_requests_one_level_and_filtered_hits_keep_their_full_paths() {
+    assert_eq!(
+        Route::library_request(BrowseQuery::default(), None),
+        "/api/browse?prefix="
+    );
+    for (subset, within, q, tree) in [
+        (MemberFilter::All, "", "", true),
+        (MemberFilter::Available, "", "", true),
+        (MemberFilter::Matched, "", "music", false),
+        (MemberFilter::All, "track", "", false),
+        (MemberFilter::Gaps, "", "", false),
+        (MemberFilter::HasPieces, "", "", false),
+    ] {
+        let path = Route::library_request(
+            BrowseQuery {
+                prefix: Some(ALBUM.to_owned()),
+                within: within.to_owned(),
+                q: q.to_owned(),
+                subset,
+                ..Default::default()
+            },
+            Some(42),
+        );
+        let query: BrowseQuery =
+            serde_urlencoded::from_str(path.split_once('?').unwrap().1).unwrap();
+        assert_eq!(query.prefix.as_deref(), tree.then_some(ALBUM));
+        assert_eq!(
+            (query.subset, query.within.as_str(), query.q.as_str()),
+            (subset, within, q)
+        );
+        assert!(path.ends_with("&scan_after=42"));
+    }
+}
+
+fn folder_page(prefix: &str, folder: &str, available: i64, indices: &[i32]) -> Arc<BrowsePage> {
+    let mut page = window(sample_hash(), indices);
+    let p = Arc::make_mut(&mut page);
+    p.tree = Some(BrowseTree {
+        prefix: prefix.to_owned(),
+        folders: vec![TorrentFolder {
+            prefix: folder.to_owned(),
+            files: available + 1,
+            available,
+            size: available * 100 + 250,
+            available_size: available * 100,
+        }],
+    });
+    p.members.next = None;
+    for m in &mut p.members.rows {
+        m.path = format!("{prefix}Track {:02} · Concerto in D.flac", m.index);
+        if m.file.is_some() {
+            m.have_pieces = m.total_pieces;
+            m.also_in.clear();
+        }
+    }
+    page
+}
+
+fn last_selection(fake: &FakeBackend) -> DownloadFilesRequest {
+    let Some(FakeRequest::Action {
+        action: ActionKind::DownloadFiles { selection, .. },
+        ..
+    }) = fake.history().pop()
+    else {
+        panic!("expected download")
+    };
+    selection
+}
+
+#[test]
+fn closed_folder_checks_and_review_never_load_the_subtree() {
+    for width in [320., 1440.] {
+        let fake = FakeBackend::new();
+        let route = Route::browse(BrowseQuery {
+            torrent: sample_hash().into(),
+            ..Default::default()
+        });
+        let mut rt = boot_runtime(&fake, route.clone(), (width, 900.), None);
+        assert!(fake.reply_next_library(Ok(folder_page("", ALBUM, 5904, &[3, 42]))));
+        let _ = rt.frame(0.032);
+        let before = fake.history().len();
+        rt.click(&format!("select-folder-{ALBUM}"));
+        assert_eq!(rt.state.selection().len(), 5904);
+        assert_eq!(rt.state.selection().size(), 590400);
+        assert_eq!(rt.state.route(), &route);
+        rt.click("select-42");
+        rt.click("review-selection");
+        assert!(rt.accessibility_json().to_string().contains(ALBUM));
+        assert_eq!(fake.history().len(), before);
+        rt.click("download-reviewed");
+        assert_eq!(
+            last_selection(&fake),
+            DownloadFilesRequest {
+                file_indices: vec![42],
+                prefixes: vec![ALBUM.to_owned()],
+                ..Default::default()
+            }
+        );
+        assert!(fake.reply_next_action(Ok(ActionOutcome {
+            ok: true,
+            message: "Started".into()
+        })));
+        let _ = rt.frame(0.064);
+        assert_eq!(rt.state.selection().len(), 0);
+    }
+}
+
+#[test]
+fn nested_choices_survive_open_collapse_and_omit_unchecked_descendants() {
+    let fake = FakeBackend::new();
+    let route = Route::home();
+    let mut rt = boot_runtime(&fake, route, (1440., 850.), Some("http://localhost:3000/"));
+    let root = folder_page("", ALBUM, 132, &[]);
+    assert!(fake.reply_next_library(Ok(root.clone())));
+    rt.frame(0.032);
+    rt.click("select-page");
+    assert_eq!(rt.state.selection().len(), 132);
+    rt.click(&format!("torrent-dir-{ALBUM}"));
+    let q = latest(&fake);
+    assert_eq!(q.torrent, sample_hash());
+    assert_eq!(q.prefix.as_deref(), Some(ALBUM));
+    let request = Route::library_request(q.clone(), None);
+    assert_eq!(
+        Route::parse(&request.replacen("/api/browse", "/", 1)),
+        Route::browse(q)
+    );
+    assert!(rt.find("members-loading").is_some());
+    let live = format!("{ALBUM}Live/");
+    assert!(fake.reply_next_library(Ok(folder_page(ALBUM, &live, 30, &[17, 42]))));
+    rt.frame(0.048);
+    rt.click("select-17");
+    rt.click(&format!("select-folder-{live}"));
+    assert_eq!(rt.state.selection().len(), 101);
+    assert_eq!(rt.state.selection().size(), 13200 - 3000 - 17);
+    rt.click(&format!("torrent-dir-{ALBUM}"));
+    assert!(latest(&fake).prefix.is_none());
+    assert!(fake.reply_next_library(Ok(root)));
+    rt.frame(0.064);
+    rt.click("download-selected");
+    assert_eq!(
+        last_selection(&fake),
+        DownloadFilesRequest {
+            prefixes: vec![ALBUM.into()],
+            excluded_prefixes: vec![live],
+            excluded_indices: vec![17],
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn checked_folder_accounts_for_single_starts_and_unchecked_files_that_become_linked() {
+    for (refresh_first, conflict) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fake = FakeBackend::new();
+        let mut rt = boot_runtime(&fake, Route::home(), (1440., 850.), None);
+        let mut root = folder_page("", ALBUM, 5, &[]);
+        Arc::make_mut(&mut root).tree.as_mut().unwrap().folders[0].available_size = 300 + 17 + 42;
+        assert!(fake.reply_next_library(Ok(root)));
+        rt.frame(0.032);
+        rt.click(&format!("select-folder-{ALBUM}"));
+        rt.click(&format!("torrent-dir-{ALBUM}"));
+        let mut page = folder_page(ALBUM, &format!("{ALBUM}Live/"), 3, &[17, 42]);
+        assert!(fake.reply_next_library(Ok(page.clone())));
+        rt.frame(0.048);
+        rt.click("select-42");
+        rt.click("member-17");
+        rt.click("download-entry");
+        assert_eq!(last_selection(&fake).file_indices, [17]);
+        let rows = &mut Arc::make_mut(&mut page).members.rows;
+        rows[0].download = rows[2].download.clone();
+        rows[1].file = rows[3].file.clone();
+        if refresh_first {
+            fake.emit_data_changed();
+            rt.frame(0.064);
+            assert!(fake.reply_next_library(Ok(page.clone())));
+            rt.frame(0.080);
+        }
+        let response = if conflict {
+            Err(BackendError::from_http_body(
+                409,
+                r#"{"ok":false,"message":"Already downloading","unavailable_indices":[17]}"#,
+            ))
+        } else {
+            Ok(ActionOutcome {
+                ok: true,
+                message: "Started".into(),
+            })
+        };
+        assert!(fake.reply_next_action(response));
+        rt.frame(0.096);
+        assert!(fake.reply_next_library(Ok(page)));
+        rt.frame(0.112);
+        assert_eq!(
+            rt.state.selection().len(),
+            3,
+            "refresh first {refresh_first}, conflict {conflict}"
+        );
+        assert_eq!(rt.state.selection().size(), 300);
+        rt.click("download-selected");
+        assert_eq!(
+            last_selection(&fake),
+            DownloadFilesRequest {
+                prefixes: vec![ALBUM.to_owned()],
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[test]
+fn compact_rows_fit_a_single_line_at_phone_and_desktop_widths() {
+    for width in [320., 390., 1240., 1440.] {
+        let fake = FakeBackend::new();
+        let route = Route::browse(BrowseQuery {
+            torrent: sample_hash().into(),
+            ..Default::default()
+        });
+        let mut rt = boot_runtime(&fake, route, (width, 800.), None);
+        let mut data = folder_page(ALBUM, &format!("{ALBUM}Bonus tracks/"), 12, &[3, 17, 42]);
+        let m = &mut Arc::make_mut(&mut data).members.rows[0];
+        m.size = 1_483_923_554;
+        m.have_pieces = 133;
+        m.total_pieces = 3741;
+        assert!(fake.reply_next_library(Ok(data)));
+        rt.frame(0.032);
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .expect(key)
+                .rect
+        };
+        let list = rect("browse-members");
+        let size = rect("file-size-0");
+        let dump = rt.accessibility_json().to_string();
+        assert!(dump.contains("133/3741 pieces") && dump.contains("complete"));
+        assert!(!dump.contains("Only here") && rt.find("show-paths").is_none());
+        for index in [0, 3, 17, 42, 90] {
+            let slot = rect(&format!("slot-{index}"));
+            let status = rect(&format!("piece-count-{index}"));
+            let bytes = rect(&format!("file-size-{index}"));
+            assert!(slot[3] <= 32. && slot[3] >= 24., "{slot:?}");
+            assert!(
+                (size[0] + size[2] - bytes[0] - bytes[2]).abs() < 1.,
+                "{width} {size:?} {bytes:?}"
+            );
+            assert!(
+                bytes[0] + bytes[2] + 4. <= status[0],
+                "{width} {bytes:?} {status:?}"
+            );
+            assert!(
+                status[0] + status[2] <= list[0] + list[2] + 0.5,
+                "{width} {status:?} {list:?}"
+            );
+            assert!(rect(&format!("member-{index}"))[2] > 48., "{width} {index}");
+        }
+    }
+}
 
 fn window(hash: &str, indices: &[i32]) -> Arc<BrowsePage> {
     let mut page = shared(false);
@@ -70,7 +333,7 @@ fn loaded(fake: &FakeBackend, w: f32) -> Runtime<UiState> {
 }
 
 #[test]
-fn downloading_rows_measure_verified_bytes_independently_of_stored_pieces() {
+fn downloading_rows_show_pieces_and_the_inspector_measures_verified_bytes() {
     for w in [390., 1280.] {
         for (verified, size, text) in [
             (80, 200, "40.0%"),
@@ -87,6 +350,7 @@ fn downloading_rows_measure_verified_bytes_independently_of_stored_pieces() {
             let mut data = window(sample_hash(), &[]);
             let row = &mut Arc::make_mut(&mut data).members.rows[0];
             row.have_pieces = 0;
+            row.total_pieces = 241;
             row.size = size;
             let download = row.download.as_mut().unwrap();
             download.bytes_verified = verified;
@@ -95,6 +359,13 @@ fn downloading_rows_measure_verified_bytes_independently_of_stored_pieces() {
             assert!(fake.reply_next_library(Ok(data)));
             let _ = rt.frame(0.032);
             assert!(rt.find("member-90").is_some());
+            let list = rt.accessibility_json().to_string();
+            assert!(
+                list.contains("0/241 pieces") && !list.contains(text),
+                "{w} {text}"
+            );
+            rt.click("member-90");
+            rt.settle_all();
             assert!(
                 rt.accessibility_json().to_string().contains(text),
                 "{w} {text}"
@@ -108,7 +379,7 @@ fn submitted(fake: &FakeBackend) -> Vec<Vec<i32>> {
         .into_iter()
         .filter_map(|request| match &request {
             FakeRequest::Action {
-                action: action @ ActionKind::DownloadFiles { file_indices, .. },
+                action: action @ ActionKind::DownloadFiles { selection, .. },
                 ..
             } => {
                 assert_eq!(
@@ -118,7 +389,7 @@ fn submitted(fake: &FakeBackend) -> Vec<Vec<i32>> {
                         format!("/api/torrents/{}/files/download", sample_hash())
                     )
                 );
-                Some(file_indices.clone())
+                Some(selection.file_indices.clone())
             }
             _ => None,
         })
@@ -213,14 +484,21 @@ fn short_windows_scroll_the_torrent_header_and_keep_selected_downloads_in_reach(
         rt.update(|_, tx| tx.scroll_into_view("select-42"));
         rt.settle_all();
         let _ = rt.frame(0.048);
-        let y = |key| rt.find(key).expect(key).1;
-        let toolbar = y("download-toolbar");
-        let check = y("select-42");
+        let elements = rt.elements();
+        let rect = |key| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .expect(key)
+                .rect
+        };
+        let toolbar = rect("download-toolbar");
+        let check = rect("select-42");
         assert!(
-            toolbar > y("browse-scope") && toolbar + 48. <= check,
-            "{size:?}"
+            toolbar[1] > rect("browse-scope")[1] && toolbar[1] + toolbar[3] <= check[1],
+            "{size:?} toolbar {toolbar:?}, checkbox {check:?}"
         );
-        assert!(check + 44. <= y("members-pager"), "{size:?}");
+        assert!(check[1] + check[3] <= rect("members-pager")[1], "{size:?}");
         rt.click("select-42");
         rt.click("download-selected");
         assert_eq!(submitted(&fake), [vec![42]]);
@@ -511,7 +789,8 @@ fn every_subset_round_trips_by_index_through_an_event_refresh() {
             .filter_map(|(i, index)| (mask & (1 << i) != 0).then_some(index))
             .collect::<Vec<_>>();
         for &index in expected.iter().rev() {
-            rt.state.toggle_selection(sample_hash(), Some(index));
+            rt.state
+                .toggle_selection(sample_hash(), Some(&crate::state::Choice::File(index)));
         }
         fake.emit_data_changed();
         let _ = rt.frame(0.048);

@@ -1,5 +1,8 @@
 use super::*;
-use btdefrag_web_types::{BrowseMember, BrowsePieces, BrowseTorrent};
+use crate::state::Choice;
+use btdefrag_web_types::{BrowseMember, BrowsePieces, BrowseTorrent, TorrentFolder};
+
+pub(super) const ROW_HEIGHT: f32 = 30.;
 
 fn details(p: Palette, open: bool) -> El {
     go(
@@ -327,14 +330,30 @@ pub(super) fn pane(
         );
     }
     let choices = selection::Choices::new(s, t, kit);
-    if let Some(bar) = choices.toolbar(&page.members.rows, p, w) {
+    if let Some(bar) = choices.toolbar(page, p, w) {
         if short {
             list = list.child(bar.sticky_top(0.));
         } else {
             body = body.child(bar);
         }
     }
-    if page.members.rows.is_empty() {
+    let columns = Columns::new(page, w);
+    let mut depth = 0;
+    let mut entries = page.members.rows.len();
+    if let Some(tree) = &page.tree {
+        let mut parent = "";
+        for (i, _) in tree.prefix.match_indices('/') {
+            let path = &tree.prefix[..=i];
+            list = list.child(open_folder(path, parent, columns.indent(depth), p));
+            depth += 1;
+            parent = path;
+        }
+        entries += tree.folders.len();
+        for folder in &tree.folders {
+            list = list.child(closed_folder(folder, depth, &choices, columns, p));
+        }
+    }
+    if entries == 0 {
         let text = match q.subset {
             _ if !q.members.is_empty() => "No matching files left on this page",
             _ if !q.within.is_empty() => "No files match this search",
@@ -381,149 +400,277 @@ pub(super) fn pane(
                     .as_ref()
                     .is_some_and(|i| m.content_file().is_some_and(|f| i.file.id == f.id))
             };
-            list = list.child(member(m, active, &choices, p, w, q.subset));
+            let name = if page.tree.is_some() {
+                filename(&m.path)
+            } else {
+                &m.path
+            };
+            list = list.child(member(
+                m,
+                name,
+                active,
+                &choices,
+                q.subset,
+                (columns, depth),
+                p,
+            ));
         }
     }
-    body.child(list)
-        .child(pager(&page.members, Window::Members, "entries", p).key("members-pager"))
+    body.child(list).child(
+        page_controls(&page.members, Window::Members, entries, "entries", p).key("members-pager"),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct Columns {
+    width: f32,
+    status: f32,
+}
+
+impl Columns {
+    fn new(page: &BrowsePage, width: f32) -> Self {
+        // Reserve one mono column for the widest piece count on this page.
+        // The size stays aligned beside short counts and “complete”.
+        let chars = page
+            .members
+            .rows
+            .iter()
+            .filter(|m| m.have_pieces < m.total_pieces)
+            .map(|m| format!("{}/{} pieces", m.have_pieces, m.total_pieces).len())
+            .max()
+            .unwrap_or(0);
+        Self {
+            width,
+            status: (chars.max(13) as f32 * 7.2).min(width * 0.36),
+        }
+    }
+
+    fn indent(self, depth: usize) -> f32 {
+        if self.width < 420. {
+            8. * depth.min(2) as f32
+        } else {
+            12. * depth.min(5) as f32
+        }
+    }
+
+    fn status(self, text: El) -> El {
+        row()
+            .min_w(self.status)
+            .items_center()
+            .child(el().grow(1.))
+            .child(text)
+    }
+}
+
+fn line(p: Palette) -> El {
+    row()
+        .w_full()
+        .h(ROW_HEIGHT)
+        .items_center()
+        .border_sides([0., 0., 1., 0.], p.line)
+}
+
+fn directory(path: &str, open: bool, indent: f32, p: Palette) -> El {
+    let verb = if open { "Collapse" } else { "Open" };
+    action(
+        row()
+            .h_full()
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+            .items_center()
+            .pl(indent)
+            .pr(12.)
+            .gap(6.),
+        p,
+    )
+    .key(format!("torrent-dir-{path}"))
+    .label(format!("{verb} {path}"))
+    .help(path)
+    .child(icon(if open { &DOWN } else { &RIGHT }, 14.).color(p.dim))
+    .child(icon(&FOLDER, 16.).color(if open { p.accent } else { p.dim }))
+    .child(
+        clipped(filename(path), NAME, if open { p.accent } else { p.ink })
+            .truncate_middle()
+            .grow(1.),
+    )
+}
+
+fn open_folder(path: &str, parent: &str, indent: f32, p: Palette) -> El {
+    line(p).pl(38.).fill(p.stripe).child(go(
+        directory(path, true, indent, p),
+        Go::Prefix(parent.to_owned()),
+    ))
+}
+
+fn closed_folder(
+    f: &TorrentFolder,
+    depth: usize,
+    choices: &selection::Choices<'_>,
+    columns: Columns,
+    p: Palette,
+) -> El {
+    let selection = choices.state.selection();
+    let mut item = line(p).key(format!("branch-{}", f.prefix));
+    if selection.folder_eligible(f) {
+        let checked = selection.selected_in(f);
+        let all = checked == f.available;
+        if all {
+            item = item.fill(p.selected);
+        }
+        item = item.child(
+            choices
+                .checkbox(
+                    all,
+                    checked > 0 && !all,
+                    format!(
+                        "Select {} in {}",
+                        count(f.available, "available file"),
+                        f.prefix
+                    ),
+                    Choice::Folder(f.prefix.clone()),
+                )
+                .key(format!("select-folder-{}", f.prefix))
+                .help(format!(
+                    "Select {} in {} and its subfolders",
+                    count(f.available, "available file"),
+                    f.prefix
+                )),
+        );
+    } else {
+        item = item.pl(38.);
+    }
+    let title = directory(&f.prefix, false, columns.indent(depth), p)
+        .child(label(ByteSize::new(f.size).to_string(), NUM, p.dim))
+        .child(columns.status(label(count(f.files, "file"), NUM, p.dim)));
+    item.child(go(title, Go::Prefix(f.prefix.clone())))
+}
+
+fn piece_status(m: &BrowseMember, p: Palette) -> El {
+    let pieces = PieceRatio::new(m.have_pieces, m.total_pieces);
+    let text = if let Some((kind, reason)) = selection::restriction(m.kind) {
+        label(kind, CAPTION, p.dim).help(reason)
+    } else if pieces.is_complete() || (m.size == 0 && m.file.is_some()) {
+        label("complete", STRONG, p.good).help(format!("{pieces} pieces"))
+    } else {
+        label(format!("{pieces} pieces"), NUM, p.dim)
+    };
+    text.key(format!("piece-count-{}", m.index))
 }
 
 fn member(
     m: &BrowseMember,
+    name: &str,
     selected: bool,
     choices: &selection::Choices<'_>,
-    p: Palette,
-    w: f32,
     subset: MemberFilter,
+    (columns, depth): (Columns, usize),
+    p: Palette,
 ) -> El {
+    let selection = choices.state.selection();
+    let width = columns.width;
     let ink = if selected { p.accent } else { p.ink };
-    let mut item = col()
-        .w_full()
-        .h(57.)
-        .key(format!("slot-{}", m.index))
-        .border_sides([0., 0., 1., 0.], p.line);
+    let mut item = line(p).key(format!("slot-{}", m.index));
     if selected {
         item = item
             .fill(p.selected)
             .border_sides([0., 0., 1., 3.], p.accent);
     }
-    // A file can already have a location while another copy is downloading.
-    let Some(f) = m
+    if selection.eligible(m) {
+        let checked = selection.checked(m);
+        if checked {
+            item = item.fill(p.selected);
+        }
+        item = item.child(
+            choices
+                .checkbox(
+                    checked,
+                    false,
+                    format!("Select {}", m.path),
+                    Choice::File(m.index),
+                )
+                .key(format!("select-{}", m.index)),
+        );
+    } else {
+        item = item.pl(38.);
+    }
+    let mut title = action(
+        row()
+            .h_full()
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+            .items_center()
+            .gap(6.)
+            .pl(columns.indent(depth)),
+        p,
+    )
+    .key(format!("member-{}", m.index))
+    .label(format!("Inspect {}", m.path))
+    .help(&m.path)
+    .child(icon(&FILE, 15.).color(if m.download.is_some() {
+        p.accent
+    } else {
+        p.dim
+    }))
+    .child(clipped(name, NAME, ink).truncate_middle().grow(1.));
+    if width >= 485. {
+        if let Some(download) = &m.download {
+            title = title.child(label(
+                crate::domain::DownloadStatus::parse(&download.state).label(),
+                CAPTION,
+                p.accent,
+            ));
+        } else if m.file.as_ref().is_some_and(|f| f.paused) {
+            title = title.child(label("Paused", CAPTION, p.idle));
+        }
+    }
+    // A linked file can have another copy downloading. In the Downloading
+    // tab the same row should open that transfer's inspector.
+    if let Some(f) = m
         .content_file()
         .filter(|_| subset != MemberFilter::Downloading || m.download.is_none())
-    else {
-        return choices.entry(m, item, subset, p, w, ink);
-    };
-    let title = row()
-        .w_full()
-        .h(31.)
-        .items_center()
-        .px(13.)
-        .gap(9.)
-        .child(icon(&FILE, 16.).color(if selected { p.accent } else { p.dim }))
-        .child(clipped(&m.path, NAME, ink).truncate_middle().grow(1.))
-        .child(label(ByteSize::new(m.size).to_string(), NUM, p.dim))
-        .child(coverage(
-            m.have_pieces,
-            m.total_pieces,
-            p,
-            if w >= 510. { 65. } else { 0. },
-        ));
-    let pieces = PieceRatio::new(m.have_pieces, m.total_pieces);
-    let details = |line: El| {
-        if filters_by_piece(subset) {
-            line.child(el().grow(1.).key("pieces-spacer"))
-                .child(label(format!("{pieces} pieces"), NUM, p.dim).key("piece-count"))
-        } else {
-            line
-        }
-    };
-    let mut line = row().w_full().h(21.).items_center().pl(38.).pr(13.).gap(7.);
-    let w = if filters_by_piece(subset) {
-        w - 100.
-    } else {
-        w
-    };
-    let inspect = Go::File(f.sha256.clone());
-    item = item.child(go(
-        action(title, p)
-            .key(format!("member-{}", m.index))
-            .label(format!("Inspect {}", m.path)),
-        inspect.clone(),
-    ));
-    if f.paused {
-        line = line.child(label("Paused", STRONG, p.idle).key("paused"));
-    }
-    line = line.child(go(
-        action(row().h(20.).items_center(), p)
-            .key("show-paths")
-            .label(format!("Show paths for {}", m.path))
-            .child(label(count(f.locations, "path"), CAPTION, p.dim)),
-        inspect,
-    ));
-    if let Some(path) = &m.disk_path
-        && filename(path) != filename(&m.path)
-        && (m.also_in.is_empty() || w > 545.)
     {
-        line = line.child(
-            row()
-                .items_center()
-                .gap(4.)
-                .min_w(0.)
-                .shrink()
-                .max_w(w * 0.28)
-                .key("disk-name")
-                .child(icon(&DRIVE, 14.).color(p.dim))
-                .child(
-                    clipped(filename(path), NUM, p.dim)
-                        .truncate_middle()
-                        .help(path),
-                ),
-        );
-    }
-    if m.also_in.is_empty() {
-        line = line.child(clipped("Only here", CAPTION, p.dim));
+        item = item.child(go(title, Go::File(f.sha256.clone())));
+        if width >= 510. {
+            for other in m.also_in.iter().take(if width >= 735. { 2 } else { 1 }) {
+                let link = action(
+                    row()
+                        .h(21.)
+                        .max_w(width * 0.18)
+                        .items_center()
+                        .gap(3.)
+                        .px(5.)
+                        .radius(3.)
+                        .fill(p.stripe),
+                    p,
+                )
+                .key(format!("also-{}-{}", m.index, other.info_hash))
+                .label(format!("Open {} from {}", other.name, m.path))
+                .child(clipped(&other.name, CAPTION, p.accent).truncate_middle())
+                .child(icon(&NEXT, 12.).color(p.accent));
+                item = item.child(go(
+                    link,
+                    Go::Source {
+                        torrent: other.info_hash.clone(),
+                        file: f.sha256.clone(),
+                    },
+                ));
+            }
+        }
     } else {
-        if w > 380. {
-            line = line.child(label("Also in", CAPTION, p.dim));
-        }
-        let limit = if w < 430. || f.paused && w < 480. {
-            1
-        } else {
-            2
-        };
-        for other in m.also_in.iter().take(limit) {
-            let link = action(
-                row()
-                    .h(20.)
-                    .min_w(0.)
-                    .shrink()
-                    .items_center()
-                    .px(6.)
-                    .gap(4.)
-                    .radius(3.)
-                    .fill(p.stripe),
-                p,
-            )
-            .key(format!("also-{}-{}", m.index, other.info_hash))
-            .label(format!("Open {} from {}", other.name, m.path))
-            .child(clipped(&other.name, CAPTION, p.accent).truncate_middle())
-            .child(icon(&NEXT, 12.).color(p.accent));
-            line = line.child(go(
-                link,
-                Go::Source {
-                    torrent: other.info_hash.clone(),
-                    file: f.sha256.clone(),
-                },
-            ));
-        }
-        let rest = f.sources - 1 - limit as i64;
-        if rest > 0 {
-            line = line.child(go(
-                action(label(format!("+{rest}"), CAPTION, p.accent), p).label("Show all sources"),
-                Go::File(f.sha256.clone()),
-            ));
-        }
+        item = item.child(choices.inspect(title, m.index));
     }
-    item.child(details(line))
+    item.child(
+        row()
+            .items_center()
+            .pl(6.)
+            .pr(12.)
+            .gap(6.)
+            .child(
+                label(ByteSize::new(m.size).to_string(), NUM, p.dim)
+                    .key(format!("file-size-{}", m.index)),
+            )
+            .child(columns.status(piece_status(m, p))),
+    )
 }

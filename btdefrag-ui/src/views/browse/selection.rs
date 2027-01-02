@@ -1,9 +1,9 @@
-//! Select original torrent indices independently of the open inspector.
+//! Select files and original directory prefixes independently of the open inspector.
 use super::*;
 use crate::domain::{DownloadId, DownloadStatus};
+use crate::state::Choice;
 use crate::views::actions;
 use btdefrag_web_types::{BrowseDownload, BrowseEntryKind, BrowseMember, BrowseTorrent};
-use rune::Color;
 use rune_kit_core::Checkbox;
 
 fn download_size(d: &BrowseDownload, m: &BrowseMember) -> i64 {
@@ -14,7 +14,7 @@ fn download_size(d: &BrowseDownload, m: &BrowseMember) -> i64 {
     }
 }
 
-fn restriction(kind: BrowseEntryKind) -> Option<(&'static str, &'static str)> {
+pub(super) fn restriction(kind: BrowseEntryKind) -> Option<(&'static str, &'static str)> {
     match kind {
         BrowseEntryKind::File => None,
         BrowseEntryKind::Symlink => Some(("Symbolic link", "Downloads skip symbolic links.")),
@@ -26,7 +26,7 @@ fn restriction(kind: BrowseEntryKind) -> Option<(&'static str, &'static str)> {
 }
 
 pub(super) struct Choices<'a> {
-    state: &'a UiState,
+    pub(super) state: &'a UiState,
     hash: &'a str,
     kit: &'a Kit,
     busy: bool,
@@ -43,16 +43,16 @@ impl<'a> Choices<'a> {
         }
     }
 
-    fn checkbox(&self, checked: bool, mixed: bool, title: String, index: Option<i32>) -> El {
+    pub(super) fn checkbox(&self, checked: bool, mixed: bool, title: String, choice: Choice) -> El {
         let hash = self.hash.to_owned();
         Checkbox::new(checked)
             .indeterminate(mixed)
             .label(title)
             .hide_label()
             .aria_disabled(self.busy)
-            .on_toggle(move |s: &mut UiState| s.toggle_selection(&hash, index))
+            .on_toggle(move |s: &mut UiState| s.toggle_selection(&hash, Some(&choice)))
             .build(self.kit)
-            .size(38., 34.)
+            .size(38., contents::ROW_HEIGHT)
             .justify_center()
     }
 
@@ -68,15 +68,13 @@ impl<'a> Choices<'a> {
         )
     }
 
-    pub(super) fn toolbar(&self, rows: &[BrowseMember], p: Palette, w: f32) -> Option<El> {
+    pub(super) fn toolbar(&self, page: &BrowsePage, p: Palette, w: f32) -> Option<El> {
         let selection = self.state.selection();
         let n = selection.len();
-        let eligible = rows.iter().filter(|m| selection.eligible(m));
-        let available = eligible.clone().count();
+        let (available, checked) = selection.page_counts(page);
         if n == 0 && available == 0 {
             return None;
         }
-        let checked = eligible.filter(|m| selection.checked(m.index)).count();
         let mut bar = row()
             .key("download-toolbar")
             .w_full()
@@ -107,7 +105,17 @@ impl<'a> Choices<'a> {
                     .w(38.)
                     .justify_center()
             };
-            bar = bar.child(control.key("select-page").h(38.));
+            let mut control = control.key("select-page").h(38.);
+            if page
+                .tree
+                .as_ref()
+                .is_some_and(|tree| !tree.folders.is_empty())
+            {
+                control = control.help(format!(
+                    "{title}, including all available files below the folders shown"
+                ));
+            }
+            bar = bar.child(control);
         } else {
             bar = bar.pl(12.);
         }
@@ -160,119 +168,46 @@ impl<'a> Choices<'a> {
                         number(n),
                         if n == 1 { "file" } else { "files" }
                     ))
-                    .help("Download checked files across pages of this torrent")
+                    .help("Download checked files and folders across pages of this torrent")
                     .help_above(),
             ),
         )
     }
 
-    pub(super) fn entry(
-        &self,
-        m: &BrowseMember,
-        mut item: El,
-        subset: MemberFilter,
-        p: Palette,
-        w: f32,
-        ink: Color,
-    ) -> El {
-        let index = m.index;
+    pub(super) fn inspect(&self, title: El, index: i32) -> El {
         let hash = self.hash.to_owned();
-        let selection = self.state.selection();
-        let checked = selection.checked(index);
-        let mut body = row().w_full().h(56.).items_center();
-        if selection.eligible(m) {
-            body = body.child(
-                self.checkbox(checked, false, format!("Select {}", m.path), Some(index))
-                    .key(format!("select-{index}"))
-                    .h(55.),
-            );
-            if checked {
-                item = item.fill(p.selected);
-            }
-        } else {
-            body = body.child(
-                row()
-                    .size(38., 56.)
-                    .items_center()
-                    .justify_center()
-                    .child(icon(&FILE, 16.).color(p.accent)),
-            );
-        }
-        let width = if w >= 510. { 65. } else { 0. };
-        let progress = match &m.download {
-            Some(d) => download_meter(d.bytes_verified, download_size(d, m), width, p),
-            None => coverage(m.have_pieces, m.total_pieces, p, width),
-        };
-        let title = row()
-            .w_full()
-            .h(31.)
-            .items_center()
-            .gap(9.)
-            .child(clipped(&m.path, NAME, ink).truncate_middle().grow(1.))
-            .child(label(ByteSize::new(m.size).to_string(), NUM, p.dim))
-            .child(progress);
-        let mut line = row().w_full().h(21.).items_center().gap(7.);
-        if let Some(d) = &m.download {
-            line = line
-                .child(label(
-                    DownloadStatus::parse(&d.state).label(),
-                    STRONG,
-                    p.accent,
-                ))
-                .child(clipped(
-                    format!("{} verified", ByteSize::new(d.bytes_verified)),
-                    CAPTION,
-                    p.dim,
-                ));
-        } else if let Some((title, _)) = restriction(m.kind) {
-            line = line.child(label(title, STRONG, p.dim));
-        } else if m.file.is_some() {
-            line = line.child(label("Empty file", CAPTION, p.dim));
-        } else if selection.eligible(m) {
-            line = line.child(label("Unbound", STRONG, p.warn)).child(clipped(
-                "No file linked",
-                CAPTION,
-                p.dim,
-            ));
-        } else {
-            line = line.child(label("Starting…", STRONG, p.accent));
-        }
-        if contents::filters_by_piece(subset) {
-            line = line.child(el().grow(1.).key("pieces-spacer")).child(
-                label(
-                    format!("{} pieces", PieceRatio::new(m.have_pieces, m.total_pieces)),
-                    NUM,
-                    p.dim,
-                )
-                .key("piece-count"),
-            );
-        }
-        let content = action(flex().h_full().pr(13.), p)
-            .key(format!("member-{index}"))
-            .label(format!("Inspect {}", m.path))
-            .child(title)
-            .child(line)
-            .on_press(move |s: &mut UiState| s.inspect_entry(&hash, index));
-        item.child(body.child(content))
+        title.on_press(move |s: &mut UiState| s.inspect_entry(&hash, index))
     }
 
     pub(super) fn review(&self, p: Palette) -> El {
         let selection = self.state.selection();
-        let indices = std::sync::Arc::new(selection.indices());
-        let keys = indices.clone();
+        let choices = std::sync::Arc::new(selection.choices());
+        let keys = choices.clone();
         let hash = self.hash.to_owned();
         let busy = self.busy;
         let rows = col()
             .w_full()
             .growth(rune::GrowthSpec::default())
             .virtual_rows(
-                indices.len(),
+                choices.len(),
                 54.,
-                move |_: &UiState, i| format!("chosen-{}", keys[i]).into(),
+                move |_: &UiState, i| format!("chosen-{}", keys[i].key()).into(),
                 move |s: &UiState, i| {
-                    let index = indices[i];
-                    let Some((path, size)) = s.selection().file(index) else {
+                    let choice = choices[i].clone();
+                    let Some(pick) = s.selection().pick(&choice) else {
                         return el();
+                    };
+                    let path = &pick.path;
+                    let key = choice.key();
+                    let target = match &choice {
+                        Choice::File(index) => format!("#{index}"),
+                        Choice::Folder(_) => count(pick.files, "file"),
+                    };
+                    let action = if pick.included { "Remove" } else { "Restore" };
+                    let detail = if pick.included {
+                        target
+                    } else {
+                        format!("Excluded · {target}")
                     };
                     let hash = hash.clone();
                     row()
@@ -288,19 +223,19 @@ impl<'a> Choices<'a> {
                                 .shrink()
                                 .min_w(0.)
                                 .gap(4.)
-                                .child(label(path, BODY, p.ink).w_full().wrap_anywhere())
+                                .child(clipped(path, BODY, p.ink).w_full().truncate_middle())
                                 .child(label(
-                                    format!("#{}  ·  {}", index, ByteSize::new(size)),
+                                    format!("{}  ·  {}", detail, ByteSize::new(pick.size)),
                                     NUM,
                                     p.dim,
                                 )),
                         )
                         .child(
-                            actions::control("Remove", p.accent, !busy, move |s: &mut UiState| {
-                                s.remove_choice(&hash, index)
+                            actions::control(action, p.accent, !busy, move |s: &mut UiState| {
+                                s.remove_choice(&hash, &choice)
                             })
-                            .key(format!("remove-choice-{index}"))
-                            .label(format!("Remove {path} from selection")),
+                            .key(format!("remove-choice-{key}"))
+                            .label(format!("{action} {path}")),
                         )
                 },
             );

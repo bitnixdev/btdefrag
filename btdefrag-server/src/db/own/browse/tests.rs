@@ -2,6 +2,242 @@ use super::*;
 use btdefrag_web_types::MemberFilter;
 
 #[tokio::test]
+async fn tree_pages_round_trip_across_folder_and_file_boundaries() -> Result<()> {
+    // Exhaust the page transitions: a directory-only page, a mixed page,
+    // and a page boundary exactly between folders and files.
+    for dirs in [0, 1, PAGE - 1, PAGE, PAGE + 1, PAGE * 2 + 3] {
+        let db = OwnDb::connect_in_memory().await?;
+        register(&db, 1, "recordings", 1).await?;
+        let root = "日本語/%_#/";
+        let mut expected = Vec::new();
+        let mut paths = Vec::new();
+        for n in 0..dirs {
+            let folder = format!("{root}Disc {n:03}/");
+            paths.push(format!("{folder}live/side A.flac"));
+            paths.push(format!("{folder}side B.flac"));
+            expected.push(folder);
+        }
+        paths.reverse();
+        // Duplicate names are separate original slots. A similar sibling
+        // must never match a literal prefix containing LIKE metacharacters.
+        paths.push("日本語/10#/other.flac".into());
+        for n in 0..PAGE + 3 {
+            expected.push(paths.len().to_string());
+            paths.push(format!("{root}track {}.flac", n / 2));
+        }
+        sqlx::query(
+            "INSERT INTO torrent_files(info_hash,file_index,path,size)
+            SELECT ?,key,value,8 FROM json_each(?)",
+        )
+        .bind([1u8; 20].as_slice())
+        .bind(sqlx::types::Json(paths))
+        .execute(&db.pool)
+        .await?;
+        let mut q = BrowseQuery {
+            prefix: Some(root.into()),
+            ..Default::default()
+        };
+        let mut pages = Vec::new();
+        loop {
+            OwnDb::validate_browse(&q)?;
+            let page = db.browse(&q).await?;
+            let tree = page.tree.unwrap();
+            assert_eq!(tree.prefix, root);
+            let mut keys = Vec::new();
+            for folder in tree.folders {
+                assert_eq!(
+                    (
+                        folder.files,
+                        folder.size,
+                        folder.available,
+                        folder.available_size
+                    ),
+                    (2, 16, 2, 16)
+                );
+                keys.push(folder.prefix);
+            }
+            keys.extend(page.members.rows.iter().map(|m| m.index.to_string()));
+            assert_eq!(
+                keys,
+                expected.chunks(PAGE).nth(pages.len()).unwrap(),
+                "{dirs} folders"
+            );
+            pages.push(page.members.previous);
+            let Some(next) = page.members.next else { break };
+            q.members = next;
+        }
+        assert_eq!(pages.len(), expected.len().div_ceil(PAGE));
+        for (i, token) in pages.into_iter().enumerate().rev() {
+            if i == 0 {
+                assert!(token.is_none());
+                break;
+            }
+            q.members = token.unwrap();
+            OwnDb::validate_browse(&q)?;
+            let page = db.browse(&q).await?;
+            let keys: Vec<_> = page
+                .tree
+                .unwrap()
+                .folders
+                .into_iter()
+                .map(|f| f.prefix)
+                .chain(page.members.rows.iter().map(|m| m.index.to_string()))
+                .collect();
+            assert_eq!(
+                keys,
+                expected.chunks(PAGE).nth(i - 1).unwrap(),
+                "{dirs} folders, reverse"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_links_seek_by_the_visible_directory_page_not_the_slot_number() -> Result<()> {
+    let db = OwnDb::connect_in_memory().await?;
+    register(&db, 1, "recordings", 1).await?;
+    let hash = [1u8; 20];
+    let mut paths = vec!["A/first".to_owned()];
+    paths.extend((0..PAGE).map(|n| format!("A/{n}/song")));
+    paths.extend(["B/first".to_owned(), "B/last".to_owned()]);
+    sqlx::query(
+        "INSERT INTO torrent_files(info_hash,file_index,path,size)
+        SELECT ?,key,value,8 FROM json_each(?)",
+    )
+    .bind(hash.as_slice())
+    .bind(sqlx::types::Json(&paths))
+    .execute(&db.pool)
+    .await?;
+    for (tag, index, folder) in [(1, 0, "A/"), (2, PAGE + 2, "B/")] {
+        let id = db.upsert_managed_file(&[tag; 32], 8).await?;
+        db.insert_torrent_membership(id, &hash, index as i32, &paths[index])
+            .await?;
+        let page = db
+            .browse(&BrowseQuery {
+                torrent: hex::encode(hash),
+                prefix: Some(String::new()),
+                subset: MemberFilter::All,
+                file: hex::encode([tag; 32]),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(page.tree.unwrap().prefix, folder);
+        assert!(page.members.rows.iter().any(|m| m.index == index as i32));
+        assert_eq!(page.members.previous.is_some(), folder == "A/");
+        assert_eq!(page.members.rows.len(), tag as usize);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checked_prefixes_use_original_slots_and_only_available_descendants() -> Result<()> {
+    use btdefrag_web_types::DownloadFilesRequest;
+    let db = OwnDb::connect_in_memory().await?;
+    register(&db, 1, "Live", 1).await?;
+    let hash = [1u8; 20];
+    let paths = [
+        "Music/album/a",
+        "Music/album/b",
+        "Music/album/extras/c",
+        "Music/album/extras/live/d",
+        "Music/empty",
+        "Music/link",
+        "Music/legacy",
+        "Music/pad",
+        "Music/linked",
+        "Music/pending",
+        "music/other",
+        "Music2/other",
+        "Music/%_/a",
+        "Music/123/b",
+    ];
+    for (i, path) in paths.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO torrent_files(info_hash,file_index,path,size,is_symlink,is_padding)
+             VALUES(?,?,?,?,?,?)",
+        )
+        .bind(hash.as_slice())
+        .bind(i as i32)
+        .bind(path)
+        .bind(if (4..=6).contains(&i) { 0 } else { 8 })
+        .bind((i != 6).then_some(i == 5))
+        .bind(i == 7)
+        .execute(&db.pool)
+        .await?;
+    }
+    let linked = db.upsert_managed_file(&[3; 32], 8).await?;
+    db.upsert_file_location(linked, "/renamed", 1, 1).await?;
+    db.insert_torrent_membership(linked, &hash, 8, paths[8])
+        .await?;
+    sqlx::query(
+        "INSERT INTO downloads(id,target_path,target_size,state) VALUES(1,'/other',8,'pending')",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("INSERT INTO download_sources(download_id,info_hash,file_index,file_offset_in_torrent) VALUES(1,?,9,0)")
+        .bind(hash.as_slice()).execute(&db.pool).await?;
+    let mut q = BrowseQuery {
+        prefix: Some(String::new()),
+        ..Default::default()
+    };
+    let root = db.browse(&q).await?;
+    assert!(root.members.rows.is_empty());
+    let folders = root.tree.unwrap().folders;
+    let music = &folders[0];
+    assert_eq!(music.prefix, "Music/");
+    assert_eq!(
+        (
+            music.files,
+            music.size,
+            music.available,
+            music.available_size
+        ),
+        (11, 64, 7, 48)
+    );
+    let mut request = DownloadFilesRequest {
+        prefixes: vec![
+            "Music/album/extras/live/".into(),
+            music.prefix.clone(),
+            music.prefix.clone(),
+        ],
+        excluded_prefixes: vec!["Music/album/extras/".into()],
+        excluded_indices: vec![1],
+        ..Default::default()
+    };
+    let mut files = db.download_prefixes(&hash, &request).await?;
+    files.sort();
+    assert_eq!(
+        files.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        [0, 3, 4, 12, 13]
+    );
+    request.prefixes = vec!["Music/%_/".into()];
+    assert_eq!(
+        db.download_prefixes(&hash, &request).await?,
+        [(12, paths[12].to_owned())]
+    );
+    q.prefix = Some("Music/".into());
+    q.subset = MemberFilter::Available;
+    let available = db.browse(&q).await?;
+    assert_eq!(available.members.rows.len(), 1);
+    assert_eq!(available.members.rows[0].index, 4);
+    assert_eq!(available.tree.unwrap().folders.len(), 3);
+    q.prefix = Some(String::new());
+    q.subset = MemberFilter::All;
+    q.file = "03".repeat(32);
+    let source = db.browse(&q).await?;
+    assert_eq!(source.tree.unwrap().prefix, "Music/");
+    assert!(
+        source
+            .members
+            .rows
+            .iter()
+            .any(|m| m.index == 8 && m.file.is_some())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn regular_empty_files_and_symlinks_stay_distinct_across_catalog_upgrades() -> Result<()> {
     use btdefrag_web_types::BrowseEntryKind::{File, Symlink, Unknown};
 
@@ -714,6 +950,33 @@ async fn availability_counts_original_indices_and_filters_before_paging() -> Res
             .collect::<Vec<_>>(),
         [2, 146]
     );
+    // The directory summary counts the same scoped slots as the flat
+    // query. Opening it must yield the same files, details and next cursor.
+    for (subset, files, available) in [
+        (MemberFilter::All, 149, 97),
+        (MemberFilter::Available, 97, 97),
+        (MemberFilter::Downloading, 2, 0),
+        (MemberFilter::Linked, 50, 0),
+        (MemberFilter::Unbound, 99, 97),
+        (MemberFilter::Matched, 50, 0),
+    ] {
+        q.subset = subset;
+        q.folder = "/data/".into();
+        q.prefix = None;
+        let flat = db.browse(&q).await?.members;
+        q.prefix = Some(String::new());
+        let root = db.browse(&q).await?;
+        let folders = root.tree.unwrap().folders;
+        assert!(root.members.rows.is_empty());
+        assert_eq!(folders.len(), 1);
+        assert_eq!(
+            (folders[0].files, folders[0].available),
+            (files, available),
+            "{subset:?}"
+        );
+        q.prefix = Some(folders[0].prefix.clone());
+        assert_eq!(db.browse(&q).await?.members, flat, "{subset:?}");
+    }
     Ok(())
 }
 

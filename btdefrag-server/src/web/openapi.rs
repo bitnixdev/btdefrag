@@ -352,6 +352,7 @@ fn torrents() -> ApiRouter<AppState> {
             post_with(api::download_torrent_files, |op| {
                 op.id("download_torrent_files")
                     .summary("Queue selected torrent entries together")
+                    .description("Supply file_indices, prefixes or both. Each prefix selects available files recursively. A more specific folder overrides its parent, and explicit file choices take precedence.")
                     .with(download)
             }),
         )

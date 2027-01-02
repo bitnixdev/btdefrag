@@ -1,7 +1,7 @@
 use btdefrag_web_types::{
-    ActionOutcome, ActivitySnapshot, AddMagnetOutcome, AddMagnetRequest, DownloadFilesRequest,
-    ScanDirectoryRequest, TrackerListSettingsOutcome, TrackerListSettingsSnapshot,
-    UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
+    ActionOutcome, ActivitySnapshot, AddMagnetOutcome, AddMagnetRequest, ScanDirectoryRequest,
+    TrackerListSettingsOutcome, TrackerListSettingsSnapshot, UpdateTrackerListSettingsRequest,
+    UploadTorrentOutcome,
 };
 use js_sys::Uint8Array;
 use js_sys::futures::{JsFuture, spawn_local};
@@ -166,10 +166,7 @@ impl Backend for HttpBackend {
         reply: BackendSink,
     ) {
         spawn_local(async move {
-            let path = crate::domain::Route::scan_window(
-                crate::domain::Route::library_path("/api/browse", &query),
-                scan_after,
-            );
+            let path = crate::domain::Route::library_request(query, scan_after);
             let result = request_json::<btdefrag_web_types::BrowsePage>("GET", &path)
                 .await
                 .map(std::sync::Arc::new);
@@ -352,10 +349,8 @@ impl Backend for HttpBackend {
                         include_dotfiles,
                         fast,
                     })),
-                    ActionKind::DownloadFiles { file_indices, .. } => {
-                        Some(serde_json::to_string(&DownloadFilesRequest {
-                            file_indices,
-                        }))
+                    ActionKind::DownloadFiles { selection, .. } => {
+                        Some(serde_json::to_string(&selection))
                     }
                     _ => None,
                 };

@@ -99,7 +99,7 @@ btdefrag files
 btdefrag torrents
 ```
 
-The web UI opens **Browse** at `/`. Pick a disk folder, then a matching torrent. Select an original file entry to see all its tracked copies and source torrents. **Also in** follows the same content into another release, even when the names differ. **Pause** and **Resume** apply to that content across every source. Choose **Has pieces** for files with at least one verified piece, **Gaps** for entries with missing pieces or **Details** for seeding controls.
+The web UI opens **Browse** at `/`. Pick a disk folder, then a matching torrent. Select an original file entry to see all its tracked copies and source torrents. Source links follow the same content into another release, even when the names differ. **Pause** and **Resume** apply to that content across every source. Choose **Has pieces** for files with at least one verified piece, **Gaps** for entries with missing pieces or **Details** for seeding controls.
 
 - **Filter torrent names** narrows the result list. Combine it with torrent state, shared files, multiple paths or paused files. **Unmatched** opens files with no source. Use **All files** to browse disk paths directly.
 - Search a torrent name, original entry or disk path within the selected folder. In file results, search looks at disk paths. Text search is literal and ASCII case-insensitive. Press Enter for one or two characters.
@@ -108,14 +108,15 @@ The web UI opens **Browse** at `/`. Pick a disk folder, then a matching torrent.
 - Upload, magnet and scan forms start with the server's download directory (`--default-download-dir` or `BTDEFRAG_DOWNLOAD_DIR`). Edit it for one submission or choose **Use default** to restore it. Paste one magnet URI into the multiline field. Enter adds a line break. Use **Add magnet** or Command/Ctrl+Enter to submit.
 - Choose or drop multiple `.torrent` files in **Upload .torrent**. Keep the tab open while the browser sends them one at a time. **Retry** resends only rejected files. Once the server accepts a file, matching continues in the background. Follow its checks, errors and library link in **Activity**.
 - Use **Filter files** to search original names, tracked paths and SHA-256 digests in the current torrent. Combine it with **Has pieces** or **Gaps**. A partially verified file can appear in both.
-- Check available files across pages and filters. **Select page** checks every available entry on the visible page. Choose the selected count to review or remove files, then **Download** to start the batch. Click a filename to inspect a single file or cancel a transfer.
+- Open torrent folders one level at a time. Each file shows its size and `have/total pieces` or a green **complete**. Click a filename to inspect a single file or cancel a transfer.
+- Check a closed folder to download all available files below it. Open it to exclude files or subfolders. **Select page** checks visible files and whole folders. Checks persist across pages and filters. Choose the selected count to review, then **Download** to start the batch.
 - **Details** opens the torrent inspector beside the current list. Use **Available**, **Downloading** or **Linked** to filter its files. The inspector also shows seeding controls, piece availability, the info hash and tracker hosts supplied by the magnet or torrent.
 - **Configured public trackers** links to the server list in Settings. During metadata lookup, magnet trackers get the first attempt. Public trackers can help if lookup stalls or the magnet has no trackers. Once metadata resolves, public swarms use both lists and private torrents use only their own trackers.
 - In **Activity**, combine a text search with **Active**, **Failed** or **Complete**. In **Settings**, one search filters tracker lists and active tracker URLs.
 
 **Full size** compares the current length on disk with the catalog. Only piece verification establishes coverage for each source. A piece can span files. Peers and uploaded bytes belong to the torrent.
 
-Download rows measure verified bytes against the target file size. **Verified pieces** counts distinct pieces in the library and those staged by active downloads. **Details** shows the split when staged pieces are present. Seeding controls require pieces in the library.
+The download inspector shows verified bytes against the target file size. **Verified pieces** counts distinct pieces in the library and those staged by active downloads. **Details** shows the split when staged pieces are present. Seeding controls require pieces in the library.
 
 **Details** also shows connected peers, how many are seeders, and the latest counts reported by a tracker. Trackers can overlap, so their counts are never added together. **Availability** counts copies of the rarest piece among connected peers, plus the fraction of pieces with another copy. Three complete remote copies give `3.0`. The calculation excludes your own pieces. A `≥` marks a lower bound while peers have yet to report their pieces.
 

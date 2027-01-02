@@ -295,7 +295,10 @@ fn domain_formatting_and_route_parsing() {
     assert_eq!(
         ActionKind::DownloadFiles {
             hash,
-            file_indices: vec![2]
+            selection: btdefrag_web_types::DownloadFilesRequest {
+                file_indices: vec![2],
+                ..Default::default()
+            }
         }
         .method_and_path(),
         (
@@ -970,7 +973,7 @@ fn torrent_sidebar_and_transfer_controls_share_the_browse_list() {
             "12/20",
             "60%",
             "In library",
-            "50.0%",
+            "0/1 pieces",
             "4.0 KiB uploaded",
             "2 peers",
             "Staged pieces",
@@ -1335,9 +1338,9 @@ fn all_four_mutations_disable_pending_buttons_and_show_status_or_alert_toasts() 
     assert!(matches!(
         fake.history().last(),
         Some(FakeRequest::Action {
-            action: ActionKind::DownloadFiles { hash, file_indices },
+            action: ActionKind::DownloadFiles { hash, selection },
             ..
-        }) if hash.full() == sample_hash() && file_indices == &[2]
+        }) if hash.full() == sample_hash() && selection.file_indices == [2]
     ));
     let tree = a11y_value(&rt);
     let pending_btn = find_nodes_by_role(&tree, "button")

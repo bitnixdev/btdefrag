@@ -2,6 +2,115 @@ use super::*;
 use btdefrag_web_types::{BrowsePage, DownloadConflict, DownloadFilesRequest};
 
 #[tokio::test]
+async fn a_closed_folder_downloads_by_prefix_without_fetching_its_members() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = OwnDb::connect_in_memory().await?;
+    db.set_setting("default_download_dir", &dir.path().to_string_lossy())
+        .await?;
+    let meta = crate::torrent::Metainfo::restore(
+        b"d5:filesld6:lengthi3e4:pathl4:disc1:aeed6:lengthi5e4:pathl4:disc6:extras1:bee\
+        d6:lengthi4e4:pathl5:disc21:ceed6:lengthi6e4:pathl4:disc1:deee\
+        4:name6:bundle12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrste",
+        vec![],
+        vec![],
+    )?;
+    let hash = meta.info_hash;
+    db.register_manifest(&meta, &[1; 20], None, None).await?;
+    let mut state = base_state(db.clone(), None).await;
+    state.downloads = Some(Arc::new(Mutex::new(Downloads::new(
+        db.clone(),
+        Arc::new(TrackerClient::new()),
+        Default::default(),
+        [1; 20],
+        None,
+    ))));
+    let server = TestServer::start(state).await;
+    let url = format!("/api/torrents/{}/files/download", hex::encode(hash));
+    let root: BrowsePage = read_json(
+        server
+            .client
+            .get(server.url(&format!(
+                "/api/browse?torrent={}&prefix=",
+                hex::encode(hash)
+            )))
+            .send()
+            .await?
+            .error_for_status()?,
+    )
+    .await;
+    assert!(root.members.rows.is_empty());
+    let folders = root.tree.unwrap().folders;
+    assert_eq!(
+        (folders[0].prefix.as_str(), folders[0].available),
+        ("disc/", 3)
+    );
+    for invalid in ["", "/", ".", "../", "disc", "disc//", "disc/../", "/disc/"] {
+        let response = post_json(
+            &server,
+            &url,
+            &serde_json::json!({
+                "file_indices": [2], "prefixes": [invalid]
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid:?}");
+    }
+    assert!(db.get_active_downloads().await?.is_empty());
+    let response = post_json(
+        &server,
+        &url,
+        &serde_json::json!({
+            "prefixes": [folders[0].prefix], "excluded_prefixes": ["disc/extras/"]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let transfers = db.get_torrent_downloading_files(&hash).await?;
+    assert_eq!(
+        transfers.iter().map(|d| d.file_index).collect::<Vec<_>>(),
+        [0, 3]
+    );
+    let active = db.get_active_downloads().await?;
+    for t in transfers {
+        let name = if t.file_index == 0 { "a" } else { "d" };
+        let output = active.iter().find(|d| d.id == t.download_id).unwrap();
+        assert_eq!(
+            output.target_path,
+            dir.path().join("bundle/disc").join(name).to_string_lossy()
+        );
+    }
+    // Active descendants are skipped. Repeated folder and individual choices
+    // all resolve to one new original slot.
+    let response = post_json(
+        &server,
+        &url,
+        &serde_json::json!({
+            "prefixes": ["disc/", "disc/extras/"], "file_indices": [1,1]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        db.get_torrent_downloading_files(&hash)
+            .await?
+            .iter()
+            .map(|d| d.file_index)
+            .collect::<Vec<_>>(),
+        [0, 1, 3]
+    );
+    let response = post_json(
+        &server,
+        &url,
+        &serde_json::json!({
+            "prefixes": ["disc/"]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
 async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let db = OwnDb::connect_in_memory().await?;
@@ -38,7 +147,15 @@ async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()>
         (vec![0, 4], StatusCode::NOT_FOUND),
         (vec![0, 3], StatusCode::CONFLICT),
     ] {
-        let response = post_json(&server, &url, &DownloadFilesRequest { file_indices }).await;
+        let response = post_json(
+            &server,
+            &url,
+            &DownloadFilesRequest {
+                file_indices,
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(response.status(), expected);
         assert!(!read_json::<ActionOutcome>(response).await.ok);
         assert!(db.get_active_downloads().await?.is_empty());
@@ -49,6 +166,7 @@ async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()>
     // the other must see a conflict, even though they race the same targets.
     let selection = DownloadFilesRequest {
         file_indices: vec![2, 0, 2],
+        ..Default::default()
     };
     let (first, second) = tokio::join!(
         post_json(&server, &url, &selection),
@@ -73,6 +191,7 @@ async fn selected_slots_start_exactly_once_or_none_start() -> anyhow::Result<()>
         &url,
         &DownloadFilesRequest {
             file_indices: vec![3, 0, 1, 3],
+            ..Default::default()
         },
     )
     .await;

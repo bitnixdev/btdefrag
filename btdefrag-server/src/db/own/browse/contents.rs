@@ -1,17 +1,17 @@
 use anyhow::Result;
 use btdefrag_web_types::{
     BrowseAvailability, BrowseDownload, BrowseEntryKind, BrowseInspector, BrowseMember,
-    BrowsePieces, BrowseQuery, BrowseTorrent, BrowseWindow, FileTorrentRef, LocationSnapshot,
-    LocationState, MemberFilter, SourceLink,
+    BrowsePieces, BrowseQuery, BrowseTorrent, BrowseTree, BrowseWindow, FileTorrentRef,
+    LocationSnapshot, LocationState, MemberFilter, SourceLink,
 };
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, types::Json};
 
-use super::{Cursor, DETAIL, PAGE, results};
+use super::{Cursor, DETAIL, PAGE, results, tree};
 use crate::bep::bep_0052::metainfo::TorrentVersion;
 
 /// Look up the active set once per torrent. An entry can supply several
 /// downloads, and a managed file may occur at several original indices.
-const TRANSFERS: &str = "SELECT ds.file_index FROM download_sources ds
+pub(super) const TRANSFERS: &str = "SELECT ds.file_index FROM download_sources ds
     JOIN downloads d ON d.id=ds.download_id
     WHERE d.state IN ('pending','downloading') AND ds.info_hash=";
 
@@ -37,12 +37,59 @@ pub(super) async fn availability(
     })
 }
 
+// Source links target a digest outside the current results. An explicit
+// folder or cursor already identifies the intended member window.
+async fn source_slot(
+    db: &mut SqliteConnection,
+    q: &BrowseQuery,
+    hash: &[u8],
+) -> Result<Option<(i32, String)>> {
+    if q.file.is_empty()
+        || q.subset != MemberFilter::All
+        || !q.within.is_empty()
+        || !q.members.is_empty()
+        || q.prefix.as_deref().is_some_and(|p| !p.is_empty())
+    {
+        return Ok(None);
+    }
+    Ok(sqlx::query_as(
+        "SELECT tm.file_index, f.path FROM managed_files m
+         JOIN torrent_memberships tm ON tm.file_id=m.id
+         JOIN torrent_files f ON f.info_hash=tm.info_hash AND f.file_index=tm.file_index
+         WHERE m.size>0 AND m.content_sha256=? AND tm.info_hash=?
+         ORDER BY tm.file_index LIMIT 1",
+    )
+    .bind(hex::decode(&q.file)?)
+    .bind(hash)
+    .fetch_optional(db)
+    .await?)
+}
+
+fn details(hash: &[u8]) -> QueryBuilder<'static, Sqlite> {
+    let mut sql=QueryBuilder::<Sqlite>::new(format!("SELECT f.file_index,f.path,f.size,f.disk_path,f.is_symlink,
+        (SELECT json_object('id', d.id, 'state', d.state, 'target_path', d.target_path, 'target_size', d.target_size,
+              'bytes_downloaded', d.bytes_downloaded, 'bytes_verified', d.bytes_verified)
+         FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
+         WHERE ds.info_hash=f.info_hash AND ds.file_index=f.file_index
+           AND d.state IN ('pending','downloading') ORDER BY d.id DESC LIMIT 1) AS download,
+        {},(SELECT l.path FROM file_locations l WHERE f.size>0 AND l.file_id=m.id ORDER BY l.id LIMIT 1) as location,
+        (SELECT json_group_array(json_array(lower(hex(other.info_hash)),other.name))
+         FROM (SELECT DISTINCT x.info_hash,u.name FROM torrent_memberships x JOIN torrents u ON u.info_hash=x.info_hash
+               WHERE f.size>0 AND x.file_id=m.id AND x.info_hash<>f.info_hash ORDER BY x.info_hash LIMIT 2) other) AS links
+        FROM torrent_files f JOIN torrents t ON t.info_hash=f.info_hash
+        LEFT JOIN torrent_memberships tm ON tm.info_hash=f.info_hash AND tm.file_index=f.file_index
+        LEFT JOIN managed_files m ON m.id=tm.file_id
+        WHERE f.is_padding=0 AND f.info_hash=",results::FACTS));
+    sql.push_bind(hash.to_owned());
+    sql
+}
+
 pub(super) async fn members(
     db: &mut SqliteConnection,
     q: &BrowseQuery,
     active: &BrowseTorrent,
     scope: &results::Scope<'_>,
-) -> Result<(BrowseWindow<BrowseMember>, BrowsePieces)> {
+) -> Result<(BrowseWindow<BrowseMember>, Option<BrowseTree>, BrowsePieces)> {
     let hash = hex::decode(&active.info_hash)?;
     let (length, meta, have, total) = sqlx::query_as::<_, (i64, i32, i64, i64)>(
         "SELECT t.piece_length, t.meta_version, coalesce(sum(p.have=1),0), count(p.piece_index)
@@ -58,34 +105,24 @@ pub(super) async fn members(
         staged: 0,
         total: total as u64,
     };
-    let anchor;
-    let mut cursor = Cursor(&q.members);
-    // Following an inline source link may land far inside a large manifest.
-    if q.members.is_empty() && q.within.is_empty() && q.subset==MemberFilter::All && !q.file.is_empty()
-        && let Some(index)=sqlx::query_scalar::<_,i32>(
-            "SELECT tm.file_index FROM managed_files m JOIN torrent_memberships tm ON tm.file_id=m.id
-             WHERE m.size>0 AND m.content_sha256=? AND tm.info_hash=? ORDER BY tm.file_index LIMIT 1")
-             .bind(hex::decode(&q.file)?).bind(&hash).fetch_optional(&mut *db).await?
-        && index >= PAGE as i32 {
-        anchor=format!(">{}",index-1);
-        cursor=Cursor(&anchor);
-    }
-    let mut sql=QueryBuilder::<Sqlite>::new(format!("SELECT f.file_index,f.path,f.size,f.disk_path,f.is_symlink,
-        (SELECT json_object('id', d.id, 'state', d.state, 'target_path', d.target_path, 'target_size', d.target_size,
-              'bytes_downloaded', d.bytes_downloaded, 'bytes_verified', d.bytes_verified)
-         FROM download_sources ds JOIN downloads d ON d.id=ds.download_id
-         WHERE ds.info_hash=f.info_hash AND ds.file_index=f.file_index
-           AND d.state IN ('pending','downloading') ORDER BY d.id DESC LIMIT 1) AS download,
-        {},(SELECT l.path FROM file_locations l WHERE f.size>0 AND l.file_id=m.id ORDER BY l.id LIMIT 1) as location,
-        (SELECT json_group_array(json_array(lower(hex(other.info_hash)),other.name))
-         FROM (SELECT DISTINCT x.info_hash,u.name FROM torrent_memberships x JOIN torrents u ON u.info_hash=x.info_hash
-               WHERE f.size>0 AND x.file_id=m.id AND x.info_hash<>f.info_hash ORDER BY x.info_hash LIMIT 2) other) AS links
-        FROM torrent_files f JOIN torrents t ON t.info_hash=f.info_hash
-        LEFT JOIN torrent_memberships tm ON tm.info_hash=f.info_hash AND tm.file_index=f.file_index
-        LEFT JOIN managed_files m ON m.id=tm.file_id
-        WHERE f.is_padding=0 AND f.info_hash=",results::FACTS));
-    sql.push_bind(hash.clone());
-    cursor.seek_id(&mut sql, "f.file_index")?;
+    let source = source_slot(db, q, &hash).await?;
+    let prefix = q.prefix.as_deref().map(|prefix| {
+        source.as_ref().map_or(prefix, |(_, path)| {
+            path.rfind('/').map_or("", |i| &path[..=i])
+        })
+    });
+    let anchor = source
+        .as_ref()
+        .filter(|(i, _)| prefix.is_none() && *i >= PAGE as i32)
+        .map(|(i, _)| format!(">{}", i - 1));
+    let mut cursor = Cursor(anchor.as_deref().unwrap_or(&q.members));
+    let mut sql = if let Some(prefix) = prefix {
+        tree::level(prefix, &hash)
+    } else {
+        let mut sql = details(&hash);
+        cursor.seek_id(&mut sql, "f.file_index")?;
+        sql
+    };
     if !q.within.is_empty() {
         sql.push(" AND (instr(lower(f.path),lower(")
             .push_bind(q.within.clone())
@@ -128,12 +165,40 @@ pub(super) async fn members(
                     &hash,
                     length,
                     version,
-                    cursor,
+                    if prefix.is_some() { Cursor("") } else { cursor },
                     verified,
-                    q.within.is_empty(),
+                    prefix.is_none() && q.within.is_empty(),
                 )?;
             }
         }
+    }
+    let mut tree = None;
+    let mut window = None;
+    if let Some(prefix) = prefix {
+        let (mut level, mut entries) = tree::window(db, sql, prefix, cursor).await?;
+        // Folder rows take page slots. A high original index can still be the
+        // first child, and even index zero can fall beyond the first page.
+        if let Some((index, _)) = source
+            && entries.next.is_some()
+            && !entries.rows.contains(&index)
+        {
+            (level, entries) = tree::window(
+                db,
+                tree::level(prefix, &hash),
+                prefix,
+                Cursor(&format!(">{}", index - 1)),
+            )
+            .await?;
+        }
+        tree = Some(level);
+        window = Some((entries.previous, entries.next));
+        // The tree window has already applied the cursor in either direction.
+        // Hydrate its original slots in increasing layout order.
+        cursor = Cursor("");
+        sql = details(&hash);
+        sql.push(" AND f.file_index IN (SELECT value FROM json_each(")
+            .push_bind(Json(entries.rows))
+            .push("))");
     }
     sql.push(" ORDER BY f.file_index")
         .push(cursor.order())
@@ -184,7 +249,16 @@ pub(super) async fn members(
     if cursor.reverse() {
         rows.reverse();
     }
-    Ok((cursor.window(rows, PAGE), progress))
+    let members = if let Some((previous, next)) = window {
+        BrowseWindow {
+            rows: rows.into_iter().map(|(_, m)| m).collect(),
+            previous,
+            next,
+        }
+    } else {
+        cursor.window(rows, PAGE)
+    };
+    Ok((members, tree, progress))
 }
 
 // Work only on the selected manifest. Calculate offsets before applying the

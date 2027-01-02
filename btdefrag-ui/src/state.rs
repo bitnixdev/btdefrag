@@ -17,6 +17,7 @@ mod selection;
 mod uploads;
 pub(crate) use browse::{BrowseAction, Pane, Window};
 pub(crate) use filters::{DownloadFilter, Matches};
+pub(crate) use selection::Choice;
 use uploads::UploadBatch;
 pub use uploads::UploadItem;
 

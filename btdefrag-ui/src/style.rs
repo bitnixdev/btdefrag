@@ -47,7 +47,7 @@ impl PathSize {
     }
 }
 
-use crate::domain::{PieceRatio, ProgressRatio, TorrentStatus};
+use crate::domain::{PieceRatio, TorrentStatus};
 pub(crate) use crate::domain::{count, number};
 
 pub(crate) const WORDMARK: TextStyle = TextStyle::new(17.0, 700.0);
@@ -263,18 +263,6 @@ pub(crate) fn piece_meter(ratio: PieceRatio, width: f32, p: Palette) -> El {
         ink,
         p,
     )
-}
-
-pub(crate) fn download_meter(verified: i64, total: i64, width: f32, p: Palette) -> El {
-    if total <= 0 {
-        return label("—", NUM, p.dim).help("Unknown download size");
-    }
-    let ratio = ProgressRatio::new(verified, total);
-    let complete = verified >= total;
-    let ink = if complete { p.good } else { p.accent };
-    let filled = filled_width(ratio.fraction(), complete, width);
-    gauge(filled, ratio.percent_text(), width, ink, p)
-        .help(format!("Verified download · {}", ratio.summary()))
 }
 
 fn gauge(filled: f32, percent: String, width: f32, ink: Color, p: Palette) -> El {

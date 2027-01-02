@@ -137,6 +137,7 @@ fn deep_links_and_each_window_round_trip_without_losing_filter_boundaries() {
             torrent: sample_hash().into(),
             file: "ab".repeat(32),
             subset: MemberFilter::Shared,
+            prefix: Some(format!("Original/{token}/")),
             dirs: token.into(),
             results: token.into(),
             members: token.into(),
@@ -789,8 +790,8 @@ fn torrent_filter_submits_a_scoped_search_and_uses_the_returned_original_index()
         let _ = rt.frame(3.2);
         rt.click("download-entry");
         assert!(matches!(fake.history().last(),Some(FakeRequest::Action{
-            action:ActionKind::DownloadFiles{hash,file_indices},..
-        }) if hash.full()==sample_hash() && file_indices==&[5906]));
+            action:ActionKind::DownloadFiles{hash,selection},..
+        }) if hash.full()==sample_hash() && selection.file_indices==[5906]));
     }
 }
 

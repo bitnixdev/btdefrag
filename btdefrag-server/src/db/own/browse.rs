@@ -4,6 +4,7 @@ mod contents;
 mod results;
 #[cfg(test)]
 mod tests;
+mod tree;
 
 use anyhow::{Result, ensure};
 use btdefrag_web_types::{
@@ -39,6 +40,12 @@ impl OwnDb {
             q.folder.is_empty() || (q.folder.starts_with('/') && q.folder.ends_with('/')),
             "Expected an absolute folder ending in /"
         );
+        if let Some(prefix) = &q.prefix {
+            ensure!(
+                prefix.is_empty() || Self::valid_torrent_prefix(prefix),
+                "Expected a relative torrent folder ending in /"
+            );
+        }
         ensure!(
             matches!(
                 q.state.as_str(),
@@ -84,12 +91,32 @@ impl OwnDb {
                 }
             }
         }
-        for token in [&q.members, &q.sources, &q.paths] {
+        if let Some(key) = Cursor(&q.members).key() {
+            if let Some(name) = key.strip_suffix('/') {
+                ensure!(
+                    Self::valid_torrent_prefix(key)
+                        && q.prefix.as_ref().is_some_and(|prefix| name
+                            .strip_prefix(prefix)
+                            .is_some_and(|child| !child.contains('/'))),
+                    "Invalid torrent folder cursor"
+                );
+            } else {
+                key.parse::<i64>()?;
+            }
+        }
+        for token in [&q.sources, &q.paths] {
             if let Some(key) = Cursor(token).key() {
                 key.parse::<i64>()?;
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn valid_torrent_prefix(prefix: &str) -> bool {
+        !prefix.contains('\0')
+            && prefix
+                .strip_suffix('/')
+                .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")))
     }
 
     /// Read only what the inspector needs, without fetching the bencoded manifest.
@@ -188,8 +215,10 @@ impl OwnDb {
                     results::source(&mut tx, &q.torrent).await?
                 };
                 if let Some(active) = &page.active {
-                    let (members, pieces) = contents::members(&mut tx, q, active, &scope).await?;
+                    let (members, tree, pieces) =
+                        contents::members(&mut tx, q, active, &scope).await?;
                     page.members = members;
+                    page.tree = tree;
                     page.pieces = Some(pieces);
                     if q.info {
                         page.availability = Some(contents::availability(&mut tx, active).await?);

@@ -313,13 +313,25 @@ pub struct ActionOutcome {
     pub message: String,
 }
 
-/// Original indices in one registered torrent. The server chooses the paths.
+/// Original entries in one registered torrent. Folders include all available
+/// descendants. The most specific folder wins, then explicit file choices.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadFilesRequest {
-    /// One or more zero-based indices from members.rows. Duplicates are ignored.
-    #[cfg_attr(feature = "schema", schemars(length(min = 1), inner(range(min = 0)), example = [2, 17]))]
+    /// Zero-based indices from members.rows. Duplicates are ignored.
+    #[cfg_attr(feature = "schema", schemars(inner(range(min = 0)), example = [2, 17]))]
+    #[serde(default)]
     pub file_indices: Vec<i32>,
+    /// Case-sensitive, relative directories ending in / from tree.folders.
+    #[cfg_attr(feature = "schema", schemars(example = ["Disc 1/"]))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefixes: Vec<String>,
+    /// Subfolders unchecked within a selected folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_prefixes: Vec<String>,
+    /// Files unchecked within a selected folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_indices: Vec<i32>,
 }
 
 /// A rejected batch. The same outcome fields remain readable by single-file clients.

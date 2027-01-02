@@ -568,6 +568,22 @@ impl Route {
             format!("{base}?{params}")
         }
     }
+
+    pub fn library_request(mut q: btdefrag_web_types::BrowseQuery, after: Option<i64>) -> String {
+        use btdefrag_web_types::{BrowseView, MemberFilter};
+        // Search hits and piece filters may hide other available files in
+        // the same folder. Show those exact matches as individual paths.
+        if q.view == BrowseView::Torrents
+            && q.within.is_empty()
+            && !matches!(q.subset, MemberFilter::HasPieces | MemberFilter::Gaps)
+            && (q.subset != MemberFilter::Matched || q.q.is_empty())
+        {
+            q.prefix.get_or_insert_default();
+        } else {
+            q.prefix = None;
+        }
+        Self::scan_window(Self::library_path("/api/browse", &q), after)
+    }
     pub fn canonical_path(&self) -> String {
         match self {
             Self::Browse(q) => Self::library_path("/", q),
@@ -679,7 +695,7 @@ pub enum ActionKind {
     },
     DownloadFiles {
         hash: InfoHashHex,
-        file_indices: Vec<i32>,
+        selection: btdefrag_web_types::DownloadFilesRequest,
     },
     AddMagnet {
         uri: String,

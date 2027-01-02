@@ -10,10 +10,10 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use btdefrag_web_types::{
     ActionOutcome, AddMagnetOutcome, AddMagnetRequest, ContributingFileDetail, DashboardSnapshot,
-    DashboardStats, DownloadSummary, DownloadingFileDetail, FileTorrentRef, InactiveFileDetail,
-    ManagedFileSummary, ScanDirectoryRequest, SwarmUpdate, TorrentDetailSnapshot, TorrentSummary,
-    TrackerListSettingsOutcome, TrackerListSettingsSnapshot, TrackerListSourceStatus,
-    UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
+    DashboardStats, DownloadFilesRequest, DownloadSummary, DownloadingFileDetail, FileTorrentRef,
+    InactiveFileDetail, ManagedFileSummary, ScanDirectoryRequest, SwarmUpdate,
+    TorrentDetailSnapshot, TorrentSummary, TrackerListSettingsOutcome, TrackerListSettingsSnapshot,
+    TrackerListSourceStatus, UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
 };
 use bytes::Bytes;
 use http_body_util::StreamBody;
@@ -1274,26 +1274,45 @@ pub(super) async fn download_torrent_file(
     State(state): State<AppState>,
     Path(EntryPath { hash, index }): Path<EntryPath>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
-    start_files(state, &hash, vec![index]).await
+    start_files(
+        state,
+        &hash,
+        DownloadFilesRequest {
+            file_indices: vec![index],
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 pub(super) async fn download_torrent_files(
     State(state): State<AppState>,
     Path(TorrentPath { hash }): Path<TorrentPath>,
-    Json(selection): Json<btdefrag_web_types::DownloadFilesRequest>,
+    Json(selection): Json<DownloadFilesRequest>,
 ) -> Result<Json<ActionOutcome>, ApiError> {
-    start_files(state, &hash, selection.file_indices).await
+    start_files(state, &hash, selection).await
 }
 
 async fn start_files(
     state: AppState,
     hash: &str,
-    mut indices: Vec<i32>,
+    mut selection: DownloadFilesRequest,
 ) -> Result<Json<ActionOutcome>, ApiError> {
     let hash = InfoHash::try_from(hash)?;
-    indices.sort_unstable();
-    indices.dedup();
-    if indices.is_empty() || indices[0] < 0 {
+    selection.file_indices.sort_unstable();
+    selection.file_indices.dedup();
+    let indices = &selection.file_indices;
+    if (indices.is_empty() && selection.prefixes.is_empty())
+        || indices
+            .iter()
+            .chain(&selection.excluded_indices)
+            .any(|i| *i < 0)
+        || !selection
+            .prefixes
+            .iter()
+            .chain(&selection.excluded_prefixes)
+            .all(|p| crate::db::own::OwnDb::valid_torrent_prefix(p))
+    {
         return Err(ApiError::bad_request("Select one or more valid files."));
     }
     let downloads = state
@@ -1306,12 +1325,26 @@ async fn start_files(
         .await
         .map_err(ApiError::db)?
         .ok_or_else(|| ApiError::not_found("torrent not found"))?;
-    let paths = db
-        .download_paths(hash.as_bytes(), &indices)
+    let mut paths = db
+        .download_paths(hash.as_bytes(), indices)
         .await
         .map_err(ApiError::db)?;
     if paths.len() != indices.len() {
         return Err(ApiError::not_found("file not found in torrent"));
+    }
+    if !selection.prefixes.is_empty() {
+        paths.extend(
+            db.download_prefixes(hash.as_bytes(), &selection)
+                .await
+                .map_err(ApiError::db)?,
+        );
+        paths.sort_unstable_by_key(|(index, _)| *index);
+        paths.dedup_by_key(|(index, _)| *index);
+        if paths.is_empty() {
+            return Err(ApiError::conflict(
+                "No available files in the selected folders.",
+            ));
+        }
     }
 
     // Preserve the existing per-torrent directory override for single files and groups.

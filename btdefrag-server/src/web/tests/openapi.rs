@@ -84,17 +84,20 @@ fn parameter<'a>(op: &'a Value, name: &str) -> &'a Value {
 }
 
 #[tokio::test]
-async fn required_json_fields_alone_build_valid_ui_requests() -> anyhow::Result<()> {
+async fn minimal_json_examples_build_valid_ui_requests() -> anyhow::Result<()> {
     let db = OwnDb::connect_in_memory().await?;
     let server = TestServer::start(base_state(db, None).await).await;
     let api: Value = read_json(server.client.get(server.url("/api")).send().await?).await;
-    let example = |path: &str, method: &str| {
+    let request_schema = |path: &str, method: &str| {
         let body = &api["paths"][path][method]["requestBody"];
         assert_eq!(body["required"], true, "{method} {path}");
         let reference = body["content"]["application/json"]["schema"]["$ref"]
             .as_str()
             .unwrap();
-        let schema = api.pointer(reference.strip_prefix('#').unwrap()).unwrap();
+        api.pointer(reference.strip_prefix('#').unwrap()).unwrap()
+    };
+    let example = |path: &str, method: &str| {
+        let schema = request_schema(path, method);
         let mut example = serde_json::json!({});
         for key in schema["required"].as_array().unwrap() {
             let key = key.as_str().unwrap();
@@ -108,9 +111,15 @@ async fn required_json_fields_alone_build_valid_ui_requests() -> anyhow::Result<
     assert!(!scan.fast);
     let magnet: AddMagnetRequest = serde_json::from_value(example("/api/torrents/magnet", "post"))?;
     assert!(magnet.uri.starts_with("magnet:") && magnet.data_directory.is_none());
-    let batch: DownloadFilesRequest =
-        serde_json::from_value(example("/api/torrents/{hash}/files/download", "post"))?;
+    let fields = &request_schema("/api/torrents/{hash}/files/download", "post")["properties"];
+    let batch: DownloadFilesRequest = serde_json::from_value(serde_json::json!({
+        "file_indices": fields["file_indices"]["examples"][0]
+    }))?;
     assert!(!batch.file_indices.is_empty() && batch.file_indices.iter().all(|i| *i >= 0));
+    let folders: DownloadFilesRequest = serde_json::from_value(serde_json::json!({
+        "prefixes": fields["prefixes"]["examples"][0]
+    }))?;
+    assert!(!folders.prefixes.is_empty() && folders.prefixes.iter().all(|p| p.ends_with('/')));
     let settings: UpdateTrackerListSettingsRequest =
         serde_json::from_value(example("/api/settings/trackers", "put"))?;
     for url in settings.urls {
@@ -137,7 +146,7 @@ async fn describe_method_specific_ids_leases_and_non_json_payloads() -> anyhow::
         "integer"
     );
     let browse = &paths["/api/browse"]["get"];
-    for name in ["view", "within", "scan_after"] {
+    for name in ["view", "within", "prefix", "scan_after"] {
         let param = parameter(browse, name);
         assert_eq!(param["in"], "query");
         assert_ne!(param["required"], true);

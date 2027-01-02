@@ -235,6 +235,16 @@ fn filename(path: &str) -> &str {
 }
 
 fn pager<T>(window: &BrowseWindow<T>, which: Window, noun: &str, p: Palette) -> El {
+    page_controls(window, which, window.rows.len(), noun, p)
+}
+
+fn page_controls<T>(
+    window: &BrowseWindow<T>,
+    which: Window,
+    n: usize,
+    noun: &str,
+    p: Palette,
+) -> El {
     if window.previous.is_none() && window.next.is_none() {
         return el();
     }
@@ -246,7 +256,7 @@ fn pager<T>(window: &BrowseWindow<T>, which: Window, noun: &str, p: Palette) -> 
         .gap(5.)
         .fill(p.stripe)
         .border_sides([1., 0., 0., 0.], p.line)
-        .child(clipped(format!("{} {noun}", window.rows.len()), CAPTION, p.dim).grow(1.));
+        .child(clipped(format!("{n} {noun}"), CAPTION, p.dim).grow(1.));
     for (title, symbol, token) in [
         ("Previous", "‹", &window.previous),
         ("Next", "›", &window.next),
@@ -279,13 +289,4 @@ fn torrent_pieces(page: &BrowsePage) -> Option<btdefrag_web_types::BrowsePieces>
         pieces.staged = pieces.staged.max(details.staged_pieces);
     }
     Some(pieces)
-}
-
-fn coverage(have: u64, total: u64, p: Palette, width: f32) -> El {
-    let meter = piece_meter(PieceRatio::new(have, total), width, p);
-    if total == 0 {
-        meter
-    } else {
-        meter.help(format!("{have} of {total} pieces verified"))
-    }
 }

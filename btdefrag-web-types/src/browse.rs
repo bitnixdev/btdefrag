@@ -80,6 +80,10 @@ pub struct BrowseQuery {
     /// Select entries in the active torrent. Defaults to matched.
     #[serde(skip_serializing_if = "is_default")]
     pub subset: MemberFilter,
+    /// Show one level of the original torrent paths. Use an empty prefix for
+    /// the root, a relative directory ending in /, or omit for a flat list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
     /// Cursor from folders.
     #[serde(skip_serializing_if = "is_default")]
     pub dirs: String,
@@ -147,6 +151,9 @@ pub struct BrowsePage {
     /// may overlap more than one entry, so the row counts cannot be summed.
     #[serde(default)]
     pub pieces: Option<BrowsePieces>,
+    /// Immediate directories precede the files in the same members window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<BrowseTree>,
     pub members: BrowseWindow<BrowseMember>,
     pub inspector: Option<BrowseInspector>,
     /// Whole-library totals. Filtered lists can be paged without recounting them.
@@ -207,6 +214,26 @@ pub struct BrowseFolder {
     /// Only exact counts are shown. Large branches are not recursively counted.
     pub torrents: Option<i64>,
     pub files: Option<i64>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseTree {
+    /// The open directory, including after following a source link.
+    pub prefix: String,
+    pub folders: Vec<TorrentFolder>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentFolder {
+    /// Relative path including the trailing slash.
+    pub prefix: String,
+    pub files: i64,
+    pub size: i64,
+    /// Only regular, unlinked entries without a pending or active download.
+    pub available: i64,
+    pub available_size: i64,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
