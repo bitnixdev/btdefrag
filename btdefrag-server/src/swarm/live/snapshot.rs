@@ -90,7 +90,7 @@ impl LivePeers {
         for (id, Sample { mut row, inventory }) in rows {
             row.client = row.client.or_else(|| PeerId::from(id).client_hint());
             if let Some(inv) = inventory {
-                let count = inv.bits.count_ones();
+                let count = inv.pieces;
                 row.pieces = Some(count);
                 if total > 0 && count == total {
                     seeders += 1;

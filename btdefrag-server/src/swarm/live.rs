@@ -50,12 +50,14 @@ struct Connection {
 struct Inventory {
     at: Instant,
     bits: Arc<Bitfield>,
+    pieces: u32,
 }
 
 impl Inventory {
     fn new(bits: Bitfield) -> Self {
         Self {
             at: Instant::now(),
+            pieces: bits.count_ones(),
             bits: Arc::new(bits),
         }
     }
@@ -126,8 +128,11 @@ impl LivePeers {
         }
     }
 
-    pub(super) fn observe(&self, event: &PeerEvent) {
+    /// Only a connected peer's own complete report (or its final new
+    /// HAVE) is evidence of a seed. A tracker or a union is insufficient.
+    pub(super) fn observe(&self, event: &PeerEvent) -> bool {
         use PeerEvent::*;
+        let mut reported_seed = false;
         match event {
             Disconnected { peer_id } => {
                 self.0.lock().unwrap().peers.remove(peer_id);
@@ -150,15 +155,17 @@ impl LivePeers {
                 p.client = negotiated.client_version().and_then(client_label);
             }),
             PeerHaveAll { peer_id } => self.update(peer_id, |p, total| {
-                p.inventory = Some(Inventory::new(Bitfield::complete(total)))
+                reported_seed = total > 0;
+                p.inventory = Some(Inventory::new(Bitfield::complete(total)));
             }),
             PeerHaveNone { peer_id } => self.update(peer_id, |p, total| {
                 p.inventory = Some(Inventory::new(Bitfield::empty(total)))
             }),
             PeerBitfield { peer_id, bitfield } => self.update(peer_id, |p, total| {
                 if bitfield.len() == total.div_ceil(8) as usize {
-                    p.inventory =
-                        Some(Inventory::new(Bitfield::from_wire(total, bitfield.clone())));
+                    let inventory = Inventory::new(Bitfield::from_wire(total, bitfield.clone()));
+                    reported_seed = total > 0 && inventory.pieces == total;
+                    p.inventory = Some(inventory);
                 }
             }),
             PeerHave {
@@ -166,10 +173,13 @@ impl LivePeers {
                 piece_index,
             } => self.update(peer_id, |p, total| {
                 if *piece_index < total {
-                    p.inventory
-                        .get_or_insert_with(|| Inventory::new(Bitfield::empty(total)))
-                        .edit()
-                        .mark(*piece_index);
+                    let inventory = p
+                        .inventory
+                        .get_or_insert_with(|| Inventory::new(Bitfield::empty(total)));
+                    if inventory.edit().mark(*piece_index) {
+                        inventory.pieces += 1;
+                        reported_seed = inventory.pieces == total;
+                    }
                 }
             }),
             PeerDontHave {
@@ -178,12 +188,14 @@ impl LivePeers {
             } => self.update(peer_id, |p, total| {
                 if u32::from(*withdrawal) < total
                     && let Some(inv) = &mut p.inventory
+                    && withdrawal.withdraw(inv.edit())
                 {
-                    withdrawal.withdraw(inv.edit());
+                    inv.pieces -= 1;
                 }
             }),
             _ => {}
         }
+        reported_seed
     }
 }
 

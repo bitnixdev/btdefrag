@@ -1,3 +1,5 @@
+mod activity;
+pub(crate) use activity::{Payload, TorrentActivity};
 mod browse;
 pub(crate) mod candidates;
 mod coverage;
@@ -166,33 +168,28 @@ fn parse_tracker_urls(json: &str) -> Result<Vec<Vec<String>>> {
     bail!("tracker URLs are not valid JSON")
 }
 
-fn torrent_row_from_db(
-    row: (
-        Vec<u8>,
-        String,
-        i64,
-        i64,
-        String,
-        TorrentState,
-        i64,
-        i32,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        i32,
-    ),
-) -> Result<TorrentRow> {
+const TORRENT_SELECT: &str = "SELECT info_hash, name, piece_length, total_size, tracker_urls,
+    state, uploaded, downloaded, last_seeder_seen_at, last_download_at, last_upload_at,
+    peer_count, info_dict, info_hash_v2, meta_version FROM torrents";
+
+fn torrent_row_from_db(row: sqlx::sqlite::SqliteRow) -> Result<TorrentRow> {
+    use sqlx::Row;
     Ok(TorrentRow {
-        info_hash: row.0,
-        name: row.1,
-        piece_length: row.2,
-        total_size: row.3,
-        tracker_url_tiers: parse_tracker_urls(&row.4)?,
-        state: row.5,
-        uploaded: row.6,
-        peer_count: row.7,
-        info_dict: row.8,
-        info_hash_v2: row.9,
-        meta_version: TorrentVersion::from_db_int(row.10),
+        info_hash: row.try_get("info_hash")?,
+        name: row.try_get("name")?,
+        piece_length: row.try_get("piece_length")?,
+        total_size: row.try_get("total_size")?,
+        tracker_url_tiers: parse_tracker_urls(row.try_get("tracker_urls")?)?,
+        state: row.try_get("state")?,
+        uploaded: row.try_get("uploaded")?,
+        downloaded: row.try_get("downloaded")?,
+        last_seeder_seen_at: row.try_get("last_seeder_seen_at")?,
+        last_download_at: row.try_get("last_download_at")?,
+        last_upload_at: row.try_get("last_upload_at")?,
+        peer_count: row.try_get("peer_count")?,
+        info_dict: row.try_get("info_dict")?,
+        info_hash_v2: row.try_get("info_hash_v2")?,
+        meta_version: TorrentVersion::from_db_int(row.try_get("meta_version")?),
     })
 }
 
@@ -1734,17 +1731,6 @@ impl OwnDb {
         Ok(())
     }
 
-    /// Concurrent seed and download sessions contribute independent deltas.
-    pub async fn add_torrent_uploaded(&self, info_hash: &[u8], uploaded: u32) -> Result<()> {
-        sqlx::query("UPDATE torrents SET uploaded = uploaded + ?2 WHERE info_hash = ?1")
-            .bind(info_hash)
-            .bind(uploaded as i64)
-            .execute(&self.pool)
-            .await
-            .context("add_torrent_uploaded failed")?;
-        Ok(())
-    }
-
     /// Update peer count for a torrent.
     pub async fn update_peer_count(&self, info_hash: &[u8], peer_count: i32) -> Result<()> {
         let mut writer = self.scan_writer().await?;
@@ -2031,11 +2017,9 @@ impl OwnDb {
 
     /// Get torrents in 'seeding' state for resumption on startup.
     pub async fn get_seeding_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
-             FROM torrents WHERE state = 'seeding'
-             ORDER BY name",
-        )
+        let rows = sqlx::query(&format!(
+            "{TORRENT_SELECT} WHERE state = 'seeding' ORDER BY name"
+        ))
         .fetch_all(&self.pool)
         .await
         .context("get_seeding_torrents failed")?;
@@ -2045,17 +2029,16 @@ impl OwnDb {
 
     /// Get torrents not currently seeding (registered, stopped, etc.) — candidates for resolution.
     pub async fn get_inactive_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
-             FROM torrents WHERE state NOT IN ('seeding', 'verifying', 'stopped')
+        let rows = sqlx::query(&format!(
+            "{TORRENT_SELECT} WHERE state NOT IN ('seeding', 'verifying', 'stopped')
                AND NOT EXISTS(SELECT 1 FROM manifest_matches m WHERE m.info_hash=torrents.info_hash AND m.recoverable=1)
                AND info_hash NOT IN (
                    SELECT ds.info_hash FROM download_sources ds
                    JOIN downloads d ON d.id = ds.download_id
                    WHERE d.state IN ('pending', 'downloading')
                )
-             ORDER BY name",
-        )
+             ORDER BY name"
+        ))
         .fetch_all(&self.pool)
         .await
         .context("get_registered_torrents failed")?;
@@ -2065,13 +2048,10 @@ impl OwnDb {
 
     /// Get all torrents.
     pub async fn get_all_torrents(&self) -> Result<Vec<TorrentRow>> {
-        let rows = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
-             FROM torrents ORDER BY added_at DESC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("get_all_torrents failed")?;
+        let rows = sqlx::query(&format!("{TORRENT_SELECT} ORDER BY added_at DESC"))
+            .fetch_all(&self.pool)
+            .await
+            .context("get_all_torrents failed")?;
 
         rows.into_iter().map(torrent_row_from_db).collect()
     }
@@ -2665,14 +2645,11 @@ impl OwnDb {
     }
 
     pub async fn get_torrent_info(&self, info_hash: &[u8]) -> Result<Option<TorrentRow>> {
-        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
-             FROM torrents WHERE info_hash = ?1",
-        )
-        .bind(info_hash)
-        .fetch_optional(&self.pool)
-        .await
-        .context("get_torrent_info failed")?;
+        let row = sqlx::query(&format!("{TORRENT_SELECT} WHERE info_hash = ?1"))
+            .bind(info_hash)
+            .fetch_optional(&self.pool)
+            .await
+            .context("get_torrent_info failed")?;
 
         row.map(torrent_row_from_db).transpose()
     }
@@ -2687,11 +2664,9 @@ impl OwnDb {
         if let Some(row) = self.get_torrent_info(wire_hash).await? {
             return Ok(Some(row));
         }
-        let row = sqlx::query_as::<_, (Vec<u8>, String, i64, i64, String, TorrentState, i64, i32, Option<Vec<u8>>, Option<Vec<u8>>, i32)>(
-            "SELECT info_hash, name, piece_length, total_size, tracker_urls, state, uploaded, peer_count, info_dict, info_hash_v2, meta_version
-             FROM torrents WHERE substr(info_hash_v2, 1, 20) = ?1
-             LIMIT 1",
-        )
+        let row = sqlx::query(&format!(
+            "{TORRENT_SELECT} WHERE substr(info_hash_v2, 1, 20) = ?1 LIMIT 1"
+        ))
         .bind(wire_hash)
         .fetch_optional(&self.pool)
         .await
@@ -3088,6 +3063,10 @@ pub struct TorrentRow {
     pub tracker_url_tiers: Vec<Vec<String>>,
     pub state: TorrentState,
     pub uploaded: i64,
+    pub downloaded: i64,
+    pub last_seeder_seen_at: Option<String>,
+    pub last_download_at: Option<String>,
+    pub last_upload_at: Option<String>,
     pub peer_count: i32,
     /// BEP 9: raw bencoded info dictionary for serving metadata to peers.
     pub info_dict: Option<Vec<u8>>,

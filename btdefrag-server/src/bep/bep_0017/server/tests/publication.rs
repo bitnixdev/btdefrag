@@ -177,6 +177,53 @@ impl Endpoint {
 }
 
 #[tokio::test]
+async fn both_http_topics_credit_only_the_ranges_served() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::write(root.join("a"), A)?;
+    fs::write(root.join("b"), B)?;
+    let bundle = Bundle::new(2, None)?;
+    let db = OwnDb::connect_in_memory().await?;
+    let routes = SwarmRoutes::default();
+    let service = Endpoint::start(routes.clone()).await?;
+    let mut host = SeedCatalog::new(
+        db.clone(),
+        routes,
+        [19; 20],
+        None,
+        Arc::new(TrackerClient::new()),
+    )
+    .http_seeding(true);
+    let path = root.join("donor.torrent");
+    bundle
+        .register(&mut host, path.to_str().unwrap(), root.to_str().unwrap())
+        .await?;
+    assert_eq!(service.get(bundle.sha1, "0&ranges=1-3").await?, b"irs");
+    assert_eq!(service.get(bundle.sha256, "1").await?, B);
+    host.stop_torrent(&bundle.topic).await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let row = db
+                .get_torrent_info_by_wire_hash(&bundle.sha256)
+                .await?
+                .unwrap();
+            if row.uploaded >= 9 {
+                assert_eq!((row.uploaded, row.downloaded), (9, 0));
+                assert!(row.last_upload_at.is_some());
+                assert_eq!(
+                    (row.last_download_at, row.last_seeder_seen_at),
+                    (None, None)
+                );
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires spock"]
 async fn spock_bep_0017_publication() -> Result<()> {
     let donor = Bundle::new(3, None)?;

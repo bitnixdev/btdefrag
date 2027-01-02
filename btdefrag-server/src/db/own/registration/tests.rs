@@ -1,6 +1,6 @@
 use crate::{
     bep::{bep_0052::metainfo::TorrentVersion, conformance},
-    db::own::{DownloadInput, OwnDb},
+    db::own::{DownloadInput, OwnDb, TorrentActivity},
     swarm::catalog::SeedCatalog,
     torrent::Metainfo,
     tracker::TrackerClient,
@@ -91,6 +91,45 @@ async fn download(db: &OwnDb, meta: Metainfo, wrong: bool) -> Result<()> {
         direct: None,
     };
     db.create_download("selected", 1, &[source]).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_between_seed_and_download_keeps_torrent_activity() -> Result<()> {
+    for format in 0..4 {
+        let db = OwnDb::connect_in_memory().await?;
+        let meta = Metainfo::parse(&torrent(format, false)?)?;
+        let hash = meta.info_hash;
+        db.register_torrent(&meta, &[7; 20], None).await?;
+        let mut session = TorrentActivity {
+            last_seeder_seen_at: Some("2027-01-01T12:00:00Z".parse()?),
+            ..Default::default()
+        };
+        session
+            .downloaded
+            .record(19, "2027-01-01T12:00:01Z".parse()?);
+        session.uploaded.record(7, "2027-01-01T12:00:02Z".parse()?);
+        session
+            .save(&db, &hash, &mut TorrentActivity::default())
+            .await?;
+        download(&db, meta, false).await?;
+        let updated = Metainfo::parse(&torrent(format, true)?)?;
+        db.register_torrent(&updated, &[8; 20], None).await?;
+        let row = db.get_torrent_info(&hash).await?.unwrap();
+        assert_eq!((row.downloaded, row.uploaded), (19, 7));
+        assert_eq!(
+            row.last_seeder_seen_at.as_deref(),
+            Some("2027-01-01T12:00:00.000Z")
+        );
+        assert_eq!(
+            row.last_download_at.as_deref(),
+            Some("2027-01-01T12:00:01.000Z")
+        );
+        assert_eq!(
+            row.last_upload_at.as_deref(),
+            Some("2027-01-01T12:00:02.000Z")
+        );
+    }
     Ok(())
 }
 

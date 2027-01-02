@@ -1,0 +1,74 @@
+// BEPs 3, 6 and 54. One remote inventory, two pieces. A peer leaving,
+// local reuse or a withdrawal cannot erase a previous sighting. Only
+// payload moves the corresponding transfer clock. Times are event ordinals.
+type Event =
+    | Complete
+    | First
+    | Last
+    | Withdraw
+    | Reconnect
+    | Local
+    | Download
+    | Upload
+
+struct Activity {
+    now: Nat,
+    first: Bool,
+    last: Bool,
+    seen: Nat,
+    down: Nat,
+    up: Nat,
+    received: Nat,
+    sent: Nat,
+}
+
+impl Activity {
+    action init() -> Activity {
+        Self { now: 0, first: false, last: false, seen: 0, down: 0, up: 0, received: 0, sent: 0 }
+    }
+
+    action observe(self, event: Event) -> Activity {
+        let now = self.now + 1;
+        let first = event == First
+        || event == Complete
+        || (self.first && event != Withdraw && event != Reconnect);
+        let last = event == Last || event == Complete || (self.last && event != Reconnect);
+        let full = first && last && (event == Complete || !self.first || !self.last);
+        Self {
+            now,
+            first,
+            last,
+            seen: if full { now } else { self.seen },
+            down: if event == Download { now } else { self.down },
+            up: if event == Upload { now } else { self.up },
+            received: self.received + if event == Download { 7 } else { 0 },
+            sent: self.sent + if event == Upload { 3 } else { 0 },
+        }
+    }
+
+    action next(self) -> Activity {
+        if self.now == 5 {
+            self
+        } else {
+            any event: Event {
+                self.observe(event)
+            }
+        }
+    }
+
+    fn independent(self) -> Bool {
+        (self.sent == 0) == (self.up == 0)
+        && (self.received == 0) == (self.down == 0)
+        && (self.down == 0 || self.down != self.up)
+        && self.up <= self.now
+        && self.down <= self.now
+        && self.seen <= self.now
+        && (!(self.first && self.last) || self.seen > 0)
+    }
+}
+
+model bep_0003_activity {
+    init = Activity::init;
+    next = Activity::next;
+    invariants = [Activity::independent];
+}

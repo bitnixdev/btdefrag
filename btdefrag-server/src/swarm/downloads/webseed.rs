@@ -279,6 +279,24 @@ impl Mirrors {
             assert_eq!(written, b"defgh");
         }
         let rows = db.get_active_downloads().await?;
+        if !written.is_empty() {
+            // This source has only web seeds. HTTP bytes belong to the
+            // torrent, but a range response is not a seeder inventory.
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let row = db.get_torrent_info(&hash).await?.unwrap();
+                    if row.downloaded > 0 {
+                        assert_eq!(row.downloaded, rows[0].bytes_downloaded);
+                        assert!(row.last_download_at.is_some());
+                        assert_eq!(row.last_seeder_seen_at, None);
+                        assert_eq!(row.last_upload_at, None);
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await??;
+        }
         let log = self.log.lock().unwrap();
         let initial = log.iter().filter(|(first, _)| *first).count();
         let fallback = initial != log.len();

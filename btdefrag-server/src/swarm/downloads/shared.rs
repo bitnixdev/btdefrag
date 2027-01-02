@@ -462,6 +462,22 @@ async fn three_versions() -> Result<()> {
     }
     let row = db.get_active_downloads().await?.remove(0);
     assert_eq!((row.bytes_downloaded, row.bytes_verified), (12, 24));
+    // File progress includes reused data. Per-torrent traffic belongs
+    // only to the sessions that supplied those twelve bytes.
+    for (topic, expected) in [(2, 8), (3, 4), (1, 0)] {
+        loop {
+            let source = db.get_torrent_info(&[topic; 20]).await?.unwrap();
+            if expected > 0 && source.downloaded == 0 {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            assert_eq!((source.downloaded, source.uploaded), (expected, 0));
+            assert_eq!(source.last_download_at.is_some(), expected > 0);
+            assert_eq!(source.last_seeder_seen_at.is_some(), expected > 0);
+            assert_eq!(source.last_upload_at, None);
+            break;
+        }
+    }
     assert_eq!(row.state, DownloadState::Complete);
     let status = coordinator.list_downloads().await?.remove(0);
     assert!(status.is_complete());

@@ -163,6 +163,7 @@ impl VerifiedSeed<'_> {
             &self.network,
             trackers.observations(),
         );
+        let (uploaded, http_uploads) = watch::channel(0);
         let http = if matches!(serving, Serving::Http) {
             Publication::for_swarm(
                 &self.network,
@@ -171,6 +172,7 @@ impl VerifiedSeed<'_> {
                 false,
                 &active.contents,
                 &active.cancel,
+                uploaded,
             )
         } else {
             None
@@ -196,7 +198,8 @@ impl VerifiedSeed<'_> {
             choking: UploadSlots::new(4),
             event_tx,
             event_rx,
-            uploaded_total: 0,
+            activity: Default::default(),
+            http_uploads,
             info_metadata: MetadataSource::verified(topic, self.info),
             hashes: self.hashes,
             rendezvous,

@@ -168,24 +168,26 @@ model bep_0017_scope {
 // 0 public, 1 private, 2 absent piece, 3 cancelled, 4 super-seed,
 // 5 Merkle, 6 anonymous, 7 duplicate parameter, 8 throttled, 9 closed
 // watch, 10 unknown, 11 mismatched identity, 12 range outside piece,
-// 13 read failure, 14 retired peer route. Busy replies include a delay.
-type Source = 0..=14;
+// 13 read failure, 14 retired peer route, 15 HEAD. Busy replies include
+// a delay. The throttled case has already served one successful GET.
+type Source = 0..=15;
 
 struct Service {
     source: Source,
     partial: Bool,
     code: Int,
     payload: Int,
+    uploaded: Nat,
     delay: Bool,
 }
 
 impl Service {
     action init() -> Service {
-        Self { source: 10, partial: false, code: 404, payload: 0, delay: false }
+        Self { source: 10, partial: false, code: 404, payload: 0, uploaded: 0, delay: false }
     }
 
     action query(self, source: Source, partial: Bool) -> Service {
-        let code = if source == 0 {
+        let code = if source == 0 || source == 15 {
             200
         } else if source == 7 || source == 12 {
             400
@@ -199,6 +201,7 @@ impl Service {
             partial,
             code,
             payload: if source == 0 { if partial { 2 } else { 1 } } else { 0 },
+            uploaded: if source == 0 || source == 8 { if partial { 6 } else { 8 } } else { 0 },
             delay: source == 8 || source == 13,
         }
     }
@@ -211,11 +214,13 @@ impl Service {
     }
 
     fn hidden(self) -> Bool {
-        self.source != 0 ==> (self.code != 200 && self.payload == 0)
+        (self.source != 0 && self.source != 15) ==> (self.code != 200 && self.payload == 0)
     }
 
     fn complete(self) -> Bool {
-        (self.code == 200 ==> self.payload == (if self.partial { 2 } else { 1 }))
+        (self.source == 0 ==> self.payload == (if self.partial { 2 } else { 1 }))
+        && (self.source == 15 ==> (self.payload == 0 && self.uploaded == 0))
+        && (self.uploaded > 0 ==> (self.source == 0 || self.source == 8))
         && ((self.code == 503) == self.delay)
     }
 }

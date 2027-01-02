@@ -15,6 +15,7 @@ use tokio::{net::TcpListener, sync::mpsc};
 struct Source {
     _files: tempfile::TempDir,
     _receiver: mpsc::Receiver<IncomingPeer>,
+    uploads: watch::Receiver<u64>,
     current: Option<watch::Sender<Arc<SeedView>>>,
     cancel: CancellationToken,
     service: HttpSeedOrigin,
@@ -69,6 +70,7 @@ impl Source {
         let (current, _watch) = watch::channel(Arc::new(SeedView::measured(layout, available)?));
         let cancel = CancellationToken::new();
         let checks = PieceChecks::legacy(vec![Sha1::digest(b"abcdefgh").into()], hash);
+        let (sent, uploads) = watch::channel(0);
         let http = Publication::for_swarm(
             &network,
             info.as_ref(),
@@ -76,6 +78,7 @@ impl Source {
             kind == 4,
             &current,
             &cancel,
+            sent,
         );
         let (sender, mut receiver) = mpsc::channel(1);
         routes.register_route(&network, &sender, true, http).await;
@@ -89,6 +92,7 @@ impl Source {
         Ok(Self {
             _files: dir,
             _receiver: receiver,
+            uploads,
             current: (kind != 9).then_some(current),
             cancel,
             service,
@@ -105,7 +109,7 @@ async fn spock_bep_0017_service() -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut trace = vec![];
-    for kind in (10..=14).chain(0..10) {
+    for kind in (10..=15).chain(0..10) {
         for partial in [false, true] {
             let source = Source::open(kind).await?;
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -139,7 +143,12 @@ async fn spock_bep_0017_service() -> Result<()> {
                 assert_eq!(first.status(), StatusCode::OK);
                 first.bytes().await?;
             }
-            let response = client.get(&url).send().await?;
+            let request = if kind == 15 {
+                client.head(&url)
+            } else {
+                client.get(&url)
+            };
+            let response = request.send().await?;
             let code = response.status().as_u16();
             let body = response.bytes().await?;
             let delay = matches!(
@@ -155,7 +164,8 @@ async fn spock_bep_0017_service() -> Result<()> {
                 _ if delay => 0,
                 _ => 3,
             };
-            let observed = json!({"code":code,"payload":payload,"delay":delay});
+            let uploaded = *source.uploads.borrow();
+            let observed = json!({"code":code,"payload":payload,"delay":delay,"uploaded":uploaded});
             trace.push(if trace.is_empty() {
                 json!({"state":observed})
             } else {

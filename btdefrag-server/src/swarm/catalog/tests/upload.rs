@@ -134,6 +134,21 @@ async fn outbound_seed(protocol: u8, total: u32, left: u64) -> Result<()> {
     .await
     .context("seed delayed the first upload")??;
     catalog.stop_torrent(&hash).await?;
+    // Three tracker-reported seeds are not a directly observed full peer.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let row = catalog.db.get_torrent_info(&hash).await?.unwrap();
+            if row.uploaded > 0 {
+                assert_eq!((row.uploaded, row.downloaded), (DATA.len() as i64, 0));
+                assert!(row.last_upload_at.is_some());
+                assert_eq!(row.last_download_at, None);
+                assert_eq!(row.last_seeder_seen_at, None);
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
     server.abort();
     Ok(())
 }

@@ -112,7 +112,11 @@ fn distributed_copies_match_per_piece_counts_even_with_spare_bits() {
             for (piece, count) in counts.iter_mut().enumerate() {
                 *count += u32::from((bitfield[piece / 8] >> (7 - piece % 8)) & 1);
             }
-            live.observe(&PeerEvent::PeerBitfield { peer_id, bitfield });
+            let full = (0..total as usize).all(|i| bitfield[i / 8] & (0x80 >> (i % 8)) != 0);
+            assert_eq!(
+                live.observe(&PeerEvent::PeerBitfield { peer_id, bitfield }),
+                full
+            );
             let floor = *counts.iter().min().unwrap();
             let above = counts.iter().filter(|&&count| count > floor).count();
             let expected = f64::from(floor) + above as f64 / f64::from(total);
@@ -122,6 +126,48 @@ fn distributed_copies_match_per_piece_counts_even_with_spare_bits() {
                 "{total} pieces, {id} peers"
             );
         }
+    }
+}
+
+#[test]
+fn only_one_peers_own_last_missing_piece_is_a_seeder_sighting() {
+    for total in [2, 7, 8, 9, 64, 129] {
+        let live = view(total);
+        let ids = [[11; 20], [12; 20]];
+        for peer_id in ids {
+            live.connected(peer_id, None, Direction::Inbound, false);
+        }
+        let have = |peer_id, piece_index| {
+            live.observe(&PeerEvent::PeerHave {
+                peer_id,
+                piece_index,
+            })
+        };
+        for i in 0..total {
+            let peer = ids[(i % 2) as usize];
+            assert!(!have(peer, i));
+            assert!(!have(peer, i));
+        }
+        let s = snapshot(&live);
+        assert_eq!((s.availability, s.seeders), (Some(1.0), 0));
+        for i in (1..total).step_by(2) {
+            assert_eq!(have(ids[0], i), i + 2 >= total);
+        }
+        let peer_id = ids[0];
+        for piece in 0..total {
+            let event = PeerEvent::PeerDontHave {
+                peer_id,
+                withdrawal: piece.into(),
+            };
+            assert!(!live.observe(&event));
+            assert!(!live.observe(&event));
+            assert_eq!(snapshot(&live).seeders, 0);
+            assert!(have(peer_id, piece));
+            assert!(!have(peer_id, piece));
+            assert_eq!(snapshot(&live).seeders, 1);
+        }
+        live.observe(&PeerEvent::Disconnected { peer_id });
+        assert!(!live.observe(&PeerEvent::PeerHaveAll { peer_id }));
     }
 }
 
@@ -189,14 +235,14 @@ fn unknown_reports_and_empty_domains_never_masquerade_as_seeds() {
     for total in [0, 9] {
         let live = view(total);
         live.connected(peer_id, None, Direction::Inbound, true);
-        live.observe(&PeerEvent::PeerHave {
+        assert!(!live.observe(&PeerEvent::PeerHave {
             peer_id,
             piece_index: total,
-        });
-        live.observe(&PeerEvent::PeerBitfield {
+        }));
+        assert!(!live.observe(&PeerEvent::PeerBitfield {
             peer_id,
             bitfield: vec![0xff],
-        });
+        }));
         let s = snapshot(&live);
         assert_eq!(
             (s.availability, s.seeders, s.unknown_inventories()),
@@ -204,7 +250,7 @@ fn unknown_reports_and_empty_domains_never_masquerade_as_seeds() {
         );
         assert_eq!(s.peers[0].client, None);
         if total == 0 {
-            live.observe(&PeerEvent::PeerHaveAll { peer_id });
+            assert!(!live.observe(&PeerEvent::PeerHaveAll { peer_id }));
             let empty = snapshot(&live);
             assert_eq!((empty.availability, empty.seeders), (None, 0));
         }

@@ -126,7 +126,8 @@ pub struct SeedingSwarm {
     choking: UploadSlots,
     event_tx: mpsc::Sender<PeerEvent>,
     event_rx: mpsc::Receiver<PeerEvent>,
-    uploaded_total: u64,
+    activity: super::accounting::Activity,
+    http_uploads: tokio::sync::watch::Receiver<u64>,
     /// BEP 9: raw info dict bytes for serving metadata to peers.
     info_metadata: crate::bep::bep_0009::MetadataSource,
     hashes: HashSource,
@@ -145,6 +146,8 @@ impl SeedingSwarm {
                     updates.has_changed().is_ok() && updates.borrow().status == SeedStatus::Complete
                 });
         let mut schedule = TrackerSchedule::default();
+        let mut activity_timer = interval(Duration::from_secs(1));
+        activity_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut choking_timer = interval(CHOKING_INTERVAL);
         choking_timer.tick().await; // consume immediate tick
@@ -185,10 +188,16 @@ impl SeedingSwarm {
                 Some(event) = self.event_rx.recv() => {
                     self.handle_peer_event(event).await;
                 }
+                Ok(()) = self.http_uploads.changed() => {
+                    self.activity.http(*self.http_uploads.borrow_and_update());
+                }
                 _ = choking_timer.tick() => {
                     self.run_choking_round();
                 }
-                notice = schedule.next(&mut self.trackers, event, self.uploaded_total, 0, left) => {
+                _ = activity_timer.tick(), if self.activity.pending() => {
+                    self.activity.flush(&self.db, &self.info_hash, None).await;
+                }
+                notice = schedule.next(&mut self.trackers, event, self.activity.uploaded(), 0, left) => {
                     if let Some(announcement) = notice {
                         self.handle_announcement(announcement).await;
                     }
@@ -210,11 +219,14 @@ impl SeedingSwarm {
             }
         }
 
+        self.activity.http(*self.http_uploads.borrow_and_update());
+        self.activity.drain(&self.network.live, &mut self.event_rx);
+        self.activity.flush(&self.db, &self.info_hash, None).await;
         self.outbound.connections.shutdown().await;
         schedule.settle(&mut self.trackers).await;
         drop(schedule);
         let left = Some(self.updates.borrow().left);
-        self.trackers.stop(self.uploaded_total, 0, left).await;
+        self.trackers.stop(self.activity.uploaded(), 0, left).await;
 
         // Shut down all peers
         self.network.live.clear();
@@ -327,7 +339,7 @@ impl SeedingSwarm {
     }
 
     async fn handle_peer_event(&mut self, event: PeerEvent) {
-        self.network.live.observe(&event);
+        self.activity.observe(&self.network.live, &event);
         match event {
             PeerEvent::Connected { .. } => {}
             PeerEvent::Interested { peer_id } => {
@@ -383,10 +395,6 @@ impl SeedingSwarm {
                 }
                 if let Some(handle) = self.peers.get_mut(&peer_id) {
                     handle.stats = handle.stats.contributed(bytes);
-                }
-                self.uploaded_total += bytes as u64;
-                if let Err(e) = self.db.add_torrent_uploaded(&self.info_hash, bytes).await {
-                    log::warn!("record upload: {e:#}");
                 }
             }
             PeerEvent::Holepunch { peer_id, message } => {
@@ -591,6 +599,7 @@ impl SeedingSwarm {
             response: resp,
         } = announcement
         else {
+            self.activity.drain(&self.network.live, &mut self.event_rx);
             self.network.live.clear();
             self.outbound.revoke().await;
             self.peers.clear();
@@ -601,7 +610,6 @@ impl SeedingSwarm {
             );
             self.choking = UploadSlots::new(4);
             self.pex_state = PexState::default();
-            while self.event_rx.try_recv().is_ok() {}
             for _ in 0..self.incoming_rx.len() {
                 let _ = self.incoming_rx.try_recv();
             }

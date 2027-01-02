@@ -627,9 +627,12 @@ async fn reciprocal() -> Result<Vec<serde_json::Value>> {
     // Withdrawal can close the wire before the swarm finishes its final
     // SQLite flush. The enclosing timeout bounds both operations.
     loop {
-        let uploaded = db.get_torrent_info(&hash).await?.unwrap().uploaded;
-        if uploaded != 0 {
-            assert_eq!(uploaded, 2);
+        let row = db.get_torrent_info(&hash).await?.unwrap();
+        if row.uploaded != 0 {
+            assert_eq!((row.downloaded, row.uploaded), (4, 2));
+            assert!(row.last_seeder_seen_at.is_some());
+            assert!(row.last_seeder_seen_at <= row.last_download_at);
+            assert!(row.last_download_at <= row.last_upload_at);
             break;
         }
         tokio::task::yield_now().await;

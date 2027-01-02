@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     extract::{RawQuery, State},
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -30,6 +30,7 @@ pub(crate) struct Publication {
     view: watch::Receiver<Arc<SeedView>>,
     stop: CancellationToken,
     checks: Arc<PieceChecks>,
+    uploads: watch::Sender<u64>,
 }
 
 impl Publication {
@@ -40,6 +41,7 @@ impl Publication {
         selective: bool,
         contents: &watch::Sender<Arc<SeedView>>,
         stop: &CancellationToken,
+        uploads: watch::Sender<u64>,
     ) -> Option<Self> {
         if selective || !network.allows_exchange() {
             return None;
@@ -57,6 +59,7 @@ impl Publication {
             checks: checks?,
             view: contents.subscribe(),
             stop: stop.clone(),
+            uploads,
         })
     }
 
@@ -134,6 +137,7 @@ impl TryFrom<&str> for SeedQuery {
 /// cannot force multiple large pieces to be buffered simultaneously.
 struct Upload {
     contents: Vec<u8>,
+    uploads: watch::Sender<u64>,
     _permit: OwnedMutexGuard<Instant>,
 }
 
@@ -186,10 +190,18 @@ impl HttpSeedOrigin {
     async fn request(
         State(server): State<Self>,
         RawQuery(raw): RawQuery,
+        method: Method,
     ) -> Result<impl IntoResponse, Rejection> {
         let query = SeedQuery::try_from(raw.as_deref().unwrap_or_default())
             .map_err(|_| Rejection::Malformed)?;
         let body = server.serve(query).await?;
+        // Only GET hands a payload to HTTP. Account the returned ranges,
+        // not the whole verified piece or the rate limiter's disk charge.
+        if method == Method::GET {
+            body.uploads.send_modify(|total| {
+                *total = total.saturating_add(body.contents.len() as u64);
+            });
+        }
         Ok((
             [(header::CACHE_CONTROL, "no-store")],
             Bytes::from_owner(body),
@@ -261,6 +273,7 @@ impl HttpSeedOrigin {
         }
         Ok(Upload {
             contents,
+            uploads: source.uploads,
             _permit: permit,
         })
     }

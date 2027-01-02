@@ -214,7 +214,7 @@ pub struct LeechingSwarm {
     known_peers: DialQueue,
     /// Literal endpoints whose ordinary or holepunch dial has not finished.
     pending_addrs: HashSet<SocketAddr>,
-    uploaded: u64,
+    activity: super::accounting::Activity,
     pub(super) account: super::accounting::Account,
     connections: Connections,
     network: SwarmNetwork,
@@ -281,7 +281,7 @@ impl LeechingSwarm {
             swarm_command_rx,
             known_peers: DialQueue::default(),
             pending_addrs: HashSet::new(),
-            uploaded: 0,
+            activity: Default::default(),
             account: super::accounting::Account::new(left),
             connections: tokio::task::JoinSet::new(),
             network,
@@ -371,6 +371,10 @@ impl LeechingSwarm {
             .run_until_cancelled(self.db.verified_outputs(&self.info_hash))
             .await
         else {
+            // A web seed can finish before this actor restores local files.
+            self.activity
+                .flush(&self.db, &self.info_hash, Some(&self.account))
+                .await;
             return;
         };
         match restored {
@@ -392,7 +396,6 @@ impl LeechingSwarm {
         let mut maintenance = interval(Duration::from_secs(1));
         maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         maintenance.tick().await;
-        let mut recorded = 0;
         let mut connect_timer = interval(CONNECT_INTERVAL);
         connect_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         connect_timer.tick().await;
@@ -405,7 +408,11 @@ impl LeechingSwarm {
             let state = progress.observe();
             if state.completed {
                 schedule
-                    .complete(&mut self.trackers, self.uploaded, state.downloaded)
+                    .complete(
+                        &mut self.trackers,
+                        self.activity.uploaded(),
+                        state.downloaded,
+                    )
                     .await;
             }
             let event = self.trackers.event();
@@ -464,7 +471,7 @@ impl LeechingSwarm {
                 }
                 _ = choke_timer.tick() => self.choking_round(),
                 _ = maintenance.tick() => {
-                    self.flush_uploads(&mut recorded).await;
+                    self.activity.flush(&self.db, &self.info_hash, Some(&self.account)).await;
                     let pending = self.pending_requests.len();
                     self.expire_requests();
                     self.maintain_flow();
@@ -477,7 +484,7 @@ impl LeechingSwarm {
                     self.connect_to_new_peers().await;
                     self.retry_pending_requests().await;
                 }
-                notice = schedule.next(&mut self.trackers, event, self.uploaded, state.downloaded, Some(state.left)) => {
+                notice = schedule.next(&mut self.trackers, event, self.activity.uploaded(), state.downloaded, Some(state.left)) => {
                     if let Some(announcement) = notice {
                         self.handle_announcement(announcement).await;
                         self.connect_to_new_peers().await;
@@ -495,20 +502,25 @@ impl LeechingSwarm {
         }
 
         self.report_dials();
-        // Cancellation can win select! with completed uploads still queued.
-        self.collect_uploads();
-        self.flush_uploads(&mut recorded).await;
+        self.activity.drain(&self.network.live, &mut self.event_rx);
+        self.activity
+            .flush(&self.db, &self.info_hash, Some(&self.account))
+            .await;
         // The last publication and cancellation may wake this actor together.
         schedule.settle(&mut self.trackers).await;
         let state = progress.observe();
         if state.completed {
             schedule
-                .complete(&mut self.trackers, self.uploaded, state.downloaded)
+                .complete(
+                    &mut self.trackers,
+                    self.activity.uploaded(),
+                    state.downloaded,
+                )
                 .await;
         }
         drop(schedule);
         self.trackers
-            .stop(self.uploaded, state.downloaded, Some(state.left))
+            .stop(self.activity.uploaded(), state.downloaded, Some(state.left))
             .await;
 
         // Shut down all peers
@@ -518,29 +530,6 @@ impl LeechingSwarm {
         }
         self.peer_count
             .store(0, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    // On shutdown or private tracker replacement, discard stale peer
-    // messages but retain accounting for bytes already sent on the wire.
-    fn collect_uploads(&mut self) {
-        for _ in 0..self.event_rx.len() {
-            if let Ok(PeerEvent::BlockUploaded { bytes, .. }) = self.event_rx.try_recv() {
-                self.uploaded += u64::from(bytes);
-            }
-        }
-    }
-
-    // Tracker counters stay immediate. Coalesce SQLite writes outside the
-    // per-block path and retain the unrecorded delta on failure.
-    async fn flush_uploads(&self, recorded: &mut u64) {
-        while *recorded < self.uploaded {
-            let delta = (self.uploaded - *recorded).min(u64::from(u32::MAX)) as u32;
-            if let Err(e) = self.db.add_torrent_uploaded(&self.info_hash, delta).await {
-                log::warn!("record upload: {e:#}");
-                break;
-            }
-            *recorded += u64::from(delta);
-        }
     }
 
     fn priority(&self) -> PeerPriority {
@@ -738,7 +727,7 @@ impl LeechingSwarm {
     }
 
     async fn handle_peer_event(&mut self, event: PeerEvent) {
-        self.network.live.observe(&event);
+        self.activity.observe(&self.network.live, &event);
         match event {
             PeerEvent::Connected { .. } => {}
             PeerEvent::Interested { peer_id } => {
@@ -795,9 +784,7 @@ impl LeechingSwarm {
                     self.handle_peer(replacement, direction).await;
                 }
             }
-            PeerEvent::BlockUploaded { bytes, .. } => {
-                self.uploaded += u64::from(bytes);
-            }
+            PeerEvent::BlockUploaded { .. } => {}
             PeerEvent::BlockDownloaded {
                 peer_id,
                 piece_index,
@@ -1360,13 +1347,13 @@ impl LeechingSwarm {
             // The private scope has already closed every peer socket.
             // Drop completed handshakes, stale reports and dial targets
             // before the next tracker is allowed to provide peers.
+            self.activity.drain(&self.network.live, &mut self.event_rx);
             self.network.live.clear();
             self.connections.shutdown().await;
             self.known_peers = DialQueue::default();
             self.pending_addrs.clear();
             self.peer_bitfields.clear();
             self.pex_state = PexState::default();
-            self.collect_uploads();
             for _ in 0..self.incoming_rx.len() {
                 let _ = self.incoming_rx.try_recv();
             }
@@ -1478,6 +1465,35 @@ mod tests {
         );
 
         (swarm, swarm_event_rx, swarm_command_tx)
+    }
+
+    #[tokio::test]
+    async fn web_payload_before_swarm_start_survives_immediate_cancellation() -> anyhow::Result<()>
+    {
+        let (swarm, _events, _commands) = test_swarm().await;
+        let hash = swarm.info_hash;
+        let db = swarm.db.clone();
+        db.upsert_torrent(
+            &hash,
+            "asset",
+            65536,
+            1000000,
+            &[],
+            &[7; 20],
+            6881,
+            None,
+            None,
+            crate::bep::bep_0052::metainfo::TorrentVersion::V1Only,
+        )
+        .await?;
+        swarm.account.received(8192);
+        swarm.cancel.cancel();
+        swarm.run().await;
+        let row = db.get_torrent_info(&hash).await?.unwrap();
+        assert_eq!((row.downloaded, row.uploaded), (8192, 0));
+        assert!(row.last_download_at.is_some());
+        assert_eq!((row.last_upload_at, row.last_seeder_seen_at), (None, None));
+        Ok(())
     }
 
     fn address_reports(swarm: &LeechingSwarm, witnesses: usize) {

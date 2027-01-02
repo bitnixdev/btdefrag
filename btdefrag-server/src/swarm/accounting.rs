@@ -1,15 +1,84 @@
 //! BEP 3 measures bytes received separately from verified data still needed.
 //! One account per live swarm. A file can have several consumers, but a
 //! boundary piece, reused range or restored version is never counted twice.
+use super::live::LivePeers;
+use crate::db::own::{OwnDb, Payload, TorrentActivity};
+use crate::protocol::peer::PeerEvent;
+use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+/// One checkpoint per swarm. SQLite gets deltas, while tracker announces
+/// use the running totals for this session only.
+#[derive(Default)]
+pub(super) struct Activity {
+    current: TorrentActivity,
+    saved: TorrentActivity,
+    http_uploaded: u64,
+}
+
+impl Activity {
+    pub(super) fn observe(&mut self, live: &LivePeers, event: &PeerEvent) {
+        self.observe_at(live, event, Utc::now());
+    }
+
+    fn observe_at(&mut self, live: &LivePeers, event: &PeerEvent, at: DateTime<Utc>) {
+        if live.observe(event) {
+            self.current.last_seeder_seen_at = self.current.last_seeder_seen_at.max(Some(at));
+        }
+        if let PeerEvent::BlockUploaded { bytes, .. } = event {
+            self.current.uploaded.record(u64::from(*bytes), at);
+        }
+    }
+
+    /// A shutdown or tracker change can win select! with completed
+    /// uploads and peer inventories still in the queue.
+    pub(super) fn drain(&mut self, live: &LivePeers, events: &mut mpsc::Receiver<PeerEvent>) {
+        for _ in 0..events.len() {
+            if let Ok(event) = events.try_recv() {
+                self.observe(live, &event);
+            }
+        }
+    }
+
+    pub(super) fn uploaded(&self) -> u64 {
+        self.current.uploaded.bytes
+    }
+
+    /// HTTP may serve several ranges while this actor is busy. The watch
+    /// channel coalesces notifications without losing any of their bytes.
+    pub(super) fn http(&mut self, total: u64) {
+        self.current
+            .uploaded
+            .record(total - self.http_uploaded, Utc::now());
+        self.http_uploaded = total;
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.current != self.saved
+    }
+
+    pub(super) async fn flush(&mut self, db: &OwnDb, hash: &[u8; 20], account: Option<&Account>) {
+        if let Some(account) = account {
+            // One account per source swarm, including web seeds. File
+            // subscriptions can overlap or reuse data from another source.
+            self.current.downloaded = account.0.borrow().downloaded;
+        }
+        if let Err(error) = self.current.save(db, hash, &mut self.saved).await {
+            log::warn!(
+                "could not save activity for {}: {error:#}",
+                hex::encode(hash)
+            );
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Account(watch::Sender<Ledger>);
 
 #[derive(Default)]
 struct Ledger {
-    downloaded: u64,
+    downloaded: Payload,
     missing: u64,
     files: HashSet<i64>,
     // Only open temporary outputs need per-job bookkeeping. A closed,
@@ -36,7 +105,7 @@ impl Ledger {
             .filter_map(|jobs| jobs.values().max())
             .sum();
         Announce {
-            downloaded: self.downloaded,
+            downloaded: self.downloaded.bytes,
             left: self.missing.saturating_sub(temporary),
             completed: self.fresh && self.missing == 0,
         }
@@ -77,8 +146,12 @@ impl Account {
     }
 
     pub(super) fn received(&self, count: u64) {
+        self.received_at(count, Utc::now());
+    }
+
+    fn received_at(&self, count: u64, at: DateTime<Utc>) {
         self.0
-            .send_modify(|ledger| ledger.downloaded = ledger.downloaded.saturating_add(count));
+            .send_modify(|ledger| ledger.downloaded.record(count, at));
     }
 
     pub(super) fn restored(&self, offset: i64, count: u64) {
@@ -111,6 +184,9 @@ impl Account {
         });
     }
 }
+
+#[cfg(test)]
+mod activity;
 
 #[cfg(test)]
 mod tests {
