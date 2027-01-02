@@ -13,6 +13,7 @@ type Event =
 
 struct Activity {
     now: Nat,
+    stopped: Bool,
     first: Bool,
     last: Bool,
     seen: Nat,
@@ -24,11 +25,21 @@ struct Activity {
 
 impl Activity {
     action init() -> Activity {
-        Self { now: 0, first: false, last: false, seen: 0, down: 0, up: 0, received: 0, sent: 0 }
+        Self {
+            now: 0,
+            stopped: false,
+            first: false,
+            last: false,
+            seen: 0,
+            down: 0,
+            up: 0,
+            received: 0,
+            sent: 0,
+        }
     }
 
     action observe(self, event: Event) -> Activity {
-        require self.now < 5;
+        require !self.stopped && self.now < 5;
         let now = self.now + 1;
         let first = event == First
         || event == Complete
@@ -37,6 +48,7 @@ impl Activity {
         let full = first && last && (event == Complete || !self.first || !self.last);
         Self {
             now,
+            stopped: false,
             first,
             last,
             seen: if full { now } else { self.seen },
@@ -47,10 +59,23 @@ impl Activity {
         }
     }
 
+    // A retiring peer can finish a request after the swarm asks it to
+    // stop. Commit that last successful send before closing the ledger.
+    action finish(self, sent: Bool) -> Activity {
+        require !self.stopped;
+        Self {
+            ..self,
+            now: self.now + 1,
+            stopped: true,
+            up: if sent { self.now + 1 } else { self.up },
+            sent: self.sent + if sent { 3 } else { 0 },
+        }
+    }
+
     // A final flush can race the periodic checkpoint. No new payload or
     // inventory arrived, so it must preserve all three times and both totals.
     action idle(self) -> Activity {
-        require self.now == 5;
+        require self.stopped;
         self
     }
 
@@ -58,6 +83,9 @@ impl Activity {
         any {
             any event: Event {
                 self.observe(event)
+            },
+            any sent: Bool {
+                self.finish(sent)
             },
             self.idle(),
         }

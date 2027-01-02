@@ -6,6 +6,7 @@ use crate::db::own::{OwnDb, Payload, TorrentActivity};
 use crate::protocol::peer::PeerEvent;
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 /// One checkpoint per swarm. SQLite gets deltas, while tracker announces
@@ -39,6 +40,25 @@ impl Activity {
                 self.observe(live, &event);
             }
         }
+    }
+
+    /// After the swarm closes its command channels, peers completing an
+    /// accepted request can still report the send. Wait for their event
+    /// senders to close, bounded so a stalled socket cannot hold up stop.
+    pub(super) async fn finish(&mut self, live: &LivePeers, mut events: mpsc::Receiver<PeerEvent>) {
+        let reports = async {
+            while let Some(event) = events.recv().await {
+                self.observe(live, &event);
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(1), reports)
+            .await
+            .is_err()
+        {
+            events.close();
+            self.drain(live, &mut events);
+        }
+        live.clear();
     }
 
     pub(super) fn uploaded(&self) -> u64 {

@@ -502,7 +502,14 @@ impl LeechingSwarm {
         }
 
         self.report_dials();
-        self.activity.drain(&self.network.live, &mut self.event_rx);
+        // A closed command channel is the peer's graceful shutdown signal.
+        drop(self.peers);
+        drop(self.event_tx);
+        self.activity
+            .finish(&self.network.live, self.event_rx)
+            .await;
+        self.peer_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         self.activity
             .flush(&self.db, &self.info_hash, Some(&self.account))
             .await;
@@ -522,14 +529,6 @@ impl LeechingSwarm {
         self.trackers
             .stop(self.activity.uploaded(), state.downloaded, Some(state.left))
             .await;
-
-        // Shut down all peers
-        self.network.live.clear();
-        for (_pid, handle) in self.peers.drain() {
-            let _ = handle.cmd_tx.send(PeerCommand::Shutdown).await;
-        }
-        self.peer_count
-            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn priority(&self) -> PeerPriority {
@@ -1467,25 +1466,32 @@ mod tests {
         (swarm, swarm_event_rx, swarm_command_tx)
     }
 
+    async fn registered_swarm() -> anyhow::Result<(LeechingSwarm, mpsc::Sender<SwarmCommand>)> {
+        let (swarm, _events, commands) = test_swarm().await;
+        swarm
+            .db
+            .upsert_torrent(
+                &swarm.info_hash,
+                "asset",
+                65536,
+                1000000,
+                &[],
+                &[7; 20],
+                6881,
+                None,
+                None,
+                crate::bep::bep_0052::metainfo::TorrentVersion::V1Only,
+            )
+            .await?;
+        Ok((swarm, commands))
+    }
+
     #[tokio::test]
     async fn web_payload_before_swarm_start_survives_immediate_cancellation() -> anyhow::Result<()>
     {
-        let (swarm, _events, _commands) = test_swarm().await;
+        let (swarm, _commands) = registered_swarm().await?;
         let hash = swarm.info_hash;
         let db = swarm.db.clone();
-        db.upsert_torrent(
-            &hash,
-            "asset",
-            65536,
-            1000000,
-            &[],
-            &[7; 20],
-            6881,
-            None,
-            None,
-            crate::bep::bep_0052::metainfo::TorrentVersion::V1Only,
-        )
-        .await?;
         swarm.account.received(8192);
         swarm.cancel.cancel();
         swarm.run().await;
@@ -1493,6 +1499,41 @@ mod tests {
         assert_eq!((row.downloaded, row.uploaded), (8192, 0));
         assert!(row.last_download_at.is_some());
         assert_eq!((row.last_upload_at, row.last_seeder_seen_at), (None, None));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retiring_peer_can_finish_an_accepted_upload() -> anyhow::Result<()> {
+        let (mut swarm, commands) = registered_swarm().await?;
+        let hash = swarm.info_hash;
+        let db = swarm.db.clone();
+        let peer_id = [42; 20];
+        let mut peer = add_unchoked_peer(&mut swarm, peer_id);
+        let reports = swarm.event_tx.clone();
+        commands.send(SwarmCommand::Shutdown).await?;
+        let upload = async move {
+            // The socket write is still in progress when the swarm stops.
+            while let Some(command) = peer.recv().await {
+                if matches!(command, PeerCommand::Shutdown) {
+                    break;
+                }
+            }
+            let _ = reports
+                .send(PeerEvent::BlockUploaded {
+                    peer_id,
+                    index: 0,
+                    bytes: 3,
+                })
+                .await;
+        };
+        tokio::join!(swarm.run(), upload);
+        let row = db.get_torrent_info(&hash).await?.unwrap();
+        assert_eq!((row.downloaded, row.uploaded), (0, 3));
+        assert!(row.last_upload_at.is_some());
+        assert_eq!(
+            (row.last_download_at, row.last_seeder_seen_at),
+            (None, None)
+        );
         Ok(())
     }
 

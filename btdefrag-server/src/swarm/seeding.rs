@@ -219,20 +219,19 @@ impl SeedingSwarm {
             }
         }
 
+        // A closed command channel is the peer's graceful shutdown signal.
+        drop(self.peers);
+        drop(self.event_tx);
+        self.activity
+            .finish(&self.network.live, self.event_rx)
+            .await;
         self.activity.http(*self.http_uploads.borrow_and_update());
-        self.activity.drain(&self.network.live, &mut self.event_rx);
         self.activity.flush(&self.db, &self.info_hash, None).await;
         self.outbound.connections.shutdown().await;
         schedule.settle(&mut self.trackers).await;
         drop(schedule);
         let left = Some(self.updates.borrow().left);
         self.trackers.stop(self.activity.uploaded(), 0, left).await;
-
-        // Shut down all peers
-        self.network.live.clear();
-        for (_pid, handle) in self.peers.drain() {
-            let _ = handle.cmd_tx.send(PeerCommand::Shutdown).await;
-        }
 
         // State is managed by the coordinator — don't update here,
         // as the coordinator may have already restarted a new swarm.
