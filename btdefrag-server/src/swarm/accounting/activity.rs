@@ -3,6 +3,7 @@ use crate::bep::{
     bep_0011::Direction, bep_0052::metainfo::TorrentVersion, conformance::trace_model,
 };
 use anyhow::Result;
+use futures::FutureExt;
 use serde_json::json;
 
 #[tokio::test]
@@ -14,6 +15,13 @@ async fn spock_bep_0003_activity() -> Result<()> {
             Some(s) => DateTime::parse_from_rfc3339(&s)?.timestamp() - START,
             None => 0,
         })
+    };
+    let state = |row: crate::db::own::TorrentRow| -> Result<serde_json::Value> {
+        Ok(json!({
+            "seen":ordinal(row.last_seeder_seen_at)?,
+            "down":ordinal(row.last_download_at)?, "up":ordinal(row.last_upload_at)?,
+            "received":row.downloaded, "sent":row.uploaded,
+        }))
     };
     let db = OwnDb::connect_in_memory().await?;
     let peer_id = [41; 20];
@@ -91,12 +99,22 @@ async fn spock_bep_0003_activity() -> Result<()> {
             }
             activity.flush(&db, &hash, Some(&account)).await;
             let row = db.get_torrent_info(&hash).await?.unwrap();
-            trace.push(json!({"action":"observe","args":[step],"state":{
-                "seen":ordinal(row.last_seeder_seen_at)?,
-                "down":ordinal(row.last_download_at)?, "up":ordinal(row.last_upload_at)?,
-                "received":row.downloaded, "sent":row.uploaded,
-            }}));
+            trace.push(json!({"action":"observe","args":[step],"state":state(row)?}));
         }
+        // An idle seed must leave the writer available to active transfers
+        // and scans. Repeating the checkpoint needs no database turn.
+        {
+            let _writer = db.scan_writer().await?;
+            assert!(!activity.pending());
+            assert!(
+                activity
+                    .flush(&db, &hash, Some(&account))
+                    .now_or_never()
+                    .is_some()
+            );
+        }
+        let row = db.get_torrent_info(&hash).await?.unwrap();
+        trace.push(json!({"action":"idle","args":[],"state":state(row)?}));
         trace_model("bep_0003_activity", 3, trace);
     }
     Ok(())

@@ -28,6 +28,7 @@ impl Activity {
     }
 
     action observe(self, event: Event) -> Activity {
+        require self.now < 5;
         let now = self.now + 1;
         let first = event == First
         || event == Complete
@@ -46,13 +47,19 @@ impl Activity {
         }
     }
 
+    // A final flush can race the periodic checkpoint. No new payload or
+    // inventory arrived, so it must preserve all three times and both totals.
+    action idle(self) -> Activity {
+        require self.now == 5;
+        self
+    }
+
     action next(self) -> Activity {
-        if self.now == 5 {
-            self
-        } else {
+        any {
             any event: Event {
                 self.observe(event)
-            }
+            },
+            self.idle(),
         }
     }
 
