@@ -58,7 +58,7 @@ impl DialHistory {
 /// Keep the v2 swarm identity and expected peer ID with the endpoint.
 #[derive(Default)]
 pub(super) struct DialQueue {
-    pub(super) pace: DialPace,
+    pace: DialPace,
     pub(super) report: DialReport,
     contacts: Vec<(PeerEndpoint, Option<[u8; 20]>)>,
     pub(super) names: VecDeque<NamedPeer>,
@@ -231,6 +231,18 @@ impl DialQueue {
             .filter_map(|(addr, history)| (!history.ready()).then_some(*addr))
     }
 
+    pub(super) fn reserve_start(
+        &mut self,
+        target: &PeerTarget,
+        rng: &mut impl rand::Rng,
+    ) -> Instant {
+        let retry = match target {
+            PeerTarget::Socket(peer) => self.redial.contains_key(peer.as_ref()),
+            PeerTarget::Named(peer) => self.named_redial.contains_key(&peer.endpoint_key()),
+        };
+        self.pace.reserve(retry, rng)
+    }
+
     pub(super) fn dial(
         &mut self,
         connections: &mut Connections,
@@ -239,7 +251,7 @@ impl DialQueue {
         target: PeerTarget,
     ) {
         let pending = target.clone();
-        let start = self.pace.reserve(&mut rand::rng());
+        let start = self.reserve_start(&target, &mut rand::rng());
         // Reserve capacity now, but let revocation interrupt the wait and
         // give the eventual connect and handshake their entire shared budget.
         let dial = trackers.peer_task(async move {

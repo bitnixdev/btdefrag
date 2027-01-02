@@ -148,7 +148,15 @@ curl -N "$base/api/events?scan_progress=true"
 Use a file's `sha256` for `GET /api/files/{id}` and its numeric `id` for mutations such as `POST /api/files/{id}/pause`.
 Download requests use the original torrent entry's `index`. After a `data_changed` event, refetch the current view. For `scan_progress`, refresh `GET /api/scans/status`.
 
+### Seeding behind NAT or a VPN
+
+An idle seed can open a connection and upload any verified pieces the other peer requests. Each seed view samples one discovered contact at a time. It waits 1–4 seconds at startup and 15–30 seconds after each attempt, keeps up to four outbound connections and pauses sampling while a peer is interested. Seed views share a budget of two ordinary starts per second.
+
+For public swarms with µTP enabled, a failed connection can trigger a [BEP 55](https://www.bittorrent.org/beps/bep_0055.html) introduction through a connected peer that advertised the target and its hole punching support. Both ends start µTP immediately. This needs a compatible intermediary and a UDP path that the VPN and NAT allow. Private swarms and anonymous proxy mode disable peer exchange and introductions.
+
 ### Reading server logs
+
+Ordinary peer connections start 40–160 ms apart within a swarm. Failed endpoints cool down for 30 seconds, then 1, 2, 4 and at most 8 minutes. Retries start 180–400 ms apart. The 10-second connection and handshake deadline starts after the wait.
 
 Set `RUST_LOG=info,btdefrag_server::swarm=debug` for outbound summaries. A connect timeout occurs before the transport connects. A handshake timeout occurs after that, while exchanging BitTorrent handshakes. Set `btdefrag_server::swarm::contacts=trace` to include individual failed addresses.
 

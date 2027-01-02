@@ -26,23 +26,44 @@ const DATA: &[u8] = b"payload";
 /// tracker response waits for the seed to open the stream.
 #[tokio::test]
 async fn idle_seed_dials_a_tracker_peer_and_serves_the_first_request() -> Result<()> {
+    outbound_seed(0, 1, 0).await
+}
+
+#[tokio::test]
+async fn partial_seed_advertises_only_verified_pieces_and_uploads_before_completion() -> Result<()>
+{
+    // Protocol 3 from bep_0003_upload. Only file a and its padding are
+    // available. File b is missing, so the second piece must stay clear.
+    outbound_seed(3, 2, 3).await
+}
+
+async fn outbound_seed(protocol: u8, total: u32, left: u64) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Announce {
+        left: u64,
+    }
+    use axum::extract::Query;
     let dir = TempDir::new()?;
     let peer = TcpListener::bind("127.0.0.1:0").await?;
     let port = peer.local_addr()?.port();
     let tracker = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/announce", tracker.local_addr()?);
-    let route = axum::routing::get(move || async move {
-        [
-            b"d8:completei3e10:incompletei1e8:intervali300e5:peers6:\x7f\0\0\x01".as_slice(),
-            &port.to_be_bytes(),
-            b"e",
-        ]
-        .concat()
+    let (reports, mut announced) = mpsc::unbounded_channel();
+    let route = axum::routing::get(move |Query(report): Query<Announce>| {
+        let _ = reports.send(report.left);
+        async move {
+            [
+                b"d8:completei3e10:incompletei1e8:intervali300e5:peers6:\x7f\0\0\x01".as_slice(),
+                &port.to_be_bytes(),
+                b"e",
+            ]
+            .concat()
+        }
     });
     let server = tokio::spawn(async move {
         axum::serve(tracker, axum::Router::new().route("/announce", route)).await
     });
-    let Dict(mut fields) = serde_bencode::from_bytes(&metainfo(0)?)? else {
+    let Dict(mut fields) = serde_bencode::from_bytes(&metainfo(protocol)?)? else {
         unreachable!()
     };
     fields.insert(b"announce".to_vec(), Bytes(url.into_bytes()));
@@ -57,10 +78,11 @@ async fn idle_seed_dials_a_tracker_peer_and_serves_the_first_request() -> Result
     let added = catalog
         .add_torrent(path.to_str().unwrap(), dir.path().to_str(), tx)
         .await?;
-    assert_eq!(added.pieces_have, 1);
+    assert_eq!((added.pieces_have, added.pieces_total), (1, total));
     let (mut stream, _) = timeout(Duration::from_secs(9), peer.accept())
         .await
         .context("idle seed never dialed")??;
+    assert_eq!(announced.try_recv()?, left);
     timeout(Duration::from_secs(2), async {
         assert!(Handshake::read(&mut stream).await?.identifies(&hash));
         Handshake::new(hash, [9; 20])

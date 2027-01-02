@@ -178,6 +178,7 @@ model bep_0023_identity {
 // neighbor. An IPv4-mapped alias must pass the same destination checks.
 // Delay the actual opens, including retries, without consuming their
 // handshake budgets or letting a new referral bypass a failed dial.
+// Fresh contacts use short gaps and retries use the longer delay range.
 type Destination =
     | Unicast
     | Local
@@ -189,13 +190,14 @@ type Destination =
 struct Attempts {
     known: Nat,
     scheduled: Nat,
+    slower: Nat,
     spaced: Bool,
     cooling: Bool,
 }
 
 impl Attempts {
     action init() -> Attempts {
-        Self { known: 0, scheduled: 0, spaced: true, cooling: false }
+        Self { known: 0, scheduled: 0, slower: 0, spaced: true, cooling: false }
     }
 
     action offer(self, destination: Destination, mapped: Bool) -> Attempts {
@@ -213,6 +215,7 @@ impl Attempts {
         Self {
             ..self,
             scheduled: 0,
+            slower: 0,
             cooling: true,
         }
     }
@@ -222,6 +225,7 @@ impl Attempts {
         Self {
             ..self,
             scheduled: self.known,
+            slower: self.known,
             cooling: false,
         }
     }
@@ -238,7 +242,10 @@ impl Attempts {
     }
 
     fn paced(self) -> Bool {
-        self.spaced && self.scheduled <= self.known && (self.cooling ==> self.scheduled == 0)
+        self.spaced
+        && self.slower <= self.scheduled
+        && self.scheduled <= self.known
+        && (self.cooling ==> self.scheduled == 0)
     }
 }
 

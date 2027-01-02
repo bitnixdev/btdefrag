@@ -14,10 +14,12 @@ use tokio::time::Instant;
 pub(super) struct DialPace(Option<Instant>);
 
 impl DialPace {
-    pub(super) fn reserve(&mut self, rng: &mut impl rand::Rng) -> Instant {
+    pub(super) fn reserve(&mut self, retry: bool, rng: &mut impl rand::Rng) -> Instant {
         let now = Instant::now();
-        let start =
-            self.0.unwrap_or(now).max(now) + Duration::from_millis(rng.random_range(40..=160));
+        // A cold start should find its first reachable peer quickly. Spread
+        // a full batch of 30 cooled contacts over 5.4–12 seconds instead.
+        let gap = if retry { 180..=400 } else { 40..=160 };
+        let start = self.0.unwrap_or(now).max(now) + Duration::from_millis(rng.random_range(gap));
         self.0 = Some(start);
         start
     }
@@ -169,13 +171,15 @@ mod tests {
         use rand::SeedableRng;
         let mut rng = rand::rngs::StdRng::seed_from_u64(55);
         let mut pace = DialPace::default();
-        for _ in 0..8 {
+        for round in 0..8 {
             let mut last = Instant::now();
             let mut gaps = std::collections::HashSet::new();
+            let retry = round % 2 == 1;
+            let (min, max) = if retry { (180, 400) } else { (40, 160) };
             for _ in 0..30 {
-                let start = pace.reserve(&mut rng);
+                let start = pace.reserve(retry, &mut rng);
                 let gap = start - last;
-                assert!((Duration::from_millis(40)..=Duration::from_millis(160)).contains(&gap));
+                assert!((Duration::from_millis(min)..=Duration::from_millis(max)).contains(&gap));
                 gaps.insert(gap);
                 last = start;
             }

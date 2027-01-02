@@ -100,13 +100,19 @@ async fn spock_bep_0023_dials() {
     let mut observe = |s: &mut LeechingSwarm| {
         let batch = s.dial_batch();
         let mut prev = Instant::now();
-        let spaced = batch.iter().all(|_| {
-            let next = s.known_peers.pace.reserve(&mut rng);
+        let mut slower = 0;
+        let spaced = batch.iter().all(|(addr, _)| {
+            let target = PeerTarget::Socket(s.known_peers.target(*addr));
+            let next = s.known_peers.reserve_start(&target, &mut rng);
             let gap = next - prev;
             prev = next;
+            if gap >= Duration::from_millis(180) {
+                slower += 1;
+                return gap <= Duration::from_millis(400);
+            }
             (Duration::from_millis(40)..=Duration::from_millis(160)).contains(&gap)
         });
-        let state = json!({"known":s.known_peers.len(),"scheduled":batch.len(),"spaced":spaced});
+        let state = json!({"known":s.known_peers.len(),"scheduled":batch.len(),"spaced":spaced,"slower":slower});
         (state, batch)
     };
     for (kind, ip, port) in [
