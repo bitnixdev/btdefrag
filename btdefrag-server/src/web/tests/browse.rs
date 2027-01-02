@@ -24,7 +24,7 @@ async fn torrent_inspectors_share_live_peer_details_and_retire_closed_sockets() 
     let mut catalog = SeedCatalog::new(db.clone(), routes.clone(), [1; 20], None, tracker.clone());
     let mut state = base_state(db.clone(), None).await;
     state.downloads = Some(Arc::new(Mutex::new(Downloads::new(
-        db,
+        db.clone(),
         tracker,
         routes.clone(),
         [1; 20],
@@ -55,14 +55,22 @@ async fn torrent_inspectors_share_live_peer_details_and_retire_closed_sockets() 
     };
     let id = hex::encode(hash);
     let live = || read(format!("/api/torrents/{id}/swarm"));
-    let empty = live().await?;
+    let mut empty = live().await?;
     assert_eq!(empty["peers"], serde_json::json!([]));
     assert_eq!(empty["availability"], 0.0);
+    let initial = empty.as_object_mut().unwrap().remove("history");
+    assert_eq!(
+        initial,
+        Some(serde_json::json!({
+            "uploaded": 0, "downloaded": 0,
+            "last_download_at": null, "last_upload_at": null, "last_seeder_seen_at": null,
+        }))
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let task = tokio::spawn(InboundPeers::new(listener, [1; 20], routes, cancel.clone()).run());
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let mut history = tokio::time::timeout(Duration::from_secs(5), async {
         let mut socket = TcpStream::connect(addr).await?;
         let remote = socket.local_addr()?.to_string();
         Handshake::new(hash, [2; 20]).write(&mut socket).await?;
@@ -76,9 +84,11 @@ async fn torrent_inspectors_share_live_peer_details_and_retire_closed_sockets() 
                 payload: b"d1:mde1:v11:Example 1.0e".to_vec(),
             })
             .await?;
-        let connected = loop {
+        let mut connected = loop {
             let s = live().await?;
-            if s["peers"][0]["client"] == "Example 1.0" {
+            if s["peers"][0]["client"] == "Example 1.0"
+                && s["history"]["last_seeder_seen_at"].is_string()
+            {
                 break s;
             }
             tokio::task::yield_now().await;
@@ -86,23 +96,66 @@ async fn torrent_inspectors_share_live_peer_details_and_retire_closed_sockets() 
         assert_eq!(connected["peers"][0]["address"], remote);
         assert_eq!(connected["seeders"], 1);
         assert_eq!(connected["availability"], 1.0);
+        let update: btdefrag_web_types::SwarmUpdate = serde_json::from_value(connected.clone())?;
+        assert_eq!(update.swarm.seeders, 1);
+        assert!(update.history.unwrap().last_seeder_seen_at.is_some());
+        let history = connected
+            .as_object_mut()
+            .unwrap()
+            .remove("history")
+            .unwrap();
+        assert!(history["last_upload_at"].is_null() && history["last_download_at"].is_null());
         let detail = read(format!("/api/torrents/{id}")).await?;
         let browse = read(format!("/api/browse?torrent={id}&info=true")).await?;
         assert_eq!(detail["peer_count"], 1);
         assert_eq!(browse["active"]["peer_count"], 1);
         assert_eq!(connected, detail["swarm"]);
         assert_eq!(connected, browse["details"]["swarm"]);
+        assert_eq!(
+            detail["last_seeder_seen_at"],
+            history["last_seeder_seen_at"]
+        );
+        assert_eq!(browse["details"]["history"], history);
         let closed = read(format!("/api/browse?torrent={id}")).await?;
         assert!(!closed.to_string().contains(&remote));
         drop(framed);
-        while live().await? != empty {
+        loop {
+            let mut now = live().await?;
+            assert_eq!(
+                now.as_object_mut().unwrap().remove("history").unwrap(),
+                history
+            );
+            if now == empty {
+                break;
+            }
             tokio::task::yield_now().await;
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(history)
     })
     .await??;
+    // Lifetime activity can change independently of the connection list.
+    let mut transfer = crate::db::own::TorrentActivity::default();
+    transfer
+        .downloaded
+        .record(4, "2027-01-01T00:00:01Z".parse()?);
+    transfer
+        .uploaded
+        .record(11, "2027-01-01T00:00:02Z".parse()?);
+    transfer.save(&db, &hash, &mut Default::default()).await?;
+    history["downloaded"] = 4.into();
+    history["uploaded"] = 11.into();
+    history["last_download_at"] = "2027-01-01T00:00:01.000Z".into();
+    history["last_upload_at"] = "2027-01-01T00:00:02.000Z".into();
+    assert_eq!(live().await?["history"], history);
     catalog.stop_torrent(&hash).await?;
     assert!(live().await?.is_null());
+    let stopped = read(format!("/api/torrents/{id}")).await?;
+    assert!(stopped["swarm"].is_null());
+    for (field, value) in history.as_object().unwrap() {
+        assert_eq!(&stopped[field], value, "{field}");
+    }
+    let browse = read(format!("/api/browse?torrent={id}&info=true")).await?;
+    assert_eq!(browse["details"]["history"], history);
     cancel.cancel();
     task.await??;
     Ok(())

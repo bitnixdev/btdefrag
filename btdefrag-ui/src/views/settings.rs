@@ -128,16 +128,6 @@ fn sources(kit: &Kit, state: &UiState, data: &TrackerListSettingsViewData, width
     }))
 }
 
-fn timestamp(time: &str) -> String {
-    match time
-        .strip_suffix('Z')
-        .and_then(|stamp| stamp.split_once('T'))
-    {
-        Some((date, clock)) => format!("{date} {clock} UTC"),
-        None => time.to_owned(),
-    }
-}
-
 fn source_row(source: &TrackerListSourceItem, idx: usize, busy: bool, narrow: bool) -> El {
     let p = Palette::browse();
     let fetched = if source.last_error.is_some() {

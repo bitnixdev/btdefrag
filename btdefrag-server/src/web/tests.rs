@@ -1987,6 +1987,13 @@ async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
     db.update_torrent_state(&v1_hash, TorrentState::Registered)
         .await
         .unwrap();
+    db.add_torrent_uploaded(&v1_hash, 37).await.unwrap();
+    let history = db
+        .torrent_history(&hex::decode(&v2_wire_hex).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.uploaded, 37);
     let hybrid_detail: TorrentDetailSnapshot = read_json(
         server
             .client
@@ -1997,6 +2004,9 @@ async fn transfer_control_routes_handle_validation_unavailable_and_dispatch() {
     )
     .await;
     assert_eq!(hybrid_detail.info_hash, hex::encode(v1_hash));
+    assert_eq!(hybrid_detail.uploaded, history.uploaded);
+    assert_eq!(hybrid_detail.last_upload_at, history.last_upload_at);
+    assert!(hybrid_detail.last_upload_at.is_some());
     assert_eq!(hybrid_detail.name, "hybrid-secret");
     assert_eq!(
         hybrid_detail.trackers,

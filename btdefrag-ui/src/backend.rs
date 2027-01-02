@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use btdefrag_web_types::{ActionOutcome, SwarmSnapshot};
+use btdefrag_web_types::{ActionOutcome, SwarmUpdate};
 
 use crate::domain::{
     ActionKey, ActionKind, ActivityViewData, InfoHashHex, TrackerListSettingsViewData,
@@ -63,7 +63,7 @@ impl fmt::Display for BackendError {
 pub enum BackendReply {
     Swarm {
         epoch: u64,
-        result: Result<Option<SwarmSnapshot>, BackendError>,
+        result: Result<Option<SwarmUpdate>, BackendError>,
     },
     Scan {
         epoch: u64,
@@ -249,7 +249,7 @@ impl FakeBackend {
         }
     }
 
-    pub fn reply_next_swarm(&self, result: Result<Option<SwarmSnapshot>, BackendError>) -> bool {
+    pub fn reply_next_swarm(&self, result: Result<Option<SwarmUpdate>, BackendError>) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let Some(pos) = inner
             .pending

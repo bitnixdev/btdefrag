@@ -1,5 +1,27 @@
-//! Transient observations shared by the two torrent inspectors.
+//! Observations shared by the two torrent inspectors.
 use serde::{Deserialize, Serialize};
+
+/// Persisted payload bytes and UTC event times for one torrent across
+/// sessions. A missing time means the server has no record of that event.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentHistory {
+    pub downloaded: i64,
+    pub uploaded: i64,
+    pub last_seeder_seen_at: Option<String>,
+    pub last_download_at: Option<String>,
+    pub last_upload_at: Option<String>,
+}
+
+/// The lightweight poll keeps the original live fields at the top level.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SwarmUpdate {
+    #[serde(flatten)]
+    pub swarm: SwarmSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<TorrentHistory>,
+}
 
 /// One tracker announce, never a sum across overlapping trackers.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

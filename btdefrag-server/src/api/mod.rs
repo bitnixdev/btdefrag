@@ -14,6 +14,8 @@ use crate::swarm::downloads::Downloads;
 
 #[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod torrent_tests;
 
 /// Shared server state accessible to all API handlers.
 pub struct ServerState {
@@ -649,6 +651,10 @@ impl BtDefrag for BtDefragRpc {
                 pieces_total: total,
                 pieces_have: have + staged,
                 uploaded: row.uploaded as u64,
+                downloaded: row.downloaded as u64,
+                last_seeder_seen_at: row.last_seeder_seen_at,
+                last_download_at: row.last_download_at,
+                last_upload_at: row.last_upload_at,
                 peers_connected: row.peer_count as u32,
                 tracker_urls: row.tracker_url_tiers.into_iter().flatten().collect(),
             });

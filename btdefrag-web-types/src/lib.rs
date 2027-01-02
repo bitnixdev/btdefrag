@@ -249,6 +249,12 @@ pub struct TorrentDetailSnapshot {
     pub staged_pieces: u64,
     pub total_pieces: u64,
     pub uploaded: i64,
+    #[serde(default)]
+    pub downloaded: i64,
+    /// Latest complete inventory reported by a single connected peer, in UTC.
+    pub last_seeder_seen_at: Option<String>,
+    pub last_download_at: Option<String>,
+    pub last_upload_at: Option<String>,
     pub peer_count: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<SwarmSnapshot>,

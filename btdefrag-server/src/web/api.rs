@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use btdefrag_web_types::{
     ActionOutcome, AddMagnetOutcome, AddMagnetRequest, ContributingFileDetail, DashboardSnapshot,
     DashboardStats, DownloadSummary, DownloadingFileDetail, FileTorrentRef, InactiveFileDetail,
-    ManagedFileSummary, ScanDirectoryRequest, TorrentDetailSnapshot, TorrentSummary,
+    ManagedFileSummary, ScanDirectoryRequest, SwarmUpdate, TorrentDetailSnapshot, TorrentSummary,
     TrackerListSettingsOutcome, TrackerListSettingsSnapshot, TrackerListSourceStatus,
     UpdateTrackerListSettingsRequest, UploadTorrentOutcome,
 };
@@ -519,6 +519,7 @@ async fn browse_details(
         page.availability = None;
         page.details = Some(BrowseDetails {
             swarm: None,
+            history: None,
             piece_length: 0,
             staged_pieces: 0,
             trackers: pending.trackers,
@@ -531,7 +532,7 @@ async fn browse_details(
         return Ok(());
     };
     let hash = InfoHash::try_from(active.info_hash.as_str())?;
-    let Some((piece_length, tiers)) = state
+    let Some((piece_length, tiers, history)) = state
         .db
         .browse_metadata(hash.as_slice())
         .await
@@ -539,12 +540,14 @@ async fn browse_details(
     else {
         return Ok(());
     };
+    active.uploaded = history.uploaded;
     let swarm = live_swarm(state, hash.as_slice()).await;
     if let Some(snapshot) = &swarm {
         active.peer_count = snapshot.peers.len() as i64;
     }
     page.details = Some(BrowseDetails {
         swarm,
+        history: Some(history),
         piece_length,
         staged_pieces: pieces.staged,
         trackers: visible_trackers(tiers),
@@ -918,6 +921,10 @@ async fn pending_detail(
             staged_pieces: 0,
             total_pieces,
             uploaded: 0,
+            downloaded: 0,
+            last_seeder_seen_at: None,
+            last_download_at: None,
+            last_upload_at: None,
             peer_count,
             piece_length: 0,
             total_size: 0,
@@ -956,9 +963,17 @@ async fn live_swarm(state: &AppState, hash: &[u8]) -> Option<btdefrag_web_types:
 pub(super) async fn torrent_swarm(
     State(state): State<AppState>,
     Path(TorrentPath { hash }): Path<TorrentPath>,
-) -> Result<Json<Option<btdefrag_web_types::SwarmSnapshot>>, ApiError> {
+) -> Result<Json<Option<SwarmUpdate>>, ApiError> {
     let hash = InfoHash::try_from(hash.as_str())?;
-    Ok(Json(live_swarm(&state, hash.as_slice()).await))
+    let Some(swarm) = live_swarm(&state, hash.as_slice()).await else {
+        return Ok(Json(None));
+    };
+    let history = state
+        .db
+        .torrent_history(hash.as_slice())
+        .await
+        .map_err(ApiError::db)?;
+    Ok(Json(Some(SwarmUpdate { swarm, history })))
 }
 
 pub(super) async fn torrent_detail(
@@ -1089,6 +1104,10 @@ pub(super) async fn torrent_detail(
         staged_pieces: u64::from(staged),
         total_pieces: u64::from(total),
         uploaded: torrent.uploaded,
+        downloaded: torrent.downloaded,
+        last_seeder_seen_at: torrent.last_seeder_seen_at,
+        last_download_at: torrent.last_download_at,
+        last_upload_at: torrent.last_upload_at,
         peer_count: swarm
             .as_ref()
             .map_or(i64::from(torrent.peer_count), |s| s.peers.len() as i64),

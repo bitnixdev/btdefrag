@@ -121,6 +121,10 @@ Download rows measure verified bytes against the target file size. **Verified pi
 
 Peer rows show the address and client when known, transfer totals for current connections and rates over the last five seconds. `GET /api/torrents/{hash}/swarm` returns this live snapshot or `null` when the swarm is inactive. Peer addresses are visible to anyone with API access.
 
+**Transfer history** stays available after the torrent stops. It shows total payload bytes downloaded and uploaded, the last transfer in each direction and the last time a connected peer reported every piece. A tracker count or a complete copy spread across several peers cannot establish that last sighting. Times are UTC. An unknown time means no event has been recorded.
+
+The totals include peer and HTTP seed transfers. Verifying a local file or reusing bytes from another torrent adds nothing. Upgrading preserves existing counters. The server cannot reconstruct previously unrecorded downloads or dates from local files. `GET /api/torrents/{hash}` returns `downloaded`, `uploaded`, `last_download_at`, `last_upload_at` and `last_seeder_seen_at`. The active swarm endpoint includes the same fields in `history`.
+
 `GET /api/browse` pages the hierarchy and selected file. `GET /api/activity` supplies transfer and scan status. The older `/api/library` and `/api/dashboard` endpoints remain available. See [Browse](BROWSE.md) for query limits and the SQLite search index's disk and migration costs.
 
 For the web UI at `http://[::1]:3000/`, run a Nix build (`nix build .#btdefrag-server`, which embeds the UI) or pass `--ui-dir` pointing to built UI assets (`nix build .#btdefrag-ui`).

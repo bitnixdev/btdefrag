@@ -262,6 +262,11 @@ message TorrentInfo {
   uint64 uploaded = 6;
   uint32 peers_connected = 7;
   repeated string tracker_urls = 8;
+  uint64 downloaded = 9;
+  // UTC RFC 3339 dates. Absent until the event is observed.
+  optional string last_seeder_seen_at = 10;
+  optional string last_download_at = 11;
+  optional string last_upload_at = 12;
 }
 
 message ListTorrentsResponse {

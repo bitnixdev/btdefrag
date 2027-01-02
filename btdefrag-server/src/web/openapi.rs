@@ -319,7 +319,7 @@ fn torrents() -> ApiRouter<AppState> {
             "/api/torrents/{hash}/swarm",
             get_with(api::torrent_swarm, |op| {
                 op.id("torrent_swarm").summary(
-                    "Read live peer and tracker observations, or null for an inactive swarm",
+                    "Read live peers, tracker counts and saved torrent history, or null for an inactive swarm",
                 )
             }),
         )

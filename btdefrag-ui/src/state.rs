@@ -779,7 +779,7 @@ impl UiState {
                 }
                 // A stopped view, failed read or concurrent mutation needs
                 // the surrounding file and torrent state refreshed as well.
-                let (false, Ok(Some(swarm))) = (self.refresh.take_pending(), result) else {
+                let (false, Ok(Some(update))) = (self.refresh.take_pending(), result) else {
                     self.request_refresh(false);
                     return false;
                 };
@@ -790,12 +790,20 @@ impl UiState {
                 let LoadState::Ready(page) = &mut self.view.library else {
                     return false;
                 };
-                if page.details.as_ref().and_then(|d| d.swarm.as_ref()) == Some(&swarm) {
+                let btdefrag_web_types::SwarmUpdate { swarm, history } = update;
+                if let Some(details) = &page.details
+                    && details.swarm.as_ref() == Some(&swarm)
+                    && (history.is_none() || details.history == history)
+                {
                     return false;
                 }
                 let page = Arc::make_mut(page);
                 if let (Some(active), Some(details)) = (&mut page.active, &mut page.details) {
                     active.peer_count = swarm.peers.len() as i64;
+                    if let Some(history) = history {
+                        active.uploaded = history.uploaded;
+                        details.history = Some(history);
+                    }
                     details.swarm = Some(swarm);
                     return true;
                 }

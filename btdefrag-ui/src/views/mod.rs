@@ -173,6 +173,16 @@ fn download_status(state: DownloadStatus) -> El {
     status(state.label(), download_ink(state))
 }
 
+fn timestamp(time: &str) -> String {
+    match time
+        .strip_suffix('Z')
+        .and_then(|stamp| stamp.split_once('T'))
+    {
+        Some((date, clock)) => format!("{date} {clock} UTC"),
+        None => time.to_owned(),
+    }
+}
+
 fn fact(name: &str, value: impl ToString) -> El {
     let p = Palette::browse();
     row()

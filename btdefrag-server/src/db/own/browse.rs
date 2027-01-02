@@ -6,13 +6,25 @@ mod results;
 mod tests;
 
 use anyhow::{Result, ensure};
-use btdefrag_web_types::{BrowsePage, BrowseQuery, BrowseView, BrowseWindow, FileFilter};
-use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
+use btdefrag_web_types::{
+    BrowsePage, BrowseQuery, BrowseView, BrowseWindow, FileFilter, TorrentHistory,
+};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, sqlite::SqliteRow};
 
 use super::OwnDb;
 
 const PAGE: usize = 64;
 const DETAIL: usize = 16;
+
+fn history(row: &SqliteRow) -> Result<TorrentHistory> {
+    Ok(TorrentHistory {
+        downloaded: row.try_get("downloaded")?,
+        uploaded: row.try_get("uploaded")?,
+        last_seeder_seen_at: row.try_get("last_seeder_seen_at")?,
+        last_download_at: row.try_get("last_download_at")?,
+        last_upload_at: row.try_get("last_upload_at")?,
+    })
+}
 
 impl OwnDb {
     pub(crate) fn validate_browse(query: &BrowseQuery) -> Result<()> {
@@ -84,14 +96,38 @@ impl OwnDb {
     pub(crate) async fn browse_metadata(
         &self,
         hash: &[u8],
-    ) -> Result<Option<(i64, Vec<Vec<String>>)>> {
-        sqlx::query_as::<_, (i64, String)>(
-            "SELECT piece_length,tracker_urls FROM torrents WHERE info_hash=?",
+    ) -> Result<Option<(i64, Vec<Vec<String>>, TorrentHistory)>> {
+        sqlx::query(
+            "SELECT piece_length,tracker_urls,downloaded,uploaded,
+                    last_seeder_seen_at,last_download_at,last_upload_at
+             FROM torrents WHERE info_hash=?",
         )
         .bind(hash)
         .fetch_optional(&self.pool)
         .await?
-        .map(|(length, urls)| Ok((length, super::parse_tracker_urls(&urls)?)))
+        .map(|row| {
+            Ok((
+                row.try_get("piece_length")?,
+                super::parse_tracker_urls(row.try_get("tracker_urls")?)?,
+                history(&row)?,
+            ))
+        })
+        .transpose()
+    }
+
+    /// The active inspector polls by either wire hash. Keep both lookups
+    /// indexed and avoid reading the metainfo or tracker list on each poll.
+    pub(crate) async fn torrent_history(&self, hash: &[u8]) -> Result<Option<TorrentHistory>> {
+        sqlx::query(
+            "SELECT downloaded,uploaded,last_seeder_seen_at,last_download_at,last_upload_at
+             FROM torrents WHERE info_hash=?1 OR substr(info_hash_v2,1,20)=?1
+             ORDER BY info_hash=?1 DESC LIMIT 1",
+        )
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(history)
         .transpose()
     }
 

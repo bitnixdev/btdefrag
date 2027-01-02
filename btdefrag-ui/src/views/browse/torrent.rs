@@ -5,9 +5,11 @@ mod swarm;
 use super::*;
 use crate::domain::{ActionKind, Route};
 use crate::views::{
-    actions, empty, fact, files, item, line, list_heading, notice, settings, status,
+    actions, empty, fact, files, item, line, list_heading, notice, settings, status, timestamp,
 };
-use btdefrag_web_types::{BrowseAvailability, BrowseDetails, BrowsePieces, BrowseTorrent};
+use btdefrag_web_types::{
+    BrowseAvailability, BrowseDetails, BrowsePieces, BrowseTorrent, TorrentHistory,
+};
 
 pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compact: bool) -> El {
     let panel = flex()
@@ -75,12 +77,19 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
         if !state.is_pending_magnet() {
             summary = summary
                 .child(label(count(t.files, "file"), BODY, p.ink))
-                .child(label(ByteSize::new(t.size).to_string(), BODY, p.ink))
-                .child(label(
+                .child(label(ByteSize::new(t.size).to_string(), BODY, p.ink));
+            if page
+                .details
+                .as_ref()
+                .and_then(|d| d.history.as_ref())
+                .is_none()
+            {
+                summary = summary.child(label(
                     format!("{} uploaded", ByteSize::new(t.uploaded)),
                     BODY,
                     p.ink,
                 ));
+            }
         }
         summary = summary.child(label(count(t.peer_count, "peer"), BODY, p.ink));
         header = header.child(summary);
@@ -140,6 +149,9 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
         }
         if let Some(live) = &details.swarm {
             panel = panel.child(swarm::summary(live, p));
+        }
+        if let Some(saved) = &details.history {
+            panel = panel.child(history(saved, p));
         }
     }
     if let Some(files) = page.availability
@@ -209,6 +221,37 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
             .enumerate()
             .map(|(i, url)| settings::endpoint(kit, url, i)),
     )
+}
+
+fn history(saved: &TorrentHistory, p: Palette) -> El {
+    let total = |title, bytes| {
+        fact(title, ByteSize::new(bytes))
+            .help(format!("{} bytes across all sessions", number(bytes)))
+    };
+    let mut body = item()
+        .key("torrent-history")
+        .child(label("Transfer history", STRONG, p.ink).role("heading"))
+        .child(
+            line()
+                .child(total("Downloaded", saved.downloaded))
+                .child(total("Uploaded", saved.uploaded)),
+        );
+    for (title, time) in [
+        ("Last seeder seen", &saved.last_seeder_seen_at),
+        ("Last download", &saved.last_download_at),
+        ("Last upload", &saved.last_upload_at),
+    ] {
+        let date = time
+            .as_deref()
+            .map_or_else(|| "Unknown".to_owned(), timestamp);
+        body = body.child(
+            line()
+                .child(label(title, CAPTION, p.dim))
+                .child(el().grow(1.))
+                .child(label(date, NUM, p.ink).selectable(true)),
+        );
+    }
+    body
 }
 
 fn availability(files: BrowseAvailability, p: Palette) -> El {
