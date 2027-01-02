@@ -20,7 +20,7 @@ pub(crate) use filters::{DownloadFilter, Matches};
 use uploads::UploadBatch;
 pub use uploads::UploadItem;
 
-const DOWNLOAD_POLL_SECS: f64 = 1.5;
+const PAGE_POLL_SECS: f64 = 1.5;
 
 /// Load state for a route's snapshot, keeping every failure mode explicit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -773,6 +773,34 @@ impl UiState {
 
     pub fn apply_reply(&mut self, reply: BackendReply, tx: &mut Tx) -> bool {
         match reply {
+            BackendReply::Swarm { epoch, result } => {
+                if !self.refresh.finish(epoch) {
+                    return false;
+                }
+                // A stopped view, failed read or concurrent mutation needs
+                // the surrounding file and torrent state refreshed as well.
+                let (false, Ok(Some(swarm))) = (self.refresh.take_pending(), result) else {
+                    self.request_refresh(false);
+                    return false;
+                };
+                if self.visible_swarm().is_none() {
+                    return false;
+                }
+                self.refresh_scan();
+                let LoadState::Ready(page) = &mut self.view.library else {
+                    return false;
+                };
+                if page.details.as_ref().and_then(|d| d.swarm.as_ref()) == Some(&swarm) {
+                    return false;
+                }
+                let page = Arc::make_mut(page);
+                if let (Some(active), Some(details)) = (&mut page.active, &mut page.details) {
+                    active.peer_count = swarm.peers.len() as i64;
+                    details.swarm = Some(swarm);
+                    return true;
+                }
+                false
+            }
             BackendReply::Scan { epoch, result } => {
                 if !self.refresh.finish(epoch) {
                     return false;
@@ -807,7 +835,7 @@ impl UiState {
                         .apply_directory(&data.default_download_dir);
                 }
                 self.apply_page(|view| &mut view.activity, result, initial, tx);
-                self.sync_download_poll(tx);
+                self.sync_page_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
                 }
@@ -838,7 +866,7 @@ impl UiState {
                         .show(ToastNotice::refresh_error(err.to_string()), tx),
                     Err(err) => self.view.library = LoadState::from_error(err),
                 }
-                self.sync_download_poll(tx);
+                self.sync_page_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
                 }
@@ -856,7 +884,7 @@ impl UiState {
                 if let Some(data) = self.view.tracker_settings.ready() {
                     self.view.controls.trackers.refresh(data);
                 }
-                self.sync_download_poll(tx);
+                self.sync_page_poll(tx);
                 if self.refresh.take_pending() {
                     self.request_refresh(false);
                 }
@@ -1031,6 +1059,29 @@ impl UiState {
         }
     }
 
+    fn visible_swarm(&self) -> Option<&str> {
+        let query = self.route.library_query()?;
+        if !query.info
+            || query.view != btdefrag_web_types::BrowseView::Torrents
+            || self.pane() == Pane::Scans
+        {
+            return None;
+        }
+        let page = self.library().ready()?;
+        page.details.as_ref()?.swarm.as_ref()?;
+        Some(&page.active.as_ref()?.info_hash)
+    }
+
+    fn refresh_swarm(&mut self) {
+        if !self.refresh.in_flight
+            && let Some(hash) = self.visible_swarm().and_then(InfoHashHex::parse)
+            && let Some(sink) = self.transport.sink.clone()
+            && let Some(epoch) = self.refresh.try_begin()
+        {
+            self.transport.backend.fetch_swarm(hash, epoch, sink);
+        }
+    }
+
     fn refresh_scan(&mut self) {
         // Do not turn redundant timer ticks into queued full-page reads.
         if self.scan_visible()
@@ -1074,30 +1125,31 @@ impl UiState {
         self.poll_page(now, tx) || dismissed
     }
 
-    /// Full reads only for downloads and resolving magnets; scan timers
-    /// update the live card without reloading the surrounding collection.
+    /// Only downloads and resolving magnets need the whole page. For
+    /// idle seeds and scans, update the live data above the file window.
     fn poll_page(&mut self, now: f64, tx: &mut Tx) -> bool {
         if self.poll_search(now, tx) {
             return true;
         }
-        if !self.active_has_downloads() {
+        if !self.needs_page_poll() {
             self.refresh.next_poll_at = None;
             return false;
         }
         match self.refresh.next_poll_at {
             None => {
-                self.refresh.next_poll_at = Some(now + DOWNLOAD_POLL_SECS);
-                tx.wake_after(Duration::from_secs_f64(DOWNLOAD_POLL_SECS));
+                self.refresh.next_poll_at = Some(now + PAGE_POLL_SECS);
+                tx.wake_after(Duration::from_secs_f64(PAGE_POLL_SECS));
                 false
             }
             Some(due) if now >= due => {
-                self.refresh.next_poll_at = Some(now + DOWNLOAD_POLL_SECS);
-                tx.wake_after(Duration::from_secs_f64(DOWNLOAD_POLL_SECS));
-                let full = self.transfers_visible();
-                if !full && self.scan_visible() {
-                    self.refresh_scan();
-                } else {
+                self.refresh.next_poll_at = Some(now + PAGE_POLL_SECS);
+                tx.wake_after(Duration::from_secs_f64(PAGE_POLL_SECS));
+                if self.transfers_visible() {
                     self.request_refresh(false);
+                } else if self.visible_swarm().is_some() {
+                    self.refresh_swarm();
+                } else {
+                    self.refresh_scan();
                 }
                 false
             }
@@ -1195,17 +1247,14 @@ impl UiState {
         }
     }
 
-    fn active_has_downloads(&self) -> bool {
-        match self.route {
-            Route::Browse(_) | Route::Activity => self.transfers_visible() || self.scan_visible(),
-            Route::Settings | Route::NotFound(_) => false,
-        }
+    fn needs_page_poll(&self) -> bool {
+        self.transfers_visible() || self.scan_visible() || self.visible_swarm().is_some()
     }
 
-    fn sync_download_poll(&mut self, tx: &mut Tx) {
-        if self.active_has_downloads() {
+    fn sync_page_poll(&mut self, tx: &mut Tx) {
+        if self.needs_page_poll() {
             if self.refresh.next_poll_at.is_none() {
-                tx.wake_after(Duration::from_secs_f64(DOWNLOAD_POLL_SECS));
+                tx.wake_after(Duration::from_secs_f64(PAGE_POLL_SECS));
                 tx.request_poll();
             }
         } else {

@@ -1,5 +1,7 @@
 //! The torrent is context for the visible files. Its controls share the same
 //! inspector as an original entry, a linked file and the download selection.
+mod swarm;
+
 use super::*;
 use crate::domain::{ActionKind, Route};
 use crate::views::{
@@ -136,6 +138,9 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
         {
             panel = panel.child(coverage(t, details, pieces, p));
         }
+        if let Some(live) = &details.swarm {
+            panel = panel.child(swarm::summary(live, p));
+        }
     }
     if let Some(files) = page.availability
         && !state.is_pending_magnet()
@@ -160,6 +165,11 @@ pub(super) fn pane(s: &UiState, page: &BrowsePage, kit: &Kit, p: Palette, compac
         return panel.child(empty("Tracker details unavailable"));
     };
     let pending = state.is_pending_magnet();
+    if let Some(live) = &details.swarm
+        && !live.peers.is_empty()
+    {
+        panel = panel.child(swarm::peers(live, p));
+    }
     if let Some(total) = details.configured_public_trackers {
         let note = match (total, pending, details.trackers.is_empty()) {
             (0, _, _) => "Add tracker lists in Settings to use public trackers.",

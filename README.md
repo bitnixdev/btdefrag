@@ -117,6 +117,10 @@ The web UI opens **Browse** at `/`. Pick a disk folder, then a matching torrent.
 
 Download rows measure verified bytes against the target file size. **Verified pieces** counts distinct pieces in the library and those staged by active downloads. **Details** shows the split when staged pieces are present. Seeding controls require pieces in the library.
 
+**Details** also shows connected peers, how many are seeders, and the latest counts reported by a tracker. Trackers can overlap, so their counts are never added together. **Availability** counts copies of the rarest piece among connected peers, plus the fraction of pieces with another copy. Three complete remote copies give `3.0`. The calculation excludes your own pieces. A `≥` marks a lower bound while peers have yet to report their pieces.
+
+Peer rows show the address and client when known, transfer totals for current connections and rates over the last five seconds. `GET /api/torrents/{hash}/swarm` returns this live snapshot or `null` when the swarm is inactive. Peer addresses are visible to anyone with API access.
+
 `GET /api/browse` pages the hierarchy and selected file. `GET /api/activity` supplies transfer and scan status. The older `/api/library` and `/api/dashboard` endpoints remain available. See [Browse](BROWSE.md) for query limits and the SQLite search index's disk and migration costs.
 
 For the web UI at `http://[::1]:3000/`, run a Nix build (`nix build .#btdefrag-server`, which embeds the UI) or pass `--ui-dir` pointing to built UI assets (`nix build .#btdefrag-ui`).
@@ -145,6 +149,8 @@ Use a file's `sha256` for `GET /api/files/{id}` and its numeric `id` for mutatio
 Download requests use the original torrent entry's `index`. After a `data_changed` event, refetch the current view. For `scan_progress`, refresh `GET /api/scans/status`.
 
 ### Reading server logs
+
+Set `RUST_LOG=info,btdefrag_server::swarm=debug` for outbound summaries. A connect timeout occurs before the transport connects. A handshake timeout occurs after that, while exchanging BitTorrent handshakes. Set `btdefrag_server::swarm::contacts=trace` to include individual failed addresses.
 
 The server samples `matching.non_exact` every 30 seconds. This search can run alongside a directory scan and continue after registration finishes. Use `swarm` and `attempt` to follow a single torrent import or recovery (`scope=manifest`) or attachment (`scope=attachment`). Compare `phase`, `pages` and `checked` across samples. In the probe phase, `active_workers=0` can mean a wait for capacity. A worker holding the same `location_ids` can still be making progress. Compare `read_bytes` (including cached reads) with `index_hash_bytes` (including overlapping pieces). A warning reports how long the sample has stayed unchanged. The server keeps the original operation running.
 

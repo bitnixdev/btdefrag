@@ -113,10 +113,8 @@ fn heading<T>(
 }
 
 fn torrent(t: &BrowseTorrent, page: &BrowsePage, p: Palette) -> El {
-    let selected = page
-        .active
-        .as_ref()
-        .is_some_and(|a| a.info_hash == t.info_hash);
+    let active = page.active.as_ref().filter(|a| a.info_hash == t.info_hash);
+    let selected = active.is_some();
     let linked = page
         .inspector
         .as_ref()
@@ -144,7 +142,7 @@ fn torrent(t: &BrowseTorrent, page: &BrowsePage, p: Palette) -> El {
         p.dim,
     )))
     .child(icon(&PEOPLE, 15.).color(p.dim))
-    .child(label(number(t.peer_count), NUM, p.dim));
+    .child(label(number(active.unwrap_or(t).peer_count), NUM, p.dim));
     if selected {
         item = item
             .fill(p.selected)

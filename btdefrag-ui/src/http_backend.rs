@@ -144,6 +144,13 @@ async fn upload_file(
 }
 
 impl Backend for HttpBackend {
+    fn fetch_swarm(&self, hash: InfoHashHex, epoch: u64, reply: BackendSink) {
+        spawn_local(async move {
+            let result = request_json("GET", &hash.swarm_path()).await;
+            reply(BackendReply::Swarm { epoch, result });
+        });
+    }
+
     fn fetch_scan(&self, epoch: u64, reply: BackendSink) {
         spawn_local(async move {
             let result = request_json("GET", "/api/scans/status").await;

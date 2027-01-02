@@ -161,6 +161,10 @@ impl InfoHashHex {
         format!("/api/torrents/{}", self.0)
     }
 
+    pub fn swarm_path(&self) -> String {
+        format!("{}/swarm", self.api_path())
+    }
+
     pub fn start_path(&self) -> String {
         format!("/api/torrents/{}/start", self.0)
     }

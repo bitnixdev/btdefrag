@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use btdefrag_web_types::ActionOutcome;
+use btdefrag_web_types::{ActionOutcome, SwarmSnapshot};
 
 use crate::domain::{
     ActionKey, ActionKind, ActivityViewData, InfoHashHex, TrackerListSettingsViewData,
@@ -61,6 +61,10 @@ impl fmt::Display for BackendError {
 /// Async result delivered back to `UiState` via `BackendSink`.
 #[derive(Clone, Debug)]
 pub enum BackendReply {
+    Swarm {
+        epoch: u64,
+        result: Result<Option<SwarmSnapshot>, BackendError>,
+    },
     Scan {
         epoch: u64,
         result: Result<Option<Box<btdefrag_web_types::ScanStatusSummary>>, BackendError>,
@@ -117,6 +121,7 @@ pub trait EventSubscription: 'static {}
 
 /// Abstraction over daemon HTTP/SSE endpoints so native tests run against `FakeBackend`.
 pub trait Backend: Send + Sync + 'static {
+    fn fetch_swarm(&self, hash: InfoHashHex, epoch: u64, reply: BackendSink);
     fn fetch_scan(&self, epoch: u64, reply: BackendSink);
     fn fetch_library(
         &self,
@@ -145,6 +150,7 @@ pub trait Backend: Send + Sync + 'static {
 pub struct IdleBackend;
 
 impl Backend for IdleBackend {
+    fn fetch_swarm(&self, _hash: InfoHashHex, _epoch: u64, _reply: BackendSink) {}
     fn fetch_scan(&self, _epoch: u64, _reply: BackendSink) {}
     fn fetch_activity(
         &self,
@@ -170,6 +176,10 @@ impl Backend for IdleBackend {
 /// Recorded request captured by `FakeBackend` for deterministic tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FakeRequest {
+    Swarm {
+        hash: InfoHashHex,
+        epoch: u64,
+    },
     Scan {
         epoch: u64,
     },
@@ -237,6 +247,24 @@ impl FakeBackend {
         for sink in sinks {
             sink(Invalidation::Scan);
         }
+    }
+
+    pub fn reply_next_swarm(&self, result: Result<Option<SwarmSnapshot>, BackendError>) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(pos) = inner
+            .pending
+            .iter()
+            .position(|p| matches!(p.request, FakeRequest::Swarm { .. }))
+        else {
+            return false;
+        };
+        let PendingRequest { request, reply } = inner.pending.remove(pos);
+        drop(inner);
+        let FakeRequest::Swarm { epoch, .. } = request else {
+            unreachable!()
+        };
+        reply(BackendReply::Swarm { epoch, result });
+        true
     }
 
     pub fn reply_next_scan(
@@ -470,6 +498,12 @@ struct FakeSubscription;
 impl EventSubscription for FakeSubscription {}
 
 impl Backend for FakeBackend {
+    fn fetch_swarm(&self, hash: InfoHashHex, epoch: u64, reply: BackendSink) {
+        let request = FakeRequest::Swarm { hash, epoch };
+        let mut inner = self.inner.lock().unwrap();
+        inner.history.push(request.clone());
+        inner.pending.push(PendingRequest { request, reply });
+    }
     fn fetch_scan(&self, epoch: u64, reply: BackendSink) {
         let request = FakeRequest::Scan { epoch };
         let mut inner = self.inner.lock().unwrap();

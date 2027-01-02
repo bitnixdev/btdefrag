@@ -1,4 +1,5 @@
 mod selection;
+mod swarm;
 
 use super::*;
 use crate::state::{BrowseAction as Go, Pane, Window};
